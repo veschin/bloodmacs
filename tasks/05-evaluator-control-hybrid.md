@@ -2,7 +2,7 @@
 id: "05"
 title: "Гибридный zero-alloc вычислитель, `lex_stack`/`specpdl` и единый `HandlerStack`"
 priority: "P0"
-status: pending
+status: active
 depends_on: ["G04"]
 gate_out: "G05"
 tz: ["FR-01", "NFR-01", "NFR-03", "NFR-04", "NFR-05", "NFR-09", "NFR-10"]

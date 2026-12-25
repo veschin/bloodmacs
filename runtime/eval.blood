@@ -1,0 +1,3489 @@
+namespace runtime.eval
+
+// Hybrid zero-alloc Emacs Lisp evaluator (1:1 GNU Emacs 32.0.50):
+// - Fast path (`depth < SPILL_DEPTH = 256`): native recursion with ZERO heap allocations
+//   on let/let*/if/while/progn/prog1/and/or/cond/setq/quote/catch/condition-case/unwind-protect
+//   and core arithmetic/list builtins, using flat `vm.arg_stack`, `vm.lex_stack`, `vm.specpdl`, `vm.handlers`.
+// - Spill path (`depth >= 256`): 100% iterative explicit `Vec<EvalFrame>` state machine
+//   with ZERO native recursion, supporting 10k-100k recursion on an 8 MB stack (`ulimit -s 8192`)
+//   and seamless signal/throw/quit/unwind-protect unwinding across the 256 boundary.
+
+priv const SPILL_DEPTH: u32 = 256
+
+@derive(Copy)
+priv struct ClosureParts {
+    params: u64
+    body: u64
+    env: u64
+    is_lexical: bool
+}
+
+@derive(Copy)
+priv struct BindResult {
+    lex_mark: u64
+    spec_mark: u32
+}
+
+// =========================================================================
+// Fast Symbol / Environment / Depth / Quit Helpers
+// =========================================================================
+
+@inline(always)
+priv fn max_eval_depth(vm: runtime.gc.Vm) -> u32 {
+    let v = vm.syms[runtime.symbol.SYM_MAX_LISP_EVAL_DEPTH.to_u64()].val
+    if runtime.value.is_fix(v) {
+        let n = runtime.value.as_fix(v)
+        if n > 0 {
+            if n > 2147483647 { return 2147483647 }
+            return n.to_u32()
+        }
+        return 1
+    }
+    1600
+}
+
+@inline(always)
+priv fn lexical_binding_on(vm: runtime.gc.Vm) -> bool {
+    vm.syms[runtime.symbol.SYM_LEXICAL_BINDING.to_u64()].val != runtime.value.V_NIL
+}
+
+@inline(always)
+priv fn check_quit(mut vm: runtime.gc.Vm) -> bool {
+    if vm.syms[runtime.symbol.SYM_QUIT_FLAG.to_u64()].val != runtime.value.V_NIL
+        && vm.syms[runtime.symbol.SYM_INHIBIT_QUIT.to_u64()].val == runtime.value.V_NIL
+    {
+        vm.syms[runtime.symbol.SYM_QUIT_FLAG.to_u64()].val = runtime.value.V_NIL
+        return true
+    }
+    false
+}
+
+@inline(always)
+priv fn is_builtin_sym(sid: u32) -> bool {
+    sid >= runtime.symbol.SYM_ADD && sid <= runtime.symbol.SYM_SUB1
+}
+
+@inline(always)
+priv fn is_special_form_sym(sid: u32) -> bool {
+    (sid >= runtime.symbol.SYM_QUOTE && sid <= runtime.symbol.SYM_DEFMACRO)
+        || sid == runtime.symbol.SYM_DEFVAR
+        || sid == runtime.symbol.SYM_DEFCONST
+}
+
+@inline(always)
+priv fn lookup_var(vm: runtime.gc.Vm, sid: u32, lex_base: u64, is_lex: bool) -> runtime.control.Control {
+    let si = sid.to_u64()
+    if si >= vm.syms.len() {
+        return .Signal { sym: runtime.symbol.SYM_VOID_VARIABLE, data: runtime.symbol.sym_val_of(sid) }
+    }
+    if is_lex {
+        let idx = runtime.specpdl.lex_find(vm, sid, lex_base)
+        if idx != std.u64.MAX {
+            return .Ok(runtime.specpdl.lex_get(vm, idx))
+        }
+        if (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+            return .Ok(vm.syms[si].val)
+        }
+        return .Signal { sym: runtime.symbol.SYM_VOID_VARIABLE, data: runtime.symbol.sym_val_of(sid) }
+    }
+    if (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+        return .Ok(vm.syms[si].val)
+    }
+    let idx = runtime.specpdl.lex_find(vm, sid, lex_base)
+    if idx != std.u64.MAX {
+        return .Ok(runtime.specpdl.lex_get(vm, idx))
+    }
+    .Signal { sym: runtime.symbol.SYM_VOID_VARIABLE, data: runtime.symbol.sym_val_of(sid) }
+}
+
+@inline(always)
+priv fn bind_var(mut vm: runtime.gc.Vm, sid: u32, val: u64, is_lex: bool) -> Option<runtime.control.Control> {
+    let si = sid.to_u64()
+    if si >= vm.syms.len() {
+        return .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: runtime.symbol.sym_val_of(sid) })
+    }
+    let fl = vm.syms[si].flags
+    let sym_v = runtime.symbol.sym_val_of(sid)
+    if (fl & runtime.symbol.SYM_CONSTANT) != 0 {
+        if (fl & runtime.symbol.SYM_KEYWORD) != 0 && val == sym_v {
+            return .None
+        }
+        return .Some(.Signal { sym: runtime.symbol.SYM_SETTING_CONSTANT, data: sym_v })
+    }
+    if (fl & runtime.symbol.SYM_SPECIAL) != 0 || !is_lex {
+        runtime.specpdl.specpdl_bind(mut vm, sid, val)
+    } else {
+        vm.lex_stack.push(runtime.specpdl.LexSlot { sym_id: sid, val: val, boxed: false })
+    }
+    .None
+}
+
+@inline(always)
+priv fn assign_var(mut vm: runtime.gc.Vm, sid: u32, val: u64, lex_base: u64, is_lex: bool) -> runtime.control.Control {
+    let si = sid.to_u64()
+    if si >= vm.syms.len() {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: runtime.symbol.sym_val_of(sid) }
+    }
+    let fl = vm.syms[si].flags
+    let sym_v = runtime.symbol.sym_val_of(sid)
+    if (fl & runtime.symbol.SYM_CONSTANT) != 0 {
+        if (fl & runtime.symbol.SYM_KEYWORD) != 0 && val == sym_v {
+            return .Ok(val)
+        }
+        return .Signal { sym: runtime.symbol.SYM_SETTING_CONSTANT, data: sym_v }
+    }
+    if is_lex {
+        let idx = runtime.specpdl.lex_find(vm, sid, lex_base)
+        if idx != std.u64.MAX {
+            runtime.specpdl.lex_set(mut vm, idx, val)
+            return .Ok(val)
+        }
+    }
+    vm.syms[si].val = val
+    vm.syms[si].flags = fl | runtime.symbol.SYM_BOUND
+    .Ok(val)
+}
+
+@inline(always)
+priv fn extract_closure(vm: runtime.gc.Vm, fun: u64) -> Option<ClosureParts> {
+    if runtime.value.is_veclike(fun) {
+        let i = runtime.value.as_idx(fun)
+        if i < vm.veclikes.len() {
+            match vm.veclikes[i] {
+                .Closure(elems) => {
+                    if elems.len() >= 3 {
+                        let env = elems[2]
+                        let is_lex = env != runtime.value.V_UNBOUND
+                        return .Some(ClosureParts {
+                            params: elems[0],
+                            body: elems[1],
+                            env: if is_lex { env } else { runtime.value.V_NIL },
+                            is_lexical: is_lex,
+                        })
+                    }
+                    if elems.len() == 2 {
+                        return .Some(ClosureParts {
+                            params: elems[0],
+                            body: elems[1],
+                            env: runtime.value.V_NIL,
+                            is_lexical: true,
+                        })
+                    }
+                },
+                _ => (),
+            }
+        }
+        return .None
+    }
+    if runtime.value.is_cons(fun) {
+        let head = vm.car_fast(fun)
+        if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA) {
+            let rest = vm.cdr_fast(fun)
+            if runtime.value.is_cons(rest) {
+                return .Some(ClosureParts {
+                    params: vm.car_fast(rest),
+                    body: strip_docstring(vm, vm.cdr_fast(rest)),
+                    env: runtime.value.V_NIL,
+                    is_lexical: false,
+                })
+            }
+        } else if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_CLOSURE) {
+            let rest = vm.cdr_fast(fun)
+            if runtime.value.is_cons(rest) {
+                let env = vm.car_fast(rest)
+                let rest2 = vm.cdr_fast(rest)
+                if runtime.value.is_cons(rest2) {
+                    return .Some(ClosureParts {
+                        params: vm.car_fast(rest2),
+                        body: strip_docstring(vm, vm.cdr_fast(rest2)),
+                        env: env,
+                        is_lexical: true,
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn make_closure(mut vm: runtime.gc.Vm, params: u64, body: u64, lex_base: u64, is_lex: bool) -> runtime.control.Control {
+    let env = if is_lex {
+        match runtime.specpdl.lex_capture_env(mut vm, lex_base) {
+            .Ok(e) => e,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    } else {
+        runtime.value.V_UNBOUND
+    }
+    let elems: Vec<u64> = Vec.with_capacity(3)
+    elems.push(params)
+    elems.push(body)
+    elems.push(env)
+    match vm.alloc_veclike(move runtime.pool.VecLikeData.Closure(elems)) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn strip_docstring(vm: runtime.gc.Vm, body: u64) -> u64 {
+    if runtime.value.is_cons(body) && runtime.value.is_str(vm.car_fast(body)) {
+        let rest = vm.cdr_fast(body)
+        if runtime.value.is_cons(rest) {
+            return rest
+        }
+    }
+    body
+}
+
+priv fn push_closure_env(mut vm: runtime.gc.Vm, env: u64) {
+    if env == runtime.value.V_NIL || env == runtime.value.V_UNBOUND { return }
+    let start = vm.lex_stack.len()
+    let cur = env
+    while runtime.value.is_cons(cur) {
+        let pair = vm.car_fast(cur)
+        if runtime.value.is_cons(pair) {
+            let sym_v = vm.car_fast(pair)
+            if runtime.symbol.sym_id_of(sym_v) is .Some(sid) {
+                vm.lex_stack.push(runtime.specpdl.LexSlot {
+                    sym_id: sid,
+                    val: pair,
+                    boxed: true,
+                })
+            }
+        }
+        cur = vm.cdr_fast(cur)
+    }
+    // `lex_capture_env` prepends innermost slots first; reverse so innermost sits at top of `lex_stack`.
+    let end = vm.lex_stack.len()
+    if end > start + 1 {
+        let lo = start
+        let hi = end - 1
+        while lo < hi {
+            let tmp = vm.lex_stack[lo]
+            let hi_val = vm.lex_stack[hi]
+            vm.lex_stack[lo] = hi_val
+            vm.lex_stack[hi] = tmp
+            lo += 1
+            hi -= 1
+        }
+    }
+}
+
+priv fn bind_closure_call(
+    mut vm: runtime.gc.Vm,
+    cl: ClosureParts,
+    arg_base: u64,
+    arg_len: u64
+) -> Result<BindResult, runtime.control.Control> {
+    let lex_mark = vm.lex_stack.len()
+    let spec_mark = vm.specpdl.len().to_u32()
+    if cl.is_lexical {
+        push_closure_env(mut vm, cl.env)
+    }
+
+    let mode: u8 = 0
+    let arg_idx: u64 = 0
+    let p = cl.params
+    while runtime.value.is_cons(p) {
+        let sym_v = vm.car_fast(p)
+        p = vm.cdr_fast(p)
+        let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
+            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+            vm.lex_stack.truncate(lex_mark)
+            return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v })
+        }
+        if sid == runtime.symbol.SYM_AMP_OPTIONAL {
+            if mode != 0 {
+                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                vm.lex_stack.truncate(lex_mark)
+                return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
+            }
+            mode = 1
+            continue
+        }
+        if sid == runtime.symbol.SYM_AMP_REST {
+            if mode >= 2 {
+                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                vm.lex_stack.truncate(lex_mark)
+                return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
+            }
+            mode = 2
+            continue
+        }
+        if mode == 0 {
+            if arg_idx >= arg_len {
+                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                vm.lex_stack.truncate(lex_mark)
+                return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL })
+            }
+            let av = vm.arg_stack[arg_base + arg_idx]
+            arg_idx += 1
+            if bind_var(mut vm, sid, av, cl.is_lexical) is .Some(err) {
+                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                vm.lex_stack.truncate(lex_mark)
+                return .Err(err)
+            }
+        } else if mode == 1 {
+            let av = if arg_idx < arg_len {
+                let v = vm.arg_stack[arg_base + arg_idx]
+                arg_idx += 1
+                v
+            } else {
+                runtime.value.V_NIL
+            }
+            if bind_var(mut vm, sid, av, cl.is_lexical) is .Some(err) {
+                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                vm.lex_stack.truncate(lex_mark)
+                return .Err(err)
+            }
+        } else if mode == 2 {
+            let rest_list = runtime.value.V_NIL
+            let j = arg_len
+            while j > arg_idx {
+                j -= 1
+                let elem = vm.arg_stack[arg_base + j]
+                match vm.alloc_cons(elem, rest_list) {
+                    .Ok(c) => { rest_list = c },
+                    .Err(he) => {
+                        runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                        vm.lex_stack.truncate(lex_mark)
+                        return .Err(runtime.control.sig_of_heap_err(he))
+                    },
+                }
+            }
+            arg_idx = arg_len
+            if bind_var(mut vm, sid, rest_list, cl.is_lexical) is .Some(err) {
+                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                vm.lex_stack.truncate(lex_mark)
+                return .Err(err)
+            }
+            mode = 3
+        } else {
+            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+            vm.lex_stack.truncate(lex_mark)
+            return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
+        }
+    }
+
+    if p != runtime.value.V_NIL {
+        runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+        vm.lex_stack.truncate(lex_mark)
+        return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: p })
+    }
+    if mode == 2 {
+        runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+        vm.lex_stack.truncate(lex_mark)
+        return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
+    }
+    if arg_idx < arg_len {
+        runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+        vm.lex_stack.truncate(lex_mark)
+        return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL })
+    }
+
+    .Ok(BindResult { lex_mark: lex_mark, spec_mark: spec_mark })
+}
+
+// =========================================================================
+// Exact Numeric Comparison & Division Helpers
+// =========================================================================
+
+@inline(always)
+priv fn is_bignum(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let i = runtime.value.as_idx(v)
+    i < vm.veclikes.len() && runtime.pool.veclike_kind(vm.veclikes[i]) == .Bignum
+}
+
+@inline(always)
+priv fn is_number(vm: runtime.gc.Vm, v: u64) -> bool {
+    runtime.value.is_fix(v) || runtime.value.is_float(v) || is_bignum(vm, v)
+}
+
+priv fn val_to_bigint(vm: runtime.gc.Vm, v: u64) -> Option<runtime.value.BigInt> {
+    if runtime.value.is_fix(v) {
+        return .Some(runtime.value.big_from_i64(runtime.value.as_fix(v)))
+    }
+    if runtime.value.is_veclike(v) {
+        let i = runtime.value.as_idx(v)
+        if i < vm.veclikes.len() {
+            match vm.veclikes[i] {
+                .Bignum(b) => return .Some(b.clone()),
+                _ => (),
+            }
+        }
+    }
+    .None
+}
+
+priv fn val_to_f64(vm: runtime.gc.Vm, v: u64) -> Option<f64> {
+    if runtime.value.is_float(v) {
+        return match vm.float_val(v) {
+            .Ok(f) => .Some(f),
+            .Err(_) => .None,
+        }
+    }
+    if runtime.value.is_fix(v) {
+        return .Some(runtime.value.as_fix(v).to_f64())
+    }
+    if runtime.value.is_veclike(v) {
+        let i = runtime.value.as_idx(v)
+        if i < vm.veclikes.len() {
+            match vm.veclikes[i] {
+                .Bignum(b) => return .Some(runtime.value.big_to_f64(b)),
+                _ => (),
+            }
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn big_cmp_f64(b: runtime.value.BigInt, f: f64) -> Option<i32> {
+    let bits = std.f64.to_bits(f)
+    let exp_raw = (bits >> 52) & 2047
+    let mant = bits & 4503599627370495
+    let f_neg = (bits >> 63) != 0
+    if exp_raw == 2047 {
+        if mant != 0 { return .None }
+        return .Some(if f_neg { 1 } else { -1 })
+    }
+    if exp_raw == 0 && mant == 0 {
+        if b.limbs.is_empty() { return .Some(0) }
+        return .Some(if b.neg { -1 } else { 1 })
+    }
+    if b.limbs.is_empty() {
+        return .Some(if f_neg { 1 } else { -1 })
+    }
+    if b.neg != f_neg {
+        return .Some(if b.neg { -1 } else { 1 })
+    }
+    let abs_b = runtime.value.BigInt { neg: false, limbs: b.limbs.clone() }
+    let mag_cmp: i32 = if exp_raw < 1023 {
+        1
+    } else {
+        let exp_unbiased = exp_raw - 1023
+        let sig: u64 = 4503599627370496 | mant
+        if exp_unbiased < 52 {
+            let frac_bits = 52 - exp_unbiased
+            let int_part = sig >> frac_bits
+            let has_frac = (sig & ((1u64 << frac_bits) - 1)) != 0
+            let c = runtime.value.big_cmp(abs_b, runtime.value.big_from_u64(int_part, false))
+            if c != 0 { c } else if has_frac { -1 } else { 0 }
+        } else {
+            let f_big = runtime.value.big_shl(runtime.value.big_from_u64(sig, false), exp_unbiased - 52)
+            runtime.value.big_cmp(abs_b, f_big)
+        }
+    }
+    .Some(if b.neg { -mag_cmp } else { mag_cmp })
+}
+
+priv fn num_cmp(vm: runtime.gc.Vm, a: u64, b: u64) -> Result<Option<i32>, runtime.control.Control> {
+    if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
+        let x = runtime.value.as_fix(a)
+        let y = runtime.value.as_fix(b)
+        return .Ok(.Some(if x < y { -1 } else if x > y { 1 } else { 0 }))
+    }
+    let a_fl = runtime.value.is_float(a)
+    let b_fl = runtime.value.is_float(b)
+    if a_fl && b_fl {
+        let .Some(fa) = val_to_f64(vm, a) else {
+            return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a })
+        }
+        let .Some(fb) = val_to_f64(vm, b) else {
+            return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b })
+        }
+        if std.f64.is_nan(fa) || std.f64.is_nan(fb) { return .Ok(.None) }
+        return .Ok(.Some(if fa < fb { -1 } else if fa > fb { 1 } else { 0 }))
+    }
+    if a_fl {
+        let .Some(fa) = val_to_f64(vm, a) else {
+            return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a })
+        }
+        let .Some(bb) = val_to_bigint(vm, b) else {
+            return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b })
+        }
+        return match big_cmp_f64(bb, fa) {
+            .Some(c) => .Ok(.Some(-c)),
+            .None => .Ok(.None),
+        }
+    }
+    if b_fl {
+        let .Some(ba) = val_to_bigint(vm, a) else {
+            return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a })
+        }
+        let .Some(fb) = val_to_f64(vm, b) else {
+            return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b })
+        }
+        return .Ok(big_cmp_f64(ba, fb))
+    }
+    let .Some(ba) = val_to_bigint(vm, a) else {
+        return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a })
+    }
+    let .Some(bb) = val_to_bigint(vm, b) else {
+        return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b })
+    }
+    .Ok(.Some(runtime.value.big_cmp(ba, bb)))
+}
+
+@overflow(wrap)
+priv fn float_div_ieee(fa: f64, fb: f64) -> f64 {
+    if fb == 0.0 {
+        if std.f64.is_nan(fa) || fa == 0.0 {
+            return std.f64.from_bits((1u64 << 63) | (2047u64 << 52) | (1u64 << 51))
+        }
+        let sign = (std.f64.to_bits(fa) ^ std.f64.to_bits(fb)) & (1u64 << 63)
+        return std.f64.from_bits(sign | (2047u64 << 52))
+    }
+    fa / fb
+}
+
+@overflow(wrap)
+priv fn big_bit_len(b: runtime.value.BigInt) -> u64 {
+    if b.limbs.is_empty() { return 0 }
+    let top = b.limbs.len() - 1
+    let hi = b.limbs[top]
+    let bits = if hi == 0 { 0 } else { 64 - std.u64.leading_zeros(hi.to_u64()) }
+    top * 32 + bits
+}
+
+@overflow(wrap)
+priv fn big_get_bit(b: runtime.value.BigInt, pos: u64) -> u64 {
+    let li = pos >> 5
+    if li >= b.limbs.len() { return 0 }
+    ((b.limbs[li] >> (pos & 31).to_u32()) & 1).to_u64()
+}
+
+@overflow(wrap)
+priv fn big_set_bit(mut limbs: Vec<u32>, pos: u64) {
+    let li = pos >> 5
+    let need = li + 1
+    if limbs.len() < need {
+        limbs.reserve(need - limbs.len())
+        while limbs.len() < need {
+            limbs.push(0)
+        }
+    }
+    limbs[li] = limbs[li] | (1u32 << (pos & 31).to_u32())
+}
+
+@overflow(wrap)
+priv fn big_div_trunc(a: runtime.value.BigInt, b: runtime.value.BigInt) -> runtime.value.BigInt {
+    let abs_a = runtime.value.BigInt { neg: false, limbs: a.limbs.clone() }
+    let abs_b = runtime.value.BigInt { neg: false, limbs: b.limbs.clone() }
+    if runtime.value.big_cmp(abs_a, abs_b) < 0 {
+        return runtime.value.big_zero()
+    }
+    let nbits = big_bit_len(abs_a)
+    let rem = runtime.value.big_zero()
+    let q_limbs: Vec<u32> = Vec.new()
+    let i = nbits
+    while i > 0 {
+        i -= 1
+        rem = runtime.value.big_shl(rem, 1)
+        if big_get_bit(abs_a, i) != 0 {
+            rem = runtime.value.big_add(rem, runtime.value.big_from_u64(1, false))
+        }
+        if runtime.value.big_cmp(rem, abs_b) >= 0 {
+            rem = runtime.value.big_sub(rem, abs_b)
+            big_set_bit(mut q_limbs, i)
+        }
+    }
+    while !q_limbs.is_empty() && q_limbs[q_limbs.len() - 1] == 0 {
+        let _ = q_limbs.pop() ?? 0
+    }
+    let neg = (a.neg != b.neg) && !q_limbs.is_empty()
+    runtime.value.BigInt { neg: neg, limbs: q_limbs }
+}
+
+priv fn div_two(mut vm: runtime.gc.Vm, a: u64, b: u64) -> runtime.control.Control {
+    if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
+        let y = runtime.value.as_fix(b)
+        if y == 0 {
+            return .Signal { sym: runtime.symbol.SYM_ARITH_ERROR, data: runtime.value.V_NIL }
+        }
+        let x = runtime.value.as_fix(a)
+        if x == runtime.value.MOST_NEGATIVE_FIXNUM && y == -1 {
+            let big = runtime.value.big_from_u64(2305843009213693952, false)
+            return match vm.alloc_big(move big) {
+                .Ok(v) => .Ok(v),
+                .Err(he) => runtime.control.sig_of_heap_err(he),
+            }
+        }
+        return .Ok(runtime.value.mk_fix(x / y))
+    }
+    if runtime.value.is_float(a) || runtime.value.is_float(b) {
+        let .Some(fa) = val_to_f64(vm, a) else {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+        }
+        let .Some(fb) = val_to_f64(vm, b) else {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
+        }
+        return match vm.alloc_float(float_div_ieee(fa, fb)) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+    let .Some(ba) = val_to_bigint(vm, a) else {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+    }
+    let .Some(bb) = val_to_bigint(vm, b) else {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
+    }
+    if bb.limbs.is_empty() {
+        return .Signal { sym: runtime.symbol.SYM_ARITH_ERROR, data: runtime.value.V_NIL }
+    }
+    let q = big_div_trunc(ba, bb)
+    match vm.alloc_big(move q) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// =========================================================================
+// Core Builtin Dispatcher (reads directly from `vm.arg_stack[base..base+len]`)
+// =========================================================================
+
+priv fn eval_builtin(
+    mut vm: runtime.gc.Vm,
+    sid: u32,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control {
+    if sid == runtime.symbol.SYM_ADD {
+        if arg_len == 0 { return .Ok(runtime.value.mk_fix(0)) }
+        if arg_len == 2 {
+            let a = vm.arg_stack[arg_base]
+            let b = vm.arg_stack[arg_base + 1]
+            if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
+                if runtime.value.fix_add_checked(a, b) is .Some(v) { return .Ok(v) }
+            }
+            return match vm.add(a, b) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
+        }
+        let acc = vm.arg_stack[arg_base]
+        if !is_number(vm, acc) {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: acc }
+        }
+        for i in 1..arg_len {
+            let rhs = vm.arg_stack[arg_base + i]
+            acc = match vm.add(acc, rhs) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+        }
+        return .Ok(acc)
+    }
+
+    if sid == runtime.symbol.SYM_SUB {
+        if arg_len == 0 { return .Ok(runtime.value.mk_fix(0)) }
+        if arg_len == 1 {
+            let a = vm.arg_stack[arg_base]
+            if runtime.value.is_fix(a) {
+                if runtime.value.fix_neg_checked(a) is .Some(v) { return .Ok(v) }
+            }
+            return match vm.neg(a) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
+        }
+        if arg_len == 2 {
+            let a = vm.arg_stack[arg_base]
+            let b = vm.arg_stack[arg_base + 1]
+            if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
+                if runtime.value.fix_sub_checked(a, b) is .Some(v) { return .Ok(v) }
+            }
+            return match vm.sub(a, b) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
+        }
+        let acc = vm.arg_stack[arg_base]
+        for i in 1..arg_len {
+            let rhs = vm.arg_stack[arg_base + i]
+            acc = match vm.sub(acc, rhs) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+        }
+        return .Ok(acc)
+    }
+
+    if sid == runtime.symbol.SYM_MUL {
+        if arg_len == 0 { return .Ok(runtime.value.mk_fix(1)) }
+        if arg_len == 2 {
+            let a = vm.arg_stack[arg_base]
+            let b = vm.arg_stack[arg_base + 1]
+            if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
+                if runtime.value.fix_mul_checked(a, b) is .Some(v) { return .Ok(v) }
+            }
+            return match vm.mul(a, b) { .Ok(v) => .Ok(v), .Err(he) => runtime.control.sig_of_heap_err(he) }
+        }
+        let acc = vm.arg_stack[arg_base]
+        if !is_number(vm, acc) {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: acc }
+        }
+        for i in 1..arg_len {
+            let rhs = vm.arg_stack[arg_base + i]
+            acc = match vm.mul(acc, rhs) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+        }
+        return .Ok(acc)
+    }
+
+    if sid == runtime.symbol.SYM_DIV {
+        if arg_len == 0 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        if arg_len == 1 {
+            let a = vm.arg_stack[arg_base]
+            return div_two(mut vm, runtime.value.mk_fix(1), a)
+        }
+        let acc = vm.arg_stack[arg_base]
+        for i in 1..arg_len {
+            let rhs = vm.arg_stack[arg_base + i]
+            acc = match div_two(mut vm, acc, rhs) {
+                .Ok(v) => v,
+                other => return other,
+            }
+        }
+        return .Ok(acc)
+    }
+
+    if sid == runtime.symbol.SYM_NUM_EQ {
+        if arg_len == 0 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        if arg_len == 2 {
+            let a = vm.arg_stack[arg_base]
+            let b = vm.arg_stack[arg_base + 1]
+            if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
+                return .Ok(if a == b { runtime.value.V_T } else { runtime.value.V_NIL })
+            }
+        }
+        let prev = vm.arg_stack[arg_base]
+        if !is_number(vm, prev) {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: prev }
+        }
+        for i in 1..arg_len {
+            let cur = vm.arg_stack[arg_base + i]
+            let eq_ok = match vm.num_eq(prev, cur) {
+                .Ok(b) => b,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            if !eq_ok { return .Ok(runtime.value.V_NIL) }
+            prev = cur
+        }
+        return .Ok(runtime.value.V_T)
+    }
+
+    if sid >= runtime.symbol.SYM_LT && sid <= runtime.symbol.SYM_GE {
+        if arg_len == 0 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        if arg_len == 2 {
+            let a = vm.arg_stack[arg_base]
+            let b = vm.arg_stack[arg_base + 1]
+            if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
+                let x = runtime.value.as_fix(a)
+                let y = runtime.value.as_fix(b)
+                let ok = if sid == runtime.symbol.SYM_LT { x < y }
+                    else if sid == runtime.symbol.SYM_LE { x <= y }
+                    else if sid == runtime.symbol.SYM_GT { x > y }
+                    else { x >= y }
+                return .Ok(if ok { runtime.value.V_T } else { runtime.value.V_NIL })
+            }
+        }
+        let prev = vm.arg_stack[arg_base]
+        if !is_number(vm, prev) {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: prev }
+        }
+        for i in 1..arg_len {
+            let cur = vm.arg_stack[arg_base + i]
+            let c_opt = match num_cmp(vm, prev, cur) {
+                .Ok(o) => o,
+                .Err(sig) => return sig,
+            }
+            let .Some(c) = c_opt else { return .Ok(runtime.value.V_NIL) }
+            let ok = if sid == runtime.symbol.SYM_LT { c < 0 }
+                else if sid == runtime.symbol.SYM_LE { c <= 0 }
+                else if sid == runtime.symbol.SYM_GT { c > 0 }
+                else { c >= 0 }
+            if !ok { return .Ok(runtime.value.V_NIL) }
+            prev = cur
+        }
+        return .Ok(runtime.value.V_T)
+    }
+
+    if sid == runtime.symbol.SYM_ADD1 {
+        if arg_len != 1 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let a = vm.arg_stack[arg_base]
+        if runtime.value.is_fix(a) {
+            if runtime.value.fix_add_checked(a, runtime.value.mk_fix(1)) is .Some(v) { return .Ok(v) }
+        }
+        return match vm.add(a, runtime.value.mk_fix(1)) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    if sid == runtime.symbol.SYM_SUB1 {
+        if arg_len != 1 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let a = vm.arg_stack[arg_base]
+        if runtime.value.is_fix(a) {
+            if runtime.value.fix_sub_checked(a, runtime.value.mk_fix(1)) is .Some(v) { return .Ok(v) }
+        }
+        return match vm.sub(a, runtime.value.mk_fix(1)) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    if sid == runtime.symbol.SYM_CAR {
+        if arg_len != 1 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let v = vm.arg_stack[arg_base]
+        if v == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+        if runtime.value.is_cons(v) { return .Ok(vm.car_fast(v)) }
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
+    }
+
+    if sid == runtime.symbol.SYM_CDR {
+        if arg_len != 1 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let v = vm.arg_stack[arg_base]
+        if v == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+        if runtime.value.is_cons(v) { return .Ok(vm.cdr_fast(v)) }
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
+    }
+
+    if sid == runtime.symbol.SYM_CONS {
+        if arg_len != 2 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let a = vm.arg_stack[arg_base]
+        let b = vm.arg_stack[arg_base + 1]
+        return match vm.alloc_cons(a, b) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    if sid == runtime.symbol.SYM_LIST {
+        let acc = runtime.value.V_NIL
+        let i = arg_len
+        while i > 0 {
+            i -= 1
+            let elem = vm.arg_stack[arg_base + i]
+            acc = match vm.alloc_cons(elem, acc) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+        }
+        return .Ok(acc)
+    }
+
+    if sid == runtime.symbol.SYM_EQ {
+        if arg_len != 2 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let a = vm.arg_stack[arg_base]
+        let b = vm.arg_stack[arg_base + 1]
+        return .Ok(if a == b { runtime.value.V_T } else { runtime.value.V_NIL })
+    }
+
+    if sid == runtime.symbol.SYM_EQL {
+        if arg_len != 2 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let a = vm.arg_stack[arg_base]
+        let b = vm.arg_stack[arg_base + 1]
+        return .Ok(if vm.eql(a, b) { runtime.value.V_T } else { runtime.value.V_NIL })
+    }
+
+    if sid == runtime.symbol.SYM_EQUAL {
+        if arg_len != 2 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let a = vm.arg_stack[arg_base]
+        let b = vm.arg_stack[arg_base + 1]
+        return .Ok(if vm.equal(a, b) { runtime.value.V_T } else { runtime.value.V_NIL })
+    }
+
+    if sid == runtime.symbol.SYM_NOT || sid == runtime.symbol.SYM_NULL {
+        if arg_len != 1 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let a = vm.arg_stack[arg_base]
+        return .Ok(if a == runtime.value.V_NIL { runtime.value.V_T } else { runtime.value.V_NIL })
+    }
+
+    if sid == runtime.symbol.SYM_CONSP {
+        if arg_len != 1 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let a = vm.arg_stack[arg_base]
+        return .Ok(if runtime.value.is_cons(a) { runtime.value.V_T } else { runtime.value.V_NIL })
+    }
+
+    if sid == runtime.symbol.SYM_SETCAR {
+        if arg_len != 2 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let cell = vm.arg_stack[arg_base]
+        let nv = vm.arg_stack[arg_base + 1]
+        return match vm.setcar(cell, nv) {
+            .Ok(_) => .Ok(nv),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    if sid == runtime.symbol.SYM_SETCDR {
+        if arg_len != 2 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let cell = vm.arg_stack[arg_base]
+        let nv = vm.arg_stack[arg_base + 1]
+        return match vm.setcdr(cell, nv) {
+            .Ok(_) => .Ok(nv),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    if sid == runtime.symbol.SYM_SET {
+        if arg_len != 2 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let sym = vm.arg_stack[arg_base]
+        let val = vm.arg_stack[arg_base + 1]
+        return match runtime.obarray.set_sym(mut vm, sym, val) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    if sid == runtime.symbol.SYM_SYMBOL_VALUE {
+        if arg_len != 1 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let sym = vm.arg_stack[arg_base]
+        return match runtime.obarray.symbol_value(vm, sym) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    if sid == runtime.symbol.SYM_FSET {
+        if arg_len != 2 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let sym = vm.arg_stack[arg_base]
+        let def = vm.arg_stack[arg_base + 1]
+        return match runtime.obarray.fset(mut vm, sym, def, false) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    if sid == runtime.symbol.SYM_SIGNAL {
+        if arg_len != 2 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let sym_v = vm.arg_stack[arg_base]
+        let data = vm.arg_stack[arg_base + 1]
+        let .Some(err_sid) = runtime.symbol.sym_id_of(sym_v) else {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v }
+        }
+        return .Signal { sym: err_sid, data: data }
+    }
+
+    if sid == runtime.symbol.SYM_THROW {
+        if arg_len != 2 {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        let tag = vm.arg_stack[arg_base]
+        let val = vm.arg_stack[arg_base + 1]
+        let hi = vm.handlers.len()
+        let found = false
+        while hi > 0 {
+            hi -= 1
+            if vm.handlers[hi].kind == .Catch && vm.handlers[hi].tag_or_clauses == tag {
+                found = true
+                break
+            }
+        }
+        if !found {
+            let tail = match vm.alloc_cons(val, runtime.value.V_NIL) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            let data = match vm.alloc_cons(tag, tail) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            return .Signal { sym: runtime.symbol.SYM_NO_CATCH, data: data }
+        }
+        return .Throw { tag: tag, val: val }
+    }
+
+    .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid) }
+}
+
+// =========================================================================
+// Function Resolution & Condition-Case Matching Helpers
+// =========================================================================
+
+@derive(Copy)
+priv enum ResolvedFun {
+    Builtin(u32)
+    Closure(ClosureParts)
+    Err(runtime.control.Control)
+}
+
+priv fn resolve_fun(vm: runtime.gc.Vm, fun0: u64) -> ResolvedFun {
+    let fun = fun0
+    let hops: u32 = 0
+    while hops < 64 {
+        if runtime.symbol.sym_id_of(fun) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() {
+                let fl = vm.syms[si].flags
+                if (fl & runtime.symbol.SYM_MACRO) != 0 {
+                    return .Err(.Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: fun })
+                }
+                if (fl & runtime.symbol.SYM_FBOUND) != 0 {
+                    let def = vm.syms[si].func
+                    if runtime.symbol.sym_id_of(def) is .Some(_) {
+                        fun = def
+                        hops += 1
+                        continue
+                    }
+                    fun = def
+                    break
+                }
+                if is_builtin_sym(sid) {
+                    return .Builtin(sid)
+                }
+                if is_special_form_sym(sid) {
+                    return .Err(.Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: fun })
+                }
+            }
+            return .Err(.Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: fun })
+        }
+        break
+    }
+    if hops >= 64 {
+        return .Err(.Signal { sym: runtime.symbol.SYM_ERROR, data: fun0 })
+    }
+    if runtime.value.is_veclike(fun) {
+        let i = runtime.value.as_idx(fun)
+        if i < vm.veclikes.len() {
+            match vm.veclikes[i] {
+                .Subr(subr_id) => return .Builtin(subr_id.to_u32()),
+                _ => (),
+            }
+        }
+    }
+    if extract_closure(vm, fun) is .Some(cl) {
+        return .Closure(cl)
+    }
+    .Err(.Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: fun })
+}
+
+priv fn clause_matches(vm: runtime.gc.Vm, cond_spec: u64, sig_sym: u32) -> bool {
+    if cond_spec == runtime.value.V_NIL { return false }
+    if runtime.symbol.sym_id_of(cond_spec) is .Some(hid) {
+        return runtime.control.condition_matches(vm, sig_sym, hid)
+    }
+    if runtime.value.is_cons(cond_spec) {
+        let cur = cond_spec
+        let steps: u32 = 0
+        while runtime.value.is_cons(cur) && steps < 256 {
+            let item = vm.car_fast(cur)
+            if runtime.symbol.sym_id_of(item) is .Some(hid) {
+                if runtime.control.condition_matches(vm, sig_sym, hid) {
+                    return true
+                }
+            }
+            cur = vm.cdr_fast(cur)
+            steps += 1
+        }
+    }
+    false
+}
+
+priv fn find_handler_body(vm: runtime.gc.Vm, handlers: u64, sig_sym: u32) -> Option<u64> {
+    let cur = handlers
+    while runtime.value.is_cons(cur) {
+        let clause = vm.car_fast(cur)
+        if runtime.value.is_cons(clause) {
+            let cond_spec = vm.car_fast(clause)
+            if clause_matches(vm, cond_spec, sig_sym) {
+                return .Some(vm.cdr_fast(clause))
+            }
+        }
+        cur = vm.cdr_fast(cur)
+    }
+    .None
+}
+
+/// Flattens `(apply fun a1 ... tail_list)` in-place at `vm.arg_stack[arg_base .. arg_base + arg_len]`.
+/// Returns `(target_fun, new_arg_len)` on success, or `.Err(Signal)` on arity/improper-list error.
+priv fn flatten_apply_in_place(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> Result<(u64, u64), runtime.control.Control> {
+    if arg_len < 2 {
+        return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL })
+    }
+    let target_fun = vm.arg_stack[arg_base]
+    let tail_list = vm.arg_stack[arg_base + arg_len - 1]
+    let spread_count = arg_len - 2
+    for i in 0..spread_count {
+        let moved_arg = vm.arg_stack[arg_base + 1 + i]
+        vm.arg_stack[arg_base + i] = moved_arg
+    }
+    vm.arg_stack.truncate(arg_base + spread_count)
+    let cur = tail_list
+    while runtime.value.is_cons(cur) {
+        let elem = vm.car_fast(cur)
+        vm.arg_stack.push(elem)
+        cur = vm.cdr_fast(cur)
+    }
+    if cur != runtime.value.V_NIL {
+        return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur })
+    }
+    .Ok((target_fun, vm.arg_stack.len() - arg_base))
+}
+
+// =========================================================================
+// Fast Path (`depth < 256`): Zero-Alloc Native Recursion
+// =========================================================================
+
+priv fn eval_progn_fast(
+    mut vm: runtime.gc.Vm,
+    forms: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool
+) -> runtime.control.Control {
+    let cur = forms
+    if !runtime.value.is_cons(cur) {
+        if cur != runtime.value.V_NIL {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+    while true {
+        let cell = vm.cons_cell_fast(cur)
+        if cell.cdr == runtime.value.V_NIL {
+            return eval_fast(mut vm, cell.car, lex_base, depth, is_lex)
+        }
+        if !runtime.value.is_cons(cell.cdr) {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cell.cdr }
+        }
+        match eval_fast(mut vm, cell.car, lex_base, depth, is_lex) {
+            .Ok(_) => (),
+            other => return other,
+        }
+        cur = cell.cdr
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn apply_fun_fast(
+    mut vm: runtime.gc.Vm,
+    fun0: u64,
+    arg_base0: u64,
+    arg_len0: u64,
+    depth: u32
+) -> runtime.control.Control {
+    let fun = fun0
+    let arg_base = arg_base0
+    let arg_len = arg_len0
+
+    while true {
+        match resolve_fun(vm, fun) {
+            .Err(sig) => return sig,
+            .Builtin(bid) => {
+                if bid == runtime.symbol.SYM_FUNCALL {
+                    if arg_len < 1 {
+                        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                    }
+                    fun = vm.arg_stack[arg_base]
+                    arg_base += 1
+                    arg_len -= 1
+                    continue
+                }
+                if bid == runtime.symbol.SYM_APPLY {
+                    match flatten_apply_in_place(mut vm, arg_base, arg_len) {
+                        .Ok(r) => {
+                            fun = r.0
+                            arg_len = r.1
+                            continue
+                        },
+                        .Err(sig) => return sig,
+                    }
+                }
+                return eval_builtin(mut vm, bid, arg_base, arg_len)
+            },
+            .Closure(cl) => {
+                if check_quit(mut vm) { return .Quit }
+                let next_depth = depth + 1
+                if next_depth >= max_eval_depth(vm) {
+                    return .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
+                }
+                let br = match bind_closure_call(mut vm, cl, arg_base, arg_len) {
+                    .Ok(b) => b,
+                    .Err(sig) => return sig,
+                }
+                // Free caller arg_stack slice BEFORE running body so nested calls stay bounded!
+                vm.arg_stack.truncate(arg_base0)
+                let res = if next_depth >= SPILL_DEPTH {
+                    eval_spill_progn(mut vm, cl.body, br.lex_mark, next_depth, cl.is_lexical)
+                } else {
+                    eval_progn_fast(mut vm, cl.body, br.lex_mark, next_depth, cl.is_lexical)
+                }
+                runtime.specpdl.specpdl_unwind_to(mut vm, br.spec_mark)
+                vm.lex_stack.truncate(br.lex_mark)
+                return res
+            },
+        }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+priv fn eval_let_fast(
+    mut vm: runtime.gc.Vm,
+    args: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool
+) -> runtime.control.Control {
+    if !runtime.value.is_cons(args) {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let bindings = vm.car_fast(args)
+    let body = vm.cdr_fast(args)
+    let lex_mark = vm.lex_stack.len()
+    let spec_mark = vm.specpdl.len().to_u32()
+    let arg_mark = vm.arg_stack.len()
+
+    let cur = bindings
+    while runtime.value.is_cons(cur) {
+        let b = vm.car_fast(cur)
+        cur = vm.cdr_fast(cur)
+        if runtime.value.is_cons(b) {
+            let sym_v = vm.car_fast(b)
+            let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
+                vm.arg_stack.truncate(arg_mark)
+                return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v }
+            }
+            let init_rest = vm.cdr_fast(b)
+            let val = if init_rest == runtime.value.V_NIL {
+                runtime.value.V_NIL
+            } else if runtime.value.is_cons(init_rest) {
+                if vm.cdr_fast(init_rest) != runtime.value.V_NIL {
+                    vm.arg_stack.truncate(arg_mark)
+                    return .Signal { sym: runtime.symbol.SYM_ERROR, data: b }
+                }
+                let init_form = vm.car_fast(init_rest)
+                match eval_fast(mut vm, init_form, lex_base, depth + 1, is_lex) {
+                    .Ok(v) => v,
+                    other => {
+                        vm.arg_stack.truncate(arg_mark)
+                        return other
+                    },
+                }
+            } else {
+                vm.arg_stack.truncate(arg_mark)
+                return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: init_rest }
+            }
+            vm.arg_stack.push(runtime.symbol.sym_val_of(sid))
+            vm.arg_stack.push(val)
+        } else if runtime.symbol.sym_id_of(b) is .Some(sid) {
+            vm.arg_stack.push(runtime.symbol.sym_val_of(sid))
+            vm.arg_stack.push(runtime.value.V_NIL)
+        } else {
+            vm.arg_stack.truncate(arg_mark)
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
+        }
+    }
+    if cur != runtime.value.V_NIL {
+        vm.arg_stack.truncate(arg_mark)
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+    }
+
+    let body_is_lex = is_lex
+    let arg_end = vm.arg_stack.len()
+    let i = arg_mark
+    while i < arg_end {
+        let sid = runtime.symbol.sym_id_of(vm.arg_stack[i]) ?? runtime.symbol.SYM_NIL
+        let val = vm.arg_stack[i + 1]
+        if bind_var(mut vm, sid, val, is_lex) is .Some(err) {
+            vm.arg_stack.truncate(arg_mark)
+            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+            vm.lex_stack.truncate(lex_mark)
+            return err
+        }
+        if sid == runtime.symbol.SYM_LEXICAL_BINDING {
+            body_is_lex = val != runtime.value.V_NIL
+        }
+        i += 2
+    }
+    vm.arg_stack.truncate(arg_mark)
+
+    let res = eval_progn_fast(mut vm, body, lex_base, depth + 1, body_is_lex)
+    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+    vm.lex_stack.truncate(lex_mark)
+    res
+}
+
+priv fn eval_let_star_fast(
+    mut vm: runtime.gc.Vm,
+    args: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool
+) -> runtime.control.Control {
+    if !runtime.value.is_cons(args) {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let bindings = vm.car_fast(args)
+    let body = vm.cdr_fast(args)
+    let lex_mark = vm.lex_stack.len()
+    let spec_mark = vm.specpdl.len().to_u32()
+    let cur_is_lex = is_lex
+
+    let cur = bindings
+    while runtime.value.is_cons(cur) {
+        let b = vm.car_fast(cur)
+        cur = vm.cdr_fast(cur)
+        if runtime.value.is_cons(b) {
+            let sym_v = vm.car_fast(b)
+            let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
+                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                vm.lex_stack.truncate(lex_mark)
+                return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v }
+            }
+            let init_rest = vm.cdr_fast(b)
+            let val = if init_rest == runtime.value.V_NIL {
+                runtime.value.V_NIL
+            } else if runtime.value.is_cons(init_rest) {
+                if vm.cdr_fast(init_rest) != runtime.value.V_NIL {
+                    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                    vm.lex_stack.truncate(lex_mark)
+                    return .Signal { sym: runtime.symbol.SYM_ERROR, data: b }
+                }
+                let init_form = vm.car_fast(init_rest)
+                match eval_fast(mut vm, init_form, lex_base, depth + 1, cur_is_lex) {
+                    .Ok(v) => v,
+                    other => {
+                        runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                        vm.lex_stack.truncate(lex_mark)
+                        return other
+                    },
+                }
+            } else {
+                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                vm.lex_stack.truncate(lex_mark)
+                return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: init_rest }
+            }
+            if bind_var(mut vm, sid, val, cur_is_lex) is .Some(err) {
+                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                vm.lex_stack.truncate(lex_mark)
+                return err
+            }
+            if sid == runtime.symbol.SYM_LEXICAL_BINDING {
+                cur_is_lex = val != runtime.value.V_NIL
+            }
+        } else if runtime.symbol.sym_id_of(b) is .Some(sid) {
+            if bind_var(mut vm, sid, runtime.value.V_NIL, cur_is_lex) is .Some(err) {
+                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                vm.lex_stack.truncate(lex_mark)
+                return err
+            }
+            if sid == runtime.symbol.SYM_LEXICAL_BINDING {
+                cur_is_lex = false
+            }
+        } else {
+            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+            vm.lex_stack.truncate(lex_mark)
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
+        }
+    }
+    if cur != runtime.value.V_NIL {
+        runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+        vm.lex_stack.truncate(lex_mark)
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+    }
+
+    let res = eval_progn_fast(mut vm, body, lex_base, depth + 1, cur_is_lex)
+    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+    vm.lex_stack.truncate(lex_mark)
+    res
+}
+
+priv fn eval_condition_case_fast(
+    mut vm: runtime.gc.Vm,
+    args: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool
+) -> runtime.control.Control {
+    if !runtime.value.is_cons(args) {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let var_v = vm.car_fast(args)
+    let rest1 = vm.cdr_fast(args)
+    if !runtime.value.is_cons(rest1) {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let .Some(var_sid) = runtime.symbol.sym_id_of(var_v) else {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: var_v }
+    }
+    let bodyform = vm.car_fast(rest1)
+    let handlers = vm.cdr_fast(rest1)
+
+    let hmark = runtime.control.handler_push(mut vm, .ConditionCase, handlers, depth)
+    let body_res = eval_fast(mut vm, bodyform, lex_base, depth + 1, is_lex)
+    runtime.control.handler_pop_to(mut vm, hmark)
+
+    let sig_sym: u32 = 0
+    let sig_data: u64 = runtime.value.V_NIL
+    match body_res {
+        .Ok(_) => return body_res,
+        .Throw { .. } => return body_res,
+        .Signal { sym, data } => {
+            sig_sym = sym
+            sig_data = data
+        },
+        .Quit => {
+            sig_sym = runtime.symbol.SYM_QUIT
+            sig_data = runtime.value.V_NIL
+        },
+    }
+
+    let .Some(handler_body) = find_handler_body(vm, handlers, sig_sym) else {
+        return body_res
+    }
+
+    if var_sid == runtime.symbol.SYM_NIL {
+        return eval_progn_fast(mut vm, handler_body, lex_base, depth + 1, is_lex)
+    }
+
+    let lex_mark = vm.lex_stack.len()
+    let spec_mark = vm.specpdl.len().to_u32()
+    let err_cell = match vm.alloc_cons(runtime.symbol.sym_val_of(sig_sym), sig_data) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    if bind_var(mut vm, var_sid, err_cell, is_lex) is .Some(err) {
+        runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+        vm.lex_stack.truncate(lex_mark)
+        return err
+    }
+    let res = eval_progn_fast(mut vm, handler_body, lex_base, depth + 1, is_lex)
+    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+    vm.lex_stack.truncate(lex_mark)
+    res
+}
+
+priv fn eval_catch_fast(
+    mut vm: runtime.gc.Vm,
+    args: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool
+) -> runtime.control.Control {
+    if !runtime.value.is_cons(args) {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let tag_form = vm.car_fast(args)
+    let body = vm.cdr_fast(args)
+    let tag_val = match eval_fast(mut vm, tag_form, lex_base, depth + 1, is_lex) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    let hmark = runtime.control.handler_push(mut vm, .Catch, tag_val, depth)
+    let res = eval_progn_fast(mut vm, body, lex_base, depth + 1, is_lex)
+    runtime.control.handler_pop_to(mut vm, hmark)
+    match res {
+        .Throw { tag, val } => if tag == tag_val { .Ok(val) } else { res },
+        _ => res,
+    }
+}
+
+priv fn eval_unwind_protect_fast(
+    mut vm: runtime.gc.Vm,
+    args: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool
+) -> runtime.control.Control {
+    if !runtime.value.is_cons(args) {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let bodyform = vm.car_fast(args)
+    let cleanups = vm.cdr_fast(args)
+    let hmark = runtime.control.handler_push(mut vm, .UnwindProtect, cleanups, depth)
+    let body_res = eval_fast(mut vm, bodyform, lex_base, depth + 1, is_lex)
+    runtime.control.handler_pop_to(mut vm, hmark)
+
+    let cur = cleanups
+    while runtime.value.is_cons(cur) {
+        let cf = vm.car_fast(cur)
+        cur = vm.cdr_fast(cur)
+        match eval_fast(mut vm, cf, lex_base, depth + 1, is_lex) {
+            .Ok(_) => (),
+            other => return other,
+        }
+    }
+    if cur != runtime.value.V_NIL {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+    }
+    body_res
+}
+
+priv fn finish_defvar_const(mut vm: runtime.gc.Vm, sid: u32, val: u64) -> runtime.control.Control {
+    let si = sid.to_u64()
+    let sym_v = runtime.symbol.sym_val_of(sid)
+    let fl = vm.syms[si].flags
+    if (fl & runtime.symbol.SYM_CONSTANT) != 0 {
+        if (fl & runtime.symbol.SYM_KEYWORD) != 0 && val == sym_v {
+            return .Ok(sym_v)
+        }
+        return .Signal { sym: runtime.symbol.SYM_SETTING_CONSTANT, data: sym_v }
+    }
+    vm.syms[si].val = val
+    vm.syms[si].flags = fl | runtime.symbol.SYM_BOUND
+    .Ok(sym_v)
+}
+
+priv fn eval_defvar_const_fast(
+    mut vm: runtime.gc.Vm,
+    args: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool,
+    is_const: bool
+) -> runtime.control.Control {
+    if !runtime.value.is_cons(args) {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let sym_v = vm.car_fast(args)
+    let rest = vm.cdr_fast(args)
+    let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v }
+    }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v }
+    }
+    vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL
+
+    if !runtime.value.is_cons(rest) {
+        if is_const {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+        }
+        return .Ok(sym_v)
+    }
+
+    let should_eval = is_const || (vm.syms[si].flags & runtime.symbol.SYM_BOUND) == 0
+    if should_eval {
+        let init_form = vm.car_fast(rest)
+        let val = match eval_fast(mut vm, init_form, lex_base, depth + 1, is_lex) {
+            .Ok(v) => v,
+            other => return other,
+        }
+        return finish_defvar_const(mut vm, sid, val)
+    }
+    .Ok(sym_v)
+}
+
+priv fn eval_defun_fast(
+    mut vm: runtime.gc.Vm,
+    args: u64,
+    lex_base: u64,
+    is_lex: bool,
+    is_macro: bool
+) -> runtime.control.Control {
+    if !runtime.value.is_cons(args) {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let name_v = vm.car_fast(args)
+    let rest1 = vm.cdr_fast(args)
+    if !runtime.value.is_cons(rest1) {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let .Some(name_sid) = runtime.symbol.sym_id_of(name_v) else {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: name_v }
+    }
+    let params = vm.car_fast(rest1)
+    let raw_body = vm.cdr_fast(rest1)
+    let body = strip_docstring(vm, raw_body)
+    let cl = match make_closure(mut vm, params, body, lex_base, is_lex) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    let ni = name_sid.to_u64()
+    vm.syms[ni].func = cl
+    let fl = vm.syms[ni].flags & (std.u32.MAX ^ (runtime.symbol.SYM_FBOUND | runtime.symbol.SYM_MACRO))
+    fl = fl | runtime.symbol.SYM_FBOUND
+    if is_macro { fl = fl | runtime.symbol.SYM_MACRO }
+    vm.syms[ni].flags = fl
+    .Ok(name_v)
+}
+
+/// Zero-alloc binary fast path for hot 2-arg builtins (`+ - * = < <= > >= eq`).
+/// Evaluates both args into registers without touching `vm.arg_stack`.
+@inline(always)
+priv fn try_binary_builtin_fast(
+    mut vm: runtime.gc.Vm,
+    sid: u32,
+    args: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool
+) -> Option<runtime.control.Control> {
+    if !runtime.value.is_cons(args) { return .None }
+    let rest1 = vm.cdr_fast(args)
+    if !runtime.value.is_cons(rest1) { return .None }
+    if vm.cdr_fast(rest1) != runtime.value.V_NIL { return .None }
+
+    let f1 = vm.car_fast(args)
+    let f2 = vm.car_fast(rest1)
+    let a = match eval_fast(mut vm, f1, lex_base, depth + 1, is_lex) {
+        .Ok(v) => v,
+        other => return .Some(other),
+    }
+    let b = match eval_fast(mut vm, f2, lex_base, depth + 1, is_lex) {
+        .Ok(v) => v,
+        other => return .Some(other),
+    }
+
+    if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
+        if sid == runtime.symbol.SYM_ADD {
+            if runtime.value.fix_add_checked(a, b) is .Some(v) { return .Some(.Ok(v)) }
+        } else if sid == runtime.symbol.SYM_SUB {
+            if runtime.value.fix_sub_checked(a, b) is .Some(v) { return .Some(.Ok(v)) }
+        } else if sid == runtime.symbol.SYM_MUL {
+            if runtime.value.fix_mul_checked(a, b) is .Some(v) { return .Some(.Ok(v)) }
+        } else if sid == runtime.symbol.SYM_NUM_EQ {
+            return .Some(.Ok(if a == b { runtime.value.V_T } else { runtime.value.V_NIL }))
+        } else if sid == runtime.symbol.SYM_LT {
+            return .Some(.Ok(if runtime.value.as_fix(a) < runtime.value.as_fix(b) { runtime.value.V_T } else { runtime.value.V_NIL }))
+        } else if sid == runtime.symbol.SYM_LE {
+            return .Some(.Ok(if runtime.value.as_fix(a) <= runtime.value.as_fix(b) { runtime.value.V_T } else { runtime.value.V_NIL }))
+        } else if sid == runtime.symbol.SYM_GT {
+            return .Some(.Ok(if runtime.value.as_fix(a) > runtime.value.as_fix(b) { runtime.value.V_T } else { runtime.value.V_NIL }))
+        } else if sid == runtime.symbol.SYM_GE {
+            return .Some(.Ok(if runtime.value.as_fix(a) >= runtime.value.as_fix(b) { runtime.value.V_T } else { runtime.value.V_NIL }))
+        }
+    }
+    if sid == runtime.symbol.SYM_EQ {
+        return .Some(.Ok(if a == b { runtime.value.V_T } else { runtime.value.V_NIL }))
+    }
+
+    let arg_mark = vm.arg_stack.len()
+    vm.arg_stack.push(a)
+    vm.arg_stack.push(b)
+    let res = eval_builtin(mut vm, sid, arg_mark, 2)
+    vm.arg_stack.truncate(arg_mark)
+    .Some(res)
+}
+
+priv fn eval_fast(
+    mut vm: runtime.gc.Vm,
+    form0: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool
+) -> runtime.control.Control {
+    let form = form0
+    let cur_depth = depth
+    while true {
+        if !runtime.value.is_cons(form) {
+            if runtime.value.is_sym(form) {
+                return lookup_var(vm, runtime.value.as_idx(form).to_u32(), lex_base, is_lex)
+            }
+            return .Ok(form)
+        }
+
+        if cur_depth >= max_eval_depth(vm) {
+            return .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
+        }
+        if cur_depth >= SPILL_DEPTH {
+            return eval_spill(mut vm, form, lex_base, cur_depth, is_lex)
+        }
+
+        let cell = vm.cons_cell_fast(form)
+        let head = cell.car
+        let args = cell.cdr
+
+        if runtime.value.is_sym(head) {
+            let sid = runtime.value.as_idx(head).to_u32()
+
+            // Pre-interned special forms (zero string hashing!)
+            if sid <= runtime.symbol.SYM_DEFCONST {
+                if sid == runtime.symbol.SYM_QUOTE {
+                    if !runtime.value.is_cons(args) || vm.cdr_fast(args) != runtime.value.V_NIL {
+                        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                    }
+                    return .Ok(vm.car_fast(args))
+                }
+                if sid == runtime.symbol.SYM_IF {
+                    if !runtime.value.is_cons(args) {
+                        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                    }
+                    let cond_form = vm.car_fast(args)
+                    let rest1 = vm.cdr_fast(args)
+                    if !runtime.value.is_cons(rest1) {
+                        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                    }
+                    let then_form = vm.car_fast(rest1)
+                    let else_forms = vm.cdr_fast(rest1)
+                    let cond_val = match eval_fast(mut vm, cond_form, lex_base, cur_depth + 1, is_lex) {
+                        .Ok(v) => v,
+                        other => return other,
+                    }
+                    if cond_val != runtime.value.V_NIL {
+                        form = then_form
+                        continue
+                    }
+                    if else_forms == runtime.value.V_NIL {
+                        return .Ok(runtime.value.V_NIL)
+                    }
+                    if runtime.value.is_cons(else_forms) && vm.cdr_fast(else_forms) == runtime.value.V_NIL {
+                        form = vm.car_fast(else_forms)
+                        continue
+                    }
+                    return eval_progn_fast(mut vm, else_forms, lex_base, cur_depth + 1, is_lex)
+                }
+                if sid == runtime.symbol.SYM_LET {
+                    return eval_let_fast(mut vm, args, lex_base, cur_depth, is_lex)
+                }
+                if sid == runtime.symbol.SYM_LET_STAR {
+                    return eval_let_star_fast(mut vm, args, lex_base, cur_depth, is_lex)
+                }
+                if sid == runtime.symbol.SYM_SETQ {
+                    let res = runtime.value.V_NIL
+                    let cur = args
+                    while runtime.value.is_cons(cur) {
+                        let sym_v = vm.car_fast(cur)
+                        let rest = vm.cdr_fast(cur)
+                        if !runtime.value.is_cons(rest) {
+                            return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                        }
+                        let .Some(target_sid) = runtime.symbol.sym_id_of(sym_v) else {
+                            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v }
+                        }
+                        let val_form = vm.car_fast(rest)
+                        cur = vm.cdr_fast(rest)
+                        let val = match eval_fast(mut vm, val_form, lex_base, cur_depth + 1, is_lex) {
+                            .Ok(v) => v,
+                            other => return other,
+                        }
+                        res = match assign_var(mut vm, target_sid, val, lex_base, is_lex) {
+                            .Ok(v) => v,
+                            other => return other,
+                        }
+                    }
+                    if cur != runtime.value.V_NIL {
+                        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+                    }
+                    return .Ok(res)
+                }
+                if sid == runtime.symbol.SYM_PROGN {
+                    if args == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+                    let cur = args
+                    while true {
+                        if !runtime.value.is_cons(cur) {
+                            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+                        }
+                        let c = vm.cons_cell_fast(cur)
+                        if c.cdr == runtime.value.V_NIL {
+                            form = c.car
+                            break
+                        }
+                        match eval_fast(mut vm, c.car, lex_base, cur_depth + 1, is_lex) {
+                            .Ok(_) => (),
+                            other => return other,
+                        }
+                        cur = c.cdr
+                    }
+                    continue
+                }
+                if sid == runtime.symbol.SYM_PROG1 {
+                    if !runtime.value.is_cons(args) {
+                        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                    }
+                    let first_form = vm.car_fast(args)
+                    let rest = vm.cdr_fast(args)
+                    let first_val = match eval_fast(mut vm, first_form, lex_base, cur_depth + 1, is_lex) {
+                        .Ok(v) => v,
+                        other => return other,
+                    }
+                    let cur = rest
+                    while runtime.value.is_cons(cur) {
+                        let f = vm.car_fast(cur)
+                        cur = vm.cdr_fast(cur)
+                        match eval_fast(mut vm, f, lex_base, cur_depth + 1, is_lex) {
+                            .Ok(_) => (),
+                            other => return other,
+                        }
+                    }
+                    if cur != runtime.value.V_NIL {
+                        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+                    }
+                    return .Ok(first_val)
+                }
+                if sid == runtime.symbol.SYM_WHILE {
+                    if !runtime.value.is_cons(args) {
+                        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                    }
+                    let test_form = vm.car_fast(args)
+                    let body = vm.cdr_fast(args)
+                    while true {
+                        if check_quit(mut vm) { return .Quit }
+                        let tv = match eval_fast(mut vm, test_form, lex_base, cur_depth + 1, is_lex) {
+                            .Ok(v) => v,
+                            other => return other,
+                        }
+                        if tv == runtime.value.V_NIL {
+                            return .Ok(runtime.value.V_NIL)
+                        }
+                        let cur = body
+                        while runtime.value.is_cons(cur) {
+                            let bf = vm.car_fast(cur)
+                            cur = vm.cdr_fast(cur)
+                            match eval_fast(mut vm, bf, lex_base, cur_depth + 1, is_lex) {
+                                .Ok(_) => (),
+                                other => return other,
+                            }
+                        }
+                        if cur != runtime.value.V_NIL {
+                            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+                        }
+                    }
+                    return .Ok(runtime.value.V_NIL)
+                }
+                if sid == runtime.symbol.SYM_AND {
+                    if args == runtime.value.V_NIL { return .Ok(runtime.value.V_T) }
+                    let cur = args
+                    while true {
+                        if !runtime.value.is_cons(cur) {
+                            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+                        }
+                        let c = vm.cons_cell_fast(cur)
+                        if c.cdr == runtime.value.V_NIL {
+                            form = c.car
+                            break
+                        }
+                        let v = match eval_fast(mut vm, c.car, lex_base, cur_depth + 1, is_lex) {
+                            .Ok(val) => val,
+                            other => return other,
+                        }
+                        if v == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+                        cur = c.cdr
+                    }
+                    continue
+                }
+                if sid == runtime.symbol.SYM_OR {
+                    if args == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+                    let cur = args
+                    while true {
+                        if !runtime.value.is_cons(cur) {
+                            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+                        }
+                        let c = vm.cons_cell_fast(cur)
+                        if c.cdr == runtime.value.V_NIL {
+                            form = c.car
+                            break
+                        }
+                        let v = match eval_fast(mut vm, c.car, lex_base, cur_depth + 1, is_lex) {
+                            .Ok(val) => val,
+                            other => return other,
+                        }
+                        if v != runtime.value.V_NIL { return .Ok(v) }
+                        cur = c.cdr
+                    }
+                    continue
+                }
+                if sid == runtime.symbol.SYM_COND {
+                    let cur = args
+                    while runtime.value.is_cons(cur) {
+                        let clause = vm.car_fast(cur)
+                        cur = vm.cdr_fast(cur)
+                        if clause == runtime.value.V_NIL { continue }
+                        if !runtime.value.is_cons(clause) {
+                            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: clause }
+                        }
+                        let test_form = vm.car_fast(clause)
+                        let body = vm.cdr_fast(clause)
+                        let tv = match eval_fast(mut vm, test_form, lex_base, cur_depth + 1, is_lex) {
+                            .Ok(v) => v,
+                            other => return other,
+                        }
+                        if tv != runtime.value.V_NIL {
+                            if body == runtime.value.V_NIL { return .Ok(tv) }
+                            return eval_progn_fast(mut vm, body, lex_base, cur_depth + 1, is_lex)
+                        }
+                    }
+                    if cur != runtime.value.V_NIL {
+                        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+                    }
+                    return .Ok(runtime.value.V_NIL)
+                }
+                if sid == runtime.symbol.SYM_CONDITION_CASE {
+                    return eval_condition_case_fast(mut vm, args, lex_base, cur_depth, is_lex)
+                }
+                if sid == runtime.symbol.SYM_CATCH {
+                    return eval_catch_fast(mut vm, args, lex_base, cur_depth, is_lex)
+                }
+                if sid == runtime.symbol.SYM_UNWIND_PROTECT {
+                    return eval_unwind_protect_fast(mut vm, args, lex_base, cur_depth, is_lex)
+                }
+                if sid == runtime.symbol.SYM_FUNCTION {
+                    if !runtime.value.is_cons(args) || vm.cdr_fast(args) != runtime.value.V_NIL {
+                        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                    }
+                    let target = vm.car_fast(args)
+                    if runtime.value.is_cons(target) && vm.car_fast(target) == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA) {
+                        let lrest = vm.cdr_fast(target)
+                        if !runtime.value.is_cons(lrest) {
+                            return .Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: target }
+                        }
+                        let params = vm.car_fast(lrest)
+                        let body = strip_docstring(vm, vm.cdr_fast(lrest))
+                        return make_closure(mut vm, params, body, lex_base, is_lex)
+                    }
+                    return .Ok(target)
+                }
+                if sid == runtime.symbol.SYM_LAMBDA {
+                    if !runtime.value.is_cons(args) {
+                        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                    }
+                    let params = vm.car_fast(args)
+                    let body = strip_docstring(vm, vm.cdr_fast(args))
+                    return make_closure(mut vm, params, body, lex_base, is_lex)
+                }
+                if sid == runtime.symbol.SYM_DEFUN {
+                    return eval_defun_fast(mut vm, args, lex_base, is_lex, false)
+                }
+                if sid == runtime.symbol.SYM_DEFMACRO {
+                    return eval_defun_fast(mut vm, args, lex_base, is_lex, true)
+                }
+                if sid == runtime.symbol.SYM_DEFVAR {
+                    return eval_defvar_const_fast(mut vm, args, lex_base, cur_depth, is_lex, false)
+                }
+                if sid == runtime.symbol.SYM_DEFCONST {
+                    return eval_defvar_const_fast(mut vm, args, lex_base, cur_depth, is_lex, true)
+                }
+            }
+
+            // Macro expansion check
+            let si = sid.to_u64()
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_MACRO) != 0 {
+                let macro_fn = vm.syms[si].func
+                let arg_mark = vm.arg_stack.len()
+                let cur = args
+                while runtime.value.is_cons(cur) {
+                    let elem = vm.car_fast(cur)
+                    vm.arg_stack.push(elem)
+                    cur = vm.cdr_fast(cur)
+                }
+                if cur != runtime.value.V_NIL {
+                    vm.arg_stack.truncate(arg_mark)
+                    return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+                }
+                let mlen = vm.arg_stack.len() - arg_mark
+                let expanded = match apply_fun_fast(mut vm, macro_fn, arg_mark, mlen, cur_depth) {
+                    .Ok(v) => v,
+                    other => {
+                        vm.arg_stack.truncate(arg_mark)
+                        return other
+                    },
+                }
+                vm.arg_stack.truncate(arg_mark)
+                cur_depth += 1
+                if cur_depth >= max_eval_depth(vm) {
+                    return .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
+                }
+                form = expanded
+                continue
+            }
+
+            // Zero-alloc register fast path for 2-arg hot builtins (`+ - * = < <= > >= eq`)
+            if ((sid >= runtime.symbol.SYM_ADD && sid <= runtime.symbol.SYM_GE && sid != runtime.symbol.SYM_DIV)
+                || sid == runtime.symbol.SYM_EQ)
+                && (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) == 0
+            {
+                if try_binary_builtin_fast(mut vm, sid, args, lex_base, cur_depth, is_lex) is .Some(res) {
+                    return res
+                }
+            }
+        }
+
+        // General function call: validate/resolve head BEFORE evaluating args (1:1 Emacs 32!)
+        let call_head = head
+        if runtime.value.is_cons(head) && vm.car_fast(head) == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA) {
+            let lrest = vm.cdr_fast(head)
+            if !runtime.value.is_cons(lrest) {
+                return .Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: head }
+            }
+            let params = vm.car_fast(lrest)
+            let body = strip_docstring(vm, vm.cdr_fast(lrest))
+            call_head = match make_closure(mut vm, params, body, lex_base, is_lex) {
+                .Ok(v) => v,
+                other => return other,
+            }
+        } else {
+            match resolve_fun(vm, head) {
+                .Err(sig) => return sig,
+                _ => (),
+            }
+        }
+
+        // Evaluate args onto `vm.arg_stack` (0 heap allocations!)
+        let arg_mark = vm.arg_stack.len()
+        let cur = args
+        while runtime.value.is_cons(cur) {
+            let af = vm.car_fast(cur)
+            cur = vm.cdr_fast(cur)
+            let av = match eval_fast(mut vm, af, lex_base, cur_depth + 1, is_lex) {
+                .Ok(v) => v,
+                other => {
+                    vm.arg_stack.truncate(arg_mark)
+                    return other
+                },
+            }
+            vm.arg_stack.push(av)
+        }
+        if cur != runtime.value.V_NIL {
+            vm.arg_stack.truncate(arg_mark)
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+        }
+        let arg_len = vm.arg_stack.len() - arg_mark
+        let res = apply_fun_fast(mut vm, call_head, arg_mark, arg_len, cur_depth)
+        vm.arg_stack.truncate(arg_mark)
+        return res
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// =========================================================================
+// Spill Path (`depth >= 256`): 100% Iterative Explicit `EvalFrame` Stack!
+// ZERO native recursion — safe to depth 100,000+ on an 8 MB stack.
+// =========================================================================
+
+@derive(Copy, Eq)
+priv enum FrameKind {
+    Progn
+    Prog1First
+    Prog1Rest
+    If
+    And
+    Or
+    CondTest
+    WhileTest
+    WhileBody
+    Setq
+    LetInit
+    LetStarInit
+    ScopeExit
+    CatchTag
+    CatchBody
+    UnwindBody
+    UnwindCleanup
+    CondCaseBody
+    DefvarConst
+    CallArgs
+    MacroExpand
+}
+
+priv struct EvalFrame {
+    kind: FrameKind
+    val1: u64
+    val2: u64
+    list: u64
+    lex_base: u64
+    arg_mark: u64
+    lex_mark: u64
+    saved_ctrl: runtime.control.Control
+    sym_id: u32
+    spec_mark: u32
+    handler_mark: u32
+    depth: u32
+    is_lex: bool
+    orig_is_lex: bool
+}
+
+priv fn mk_frame(kind: FrameKind, lex_base: u64, depth: u32, is_lex: bool) -> EvalFrame {
+    EvalFrame {
+        kind: kind,
+        val1: runtime.value.V_NIL,
+        val2: runtime.value.V_NIL,
+        list: runtime.value.V_NIL,
+        lex_base: lex_base,
+        arg_mark: 0,
+        lex_mark: 0,
+        saved_ctrl: .Ok(runtime.value.V_NIL),
+        sym_id: 0,
+        spec_mark: 0,
+        handler_mark: 0,
+        depth: depth,
+        is_lex: is_lex,
+        orig_is_lex: is_lex,
+    }
+}
+
+priv fn eval_spill_progn(
+    mut vm: runtime.gc.Vm,
+    body: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool
+) -> runtime.control.Control {
+    if body == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if !runtime.value.is_cons(body) {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: body }
+    }
+    if vm.cdr_fast(body) == runtime.value.V_NIL {
+        let only = vm.car_fast(body)
+        return eval_spill(mut vm, only, lex_base, depth, is_lex)
+    }
+    eval_spill_with_initial_progn(mut vm, body, lex_base, depth, is_lex)
+}
+
+priv fn eval_spill(
+    mut vm: runtime.gc.Vm,
+    init_form: u64,
+    init_lex_base: u64,
+    init_depth: u32,
+    init_is_lex: bool
+) -> runtime.control.Control {
+    let frames: Vec<EvalFrame> = Vec.with_capacity(64)
+    eval_spill_loop(mut vm, mut frames, true, init_form, init_lex_base, init_depth, init_is_lex, .Ok(runtime.value.V_NIL))
+}
+
+priv fn eval_spill_with_initial_progn(
+    mut vm: runtime.gc.Vm,
+    body: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool
+) -> runtime.control.Control {
+    let frames: Vec<EvalFrame> = Vec.with_capacity(64)
+    let first = vm.car_fast(body)
+    let rest = vm.cdr_fast(body)
+    if rest != runtime.value.V_NIL {
+        let pf = mk_frame(.Progn, lex_base, depth, is_lex)
+        pf.list = rest
+        frames.push(move pf)
+    }
+    eval_spill_loop(mut vm, mut frames, true, first, lex_base, depth, is_lex, .Ok(runtime.value.V_NIL))
+}
+
+/// Pushes a `Progn` continuation if `forms` has >1 element and returns the first form to evaluate,
+/// or sets `evaluating = false` and returns `.Ok(V_NIL)` / error for empty/improper lists.
+priv fn spill_start_progn(
+    vm: runtime.gc.Vm,
+    mut frames: Vec<EvalFrame>,
+    forms: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool
+) -> (bool, u64, runtime.control.Control) {
+    if forms == runtime.value.V_NIL {
+        return (false, runtime.value.V_NIL, .Ok(runtime.value.V_NIL))
+    }
+    if !runtime.value.is_cons(forms) {
+        return (false, runtime.value.V_NIL, .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: forms })
+    }
+    let first = vm.car_fast(forms)
+    let rest = vm.cdr_fast(forms)
+    if rest != runtime.value.V_NIL {
+        let pf = mk_frame(.Progn, lex_base, depth, is_lex)
+        pf.list = rest
+        frames.push(move pf)
+    }
+    (true, first, .Ok(runtime.value.V_NIL))
+}
+
+/// Invokes `fun0` with args at `vm.arg_stack[arg_mark .. vm.arg_stack.len()]` inside the iterative spill machine.
+/// Always cleans up `vm.arg_stack.truncate(arg_mark)` on all paths (builtin, error, or closure entry)!
+/// Returns `(continue_eval, next_form, next_lex_base, next_depth, next_is_lex, ctrl)`.
+priv fn spill_invoke(
+    mut vm: runtime.gc.Vm,
+    mut frames: Vec<EvalFrame>,
+    fun0: u64,
+    arg_mark: u64,
+    caller_lex_base: u64,
+    caller_depth: u32,
+    caller_is_lex: bool
+) -> (bool, u64, u64, u32, bool, runtime.control.Control) {
+    let fun = fun0
+    let cur_base = arg_mark
+    let cur_len = vm.arg_stack.len() - arg_mark
+
+    while true {
+        match resolve_fun(vm, fun) {
+            .Err(sig) => {
+                vm.arg_stack.truncate(arg_mark)
+                return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, sig)
+            },
+            .Builtin(bid) => {
+                if bid == runtime.symbol.SYM_FUNCALL {
+                    if cur_len < 1 {
+                        vm.arg_stack.truncate(arg_mark)
+                        return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex,
+                            .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL })
+                    }
+                    fun = vm.arg_stack[cur_base]
+                    cur_base += 1
+                    cur_len -= 1
+                    continue
+                }
+                if bid == runtime.symbol.SYM_APPLY {
+                    match flatten_apply_in_place(mut vm, cur_base, cur_len) {
+                        .Ok(r) => {
+                            fun = r.0
+                            cur_len = r.1
+                            continue
+                        },
+                        .Err(sig) => {
+                            vm.arg_stack.truncate(arg_mark)
+                            return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, sig)
+                        },
+                    }
+                }
+                let res = eval_builtin(mut vm, bid, cur_base, cur_len)
+                vm.arg_stack.truncate(arg_mark)
+                return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, res)
+            },
+            .Closure(cl) => {
+                if check_quit(mut vm) {
+                    vm.arg_stack.truncate(arg_mark)
+                    return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, .Quit)
+                }
+                let next_depth = caller_depth + 1
+                if next_depth >= max_eval_depth(vm) {
+                    vm.arg_stack.truncate(arg_mark)
+                    return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex,
+                        .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
+                }
+                let br = match bind_closure_call(mut vm, cl, cur_base, cur_len) {
+                    .Ok(b) => b,
+                    .Err(sig) => {
+                        vm.arg_stack.truncate(arg_mark)
+                        return (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, sig)
+                    },
+                }
+                vm.arg_stack.truncate(arg_mark)
+                let sf = mk_frame(.ScopeExit, caller_lex_base, caller_depth, caller_is_lex)
+                sf.lex_mark = br.lex_mark
+                sf.spec_mark = br.spec_mark
+                frames.push(move sf)
+                let sp = spill_start_progn(vm, mut frames, cl.body, br.lex_mark, next_depth, cl.is_lexical)
+                return (sp.0, sp.1, br.lex_mark, next_depth, cl.is_lexical, sp.2)
+            },
+        }
+    }
+    (false, runtime.value.V_NIL, caller_lex_base, caller_depth, caller_is_lex, .Ok(runtime.value.V_NIL))
+}
+
+/// Advances `let` binding list in `eval_spill`, pushing `(sym_val, V_NIL)` for no-init bindings onto `vm.arg_stack`.
+/// Either pushes `LetInit` to evaluate the next init form, or binds all vars + pushes `ScopeExit` + starts body!
+priv fn spill_advance_let(
+    mut vm: runtime.gc.Vm,
+    mut frames: Vec<EvalFrame>,
+    bindings_cur: u64,
+    body: u64,
+    arg_mark: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool
+) -> (bool, u64, bool, runtime.control.Control) {
+    let cur = bindings_cur
+    while runtime.value.is_cons(cur) {
+        let b = vm.car_fast(cur)
+        cur = vm.cdr_fast(cur)
+        if runtime.value.is_cons(b) {
+            let sym_v = vm.car_fast(b)
+            let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
+                vm.arg_stack.truncate(arg_mark)
+                return (false, runtime.value.V_NIL, is_lex, .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v })
+            }
+            let init_rest = vm.cdr_fast(b)
+            if init_rest == runtime.value.V_NIL {
+                vm.arg_stack.push(runtime.symbol.sym_val_of(sid))
+                vm.arg_stack.push(runtime.value.V_NIL)
+                continue
+            }
+            if !runtime.value.is_cons(init_rest) {
+                vm.arg_stack.truncate(arg_mark)
+                return (false, runtime.value.V_NIL, is_lex, .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: init_rest })
+            }
+            if vm.cdr_fast(init_rest) != runtime.value.V_NIL {
+                vm.arg_stack.truncate(arg_mark)
+                return (false, runtime.value.V_NIL, is_lex, .Signal { sym: runtime.symbol.SYM_ERROR, data: b })
+            }
+            let lf = mk_frame(.LetInit, lex_base, depth, is_lex)
+            lf.sym_id = sid
+            lf.list = cur
+            lf.val1 = body
+            lf.arg_mark = arg_mark
+            frames.push(move lf)
+            return (true, vm.car_fast(init_rest), is_lex, .Ok(runtime.value.V_NIL))
+        } else if runtime.symbol.sym_id_of(b) is .Some(sid) {
+            vm.arg_stack.push(runtime.symbol.sym_val_of(sid))
+            vm.arg_stack.push(runtime.value.V_NIL)
+        } else {
+            vm.arg_stack.truncate(arg_mark)
+            return (false, runtime.value.V_NIL, is_lex, .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b })
+        }
+    }
+    if cur != runtime.value.V_NIL {
+        vm.arg_stack.truncate(arg_mark)
+        return (false, runtime.value.V_NIL, is_lex, .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur })
+    }
+
+    let lex_mark = vm.lex_stack.len()
+    let spec_mark = vm.specpdl.len().to_u32()
+    let body_is_lex = is_lex
+    let arg_end = vm.arg_stack.len()
+    let i = arg_mark
+    while i < arg_end {
+        let sid = runtime.symbol.sym_id_of(vm.arg_stack[i]) ?? runtime.symbol.SYM_NIL
+        let val = vm.arg_stack[i + 1]
+        if bind_var(mut vm, sid, val, is_lex) is .Some(err) {
+            vm.arg_stack.truncate(arg_mark)
+            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+            vm.lex_stack.truncate(lex_mark)
+            return (false, runtime.value.V_NIL, is_lex, err)
+        }
+        if sid == runtime.symbol.SYM_LEXICAL_BINDING {
+            body_is_lex = val != runtime.value.V_NIL
+        }
+        i += 2
+    }
+    vm.arg_stack.truncate(arg_mark)
+
+    let sf = mk_frame(.ScopeExit, lex_base, depth, is_lex)
+    sf.lex_mark = lex_mark
+    sf.spec_mark = spec_mark
+    frames.push(move sf)
+    let sp = spill_start_progn(vm, mut frames, body, lex_base, depth + 1, body_is_lex)
+    (sp.0, sp.1, body_is_lex, sp.2)
+}
+
+/// Advances `let*` binding list in `eval_spill`.
+priv fn spill_advance_let_star(
+    mut vm: runtime.gc.Vm,
+    mut frames: Vec<EvalFrame>,
+    bindings_cur: u64,
+    body: u64,
+    lex_mark: u64,
+    spec_mark: u32,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool,
+    orig_is_lex: bool
+) -> (bool, u64, bool, runtime.control.Control) {
+    let cur = bindings_cur
+    let cur_is_lex = is_lex
+    while runtime.value.is_cons(cur) {
+        let b = vm.car_fast(cur)
+        cur = vm.cdr_fast(cur)
+        if runtime.value.is_cons(b) {
+            let sym_v = vm.car_fast(b)
+            let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
+                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                vm.lex_stack.truncate(lex_mark)
+                return (false, runtime.value.V_NIL, orig_is_lex, .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v })
+            }
+            let init_rest = vm.cdr_fast(b)
+            if init_rest == runtime.value.V_NIL {
+                if bind_var(mut vm, sid, runtime.value.V_NIL, cur_is_lex) is .Some(err) {
+                    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                    vm.lex_stack.truncate(lex_mark)
+                    return (false, runtime.value.V_NIL, orig_is_lex, err)
+                }
+                if sid == runtime.symbol.SYM_LEXICAL_BINDING {
+                    cur_is_lex = false
+                }
+                continue
+            }
+            if !runtime.value.is_cons(init_rest) {
+                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                vm.lex_stack.truncate(lex_mark)
+                return (false, runtime.value.V_NIL, orig_is_lex, .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: init_rest })
+            }
+            if vm.cdr_fast(init_rest) != runtime.value.V_NIL {
+                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                vm.lex_stack.truncate(lex_mark)
+                return (false, runtime.value.V_NIL, orig_is_lex, .Signal { sym: runtime.symbol.SYM_ERROR, data: b })
+            }
+            let lf = mk_frame(.LetStarInit, lex_base, depth, cur_is_lex)
+            lf.orig_is_lex = orig_is_lex
+            lf.sym_id = sid
+            lf.list = cur
+            lf.val1 = body
+            lf.lex_mark = lex_mark
+            lf.spec_mark = spec_mark
+            frames.push(move lf)
+            return (true, vm.car_fast(init_rest), cur_is_lex, .Ok(runtime.value.V_NIL))
+        } else if runtime.symbol.sym_id_of(b) is .Some(sid) {
+            if bind_var(mut vm, sid, runtime.value.V_NIL, cur_is_lex) is .Some(err) {
+                runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                vm.lex_stack.truncate(lex_mark)
+                return (false, runtime.value.V_NIL, orig_is_lex, err)
+            }
+            if sid == runtime.symbol.SYM_LEXICAL_BINDING {
+                cur_is_lex = false
+            }
+        } else {
+            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+            vm.lex_stack.truncate(lex_mark)
+            return (false, runtime.value.V_NIL, orig_is_lex, .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b })
+        }
+    }
+    if cur != runtime.value.V_NIL {
+        runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+        vm.lex_stack.truncate(lex_mark)
+        return (false, runtime.value.V_NIL, orig_is_lex, .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur })
+    }
+
+    let sf = mk_frame(.ScopeExit, lex_base, depth, orig_is_lex)
+    sf.lex_mark = lex_mark
+    sf.spec_mark = spec_mark
+    frames.push(move sf)
+    let sp = spill_start_progn(vm, mut frames, body, lex_base, depth + 1, cur_is_lex)
+    (sp.0, sp.1, cur_is_lex, sp.2)
+}
+
+priv fn spill_advance_cond(
+    vm: runtime.gc.Vm,
+    mut frames: Vec<EvalFrame>,
+    clauses_cur: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool
+) -> (bool, u64, runtime.control.Control) {
+    let cur = clauses_cur
+    while runtime.value.is_cons(cur) {
+        let clause = vm.car_fast(cur)
+        cur = vm.cdr_fast(cur)
+        if clause == runtime.value.V_NIL { continue }
+        if !runtime.value.is_cons(clause) {
+            return (false, runtime.value.V_NIL, .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: clause })
+        }
+        let cf = mk_frame(.CondTest, lex_base, depth, is_lex)
+        cf.val1 = vm.cdr_fast(clause)
+        cf.list = cur
+        frames.push(move cf)
+        return (true, vm.car_fast(clause), .Ok(runtime.value.V_NIL))
+    }
+    if cur != runtime.value.V_NIL {
+        return (false, runtime.value.V_NIL, .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur })
+    }
+    (false, runtime.value.V_NIL, .Ok(runtime.value.V_NIL))
+}
+
+priv fn spill_advance_setq(
+    vm: runtime.gc.Vm,
+    mut frames: Vec<EvalFrame>,
+    pairs_cur: u64,
+    last_val: u64,
+    lex_base: u64,
+    depth: u32,
+    is_lex: bool
+) -> (bool, u64, runtime.control.Control) {
+    if pairs_cur == runtime.value.V_NIL {
+        return (false, runtime.value.V_NIL, .Ok(last_val))
+    }
+    if !runtime.value.is_cons(pairs_cur) {
+        return (false, runtime.value.V_NIL, .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: pairs_cur })
+    }
+    let sym_v = vm.car_fast(pairs_cur)
+    let rest = vm.cdr_fast(pairs_cur)
+    if !runtime.value.is_cons(rest) {
+        return (false, runtime.value.V_NIL, .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL })
+    }
+    let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
+        return (false, runtime.value.V_NIL, .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v })
+    }
+    let sf = mk_frame(.Setq, lex_base, depth, is_lex)
+    sf.sym_id = sid
+    sf.list = vm.cdr_fast(rest)
+    frames.push(move sf)
+    (true, vm.car_fast(rest), .Ok(runtime.value.V_NIL))
+}
+
+priv fn eval_spill_loop(
+    mut vm: runtime.gc.Vm,
+    mut frames: Vec<EvalFrame>,
+    init_eval: bool,
+    init_form: u64,
+    init_lex_base: u64,
+    init_depth: u32,
+    init_is_lex: bool,
+    init_ctrl: runtime.control.Control
+) -> runtime.control.Control {
+    let evaluating = init_eval
+    let cur_form = init_form
+    let cur_lex_base = init_lex_base
+    let cur_depth = init_depth
+    let cur_is_lex = init_is_lex
+    let ctrl = init_ctrl
+
+    while true {
+        if evaluating {
+            if !runtime.value.is_cons(cur_form) {
+                if runtime.value.is_sym(cur_form) {
+                    ctrl = lookup_var(vm, runtime.value.as_idx(cur_form).to_u32(), cur_lex_base, cur_is_lex)
+                } else {
+                    ctrl = .Ok(cur_form)
+                }
+                evaluating = false
+                continue
+            }
+
+            if cur_depth >= max_eval_depth(vm) {
+                ctrl = .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
+                evaluating = false
+                continue
+            }
+
+            let cell = vm.cons_cell_fast(cur_form)
+            let head = cell.car
+            let args = cell.cdr
+
+            if runtime.value.is_sym(head) {
+                let sid = runtime.value.as_idx(head).to_u32()
+
+                if sid <= runtime.symbol.SYM_DEFCONST {
+                    if sid == runtime.symbol.SYM_QUOTE {
+                        if !runtime.value.is_cons(args) || vm.cdr_fast(args) != runtime.value.V_NIL {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                        } else {
+                            ctrl = .Ok(vm.car_fast(args))
+                        }
+                        evaluating = false
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_FUNCTION {
+                        if !runtime.value.is_cons(args) || vm.cdr_fast(args) != runtime.value.V_NIL {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                        } else {
+                            let target = vm.car_fast(args)
+                            if runtime.value.is_cons(target) && vm.car_fast(target) == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA) {
+                                let lrest = vm.cdr_fast(target)
+                                if !runtime.value.is_cons(lrest) {
+                                    ctrl = .Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: target }
+                                } else {
+                                    let params = vm.car_fast(lrest)
+                                    let body = strip_docstring(vm, vm.cdr_fast(lrest))
+                                    ctrl = make_closure(mut vm, params, body, cur_lex_base, cur_is_lex)
+                                }
+                            } else {
+                                ctrl = .Ok(target)
+                            }
+                        }
+                        evaluating = false
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_LAMBDA {
+                        if !runtime.value.is_cons(args) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                        } else {
+                            let params = vm.car_fast(args)
+                            let body = strip_docstring(vm, vm.cdr_fast(args))
+                            ctrl = make_closure(mut vm, params, body, cur_lex_base, cur_is_lex)
+                        }
+                        evaluating = false
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_DEFUN || sid == runtime.symbol.SYM_DEFMACRO {
+                        ctrl = eval_defun_fast(mut vm, args, cur_lex_base, cur_is_lex, sid == runtime.symbol.SYM_DEFMACRO)
+                        evaluating = false
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_IF {
+                        if !runtime.value.is_cons(args) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                            evaluating = false
+                            continue
+                        }
+                        let cond_form = vm.car_fast(args)
+                        let rest1 = vm.cdr_fast(args)
+                        if !runtime.value.is_cons(rest1) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                            evaluating = false
+                            continue
+                        }
+                        let iff = mk_frame(.If, cur_lex_base, cur_depth, cur_is_lex)
+                        iff.val1 = vm.car_fast(rest1)
+                        iff.list = vm.cdr_fast(rest1)
+                        frames.push(move iff)
+                        cur_form = cond_form
+                        cur_depth += 1
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_PROGN {
+                        let sp = spill_start_progn(vm, mut frames, args, cur_lex_base, cur_depth, cur_is_lex)
+                        evaluating = sp.0
+                        cur_form = sp.1
+                        ctrl = sp.2
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_PROG1 {
+                        if !runtime.value.is_cons(args) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                            evaluating = false
+                            continue
+                        }
+                        let pf = mk_frame(.Prog1First, cur_lex_base, cur_depth, cur_is_lex)
+                        pf.list = vm.cdr_fast(args)
+                        frames.push(move pf)
+                        cur_form = vm.car_fast(args)
+                        cur_depth += 1
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_AND {
+                        if args == runtime.value.V_NIL {
+                            ctrl = .Ok(runtime.value.V_T)
+                            evaluating = false
+                            continue
+                        }
+                        if !runtime.value.is_cons(args) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: args }
+                            evaluating = false
+                            continue
+                        }
+                        let rest = vm.cdr_fast(args)
+                        if rest != runtime.value.V_NIL {
+                            let af = mk_frame(.And, cur_lex_base, cur_depth, cur_is_lex)
+                            af.list = rest
+                            frames.push(move af)
+                        }
+                        cur_form = vm.car_fast(args)
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_OR {
+                        if args == runtime.value.V_NIL {
+                            ctrl = .Ok(runtime.value.V_NIL)
+                            evaluating = false
+                            continue
+                        }
+                        if !runtime.value.is_cons(args) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: args }
+                            evaluating = false
+                            continue
+                        }
+                        let rest = vm.cdr_fast(args)
+                        if rest != runtime.value.V_NIL {
+                            let of = mk_frame(.Or, cur_lex_base, cur_depth, cur_is_lex)
+                            of.list = rest
+                            frames.push(move of)
+                        }
+                        cur_form = vm.car_fast(args)
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_COND {
+                        let sc = spill_advance_cond(vm, mut frames, args, cur_lex_base, cur_depth, cur_is_lex)
+                        evaluating = sc.0
+                        cur_form = sc.1
+                        ctrl = sc.2
+                        if evaluating { cur_depth += 1 }
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_WHILE {
+                        if !runtime.value.is_cons(args) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                            evaluating = false
+                            continue
+                        }
+                        if check_quit(mut vm) {
+                            ctrl = .Quit
+                            evaluating = false
+                            continue
+                        }
+                        let wcond = vm.car_fast(args)
+                        let wf = mk_frame(.WhileTest, cur_lex_base, cur_depth, cur_is_lex)
+                        wf.val1 = wcond
+                        wf.list = vm.cdr_fast(args)
+                        frames.push(move wf)
+                        cur_form = wcond
+                        cur_depth += 1
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_SETQ {
+                        let sq = spill_advance_setq(vm, mut frames, args, runtime.value.V_NIL, cur_lex_base, cur_depth, cur_is_lex)
+                        evaluating = sq.0
+                        cur_form = sq.1
+                        ctrl = sq.2
+                        if evaluating { cur_depth += 1 }
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_LET {
+                        if !runtime.value.is_cons(args) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                            evaluating = false
+                            continue
+                        }
+                        let bindings = vm.car_fast(args)
+                        let body = vm.cdr_fast(args)
+                        let arg_mark = vm.arg_stack.len()
+                        let sl = spill_advance_let(mut vm, mut frames, bindings, body, arg_mark, cur_lex_base, cur_depth, cur_is_lex)
+                        evaluating = sl.0
+                        cur_form = sl.1
+                        cur_is_lex = sl.2
+                        ctrl = sl.3
+                        if evaluating { cur_depth += 1 }
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_LET_STAR {
+                        if !runtime.value.is_cons(args) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                            evaluating = false
+                            continue
+                        }
+                        let bindings = vm.car_fast(args)
+                        let body = vm.cdr_fast(args)
+                        let lex_mark = vm.lex_stack.len()
+                        let spec_mark = vm.specpdl.len().to_u32()
+                        let sl = spill_advance_let_star(mut vm, mut frames, bindings, body, lex_mark, spec_mark, cur_lex_base, cur_depth, cur_is_lex, cur_is_lex)
+                        evaluating = sl.0
+                        cur_form = sl.1
+                        cur_is_lex = sl.2
+                        ctrl = sl.3
+                        if evaluating { cur_depth += 1 }
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_CATCH {
+                        if !runtime.value.is_cons(args) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                            evaluating = false
+                            continue
+                        }
+                        let cf = mk_frame(.CatchTag, cur_lex_base, cur_depth, cur_is_lex)
+                        cf.list = vm.cdr_fast(args)
+                        frames.push(move cf)
+                        cur_form = vm.car_fast(args)
+                        cur_depth += 1
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_UNWIND_PROTECT {
+                        if !runtime.value.is_cons(args) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                            evaluating = false
+                            continue
+                        }
+                        let cleanups = vm.cdr_fast(args)
+                        let hmark = runtime.control.handler_push(mut vm, .UnwindProtect, cleanups, cur_depth)
+                        let uf = mk_frame(.UnwindBody, cur_lex_base, cur_depth, cur_is_lex)
+                        uf.list = cleanups
+                        uf.handler_mark = hmark
+                        frames.push(move uf)
+                        cur_form = vm.car_fast(args)
+                        cur_depth += 1
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_CONDITION_CASE {
+                        if !runtime.value.is_cons(args) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                            evaluating = false
+                            continue
+                        }
+                        let var_v = vm.car_fast(args)
+                        let rest1 = vm.cdr_fast(args)
+                        if !runtime.value.is_cons(rest1) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                            evaluating = false
+                            continue
+                        }
+                        let .Some(var_sid) = runtime.symbol.sym_id_of(var_v) else {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: var_v }
+                            evaluating = false
+                            continue
+                        }
+                        let bodyform = vm.car_fast(rest1)
+                        let handlers = vm.cdr_fast(rest1)
+                        let hmark = runtime.control.handler_push(mut vm, .ConditionCase, handlers, cur_depth)
+                        let cf = mk_frame(.CondCaseBody, cur_lex_base, cur_depth, cur_is_lex)
+                        cf.sym_id = var_sid
+                        cf.list = handlers
+                        cf.handler_mark = hmark
+                        frames.push(move cf)
+                        cur_form = bodyform
+                        cur_depth += 1
+                        continue
+                    }
+                    if sid == runtime.symbol.SYM_DEFVAR || sid == runtime.symbol.SYM_DEFCONST {
+                        let is_const = sid == runtime.symbol.SYM_DEFCONST
+                        if !runtime.value.is_cons(args) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                            evaluating = false
+                            continue
+                        }
+                        let sym_v = vm.car_fast(args)
+                        let rest = vm.cdr_fast(args)
+                        let .Some(target_sid) = runtime.symbol.sym_id_of(sym_v) else {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v }
+                            evaluating = false
+                            continue
+                        }
+                        let ti = target_sid.to_u64()
+                        if ti >= vm.syms.len() {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: sym_v }
+                            evaluating = false
+                            continue
+                        }
+                        vm.syms[ti].flags = vm.syms[ti].flags | runtime.symbol.SYM_SPECIAL
+                        if !runtime.value.is_cons(rest) {
+                            if is_const {
+                                ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+                            } else {
+                                ctrl = .Ok(sym_v)
+                            }
+                            evaluating = false
+                            continue
+                        }
+                        if is_const || (vm.syms[ti].flags & runtime.symbol.SYM_BOUND) == 0 {
+                            let df = mk_frame(.DefvarConst, cur_lex_base, cur_depth, cur_is_lex)
+                            df.sym_id = target_sid
+                            frames.push(move df)
+                            cur_form = vm.car_fast(rest)
+                            cur_depth += 1
+                            continue
+                        }
+                        ctrl = .Ok(sym_v)
+                        evaluating = false
+                        continue
+                    }
+                }
+
+                // Macro expansion inside spill path
+                let si = sid.to_u64()
+                if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_MACRO) != 0 {
+                    let macro_fn = vm.syms[si].func
+                    let arg_mark = vm.arg_stack.len()
+                    let cur = args
+                    while runtime.value.is_cons(cur) {
+                        let elem = vm.car_fast(cur)
+                        vm.arg_stack.push(elem)
+                        cur = vm.cdr_fast(cur)
+                    }
+                    if cur != runtime.value.V_NIL {
+                        vm.arg_stack.truncate(arg_mark)
+                        ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+                        evaluating = false
+                        continue
+                    }
+                    let mf = mk_frame(.MacroExpand, cur_lex_base, cur_depth, cur_is_lex)
+                    frames.push(move mf)
+                    let inv = spill_invoke(mut vm, mut frames, macro_fn, arg_mark, cur_lex_base, cur_depth, cur_is_lex)
+                    evaluating = inv.0
+                    cur_form = inv.1
+                    cur_lex_base = inv.2
+                    cur_depth = inv.3
+                    cur_is_lex = inv.4
+                    ctrl = inv.5
+                    continue
+                }
+            }
+
+            // General function call in spill path: validate/resolve head BEFORE evaluating args!
+            let call_head = head
+            if runtime.value.is_cons(head) && vm.car_fast(head) == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA) {
+                let lrest = vm.cdr_fast(head)
+                if !runtime.value.is_cons(lrest) {
+                    ctrl = .Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: head }
+                    evaluating = false
+                    continue
+                }
+                let params = vm.car_fast(lrest)
+                let body = strip_docstring(vm, vm.cdr_fast(lrest))
+                match make_closure(mut vm, params, body, cur_lex_base, cur_is_lex) {
+                    .Ok(v) => { call_head = v },
+                    other => {
+                        ctrl = other
+                        evaluating = false
+                        continue
+                    },
+                }
+            } else {
+                match resolve_fun(vm, head) {
+                    .Err(sig) => {
+                        ctrl = sig
+                        evaluating = false
+                        continue
+                    },
+                    _ => (),
+                }
+            }
+
+            let arg_mark = vm.arg_stack.len()
+            if args == runtime.value.V_NIL {
+                let inv = spill_invoke(mut vm, mut frames, call_head, arg_mark, cur_lex_base, cur_depth, cur_is_lex)
+                evaluating = inv.0
+                cur_form = inv.1
+                cur_lex_base = inv.2
+                cur_depth = inv.3
+                cur_is_lex = inv.4
+                ctrl = inv.5
+                continue
+            }
+            if !runtime.value.is_cons(args) {
+                ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: args }
+                evaluating = false
+                continue
+            }
+            let cf = mk_frame(.CallArgs, cur_lex_base, cur_depth, cur_is_lex)
+            cf.val1 = call_head
+            cf.list = vm.cdr_fast(args)
+            cf.arg_mark = arg_mark
+            frames.push(move cf)
+            cur_form = vm.car_fast(args)
+            cur_depth += 1
+            continue
+        }
+
+        // DELIVER `ctrl` to top of `frames`
+        if frames.is_empty() {
+            return ctrl
+        }
+        let f = frames.pop() ?? break
+
+        match ctrl {
+            .Ok(val) => {
+                match f.kind {
+                    .Progn => {
+                        let sp = spill_start_progn(vm, mut frames, f.list, f.lex_base, f.depth, f.is_lex)
+                        evaluating = sp.0
+                        cur_form = sp.1
+                        cur_lex_base = f.lex_base
+                        cur_depth = f.depth
+                        cur_is_lex = f.is_lex
+                        ctrl = sp.2
+                    },
+                    .Prog1First => {
+                        cur_lex_base = f.lex_base
+                        cur_is_lex = f.is_lex
+                        if f.list == runtime.value.V_NIL {
+                            ctrl = .Ok(val)
+                            cur_depth = f.depth
+                        } else if !runtime.value.is_cons(f.list) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: f.list }
+                            cur_depth = f.depth
+                        } else {
+                            let pf = mk_frame(.Prog1Rest, f.lex_base, f.depth, f.is_lex)
+                            pf.val1 = val
+                            pf.list = vm.cdr_fast(f.list)
+                            frames.push(move pf)
+                            cur_form = vm.car_fast(f.list)
+                            cur_depth = f.depth + 1
+                            evaluating = true
+                        }
+                    },
+                    .Prog1Rest => {
+                        cur_lex_base = f.lex_base
+                        cur_is_lex = f.is_lex
+                        if f.list == runtime.value.V_NIL {
+                            ctrl = .Ok(f.val1)
+                            cur_depth = f.depth
+                        } else if !runtime.value.is_cons(f.list) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: f.list }
+                            cur_depth = f.depth
+                        } else {
+                            let pf = mk_frame(.Prog1Rest, f.lex_base, f.depth, f.is_lex)
+                            pf.val1 = f.val1
+                            pf.list = vm.cdr_fast(f.list)
+                            frames.push(move pf)
+                            cur_form = vm.car_fast(f.list)
+                            cur_depth = f.depth + 1
+                            evaluating = true
+                        }
+                    },
+                    .If => {
+                        cur_lex_base = f.lex_base
+                        cur_depth = f.depth
+                        cur_is_lex = f.is_lex
+                        if val != runtime.value.V_NIL {
+                            cur_form = f.val1
+                            evaluating = true
+                        } else if f.list == runtime.value.V_NIL {
+                            ctrl = .Ok(runtime.value.V_NIL)
+                        } else if runtime.value.is_cons(f.list) && vm.cdr_fast(f.list) == runtime.value.V_NIL {
+                            cur_form = vm.car_fast(f.list)
+                            evaluating = true
+                        } else {
+                            let sp = spill_start_progn(vm, mut frames, f.list, f.lex_base, f.depth + 1, f.is_lex)
+                            evaluating = sp.0
+                            cur_form = sp.1
+                            if evaluating { cur_depth = f.depth + 1 }
+                            ctrl = sp.2
+                        }
+                    },
+                    .And => {
+                        cur_lex_base = f.lex_base
+                        cur_depth = f.depth
+                        cur_is_lex = f.is_lex
+                        if val == runtime.value.V_NIL || f.list == runtime.value.V_NIL {
+                            ctrl = .Ok(val)
+                        } else if !runtime.value.is_cons(f.list) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: f.list }
+                        } else {
+                            let rest = vm.cdr_fast(f.list)
+                            if rest != runtime.value.V_NIL {
+                                let af = mk_frame(.And, f.lex_base, f.depth, f.is_lex)
+                                af.list = rest
+                                frames.push(move af)
+                            }
+                            cur_form = vm.car_fast(f.list)
+                            evaluating = true
+                        }
+                    },
+                    .Or => {
+                        cur_lex_base = f.lex_base
+                        cur_depth = f.depth
+                        cur_is_lex = f.is_lex
+                        if val != runtime.value.V_NIL || f.list == runtime.value.V_NIL {
+                            ctrl = .Ok(val)
+                        } else if !runtime.value.is_cons(f.list) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: f.list }
+                        } else {
+                            let rest = vm.cdr_fast(f.list)
+                            if rest != runtime.value.V_NIL {
+                                let of = mk_frame(.Or, f.lex_base, f.depth, f.is_lex)
+                                of.list = rest
+                                frames.push(move of)
+                            }
+                            cur_form = vm.car_fast(f.list)
+                            evaluating = true
+                        }
+                    },
+                    .CondTest => {
+                        cur_lex_base = f.lex_base
+                        cur_depth = f.depth
+                        cur_is_lex = f.is_lex
+                        if val != runtime.value.V_NIL {
+                            if f.val1 == runtime.value.V_NIL {
+                                ctrl = .Ok(val)
+                            } else {
+                                let sp = spill_start_progn(vm, mut frames, f.val1, f.lex_base, f.depth + 1, f.is_lex)
+                                evaluating = sp.0
+                                cur_form = sp.1
+                                if evaluating { cur_depth = f.depth + 1 }
+                                ctrl = sp.2
+                            }
+                        } else {
+                            let sc = spill_advance_cond(vm, mut frames, f.list, f.lex_base, f.depth, f.is_lex)
+                            evaluating = sc.0
+                            cur_form = sc.1
+                            ctrl = sc.2
+                            if evaluating { cur_depth = f.depth + 1 }
+                        }
+                    },
+                    .WhileTest => {
+                        cur_lex_base = f.lex_base
+                        cur_is_lex = f.is_lex
+                        if val == runtime.value.V_NIL {
+                            ctrl = .Ok(runtime.value.V_NIL)
+                            cur_depth = f.depth
+                        } else if !runtime.value.is_cons(f.list) {
+                            if f.list != runtime.value.V_NIL {
+                                ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: f.list }
+                                cur_depth = f.depth
+                            } else if check_quit(mut vm) {
+                                ctrl = .Quit
+                                cur_depth = f.depth
+                            } else {
+                                let f_val1 = f.val1
+                                let f_depth = f.depth
+                                frames.push(move f)
+                                cur_form = f_val1
+                                cur_depth = f_depth + 1
+                                evaluating = true
+                            }
+                        } else {
+                            let wb = mk_frame(.WhileBody, f.lex_base, f.depth, f.is_lex)
+                            wb.val1 = f.val1
+                            wb.val2 = f.list
+                            wb.list = vm.cdr_fast(f.list)
+                            frames.push(move wb)
+                            cur_form = vm.car_fast(f.list)
+                            cur_depth = f.depth + 1
+                            evaluating = true
+                        }
+                    },
+                    .WhileBody => {
+                        cur_lex_base = f.lex_base
+                        cur_is_lex = f.is_lex
+                        if runtime.value.is_cons(f.list) {
+                            let wb = mk_frame(.WhileBody, f.lex_base, f.depth, f.is_lex)
+                            wb.val1 = f.val1
+                            wb.val2 = f.val2
+                            wb.list = vm.cdr_fast(f.list)
+                            frames.push(move wb)
+                            cur_form = vm.car_fast(f.list)
+                            cur_depth = f.depth + 1
+                            evaluating = true
+                        } else if f.list != runtime.value.V_NIL {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: f.list }
+                            cur_depth = f.depth
+                        } else if check_quit(mut vm) {
+                            ctrl = .Quit
+                            cur_depth = f.depth
+                        } else {
+                            let wt = mk_frame(.WhileTest, f.lex_base, f.depth, f.is_lex)
+                            wt.val1 = f.val1
+                            wt.list = f.val2
+                            frames.push(move wt)
+                            cur_form = f.val1
+                            cur_depth = f.depth + 1
+                            evaluating = true
+                        }
+                    },
+                    .Setq => {
+                        cur_lex_base = f.lex_base
+                        cur_is_lex = f.is_lex
+                        match assign_var(mut vm, f.sym_id, val, f.lex_base, f.is_lex) {
+                            .Ok(av) => {
+                                let sq = spill_advance_setq(vm, mut frames, f.list, av, f.lex_base, f.depth, f.is_lex)
+                                evaluating = sq.0
+                                cur_form = sq.1
+                                cur_depth = if evaluating { f.depth + 1 } else { f.depth }
+                                ctrl = sq.2
+                            },
+                            other => {
+                                ctrl = other
+                                cur_depth = f.depth
+                            },
+                        }
+                    },
+                    .LetInit => {
+                        vm.arg_stack.push(runtime.symbol.sym_val_of(f.sym_id))
+                        vm.arg_stack.push(val)
+                        let sl = spill_advance_let(mut vm, mut frames, f.list, f.val1, f.arg_mark, f.lex_base, f.depth, f.is_lex)
+                        evaluating = sl.0
+                        cur_form = sl.1
+                        cur_lex_base = f.lex_base
+                        cur_depth = if evaluating { f.depth + 1 } else { f.depth }
+                        cur_is_lex = sl.2
+                        ctrl = sl.3
+                    },
+                    .LetStarInit => {
+                        if bind_var(mut vm, f.sym_id, val, f.is_lex) is .Some(err) {
+                            runtime.specpdl.specpdl_unwind_to(mut vm, f.spec_mark)
+                            vm.lex_stack.truncate(f.lex_mark)
+                            cur_lex_base = f.lex_base
+                            cur_depth = f.depth
+                            cur_is_lex = f.orig_is_lex
+                            ctrl = err
+                        } else {
+                            let next_is_lex = if f.sym_id == runtime.symbol.SYM_LEXICAL_BINDING {
+                                val != runtime.value.V_NIL
+                            } else {
+                                f.is_lex
+                            }
+                            let sl = spill_advance_let_star(mut vm, mut frames, f.list, f.val1, f.lex_mark, f.spec_mark, f.lex_base, f.depth, next_is_lex, f.orig_is_lex)
+                            evaluating = sl.0
+                            cur_form = sl.1
+                            cur_lex_base = f.lex_base
+                            cur_depth = if evaluating { f.depth + 1 } else { f.depth }
+                            cur_is_lex = sl.2
+                            ctrl = sl.3
+                        }
+                    },
+                    .ScopeExit => {
+                        runtime.specpdl.specpdl_unwind_to(mut vm, f.spec_mark)
+                        vm.lex_stack.truncate(f.lex_mark)
+                        cur_lex_base = f.lex_base
+                        cur_depth = f.depth
+                        cur_is_lex = f.is_lex
+                    },
+                    .CatchTag => {
+                        let hmark = runtime.control.handler_push(mut vm, .Catch, val, f.depth)
+                        let cb = mk_frame(.CatchBody, f.lex_base, f.depth, f.is_lex)
+                        cb.val1 = val
+                        cb.handler_mark = hmark
+                        frames.push(move cb)
+                        let sp = spill_start_progn(vm, mut frames, f.list, f.lex_base, f.depth + 1, f.is_lex)
+                        evaluating = sp.0
+                        cur_form = sp.1
+                        cur_lex_base = f.lex_base
+                        cur_depth = f.depth + 1
+                        cur_is_lex = f.is_lex
+                        ctrl = sp.2
+                    },
+                    .CatchBody => {
+                        runtime.control.handler_pop_to(mut vm, f.handler_mark)
+                        cur_lex_base = f.lex_base
+                        cur_depth = f.depth
+                        cur_is_lex = f.is_lex
+                    },
+                    .UnwindBody => {
+                        runtime.control.handler_pop_to(mut vm, f.handler_mark)
+                        cur_lex_base = f.lex_base
+                        cur_depth = f.depth
+                        cur_is_lex = f.is_lex
+                        if runtime.value.is_cons(f.list) {
+                            let uc = mk_frame(.UnwindCleanup, f.lex_base, f.depth, f.is_lex)
+                            uc.saved_ctrl = .Ok(val)
+                            uc.list = vm.cdr_fast(f.list)
+                            frames.push(move uc)
+                            cur_form = vm.car_fast(f.list)
+                            cur_depth = f.depth + 1
+                            evaluating = true
+                        } else if f.list != runtime.value.V_NIL {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: f.list }
+                        }
+                    },
+                    .UnwindCleanup => {
+                        cur_lex_base = f.lex_base
+                        cur_is_lex = f.is_lex
+                        if runtime.value.is_cons(f.list) {
+                            let uc = mk_frame(.UnwindCleanup, f.lex_base, f.depth, f.is_lex)
+                            uc.saved_ctrl = f.saved_ctrl
+                            uc.list = vm.cdr_fast(f.list)
+                            frames.push(move uc)
+                            cur_form = vm.car_fast(f.list)
+                            cur_depth = f.depth + 1
+                            evaluating = true
+                        } else if f.list != runtime.value.V_NIL {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: f.list }
+                            cur_depth = f.depth
+                        } else {
+                            ctrl = f.saved_ctrl
+                            cur_depth = f.depth
+                        }
+                    },
+                    .CondCaseBody => {
+                        runtime.control.handler_pop_to(mut vm, f.handler_mark)
+                        cur_lex_base = f.lex_base
+                        cur_depth = f.depth
+                        cur_is_lex = f.is_lex
+                    },
+                    .DefvarConst => {
+                        ctrl = finish_defvar_const(mut vm, f.sym_id, val)
+                        cur_lex_base = f.lex_base
+                        cur_depth = f.depth
+                        cur_is_lex = f.is_lex
+                    },
+                    .CallArgs => {
+                        vm.arg_stack.push(val)
+                        if runtime.value.is_cons(f.list) {
+                            let next_f = mk_frame(.CallArgs, f.lex_base, f.depth, f.is_lex)
+                            next_f.val1 = f.val1
+                            next_f.list = vm.cdr_fast(f.list)
+                            next_f.arg_mark = f.arg_mark
+                            frames.push(move next_f)
+                            cur_form = vm.car_fast(f.list)
+                            cur_lex_base = f.lex_base
+                            cur_depth = f.depth + 1
+                            cur_is_lex = f.is_lex
+                            evaluating = true
+                        } else if f.list != runtime.value.V_NIL {
+                            vm.arg_stack.truncate(f.arg_mark)
+                            ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: f.list }
+                            cur_lex_base = f.lex_base
+                            cur_depth = f.depth
+                            cur_is_lex = f.is_lex
+                        } else {
+                            let inv = spill_invoke(mut vm, mut frames, f.val1, f.arg_mark, f.lex_base, f.depth, f.is_lex)
+                            evaluating = inv.0
+                            cur_form = inv.1
+                            cur_lex_base = inv.2
+                            cur_depth = inv.3
+                            cur_is_lex = inv.4
+                            ctrl = inv.5
+                        }
+                    },
+                    .MacroExpand => {
+                        let next_depth = f.depth + 1
+                        cur_lex_base = f.lex_base
+                        cur_is_lex = f.is_lex
+                        if next_depth >= max_eval_depth(vm) {
+                            ctrl = .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
+                            cur_depth = f.depth
+                        } else {
+                            cur_form = val
+                            cur_depth = next_depth
+                            evaluating = true
+                        }
+                    },
+                }
+            },
+            _ => {
+                // Non-Ok unwinding: Signal / Throw / Quit
+                if f.kind == .CallArgs || f.kind == .LetInit {
+                    vm.arg_stack.truncate(f.arg_mark)
+                    cur_lex_base = f.lex_base
+                    cur_depth = f.depth
+                    cur_is_lex = f.is_lex
+                } else if f.kind == .LetStarInit {
+                    runtime.specpdl.specpdl_unwind_to(mut vm, f.spec_mark)
+                    vm.lex_stack.truncate(f.lex_mark)
+                    cur_lex_base = f.lex_base
+                    cur_depth = f.depth
+                    cur_is_lex = f.orig_is_lex
+                } else if f.kind == .ScopeExit {
+                    runtime.specpdl.specpdl_unwind_to(mut vm, f.spec_mark)
+                    vm.lex_stack.truncate(f.lex_mark)
+                    cur_lex_base = f.lex_base
+                    cur_depth = f.depth
+                    cur_is_lex = f.is_lex
+                } else if f.kind == .CatchBody {
+                    runtime.control.handler_pop_to(mut vm, f.handler_mark)
+                    cur_lex_base = f.lex_base
+                    cur_depth = f.depth
+                    cur_is_lex = f.is_lex
+                    match ctrl {
+                        .Throw { tag, val } => {
+                            if tag == f.val1 {
+                                ctrl = .Ok(val)
+                            }
+                        },
+                        _ => (),
+                    }
+                } else if f.kind == .UnwindBody {
+                    runtime.control.handler_pop_to(mut vm, f.handler_mark)
+                    cur_lex_base = f.lex_base
+                    cur_depth = f.depth
+                    cur_is_lex = f.is_lex
+                    if runtime.value.is_cons(f.list) {
+                        let uc = mk_frame(.UnwindCleanup, f.lex_base, f.depth, f.is_lex)
+                        uc.saved_ctrl = ctrl
+                        uc.list = vm.cdr_fast(f.list)
+                        frames.push(move uc)
+                        cur_form = vm.car_fast(f.list)
+                        cur_depth = f.depth + 1
+                        evaluating = true
+                    } else if f.list != runtime.value.V_NIL {
+                        ctrl = .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: f.list }
+                    }
+                } else if f.kind == .CondCaseBody {
+                    runtime.control.handler_pop_to(mut vm, f.handler_mark)
+                    cur_lex_base = f.lex_base
+                    cur_depth = f.depth
+                    cur_is_lex = f.is_lex
+                    let sig_sym: u32 = 0
+                    let sig_data: u64 = runtime.value.V_NIL
+                    let is_catchable = match ctrl {
+                        .Signal { sym, data } => {
+                            sig_sym = sym
+                            sig_data = data
+                            true
+                        },
+                        .Quit => {
+                            sig_sym = runtime.symbol.SYM_QUIT
+                            sig_data = runtime.value.V_NIL
+                            true
+                        },
+                        _ => false,
+                    }
+                    if is_catchable {
+                        if find_handler_body(vm, f.list, sig_sym) is .Some(handler_body) {
+                            if f.sym_id == runtime.symbol.SYM_NIL {
+                                let sp = spill_start_progn(vm, mut frames, handler_body, f.lex_base, f.depth + 1, f.is_lex)
+                                evaluating = sp.0
+                                cur_form = sp.1
+                                if evaluating { cur_depth = f.depth + 1 }
+                                ctrl = sp.2
+                            } else {
+                                let lex_mark = vm.lex_stack.len()
+                                let spec_mark = vm.specpdl.len().to_u32()
+                                match vm.alloc_cons(runtime.symbol.sym_val_of(sig_sym), sig_data) {
+                                    .Ok(err_cell) => {
+                                        if bind_var(mut vm, f.sym_id, err_cell, f.is_lex) is .Some(berr) {
+                                            runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+                                            vm.lex_stack.truncate(lex_mark)
+                                            ctrl = berr
+                                        } else {
+                                            let sf = mk_frame(.ScopeExit, f.lex_base, f.depth, f.is_lex)
+                                            sf.lex_mark = lex_mark
+                                            sf.spec_mark = spec_mark
+                                            frames.push(move sf)
+                                            let sp = spill_start_progn(vm, mut frames, handler_body, f.lex_base, f.depth + 1, f.is_lex)
+                                            evaluating = sp.0
+                                            cur_form = sp.1
+                                            if evaluating { cur_depth = f.depth + 1 }
+                                            ctrl = sp.2
+                                        }
+                                    },
+                                    .Err(he) => {
+                                        ctrl = runtime.control.sig_of_heap_err(he)
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    ctrl
+}
+
+// =========================================================================
+// Public API (`eval`, `eval_with_lexical`, `eval_str`, `funcall`, `apply`)
+// =========================================================================
+
+pub fn eval_with_lexical(mut vm: runtime.gc.Vm, form: u64, is_lex: bool) -> runtime.control.Control {
+    let lex_base = vm.lex_stack.len()
+    eval_fast(mut vm, form, lex_base, 0, is_lex)
+}
+
+pub fn eval(mut vm: runtime.gc.Vm, form: u64) -> runtime.control.Control {
+    let is_lex = lexical_binding_on(vm)
+    eval_with_lexical(mut vm, form, is_lex)
+}
+
+pub fn eval_str(mut vm: runtime.gc.Vm, src: str) -> runtime.control.Control {
+    match runtime.reader.read_from_str(mut vm, src) {
+        .Ok(r) => eval(mut vm, r.0),
+        .Err(e) => runtime.control.sig_of_heap_err(e),
+    }
+}
+
+pub fn funcall(mut vm: runtime.gc.Vm, fun: u64, args: [u64]) -> runtime.control.Control {
+    let arg_mark = vm.arg_stack.len()
+    for i in 0..args.len() {
+        vm.arg_stack.push(args[i])
+    }
+    let res = apply_fun_fast(mut vm, fun, arg_mark, args.len(), 0)
+    vm.arg_stack.truncate(arg_mark)
+    res
+}
+
+pub fn apply(mut vm: runtime.gc.Vm, fun: u64, args: [u64]) -> runtime.control.Control {
+    if args.len() == 0 {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let arg_mark = vm.arg_stack.len()
+    let last_idx = args.len() - 1
+    for i in 0..last_idx {
+        vm.arg_stack.push(args[i])
+    }
+    let cur = args[last_idx]
+    while runtime.value.is_cons(cur) {
+        let elem = vm.car_fast(cur)
+        vm.arg_stack.push(elem)
+        cur = vm.cdr_fast(cur)
+    }
+    if cur != runtime.value.V_NIL {
+        vm.arg_stack.truncate(arg_mark)
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: cur }
+    }
+    let total_len = vm.arg_stack.len() - arg_mark
+    let res = apply_fun_fast(mut vm, fun, arg_mark, total_len, 0)
+    vm.arg_stack.truncate(arg_mark)
+    res
+}
