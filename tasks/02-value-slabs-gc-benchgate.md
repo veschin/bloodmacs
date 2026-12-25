@@ -2,7 +2,7 @@
 id: "02"
 title: "8Б tagged Value (62-bit Fixnum), типизированные пулы, точный GC и `bench-gate`"
 priority: "P0"
-status: pending
+status: active
 depends_on: ["G01"]
 gate_out: "G02"
 tz: ["FR-01", "NFR-01", "NFR-02", "NFR-03", "NFR-05", "NFR-10"]
