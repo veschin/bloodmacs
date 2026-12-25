@@ -2,7 +2,7 @@
 id: "03"
 title: "Символы с битовыми флагами, Obarray, `hash-table`, `char-table` и `purecopy`"
 priority: "P0"
-status: pending
+status: active
 depends_on: ["G02"]
 gate_out: "G03"
 tz: ["FR-01", "NFR-01", "NFR-03", "NFR-05", "NFR-09", "NFR-10"]
