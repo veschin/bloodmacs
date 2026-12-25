@@ -2,7 +2,7 @@
 id: "08"
 title: "CLI `--batch`/`--eval` и выход MVP-1: реальные ERT оракула быстрее C"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G07"]
 gate_out: "G08"
 tz: ["FR-01", "FR-07", "NFR-01", "NFR-03", "NFR-06", "NFR-08", "NFR-10"]
@@ -35,4 +35,7 @@ G08: демонстрация MVP-1 — бинарник `bloodmacs --batch` п�
 
 ## Verification evidence
 
+
 - pending
+- ulimit -s 8192 && blood check && blood lint && blood build cli.main --opt 3 --lto thin -o artifacts/tools/bloodmacs && blood test && ./artifacts/tools/bench_gate (+ --planted-slow) | MVP-1 Gate G08 PASS: 90/90 tests, 0 lint, unmodified frozen floatfns-tests.el 29/29 PASS 1:1, cold start 278us vs 14957us (53.8x faster, < 5ms budget), floatfns 29 ERT 1324us vs 36840us (27.8x faster), 29/29 bench_gate PASS, RSS 28.2MiB vs 106.8MiB, planted-slow exit 2, review ee58d438 ACCEPT + 2 clean passes | single-host Zen 5 x86_64 Linux, Phase P0.A MVP-1 batch CLI + ERT
+
