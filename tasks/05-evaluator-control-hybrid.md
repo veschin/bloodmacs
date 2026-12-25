@@ -2,7 +2,7 @@
 id: "05"
 title: "Гибридный zero-alloc вычислитель, `lex_stack`/`specpdl` и единый `HandlerStack`"
 priority: "P0"
-status: active
+status: done
 depends_on: ["G04"]
 gate_out: "G05"
 tz: ["FR-01", "NFR-01", "NFR-03", "NFR-04", "NFR-05", "NFR-09", "NFR-10"]
@@ -38,4 +38,7 @@ G05: 8 МБ стек, граница spill 256, `bench-gate` exit 0 (< 1,0x по
 
 ## Verification evidence
 
+
 - pending
+- ulimit -s 8192 && blood check && blood lint && blood test && ./artifacts/tools/bench_gate (+ --planted-slow) && blood profile --prove --alloc --asm on main | 70/70 tests pass (incl 100k spill recursion, 0-alloc let+* & catch/unwind), 0 lint, 238 proved (100.0% loop-proved), IPC 4.07, all 20 workloads < 1.0x vs byte-compiled Emacs 32 (let+* 28ns 38%, defun+call 48ns 0%, cond-case 41ns 29%, catch+unwind 31ns 27%, eval RSS 3.1MiB < 16MiB, total RSS 23.4MiB vs 98.4MiB), planted-slow exit 2, RETRO-2 (04-05) clean, independent review ACCEPT + 2 clean passes | single-host Zen 5 x86_64 Linux, Tasks 02-05 batch runtime
+
