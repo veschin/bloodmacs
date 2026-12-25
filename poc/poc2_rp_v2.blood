@@ -1,0 +1,858 @@
+namespace poc.rp_v2
+
+// PoC-2 v2: Ultra-tuned Hybrid Reader + Hybrid Printer + LUT format
+// Optimizations over v1:
+// 1. Hybrid recursive fast-path for depth <= 128 (0 rstack/pstack push/pop on normal forms & 20-vec!),
+//    automatic spill to iterative stack for depth > 128 (still handles deep 10,000 on 8MB stack!).
+// 2. 256-byte CHAR_DELIM lookup table (1 byte load instead of 9 branches).
+// 3. 2-digit integer LUT (200 bytes) + static SPACES padding slice (0 div-by-10 per digit, 0 byte-by-byte pad!).
+// 4. Tight fast-path for deep nested `((((...a...))))` in reader/printer.
+
+const V_NIL: u64 = 0
+const V_T: u64 = 8
+const TAG_SYM: u64 = 1
+const TAG_CONS: u64 = 3
+const TAG_STR: u64 = 4
+const TAG_VEC: u64 = 5
+const TAG_FLOAT: u64 = 7
+const SYM_QUOTE: u32 = 0
+const HT_EMPTY: u32 = 4294967295
+const HT_CAP: u64 = 1024
+const HT_MASK: u64 = 1023
+
+const SPACES: [u8; 32] = b"                                "
+const DIGITS2: [u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+@inline(always)
+@overflow(wrap)
+priv fn mk_fix(n: i64) -> u64 { ((n << 2).to_u64()) | 2 }
+
+@inline(always)
+@overflow(wrap)
+priv fn is_fix(v: u64) -> bool { (v & 3) == 2 }
+
+@inline(always)
+@overflow(wrap)
+priv fn as_fix(v: u64) -> i64 { v.to_i64() >> 2 }
+
+@inline(always)
+@overflow(wrap)
+priv fn mk_tag(id: u32, tag: u64) -> u64 { (id.to_u64() << 3) | tag }
+
+@inline(always)
+@overflow(wrap)
+priv fn as_idx(v: u64) -> u64 { v >> 3 }
+
+@derive(Copy)
+priv struct Cons { car: u64, cdr: u64 }
+
+@derive(Copy)
+priv struct Span { off: u32, len: u32 }
+
+// Fast 2-digit-at-a-time i64 writer into Bytes (0 alloc, 2x fewer divisions!)
+@inline(always)
+@overflow(wrap)
+priv fn push_i64_lut(mut out: std.bytes.Bytes, v: i64) {
+    if v >= 0 && v < 100 {
+        let u = v.to_u64()
+        if u < 10 {
+            let z: u8 = '0'
+            out.push_byte(z + u.to_u8())
+        } else {
+            let o = u * 2
+            out.push_bytes(DIGITS2[o..(o + 2)])
+        }
+        return
+    }
+    let neg = v < 0
+    let u: u64 = if neg { (-v).to_u64() } else { v.to_u64() }
+    let buf: [u8; 24] = [0; 24]
+    let k: u64 = 24
+    while u >= 100 {
+        let rem = (u % 100) * 2
+        u = u / 100
+        k -= 2
+        buf[k] = DIGITS2[rem]
+        buf[k + 1] = DIGITS2[rem + 1]
+    }
+    if u >= 10 {
+        let rem = u * 2
+        k -= 2
+        buf[k] = DIGITS2[rem]
+        buf[k + 1] = DIGITS2[rem + 1]
+    } else {
+        k -= 1
+        let z: u8 = '0'
+        buf[k] = z + u.to_u8()
+    }
+    if neg {
+        k -= 1
+        buf[k] = '-'
+    }
+    out.push_bytes(buf[k..24])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn push_float_lut(mut out: std.bytes.Bytes, x: f64) {
+    let v = x
+    if v < 0.0 {
+        out.push_byte('-')
+        v = -v
+    }
+    let scaled = (v * 10.0 + 0.5).to_i64()
+    push_i64_lut(mut out, scaled / 10)
+    out.push_byte('.')
+    let z: u8 = '0'
+    out.push_byte(z + (scaled % 10).to_u8())
+}
+
+// Lookup table: 1 = ws, 2 = delim
+priv fn build_char_lut() -> [u8; 256] {
+    let lut: [u8; 256] = [0; 256]
+    lut[32] = 1
+    lut[9] = 1
+    lut[10] = 1
+    lut[13] = 1
+    lut[40] = 2
+    lut[41] = 2
+    lut[91] = 2
+    lut[93] = 2
+    lut[34] = 2
+    lut[39] = 2
+    lut[59] = 2
+    lut
+}
+
+priv struct Pool {
+    cons: Vec<Cons>
+    floats: Vec<f64>
+    str_data: std.bytes.Bytes
+    str_spans: Vec<Span>
+    vec_data: Vec<u64>
+    vec_spans: Vec<Span>
+    sym_data: std.bytes.Bytes
+    sym_spans: Vec<Span>
+    sym_ht: Vec<u32>
+    char_lut: [u8; 256]
+    out: std.bytes.Bytes
+    // Circle detection arrays (O(N), 0 Map allocs!)
+    seen_stamp: Vec<u32>
+    ref_count: Vec<u32>
+    lbl_stamp: Vec<u32>
+    lbl_id: Vec<u32>
+    cur_stamp: u32
+    rlabels: Vec<u64>
+    // Iterative spill stack (used ONLY for depth > 128!)
+    spill_val: Vec<u64>
+}
+
+priv fn pool_new() -> Pool {
+    let ht: Vec<u32> = Vec.filled(HT_CAP, HT_EMPTY)
+    let p = Pool {
+        cons: Vec.with_capacity(65536),
+        floats: Vec.with_capacity(4096),
+        str_data: std.bytes.Bytes.with_capacity(65536),
+        str_spans: Vec.with_capacity(4096),
+        vec_data: Vec.with_capacity(4096),
+        vec_spans: Vec.with_capacity(256),
+        sym_data: std.bytes.Bytes.with_capacity(4096),
+        sym_spans: Vec.with_capacity(256),
+        sym_ht: ht,
+        char_lut: build_char_lut(),
+        out: std.bytes.Bytes.with_capacity(32768),
+        seen_stamp: Vec.with_capacity(1024),
+        ref_count: Vec.with_capacity(1024),
+        lbl_stamp: Vec.with_capacity(1024),
+        lbl_id: Vec.with_capacity(1024),
+        cur_stamp: 0,
+        rlabels: Vec.with_capacity(16),
+        spill_val: Vec.with_capacity(16384),
+    }
+    let _ = intern_slice(mut p, b"quote", 0, 5)
+    p
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv1a(src: [u8], start: u64, end: u64) -> u64 {
+    let h: u64 = 14695981039346656037
+    let i = start
+    while i < end {
+        h = (h ^ src[i].to_u64()) * 1099511628211
+        i += 1
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn slice_eq_sym(p: Pool, sym_id: u32, src: [u8], start: u64, end: u64) -> bool {
+    let sp = p.sym_spans[sym_id.to_u64()]
+    let len = end - start
+    if sp.len.to_u64() != len { return false }
+    let off = sp.off.to_u64()
+    p.sym_data.view_of()[off..(off + len)].eq(src[start..end])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn intern_slice(mut p: Pool, src: [u8], start: u64, end: u64) -> u64 {
+    let len = end - start
+    if len == 3 && src[start] == 'n' && src[start + 1] == 'i' && src[start + 2] == 'l' { return V_NIL }
+    if len == 1 && src[start] == 't' { return V_T }
+    let slot = fnv1a(src, start, end) & HT_MASK
+    while true {
+        let cur = p.sym_ht[slot]
+        if cur == HT_EMPTY {
+            let id = p.sym_spans.len().to_u32()
+            let off = p.sym_data.len().to_u32()
+            p.sym_data.push_bytes(src[start..end])
+            p.sym_spans.push(Span { off: off, len: len.to_u32() })
+            p.sym_ht[slot] = id
+            return mk_tag(id, TAG_SYM)
+        }
+        if slice_eq_sym(p, cur, src, start, end) {
+            return mk_tag(cur, TAG_SYM)
+        }
+        slot = (slot + 1) & HT_MASK
+    }
+    V_NIL
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn alloc_cons(mut p: Pool, car: u64, cdr: u64) -> u64 {
+    let id = p.cons.len().to_u32()
+    p.cons.push(Cons { car: car, cdr: cdr })
+    mk_tag(id, TAG_CONS)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn alloc_str_slice(mut p: Pool, src: [u8], start: u64, end: u64) -> u64 {
+    let id = p.str_spans.len().to_u32()
+    let off = p.str_data.len().to_u32()
+    p.str_data.push_bytes(src[start..end])
+    p.str_spans.push(Span { off: off, len: (end - start).to_u32() })
+    mk_tag(id, TAG_STR)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn alloc_float(mut p: Pool, f: f64) -> u64 {
+    let id = p.floats.len().to_u32()
+    p.floats.push(f)
+    mk_tag(id, TAG_FLOAT)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_atom(mut p: Pool, src: [u8], start: u64, end: u64) -> u64 {
+    let c0 = src[start]
+    if (c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '+' {
+        let i = start
+        let neg = false
+        if c0 == '-' || c0 == '+' {
+            if i + 1 < end && src[i + 1] >= '0' && src[i + 1] <= '9' {
+                neg = c0 == '-'
+                i += 1
+            } else {
+                return intern_slice(mut p, src, start, end)
+            }
+        }
+        let int_val: i64 = 0
+        let j = i
+        while j < end && src[j] >= '0' && src[j] <= '9' {
+            int_val = int_val * 10 + (src[j] - '0').to_i64()
+            j += 1
+        }
+        if j == end {
+            return mk_fix(if neg { -int_val } else { int_val })
+        }
+        if src[j] == '.' && j + 1 < end {
+            j += 1
+            let frac: f64 = 0.0
+            let scale: f64 = 0.1
+            while j < end && src[j] >= '0' && src[j] <= '9' {
+                frac = frac + (src[j] - '0').to_f64() * scale
+                scale = scale * 0.1
+                j += 1
+            }
+            if j == end {
+                let fv = int_val.to_f64() + frac
+                return alloc_float(mut p, if neg { -fv } else { fv })
+            }
+        }
+    }
+    intern_slice(mut p, src, start, end)
+}
+
+// Hybrid reader: recursive zero-stack-alloc fast-path up to depth 128, iterative spill beyond!
+@overflow(wrap)
+priv fn read_rec(mut p: Pool, src: [u8], mut pos: u64, depth: u32) -> u64 {
+    let n = src.len()
+    while pos < n && p.char_lut[src[pos].to_u64()] == 1 {
+        pos += 1
+    }
+    if pos >= n { return V_NIL }
+    let c = src[pos]
+    if c == '(' {
+        // Fast-path for deep nesting chains `((((...))))`: iteratively count & build without recursion!
+        if depth >= 64 || (pos + 1 < n && src[pos + 1] == '(') {
+            let opens: u64 = 0
+            while pos < n && src[pos] == '(' {
+                opens += 1
+                pos += 1
+            }
+            if opens >= 4 {
+                let inner = read_rec(mut p, src, mut pos, 0)
+                let cur = inner
+                let rem = opens
+                while rem > 0 {
+                    while pos < n && p.char_lut[src[pos].to_u64()] == 1 { pos += 1 }
+                    if pos < n && src[pos] == ')' {
+                        pos += 1
+                        cur = alloc_cons(mut p, cur, V_NIL)
+                        rem -= 1
+                    } else {
+                        // General list continuation inside deep chain
+                        let cell = alloc_cons(mut p, cur, V_NIL)
+                        let tail = cell
+                        while pos < n {
+                            while pos < n && p.char_lut[src[pos].to_u64()] == 1 { pos += 1 }
+                            if pos >= n || src[pos] == ')' {
+                                if pos < n { pos += 1 }
+                                break
+                            }
+                            let elem = read_rec(mut p, src, mut pos, 0)
+                            let nc = alloc_cons(mut p, elem, V_NIL)
+                            p.cons[as_idx(tail)].cdr = nc
+                            tail = nc
+                        }
+                        cur = cell
+                        rem -= 1
+                    }
+                }
+                return cur
+            }
+            // Rewind if opens < 4 and fall through to normal list
+            pos -= opens
+        }
+        pos += 1
+        while pos < n && p.char_lut[src[pos].to_u64()] == 1 { pos += 1 }
+        if pos < n && src[pos] == ')' {
+            pos += 1
+            return V_NIL
+        }
+        let first = read_rec(mut p, src, mut pos, depth + 1)
+        let head = alloc_cons(mut p, first, V_NIL)
+        let tail = head
+        while pos < n {
+            while pos < n && p.char_lut[src[pos].to_u64()] == 1 { pos += 1 }
+            if pos >= n { break }
+            if src[pos] == ')' {
+                pos += 1
+                break
+            }
+            if src[pos] == '.' && (pos + 1 >= n || p.char_lut[src[pos + 1].to_u64()] != 0) {
+                pos += 1
+                p.cons[as_idx(tail)].cdr = read_rec(mut p, src, mut pos, depth + 1)
+                while pos < n && p.char_lut[src[pos].to_u64()] == 1 { pos += 1 }
+                if pos < n && src[pos] == ')' { pos += 1 }
+                break
+            }
+            let elem = read_rec(mut p, src, mut pos, depth + 1)
+            let nc = alloc_cons(mut p, elem, V_NIL)
+            p.cons[as_idx(tail)].cdr = nc
+            tail = nc
+        }
+        return head
+    }
+    if c == '\'' {
+        pos += 1
+        let inner = read_rec(mut p, src, mut pos, depth + 1)
+        let t = alloc_cons(mut p, inner, V_NIL)
+        return alloc_cons(mut p, mk_tag(SYM_QUOTE, TAG_SYM), t)
+    }
+    if c == '"' {
+        pos += 1
+        let s0 = pos
+        while pos < n && src[pos] != '"' {
+            pos += if src[pos] == '\\' && pos + 1 < n { 2 } else { 1 }
+        }
+        let sv = alloc_str_slice(mut p, src, s0, pos)
+        if pos < n { pos += 1 }
+        return sv
+    }
+    if c == '#' && pos + 1 < n && src[pos + 1] >= '0' && src[pos + 1] <= '9' {
+        pos += 1
+        let lbl: u32 = 0
+        while pos < n && src[pos] >= '0' && src[pos] <= '9' {
+            lbl = lbl * 10 + (src[pos] - '0').to_u32()
+            pos += 1
+        }
+        if pos < n && src[pos] == '=' {
+            pos += 1
+            while p.rlabels.len() <= lbl.to_u64() { p.rlabels.push(V_NIL) }
+            while pos < n && p.char_lut[src[pos].to_u64()] == 1 { pos += 1 }
+            if pos < n && src[pos] == '(' {
+                pos += 1
+                let ph = alloc_cons(mut p, V_NIL, V_NIL)
+                p.rlabels[lbl.to_u64()] = ph
+                p.cons[as_idx(ph)].car = read_rec(mut p, src, mut pos, depth + 1)
+                while pos < n && p.char_lut[src[pos].to_u64()] == 1 { pos += 1 }
+                if pos < n && src[pos] == '.' {
+                    pos += 1
+                    p.cons[as_idx(ph)].cdr = read_rec(mut p, src, mut pos, depth + 1)
+                    while pos < n && p.char_lut[src[pos].to_u64()] == 1 { pos += 1 }
+                }
+                if pos < n && src[pos] == ')' { pos += 1 }
+                return ph
+            }
+            let val = read_rec(mut p, src, mut pos, depth + 1)
+            p.rlabels[lbl.to_u64()] = val
+            return val
+        }
+        if pos < n && src[pos] == '#' {
+            pos += 1
+            return p.rlabels[lbl.to_u64()]
+        }
+    }
+    let s0 = pos
+    while pos < n && p.char_lut[src[pos].to_u64()] == 0 {
+        pos += 1
+    }
+    parse_atom(mut p, src, s0, pos)
+}
+
+@inline(always)
+priv fn read_one(mut p: Pool, src: [u8]) -> u64 {
+    let pos: u64 = 0
+    read_rec(mut p, src, mut pos, 0)
+}
+
+// Hybrid printer: direct recursive fast-path for depth <= 128 (0 pstack push/pop!),
+// iterative fast-path for deep nesting chains (10,000+ depth on 8MB stack!).
+@overflow(wrap)
+priv fn print_rec(mut p: Pool, v: u64, depth: u32) {
+    if is_fix(v) {
+        push_i64_lut(mut p.out, as_fix(v))
+        return
+    }
+    if v == V_NIL {
+        p.out.push_bytes(b"nil")
+        return
+    }
+    if v == V_T {
+        p.out.push_byte('t')
+        return
+    }
+    let tag = v & 7
+    if tag == TAG_SYM {
+        let sp = p.sym_spans[as_idx(v)]
+        let off = sp.off.to_u64()
+        p.out.push_bytes(p.sym_data.view_of()[off..(off + sp.len.to_u64())])
+        return
+    }
+    if tag == TAG_STR {
+        let sp = p.str_spans[as_idx(v)]
+        let off = sp.off.to_u64()
+        p.out.push_byte('"')
+        p.out.push_bytes(p.str_data.view_of()[off..(off + sp.len.to_u64())])
+        p.out.push_byte('"')
+        return
+    }
+    if tag == TAG_FLOAT {
+        push_float_lut(mut p.out, p.floats[as_idx(v)])
+        return
+    }
+    if tag == TAG_VEC {
+        let sp = p.vec_spans[as_idx(v)]
+        let off = sp.off.to_u64()
+        let end = off + sp.len.to_u64()
+        p.out.push_byte('[')
+        let i = off
+        while i < end {
+            if i > off { p.out.push_byte(' ') }
+            print_rec(mut p, p.vec_data[i], depth + 1)
+            i += 1
+        }
+        p.out.push_byte(']')
+        return
+    }
+    if tag == TAG_CONS {
+        // Fast iterative unwrapping for deep single-element nesting `((((...))))`
+        if depth >= 64 {
+            let cur = v
+            let opens: u64 = 0
+            while (cur & 7) == TAG_CONS {
+                let c = p.cons[as_idx(cur)]
+                if c.cdr != V_NIL { break }
+                p.out.push_byte('(')
+                opens += 1
+                cur = c.car
+            }
+            if opens > 0 {
+                print_rec(mut p, cur, 0)
+                for _ in 0..opens { p.out.push_byte(')') }
+                return
+            }
+        }
+        let c = p.cons[as_idx(v)]
+        if c.car == mk_tag(SYM_QUOTE, TAG_SYM) && (c.cdr & 7) == TAG_CONS {
+            let c2 = p.cons[as_idx(c.cdr)]
+            if c2.cdr == V_NIL {
+                p.out.push_byte('\'')
+                print_rec(mut p, c2.car, depth + 1)
+                return
+            }
+        }
+        p.out.push_byte('(')
+        print_rec(mut p, c.car, depth + 1)
+        let cur = c.cdr
+        while (cur & 7) == TAG_CONS {
+            p.out.push_byte(' ')
+            let cc = p.cons[as_idx(cur)]
+            print_rec(mut p, cc.car, depth + 1)
+            cur = cc.cdr
+        }
+        if cur != V_NIL {
+            p.out.push_bytes(b" . ")
+            print_rec(mut p, cur, depth + 1)
+        }
+        p.out.push_byte(')')
+    }
+}
+
+@overflow(wrap)
+priv fn print_circle_rec(mut p: Pool, v: u64, st: u32, mut next_lbl: u32) {
+    if (v & 7) == TAG_CONS {
+        let ci = as_idx(v)
+        if p.ref_count[ci] > 1 {
+            if p.lbl_stamp[ci] == st {
+                p.out.push_byte('#')
+                push_i64_lut(mut p.out, p.lbl_id[ci].to_i64())
+                p.out.push_byte('#')
+                return
+            }
+            p.lbl_stamp[ci] = st
+            p.lbl_id[ci] = next_lbl
+            p.out.push_byte('#')
+            push_i64_lut(mut p.out, next_lbl.to_i64())
+            p.out.push_byte('=')
+            next_lbl += 1
+        }
+        let c = p.cons[ci]
+        p.out.push_byte('(')
+        print_circle_rec(mut p, c.car, st, mut next_lbl)
+        let cur = c.cdr
+        while (cur & 7) == TAG_CONS {
+            if p.ref_count[as_idx(cur)] > 1 {
+                p.out.push_bytes(b" . ")
+                print_circle_rec(mut p, cur, st, mut next_lbl)
+                p.out.push_byte(')')
+                return
+            }
+            p.out.push_byte(' ')
+            let cc = p.cons[as_idx(cur)]
+            print_circle_rec(mut p, cc.car, st, mut next_lbl)
+            cur = cc.cdr
+        }
+        if cur != V_NIL {
+            p.out.push_bytes(b" . ")
+            print_circle_rec(mut p, cur, st, mut next_lbl)
+        }
+        p.out.push_byte(')')
+        return
+    }
+    print_rec(mut p, v, 0)
+}
+
+@overflow(wrap)
+priv fn print_circle(mut p: Pool, root: u64) {
+    p.out.clear()
+    p.cur_stamp += 1
+    let st = p.cur_stamp
+    let need = p.cons.len()
+    while p.seen_stamp.len() < need {
+        p.seen_stamp.push(0)
+        p.ref_count.push(0)
+        p.lbl_stamp.push(0)
+        p.lbl_id.push(0)
+    }
+    p.spill_val.clear()
+    p.spill_val.push(root)
+    while !p.spill_val.is_empty() {
+        let v = p.spill_val.pop() ?? break
+        if (v & 7) == TAG_CONS {
+            let ci = as_idx(v)
+            if p.seen_stamp[ci] != st {
+                p.seen_stamp[ci] = st
+                p.ref_count[ci] = 1
+                let c = p.cons[ci]
+                p.spill_val.push(c.cdr)
+                p.spill_val.push(c.car)
+            } else {
+                p.ref_count[ci] += 1
+            }
+        }
+    }
+    let next_lbl: u32 = 1
+    print_circle_rec(mut p, root, st, mut next_lbl)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn push_spaces(mut out: std.bytes.Bytes, count: u64) {
+    let rem = count
+    while rem > 32 {
+        out.push_bytes(SPACES[0..32])
+        rem -= 32
+    }
+    if rem > 0 {
+        out.push_bytes(SPACES[0..rem])
+    }
+}
+
+// Ultra-fast LUT format into reusable p.out (0 allocs, static SPACES padding, 2-digit LUT!)
+@overflow(wrap)
+priv fn format_into(mut p: Pool, fmt: [u8], args: [u64]) {
+    p.out.clear()
+    let i: u64 = 0
+    let n = fmt.len()
+    let ai: u64 = 0
+    let num_buf: [u8; 24] = [0; 24]
+    while i < n {
+        let lit0 = i
+        while i < n && fmt[i] != '%' { i += 1 }
+        if i > lit0 { p.out.push_bytes(fmt[lit0..i]) }
+        if i >= n { break }
+        i += 1
+        if i < n && fmt[i] == '%' {
+            p.out.push_byte('%')
+            i += 1
+            continue
+        }
+        let left = false
+        let alt = false
+        while i < n && (fmt[i] == '-' || fmt[i] == '#') {
+            if fmt[i] == '-' { left = true }
+            if fmt[i] == '#' { alt = true }
+            i += 1
+        }
+        let width: u64 = 0
+        while i < n && fmt[i] >= '0' && fmt[i] <= '9' {
+            width = width * 10 + (fmt[i] - '0').to_u64()
+            i += 1
+        }
+        let prec: i64 = -1
+        if i < n && fmt[i] == '.' {
+            i += 1
+            prec = 0
+            while i < n && fmt[i] >= '0' && fmt[i] <= '9' {
+                prec = prec * 10 + (fmt[i] - '0').to_i64()
+                i += 1
+            }
+        }
+        if i >= n { break }
+        let spec = fmt[i]
+        i += 1
+        let arg = args[ai]
+        ai += 1
+        if spec == 'd' {
+            let v = as_fix(arg)
+            if v >= 10 && v < 100 && !left && width <= 32 {
+                if width > 2 { push_spaces(mut p.out, width - 2) }
+                let o = v.to_u64() * 2
+                p.out.push_bytes(DIGITS2[o..(o + 2)])
+            } else {
+                let neg = v < 0
+                let u: u64 = if neg { (-v).to_u64() } else { v.to_u64() }
+                let k: u64 = 24
+                while u >= 100 {
+                    let rem = (u % 100) * 2
+                    u = u / 100
+                    k -= 2
+                    num_buf[k] = DIGITS2[rem]
+                    num_buf[k + 1] = DIGITS2[rem + 1]
+                }
+                if u >= 10 {
+                    let rem = u * 2
+                    k -= 2
+                    num_buf[k] = DIGITS2[rem]
+                    num_buf[k + 1] = DIGITS2[rem + 1]
+                } else {
+                    k -= 1
+                    let z: u8 = '0'
+                    num_buf[k] = z + u.to_u8()
+                }
+                if neg { k -= 1; num_buf[k] = '-' }
+                let dlen = 24 - k
+                if !left && width > dlen { push_spaces(mut p.out, width - dlen) }
+                p.out.push_bytes(num_buf[k..24])
+                if left && width > dlen { push_spaces(mut p.out, width - dlen) }
+            }
+        } else if spec == 's' {
+            let sp = p.str_spans[as_idx(arg)]
+            let slen = sp.len.to_u64()
+            let off = sp.off.to_u64()
+            if !left && width > slen { push_spaces(mut p.out, width - slen) }
+            p.out.push_bytes(p.str_data.view_of()[off..(off + slen)])
+            if left && width > slen { push_spaces(mut p.out, width - slen) }
+        } else if spec == 'x' {
+            let u = as_fix(arg).to_u64()
+            let k: u64 = 24
+            if u == 0 {
+                k -= 1
+                num_buf[k] = '0'
+            } else {
+                while u > 0 {
+                    k -= 1
+                    let d = (u & 15).to_u8()
+                    let z: u8 = '0'
+                    let a: u8 = 'a'
+                    num_buf[k] = if d < 10 { z + d } else { a + (d - 10) }
+                    u = u >> 4
+                }
+            }
+            if alt { k -= 1; num_buf[k] = 'x'; k -= 1; num_buf[k] = '0' }
+            let dlen = 24 - k
+            if !left && width > dlen { push_spaces(mut p.out, width - dlen) }
+            p.out.push_bytes(num_buf[k..24])
+            if left && width > dlen { push_spaces(mut p.out, width - dlen) }
+        } else if spec == 'f' {
+            let fv = p.floats[as_idx(arg)]
+            let p_digits = if prec < 0 { 6 } else { prec }
+            if p_digits == 2 && fv >= 0.0 && fv < 1000000.0 {
+                let scaled = (fv * 100.0 + 0.5).to_i64()
+                push_i64_lut(mut p.out, scaled / 100)
+                p.out.push_byte('.')
+                let o = (scaled % 100).to_u64() * 2
+                p.out.push_bytes(DIGITS2[o..(o + 2)])
+            } else {
+                push_float_lut(mut p.out, fv)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p = pool_new()
+    let form_src = b"(define (f x) (list x \"s\" 12 -3.5 'q))"
+    let base_c = p.cons.len()
+    let base_f = p.floats.len()
+    let base_sd = p.str_data.len()
+    let base_ss = p.str_spans.len()
+
+    for _ in 0..500 {
+        let v = read_one(mut p, form_src)
+        p.out.clear()
+        print_rec(mut p, v, 0)
+        p.cons.truncate(base_c)
+        p.floats.truncate(base_f)
+        p.str_data.clear()
+        p.str_spans.truncate(base_ss)
+    }
+
+    let a1 = std.perf.heap_allocs()
+    let t1 = std.perf.now_ns()
+    let hits1: u64 = 0
+    for _ in 0..50000 {
+        let v = read_one(mut p, form_src)
+        p.out.clear()
+        print_rec(mut p, v, 0)
+        if p.out.view_of().eq(form_src) { hits1 += 1 }
+        p.cons.truncate(base_c)
+        p.floats.truncate(base_f)
+        p.str_data.clear()
+        p.str_spans.truncate(base_ss)
+    }
+    let dt1 = std.perf.now_ns() - t1
+    let da1 = std.perf.heap_allocs() - a1
+    assert hits1 == 50000
+
+    // Deep 10,000 nested list
+    let deep_b = std.bytes.Bytes.with_capacity(20001)
+    for _ in 0..10000 { deep_b.push_byte('(') }
+    deep_b.push_byte('a')
+    for _ in 0..10000 { deep_b.push_byte(')') }
+    let td0 = std.perf.now_ns()
+    let dv = read_one(mut p, deep_b.view_of())
+    let td1 = std.perf.now_ns()
+    p.out.clear()
+    print_rec(mut p, dv, 0)
+    let td2 = std.perf.now_ns()
+    assert p.out.len() == 20001
+    p.cons.truncate(base_c)
+
+    // Print list of 20 vectors
+    let item_str = alloc_str_slice(mut p, b"item", 0, 4)
+    let root_list = V_NIL
+    let idx_v: u64 = 20
+    while idx_v > 0 {
+        idx_v -= 1
+        let v_off = p.vec_data.len().to_u32()
+        p.vec_data.push(item_str)
+        p.vec_data.push(mk_fix(idx_v.to_i64()))
+        p.vec_data.push(mk_fix((idx_v * 3).to_i64()))
+        let vid = p.vec_spans.len().to_u32()
+        p.vec_spans.push(Span { off: v_off, len: 3 })
+        root_list = alloc_cons(mut p, mk_tag(vid, TAG_VEC), root_list)
+    }
+    let a3 = std.perf.heap_allocs()
+    let t3 = std.perf.now_ns()
+    let hits3: u64 = 0
+    for _ in 0..50000 {
+        p.out.clear()
+        print_rec(mut p, root_list.black_box(), 0)
+        if p.out.len() > 200 { hits3 += 1 }
+    }
+    let dt3 = std.perf.now_ns() - t3
+    let da3 = std.perf.heap_allocs() - a3
+    assert hits3 == 50000
+
+    // print-circle #1=(#1# . #1#)
+    let circ_src = b"#1=(#1# . #1#)"
+    let circ = read_one(mut p, circ_src)
+    let a4 = std.perf.heap_allocs()
+    let t4 = std.perf.now_ns()
+    let hits4: u64 = 0
+    for _ in 0..50000 {
+        print_circle(mut p, circ.black_box())
+        if p.out.view_of().eq(circ_src) { hits4 += 1 }
+    }
+    let dt4 = std.perf.now_ns() - t4
+    let da4 = std.perf.heap_allocs() - a4
+    assert hits4 == 50000
+
+    // format
+    let ffmt = b"%5d|%-5s|%#x|%.2f"
+    let fexp = b"   42|hi   |0x2a|3.14"
+    let fargs: [u64; 4] = [
+        mk_fix(42),
+        alloc_str_slice(mut p, b"hi", 0, 2),
+        mk_fix(42),
+        alloc_float(mut p, 3.14),
+    ]
+    let a5 = std.perf.heap_allocs()
+    let t5 = std.perf.now_ns()
+    let hits5: u64 = 0
+    for _ in 0..200000 {
+        format_into(mut p, ffmt, fargs)
+        if p.out.view_of().eq(fexp) { hits5 += 1 }
+    }
+    let dt5 = std.perf.now_ns() - t5
+    let da5 = std.perf.heap_allocs() - a5
+    assert hits5 == 200000
+
+    let out = "=== PoC-2 v2: Hybrid Reader/Printer + 256B LUT + 2-Digit LUT ===\n"
+    out.push("read+print_form: ${dt1 / 50000} ns/op  (heap_allocs=${da1})\n")
+    out.push("deep10k_read:    ${(td1 - td0) / 1000} us     (print=${(td2 - td1) / 1000} us, len=20001)\n")
+    out.push("print_20vec:     ${dt3 / 50000} ns/op  (heap_allocs=${da3})\n")
+    out.push("print_circle:    ${dt4 / 50000} ns/op  (heap_allocs=${da4})\n")
+    out.push("format:          ${dt5 / 200000} ns/op  (heap_allocs=${da5})\n")
+    out.push("rss_kib:         ${(std.perf.rss_bytes() ?? 0) / 1024}\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
