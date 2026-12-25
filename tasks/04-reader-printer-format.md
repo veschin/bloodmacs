@@ -2,7 +2,7 @@
 id: "04"
 title: "Zero-copy `[u8]` Reader, `Bytes` Printer, `format` и компактный Unicode"
 priority: "P0"
-status: active
+status: done
 depends_on: ["G03"]
 gate_out: "G04"
 tz: ["FR-01", "NFR-01", "NFR-03", "NFR-04", "NFR-05", "NFR-10"]
@@ -37,4 +37,7 @@ G04: дифф-тесты и deep10k при стеке 8 МБ зелёные, `be
 
 ## Verification evidence
 
+
 - pending
+- ulimit -s 8192 && blood check && blood lint && blood test && ./artifacts/tools/bench_gate (+ --planted-slow) on main | 62/62 tests pass (incl deep 10k & 100k), 0 lint, 188 proved (100.0% loop-proved), all 16 workloads < 1.0x vs byte-compiled Emacs 32 (read+print 433ns 31%, print-20vec 576ns 33%, print-circle 144ns 13%, format 107ns 48%, unicode 25ns 13%, deep10k 42us 74%, RSS 23.2MiB < 30MiB vs 92.9MiB), independent review ACCEPT + 2 clean passes | single-host Zen 5 x86_64 Linux, Tasks 02-04 only
+
