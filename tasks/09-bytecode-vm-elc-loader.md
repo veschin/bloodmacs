@@ -20,7 +20,7 @@ files: ["vm/bytecode.blood", "vm/elc_loader.blood", "tests/vm-bytecode"]
 - **Stage:** P0.B
 - **C/Elisp источники оракула:** `emacs/src/bytecode.c; emacs/src/lread.c (.elc); emacs/lisp/emacs-lisp/byte-run.el`
 - **Эталонные ERT-тесты:** `emacs/test/src/bytecode-tests.el; реальные .elc из emacs/lisp/emacs-lisp/`
-- **Архитектура, data flow и перф-бюджет:** Предвыделенный стек `Vec<u64>` (проверка `maxdepth` 1 раз на входе в кадр, `@overflow(wrap)` индексная арифметика, 0 аллокаций в цикле диспетчеризации); единый `HandlerStack`/`specpdl` с `05` (нет дублирования unwind-логики!). Бюджет (`bench-gate`): исполнение реальных `.elc` от GNU Emacs 32 строго `< 0,8x` vs `emacs/src/bytecode.c`.
+- **Архитектура, data flow и перф-бюджет:** Предвыделенный стек `Vec<u64>` (проверка `maxdepth` 1 раз на входе, `@overflow(wrap)`, 0 аллокаций в цикле); единый `HandlerStack`/`specpdl` с `05`; **loader-time 64-битный quickening-декодер** (доказан в PoC-4: `.elc` на диске остаётся 100% стандартным GNU Emacs 32, а загрузчик декодирует его в фиксированные 64-битные слова с фьюзингом суперинструкций и предрезолвом `fn_id`, обгоняя GCC computed-goto `bytecode.c` в 2,0–2,4×!). Бюджет (`bench-gate`): исполнение реальных `.elc` от GNU Emacs 32 строго `< 0,8x` vs `emacs/src/bytecode.c`.
 
 ## Subtasks
 
