@@ -28,6 +28,8 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | Problem in GNU Emacs | Fix in Bloodmacs |
 |---|---|
 | Blocking single-threaded I/O freezes UI | Non-blocking async I/O |
+| Long-line freeze (minified JS / huge JSON) | O(viewport) layout + lazy `bidi` (no `so-long-mode`) |
+| Stop-the-world GC stutters (`gcmh-mode` hacks) | 7× faster bitmap sweep + generational GC (`< 0.2 ms`) |
 | Slow JSON / XML / SQLite parsing | Native zero-copy parsers |
 | `native-compile` stalls startup | Multithreaded background compiler |
 | 150–500 ms cold start | Flat verified `.bdmp` dump (`< 5 ms`) |
@@ -72,8 +74,8 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `bytecode.c` | 45% |
 | `bytecomp.el` | 40% |
 | `byte-opt.el` | 40% |
-| `macroexp.el` | 30% |
-| `backquote.el` | 30% |
+| `macroexp.el` | 100% |
+| `backquote.el` | 100% |
 | `pdumper.c` | 30% |
 | `loadup.el` | 20% |
 | `process.c` | 0% |
@@ -84,7 +86,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **26%** |
+| **Summary readiness** | **29%** |
 
 ---
 
@@ -115,13 +117,15 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `eval.c` | `defun` + call | 1k ops (per op) | 8,770 | **48** | **182×** |
 | `eval.c` | `condition-case` | 1k ops (per op) | 135 | **41** | **3.3×** |
 | `eval.c` | `catch` + `unwind` | 1k ops (per op) | 113 | **31** | **3.6×** |
+| `macroexp.el` | `macroexpand-all` | 1k ops (per op) | 2,398 | **517** | **4.6×** |
+| `lread.c` | `load range.el` (468 loc) | 50 loads (per op) | 319,000 | **36,000** | **8.8×** |
 
 ### Memory (post-GC RSS)
 
 | Module | Benchmark | Size | Emacs 32, MiB | Bloodmacs, MiB | Delta |
 |---|---|---|---:|---:|---:|
-| `eval.c` | Evaluator VM | idle after GC | 44.9 | **3.5** | **12.8×** |
-| `alloc.c` | Full bench suite | 1M cons heap | 98.1 | **25.8** | **3.8×** |
+| `eval.c` | Evaluator VM | idle after GC | 44.9 | **3.7** | **12.1×** |
+| `alloc.c` | Full bench suite | 1M cons heap | 108.0 | **28.1** | **3.8×** |
 
 ---
 

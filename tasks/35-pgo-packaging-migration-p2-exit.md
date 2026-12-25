@@ -20,7 +20,7 @@ files: ["packaging", "tests/mvp5-p2-exit"]
 - **Stage:** P2
 - **C/Elisp источники оракула:** `Makefile; packaging/; docs/contracts/perf.md`
 - **Эталонные ERT-тесты:** `полная матрица bench-gate P0..P2 + тесты миграции и отката`
-- **Архитектура, data flow и перф-бюджет:** Генерация PGO-профиля на репрезентативной нагрузке (startup + Doom + bytecomp + 1M edit + regex); битовая воспроизводимость пакета. Бюджет (`bench-gate`): 100% измеряемых случаев строго `< 1,0x` vs GNU Emacs C по времени и `<= 1,0x` по RSS.
+- **Архитектура, data flow и перф-бюджет:** Поколенческий/инкрементальный GC (`young-gen` пауза `< 0,2 мс` без `gcmh-mode` костылей); генерация PGO-профиля на репрезентативной нагрузке (startup + Doom + bytecomp + 1M edit + regex); битовая воспроизводимость пакета. Бюджет (`bench-gate`): 100% измеряемых случаев строго `< 1,0x` vs GNU Emacs C по времени и `<= 1,0x` по RSS.
 
 ## Subtasks
 

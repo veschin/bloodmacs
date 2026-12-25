@@ -1,0 +1,1885 @@
+namespace runtime.macro
+
+// Macro subsystem (Task 07):
+// - Subrs 500..=502: `macroexpand-1`, `macroexpand`, `macroexpand-all`
+// - Zero-alloc immediate-Subr core macros 503..=519:
+//   `` ` `` / `backquote`, `eval-when-compile`, `eval-and-compile`, `with-no-warnings`,
+//   `declare`, `declare-function`, `when`, `unless`, `dolist`, `dotimes`,
+//   `push`, `pop`, `cl-assert`, `prog2`, `defsubst`, `ignore-errors`,
+//   `condition-case-unless-debug`, `setf`, `setq-default`, `cl-letf`,
+//   `defvar-local`, `cl-incf`, `cl-decf`.
+// - 100% GNU Emacs 32.0.50 `backquote.el` expansion (atoms, proper/dotted lists,
+//   `,expr`, `,@expr`, vectors, nested backquotes, constant subtree preservation).
+// - Zero GC heap allocations during `register(mut vm)` so `Vm.new(16)` stays intact.
+
+priv const BQ_CONST: u8 = 0
+priv const BQ_EVAL: u8 = 1
+priv const BQ_SPLICE: u8 = 2
+
+priv const MAX_BQ_DEPTH: u32 = 2000
+priv const MAX_ALIAS_HOPS: u32 = 64
+
+@derive(Copy)
+priv struct BqRes {
+    tag: u8
+    expr: u64
+}
+
+// =========================================================================
+// Registration (ZERO GC heap allocations!)
+// =========================================================================
+
+priv fn register_macro(mut vm: runtime.gc.Vm, name: str, id: u16) {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(sym_v) => {
+            if runtime.symbol.sym_id_of(sym_v) is .Some(sid) {
+                let i = sid.to_u64()
+                vm.syms[i].func = runtime.value.mk_subr(id)
+                vm.syms[i].flags = vm.syms[i].flags | runtime.symbol.SYM_FBOUND | runtime.symbol.SYM_MACRO
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn register_special_nil(mut vm: runtime.gc.Vm, name: str) {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(sym_v) => {
+            if runtime.symbol.sym_id_of(sym_v) is .Some(sid) {
+                let i = sid.to_u64()
+                vm.syms[i].val = runtime.value.V_NIL
+                vm.syms[i].flags = vm.syms[i].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+pub fn register(mut vm: runtime.gc.Vm) {
+    // Macro expansion subrs (500..=502)
+    runtime.obarray.register_subr(mut vm, "macroexpand-1", 500)
+    runtime.obarray.register_subr(mut vm, "macroexpand", 501)
+    runtime.obarray.register_subr(mut vm, "macroexpand-all", 502)
+
+    // Backquote macro (503) — clear SYM_SPECIAL on pre-interned `` ` ``
+    let bq_i = runtime.symbol.SYM_BACKQUOTE.to_u64()
+    if bq_i < vm.syms.len() {
+        vm.syms[bq_i].func = runtime.value.mk_subr(503)
+        vm.syms[bq_i].flags = (vm.syms[bq_i].flags & (runtime.symbol.SYM_SPECIAL ^ 0xFFFFFFFFu32))
+            | runtime.symbol.SYM_FBOUND
+            | runtime.symbol.SYM_MACRO
+    }
+    register_macro(mut vm, "backquote", 503)
+
+    // Compile/warning/declaration macros (504..=508)
+    register_macro(mut vm, "eval-when-compile", 504)
+    register_macro(mut vm, "eval-and-compile", 505)
+    register_macro(mut vm, "with-no-warnings", 506)
+    register_macro(mut vm, "declare", 507)
+    register_macro(mut vm, "declare-function", 508)
+
+    // Core bootstrap control-flow & mutation macros (509..=525, every macro has its own unique SubrId!)
+    register_macro(mut vm, "when", 509)
+    register_macro(mut vm, "unless", 510)
+    register_macro(mut vm, "dolist", 511)
+    register_macro(mut vm, "dotimes", 512)
+    register_macro(mut vm, "push", 513)
+    register_macro(mut vm, "pop", 514)
+    register_macro(mut vm, "cl-assert", 515)
+    register_macro(mut vm, "prog2", 516)
+    register_macro(mut vm, "defsubst", 517)
+    register_macro(mut vm, "ignore-errors", 518)
+    register_macro(mut vm, "condition-case-unless-debug", 519)
+    register_macro(mut vm, "setf", 520)
+    register_macro(mut vm, "setq-default", 521)
+    register_macro(mut vm, "cl-letf", 522)
+    register_macro(mut vm, "defvar-local", 523)
+    register_macro(mut vm, "cl-incf", 524)
+    register_macro(mut vm, "cl-decf", 525)
+
+    // Pre-intern helper symbols (0 GC heap allocations!)
+    let _ = runtime.obarray.intern_str(mut vm, "autoload")
+    let _ = runtime.obarray.intern_str(mut vm, "macro")
+    register_special_nil(mut vm, "macroexpand-all-environment")
+}
+
+// =========================================================================
+// Shared Pure Helpers (Cons, List Builders, Symbols, Depth, Cycle Guard)
+// =========================================================================
+
+@inline(always)
+priv fn sig_wna() -> runtime.control.Control {
+    .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+}
+
+@inline(always)
+priv fn sig_wta(v: u64) -> runtime.control.Control {
+    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
+}
+
+@inline(always)
+priv fn sig_err(v: u64) -> runtime.control.Control {
+    .Signal { sym: runtime.symbol.SYM_ERROR, data: v }
+}
+
+@inline(always)
+priv fn max_eval_depth(vm: runtime.gc.Vm) -> u32 {
+    let v = vm.syms[runtime.symbol.SYM_MAX_LISP_EVAL_DEPTH.to_u64()].val
+    if runtime.value.is_fix(v) {
+        let n = runtime.value.as_fix(v)
+        if n > 0 {
+            if n > 2147483647 { return 2147483647 }
+            return n.to_u32()
+        }
+        return 1
+    }
+    1600
+}
+
+@inline(always)
+priv fn alloc_cons_c(mut vm: runtime.gc.Vm, a: u64, b: u64) -> Result<u64, runtime.control.Control> {
+    match vm.alloc_cons(a, b) {
+        .Ok(c) => .Ok(c),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+@inline(always)
+priv fn intern_c(mut vm: runtime.gc.Vm, name: str) -> Result<u64, runtime.control.Control> {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(sv) => .Ok(sv),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+@inline(always)
+priv fn make_sym_c(mut vm: runtime.gc.Vm, name: str) -> Result<u64, runtime.control.Control> {
+    match runtime.obarray.make_symbol(mut vm, name) {
+        .Ok(sv) => .Ok(sv),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+priv fn list1(mut vm: runtime.gc.Vm, a: u64) -> Result<u64, runtime.control.Control> {
+    alloc_cons_c(mut vm, a, runtime.value.V_NIL)
+}
+
+priv fn list2(mut vm: runtime.gc.Vm, a: u64, b: u64) -> Result<u64, runtime.control.Control> {
+    let c2 = alloc_cons_c(mut vm, b, runtime.value.V_NIL)?
+    alloc_cons_c(mut vm, a, c2)
+}
+
+priv fn list3(mut vm: runtime.gc.Vm, a: u64, b: u64, c: u64) -> Result<u64, runtime.control.Control> {
+    let c3 = alloc_cons_c(mut vm, c, runtime.value.V_NIL)?
+    let c2 = alloc_cons_c(mut vm, b, c3)?
+    alloc_cons_c(mut vm, a, c2)
+}
+
+priv fn list4(mut vm: runtime.gc.Vm, a: u64, b: u64, c: u64, d: u64) -> Result<u64, runtime.control.Control> {
+    let c4 = alloc_cons_c(mut vm, d, runtime.value.V_NIL)?
+    let c3 = alloc_cons_c(mut vm, c, c4)?
+    let c2 = alloc_cons_c(mut vm, b, c3)?
+    alloc_cons_c(mut vm, a, c2)
+}
+
+priv fn quote_val(mut vm: runtime.gc.Vm, v: u64) -> Result<u64, runtime.control.Control> {
+    list2(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_QUOTE), v)
+}
+
+priv fn args_to_list(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> Result<u64, runtime.control.Control> {
+    let acc = runtime.value.V_NIL
+    let i = arg_len
+    while i > 0 {
+        i -= 1
+        let elem = vm.arg_stack[arg_base + i]
+        acc = alloc_cons_c(mut vm, elem, acc)?
+    }
+    .Ok(acc)
+}
+
+priv fn args_to_list_from(mut vm: runtime.gc.Vm, arg_base: u64, start: u64, arg_len: u64) -> Result<u64, runtime.control.Control> {
+    let acc = runtime.value.V_NIL
+    let i = arg_len
+    while i > start {
+        i -= 1
+        let elem = vm.arg_stack[arg_base + i]
+        acc = alloc_cons_c(mut vm, elem, acc)?
+    }
+    .Ok(acc)
+}
+
+@inline(always)
+priv fn is_sym_named(vm: runtime.gc.Vm, v: u64, name: str) -> bool {
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.syms.len() {
+            return vm.syms[si].name == name
+        }
+    }
+    false
+}
+
+@inline(always)
+priv fn is_vector_val(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let i = runtime.value.as_idx(v)
+    i < vm.veclikes.len() && runtime.pool.veclike_kind(vm.veclikes[i]) == .Vector
+}
+
+@inline(always)
+priv fn is_quote_form(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_cons(v) { return false }
+    if vm.car_fast(v) != runtime.symbol.sym_val_of(runtime.symbol.SYM_QUOTE) { return false }
+    let r = vm.cdr_fast(v)
+    runtime.value.is_cons(r) && vm.cdr_fast(r) == runtime.value.V_NIL
+}
+
+@inline(always)
+priv fn unquote_const(vm: runtime.gc.Vm, expr: u64) -> u64 {
+    if is_quote_form(vm, expr) {
+        return vm.car_fast(vm.cdr_fast(expr))
+    }
+    expr
+}
+
+/// Counts list cells with O(1)-space Brent cycle detection.
+/// Returns `(count, tail)` where `tail == V_NIL` for proper lists.
+@overflow(wrap)
+priv fn list_len_and_tail(vm: runtime.gc.Vm, list: u64) -> Result<(u64, u64), runtime.control.Control> {
+    let cur = list
+    let tort = list
+    let steps: u64 = 0
+    let limit: u64 = 2
+    let len: u64 = 0
+    while runtime.value.is_cons(cur) {
+        len += 1
+        cur = vm.cdr_fast(cur)
+        if cur == tort {
+            return .Err(.Signal { sym: runtime.symbol.SYM_CIRCULAR_LIST, data: list })
+        }
+        steps += 1
+        if steps == limit {
+            tort = cur
+            limit = limit << 1
+            steps = 0
+        }
+    }
+    .Ok((len, cur))
+}
+
+/// Validates proper non-circular list and returns its length.
+priv fn proper_list_len(vm: runtime.gc.Vm, list: u64) -> Result<u64, runtime.control.Control> {
+    let r = list_len_and_tail(vm, list)?
+    if r.1 != runtime.value.V_NIL {
+        return .Err(sig_wta(r.1))
+    }
+    .Ok(r.0)
+}
+
+// =========================================================================
+// Backquote Expansion (1:1 GNU Emacs 32.0.50 `backquote.el`, 100% Pure!)
+// =========================================================================
+
+priv fn vector_to_list(mut vm: runtime.gc.Vm, v: u64) -> Result<u64, runtime.control.Control> {
+    let idx = runtime.value.as_idx(v)
+    let tmp: Vec<u64> = Vec.new()
+    match vm.veclikes[idx] {
+        .Vector(elems) => {
+            let n = elems.len()
+            tmp.reserve(n)
+            for k in 0..n {
+                tmp.push(elems[k])
+            }
+        },
+        _ => return .Ok(runtime.value.V_NIL),
+    }
+    let acc = runtime.value.V_NIL
+    let j = tmp.len()
+    while j > 0 {
+        j -= 1
+        acc = alloc_cons_c(mut vm, tmp[j], acc)?
+    }
+    .Ok(acc)
+}
+
+/// Pure equivalent of `backquote-listify`: combines `items` (in forward order) with `old_tail`,
+/// preserving constant subtrees as single quoted literals and emitting clean `cons`/`list`.
+priv fn bq_listify(mut vm: runtime.gc.Vm, items: [BqRes], old_tail: BqRes) -> Result<u64, runtime.control.Control> {
+    let n = items.len()
+    let heads: Vec<u64> = Vec.with_capacity(n)
+    let tail = old_tail.expr
+    let tail_const = old_tail.tag == BQ_CONST
+    if tail_const {
+        tail = unquote_const(vm, tail)
+    }
+
+    for k in 0..n {
+        let j = n - 1 - k
+        let item = items[j]
+        if !heads.is_empty() || !tail_const || item.tag != BQ_CONST {
+            heads.push(item.expr)
+        } else {
+            tail = alloc_cons_c(mut vm, unquote_const(vm, item.expr), tail)?
+        }
+    }
+
+    if tail != runtime.value.V_NIL {
+        if tail_const {
+            tail = quote_val(mut vm, tail)?
+        }
+        if !heads.is_empty() {
+            let sym_cons = runtime.symbol.sym_val_of(runtime.symbol.SYM_CONS)
+            let acc = tail
+            for k in 0..heads.len() {
+                acc = list3(mut vm, sym_cons, heads[k], acc)?
+            }
+            return .Ok(acc)
+        }
+        return .Ok(tail)
+    }
+
+    let acc = runtime.value.V_NIL
+    for k in 0..heads.len() {
+        acc = alloc_cons_c(mut vm, heads[k], acc)?
+    }
+    alloc_cons_c(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_LIST), acc)
+}
+
+priv fn bq_delay_process(mut vm: runtime.gc.Vm, s: u64, level: i32, depth: u32) -> Result<BqRes, runtime.control.Control> {
+    let q_car = quote_val(mut vm, vm.car_fast(s))?
+    let rest_res = bq_process(mut vm, vm.cdr_fast(s), level, depth + 1)?
+    let head_arr: [BqRes; 1] = [BqRes { tag: BQ_CONST, expr: q_car }]
+    let exp = bq_listify(mut vm, head_arr, rest_res)?
+    let tag: u8 = if is_quote_form(vm, exp) { BQ_CONST } else { BQ_EVAL }
+    .Ok(BqRes { tag: tag, expr: exp })
+}
+
+priv fn bq_process(mut vm: runtime.gc.Vm, s: u64, level: i32, depth: u32) -> Result<BqRes, runtime.control.Control> {
+    if depth >= MAX_BQ_DEPTH {
+        return .Err(sig_err(runtime.value.V_NIL))
+    }
+
+    // 1. Vector: process as list, then wrap in `vector` / `vconcat` / `apply #'vector`
+    if is_vector_val(vm, s) {
+        let as_list = vector_to_list(mut vm, s)?
+        let n = bq_process(mut vm, as_list, level, depth + 1)?
+        if n.tag == BQ_CONST {
+            return .Ok(BqRes { tag: BQ_CONST, expr: s })
+        }
+        let expr = n.expr
+        if !runtime.value.is_cons(expr) && expr != runtime.value.V_NIL {
+            let sym_vconcat = intern_c(mut vm, "vconcat")?
+            let form = list2(mut vm, sym_vconcat, expr)?
+            return .Ok(BqRes { tag: BQ_EVAL, expr: form })
+        }
+        if runtime.value.is_cons(expr) {
+            let ehead = vm.car_fast(expr)
+            if ehead == runtime.symbol.sym_val_of(runtime.symbol.SYM_LIST) {
+                let sym_vec = intern_c(mut vm, "vector")?
+                let form = alloc_cons_c(mut vm, sym_vec, vm.cdr_fast(expr))?
+                return .Ok(BqRes { tag: BQ_EVAL, expr: form })
+            }
+            if is_sym_named(vm, ehead, "append") {
+                let sym_vconcat = intern_c(mut vm, "vconcat")?
+                let form = alloc_cons_c(mut vm, sym_vconcat, vm.cdr_fast(expr))?
+                return .Ok(BqRes { tag: BQ_EVAL, expr: form })
+            }
+        }
+        let sym_apply = runtime.symbol.sym_val_of(runtime.symbol.SYM_APPLY)
+        let sym_fn = runtime.symbol.sym_val_of(runtime.symbol.SYM_FUNCTION)
+        let sym_vec = intern_c(mut vm, "vector")?
+        let fn_vec = list2(mut vm, sym_fn, sym_vec)?
+        let form = list3(mut vm, sym_apply, fn_vec, expr)?
+        return .Ok(BqRes { tag: BQ_EVAL, expr: form })
+    }
+
+    // 2. Atom: nil, t, and non-symbols are self-evaluating; other symbols are quoted
+    if !runtime.value.is_cons(s) {
+        if s == runtime.value.V_NIL || s == runtime.value.V_T || !runtime.value.is_sym(s) {
+            return .Ok(BqRes { tag: BQ_CONST, expr: s })
+        }
+        let q = quote_val(mut vm, s)?
+        return .Ok(BqRes { tag: BQ_CONST, expr: q })
+    }
+
+    let head = vm.car_fast(s)
+    let sym_comma = runtime.symbol.sym_val_of(runtime.symbol.SYM_COMMA)
+    let sym_comma_at = runtime.symbol.sym_val_of(runtime.symbol.SYM_COMMA_AT)
+    let sym_bq = runtime.symbol.sym_val_of(runtime.symbol.SYM_BACKQUOTE)
+
+    // 3. Unquote: (, expr)
+    if head == sym_comma {
+        if level <= 0 {
+            let rest = vm.cdr_fast(s)
+            if runtime.value.is_cons(rest) {
+                if vm.cdr_fast(rest) != runtime.value.V_NIL {
+                    return .Err(sig_err(s))
+                }
+                let arg = vm.car_fast(rest)
+                let tag: u8 = if is_quote_form(vm, arg) { BQ_CONST } else { BQ_EVAL }
+                return .Ok(BqRes { tag: tag, expr: arg })
+            }
+            if rest != runtime.value.V_NIL {
+                return .Err(sig_err(s))
+            }
+            return .Ok(BqRes { tag: BQ_EVAL, expr: runtime.value.V_NIL })
+        }
+        return bq_delay_process(mut vm, s, level - 1, depth + 1)
+    }
+
+    // 4. Splice: (,@ expr)
+    if head == sym_comma_at {
+        if level <= 0 {
+            let rest = vm.cdr_fast(s)
+            if runtime.value.is_cons(rest) {
+                if vm.cdr_fast(rest) != runtime.value.V_NIL {
+                    return .Err(sig_err(s))
+                }
+                return .Ok(BqRes { tag: BQ_SPLICE, expr: vm.car_fast(rest) })
+            }
+            if rest != runtime.value.V_NIL {
+                return .Err(sig_err(s))
+            }
+            return .Ok(BqRes { tag: BQ_SPLICE, expr: runtime.value.V_NIL })
+        }
+        return bq_delay_process(mut vm, s, level - 1, depth + 1)
+    }
+
+    // 5. Nested backquote: (` expr)
+    if head == sym_bq {
+        return bq_delay_process(mut vm, s, level + 1, depth + 1)
+    }
+
+    // 6. General list (proper or dotted, possibly containing splices & dotted `,expr`)
+    let lt = list_len_and_tail(vm, s)?
+    let est = lt.0
+    let first_items: Vec<BqRes> = Vec.with_capacity(est)
+    let cur_items: Vec<BqRes> = Vec.with_capacity(est)
+    let lists: Vec<u64> = Vec.with_capacity(est + 1)
+    let has_first = false
+
+    let rest = s
+    for _ in 0..est {
+        let rc = vm.car_fast(rest)
+        if rc == sym_comma || rc == sym_bq {
+            break
+        }
+        let item = bq_process(mut vm, rc, level, depth + 1)?
+        if item.tag == BQ_SPLICE {
+            if lists.is_empty() && !has_first {
+                for k in 0..cur_items.len() {
+                    first_items.push(cur_items[k])
+                }
+                has_first = !first_items.is_empty()
+                cur_items.clear()
+            }
+            if !cur_items.is_empty() {
+                let seg = bq_listify(mut vm, cur_items.view_of(), BqRes { tag: BQ_CONST, expr: runtime.value.V_NIL })?
+                lists.push(seg)
+                cur_items.clear()
+            }
+            lists.push(item.expr)
+        } else {
+            cur_items.push(item)
+        }
+        rest = vm.cdr_fast(rest)
+    }
+
+    if rest != runtime.value.V_NIL || !cur_items.is_empty() {
+        let tail_res = bq_process(mut vm, rest, level, depth + 1)?
+        let seg = bq_listify(mut vm, cur_items.view_of(), tail_res)?
+        lists.push(seg)
+    }
+
+    let expression: u64 = if lists.len() > 1
+        || (lists.len() == 1 && runtime.value.is_cons(lists[0]) && vm.car_fast(lists[0]) == sym_comma_at)
+    {
+        let sym_append = intern_c(mut vm, "append")?
+        let acc = runtime.value.V_NIL
+        let j = lists.len()
+        while j > 0 {
+            j -= 1
+            acc = alloc_cons_c(mut vm, lists[j], acc)?
+        }
+        alloc_cons_c(mut vm, sym_append, acc)?
+    } else if lists.len() == 1 {
+        lists[0]
+    } else {
+        runtime.value.V_NIL
+    }
+
+    if has_first {
+        expression = bq_listify(mut vm, first_items.view_of(), BqRes { tag: BQ_EVAL, expr: expression })?
+    }
+
+    let out_tag: u8 = if is_quote_form(vm, expression) { BQ_CONST } else { BQ_EVAL }
+    .Ok(BqRes { tag: out_tag, expr: expression })
+}
+
+pub fn expand_backquote(mut vm: runtime.gc.Vm, form: u64) -> runtime.control.Control {
+    match bq_process(mut vm, form, 0, 0) {
+        .Ok(r) => .Ok(r.expr),
+        .Err(sig) => sig,
+    }
+}
+
+// =========================================================================
+// Place Setter / Updater Helpers (`setf`, `push`, `pop`, `cl-incf/decf`, `cl-letf`)
+// =========================================================================
+
+priv fn is_simple_atom(v: u64) -> bool {
+    !runtime.value.is_cons(v)
+}
+
+/// Expands single `(setf place val)`.
+priv fn expand_setf_one(mut vm: runtime.gc.Vm, place: u64, val: u64) -> Result<u64, runtime.control.Control> {
+    if runtime.symbol.sym_id_of(place) is .Some(_) {
+        return list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_SETQ), place, val)
+    }
+    if !runtime.value.is_cons(place) {
+        return .Err(sig_err(place))
+    }
+    let head = vm.car_fast(place)
+    let rest = vm.cdr_fast(place)
+    let .Some(hsid) = runtime.symbol.sym_id_of(head) else {
+        return .Err(sig_err(place))
+    }
+
+    // (car x) -> (setcar x val)
+    if hsid == runtime.symbol.SYM_CAR {
+        if !runtime.value.is_cons(rest) || vm.cdr_fast(rest) != runtime.value.V_NIL {
+            return .Err(sig_wna())
+        }
+        return list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_SETCAR), vm.car_fast(rest), val)
+    }
+    // (cdr x) -> (setcdr x val)
+    if hsid == runtime.symbol.SYM_CDR {
+        if !runtime.value.is_cons(rest) || vm.cdr_fast(rest) != runtime.value.V_NIL {
+            return .Err(sig_wna())
+        }
+        return list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_SETCDR), vm.car_fast(rest), val)
+    }
+    // (symbol-value s) -> (set s val)
+    if hsid == runtime.symbol.SYM_SYMBOL_VALUE {
+        if !runtime.value.is_cons(rest) || vm.cdr_fast(rest) != runtime.value.V_NIL {
+            return .Err(sig_wna())
+        }
+        return list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_SET), vm.car_fast(rest), val)
+    }
+
+    let hi = hsid.to_u64()
+    if hi >= vm.syms.len() {
+        return .Err(sig_err(place))
+    }
+
+    // (aref arr idx) -> (aset arr idx val)
+    if vm.syms[hi].name == "aref" {
+        if !runtime.value.is_cons(rest) { return .Err(sig_wna()) }
+        let arr = vm.car_fast(rest)
+        let r2 = vm.cdr_fast(rest)
+        if !runtime.value.is_cons(r2) || vm.cdr_fast(r2) != runtime.value.V_NIL { return .Err(sig_wna()) }
+        let idx = vm.car_fast(r2)
+        let sym_aset = intern_c(mut vm, "aset")?
+        return list4(mut vm, sym_aset, arr, idx, val)
+    }
+    // (gethash key table [&optional default]) -> (puthash key val table)
+    if vm.syms[hi].name == "gethash" {
+        if !runtime.value.is_cons(rest) { return .Err(sig_wna()) }
+        let key = vm.car_fast(rest)
+        let r2 = vm.cdr_fast(rest)
+        if !runtime.value.is_cons(r2) { return .Err(sig_wna()) }
+        let tbl = vm.car_fast(r2)
+        let sym_puthash = intern_c(mut vm, "puthash")?
+        if is_simple_atom(key) && is_simple_atom(tbl) {
+            return list4(mut vm, sym_puthash, key, val, tbl)
+        }
+        let kt = make_sym_c(mut vm, "--setf-k--")?
+        let ht = make_sym_c(mut vm, "--setf-ht--")?
+        let b1 = list2(mut vm, kt, key)?
+        let b2 = list2(mut vm, ht, tbl)?
+        let binds = list2(mut vm, b1, b2)?
+        let body = list4(mut vm, sym_puthash, kt, val, ht)?
+        return list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_LET), binds, body)
+    }
+    // (symbol-function s) -> (fset s val)
+    if vm.syms[hi].name == "symbol-function" {
+        if !runtime.value.is_cons(rest) || vm.cdr_fast(rest) != runtime.value.V_NIL { return .Err(sig_wna()) }
+        return list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_FSET), vm.car_fast(rest), val)
+    }
+    // (symbol-plist s) -> (setplist s val)
+    if vm.syms[hi].name == "symbol-plist" {
+        if !runtime.value.is_cons(rest) || vm.cdr_fast(rest) != runtime.value.V_NIL { return .Err(sig_wna()) }
+        let sym_setplist = intern_c(mut vm, "setplist")?
+        return list3(mut vm, sym_setplist, vm.car_fast(rest), val)
+    }
+    // (get s prop) -> (put s prop val)
+    if vm.syms[hi].name == "get" {
+        if !runtime.value.is_cons(rest) { return .Err(sig_wna()) }
+        let sym_e = vm.car_fast(rest)
+        let r2 = vm.cdr_fast(rest)
+        if !runtime.value.is_cons(r2) || vm.cdr_fast(r2) != runtime.value.V_NIL { return .Err(sig_wna()) }
+        let prop_e = vm.car_fast(r2)
+        let sym_put = intern_c(mut vm, "put")?
+        return list4(mut vm, sym_put, sym_e, prop_e, val)
+    }
+    // (nth n list) -> (setcar (nthcdr n list) val)
+    if vm.syms[hi].name == "nth" {
+        if !runtime.value.is_cons(rest) { return .Err(sig_wna()) }
+        let n_e = vm.car_fast(rest)
+        let r2 = vm.cdr_fast(rest)
+        if !runtime.value.is_cons(r2) || vm.cdr_fast(r2) != runtime.value.V_NIL { return .Err(sig_wna()) }
+        let l_e = vm.car_fast(r2)
+        let sym_nthcdr = intern_c(mut vm, "nthcdr")?
+        let cell_e = list3(mut vm, sym_nthcdr, n_e, l_e)?
+        return list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_SETCAR), cell_e, val)
+    }
+    // (elt seq idx) -> (let ((s seq) (i idx) (v val)) (if (consp s) (setcar (nthcdr i s) v) (aset s i v)))
+    if vm.syms[hi].name == "elt" {
+        if !runtime.value.is_cons(rest) { return .Err(sig_wna()) }
+        let seq_e = vm.car_fast(rest)
+        let r2 = vm.cdr_fast(rest)
+        if !runtime.value.is_cons(r2) || vm.cdr_fast(r2) != runtime.value.V_NIL { return .Err(sig_wna()) }
+        let idx_e = vm.car_fast(r2)
+        let st = make_sym_c(mut vm, "--elt-s--")?
+        let it = make_sym_c(mut vm, "--elt-i--")?
+        let vt = make_sym_c(mut vm, "--elt-v--")?
+        let sym_nthcdr = intern_c(mut vm, "nthcdr")?
+        let sym_aset = intern_c(mut vm, "aset")?
+        let cond_f = list2(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_CONSP), st)?
+        let nthc = list3(mut vm, sym_nthcdr, it, st)?
+        let then_f = list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_SETCAR), nthc, vt)?
+        let else_f = list4(mut vm, sym_aset, st, it, vt)?
+        let if_f = list4(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_IF), cond_f, then_f, else_f)?
+        let b1 = list2(mut vm, st, seq_e)?
+        let b2 = list2(mut vm, it, idx_e)?
+        let b3 = list2(mut vm, vt, val)?
+        let binds = list3(mut vm, b1, b2, b3)?
+        return list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_LET), binds, if_f)
+    }
+
+    .Err(sig_err(place))
+}
+
+/// Decomposes a compound place into `(bindings_list, getter_expr, setter_place_with_temps)`
+/// so subexpressions are evaluated strictly once.
+priv fn decompose_compound_place(mut vm: runtime.gc.Vm, place: u64) -> Result<(u64, u64, u64), runtime.control.Control> {
+    if !runtime.value.is_cons(place) {
+        return .Err(sig_err(place))
+    }
+    let head = vm.car_fast(place)
+    let rest = vm.cdr_fast(place)
+    let .Some(hsid) = runtime.symbol.sym_id_of(head) else {
+        return .Err(sig_err(place))
+    }
+    let hi = hsid.to_u64()
+    if hi >= vm.syms.len() { return .Err(sig_err(place)) }
+
+    // 1-arg places: (car x), (cdr x), (symbol-value s), (symbol-function s), (symbol-plist s)
+    if hsid == runtime.symbol.SYM_CAR
+        || hsid == runtime.symbol.SYM_CDR
+        || hsid == runtime.symbol.SYM_SYMBOL_VALUE
+        || vm.syms[hi].name == "symbol-function"
+        || vm.syms[hi].name == "symbol-plist"
+    {
+        if !runtime.value.is_cons(rest) || vm.cdr_fast(rest) != runtime.value.V_NIL {
+            return .Err(sig_wna())
+        }
+        let t0 = make_sym_c(mut vm, "--p0--")?
+        let b0 = list2(mut vm, t0, vm.car_fast(rest))?
+        let binds = list1(mut vm, b0)?
+        let form = list2(mut vm, head, t0)?
+        return .Ok((binds, form, form))
+    }
+
+    // 2-arg places: (aref a i), (get s p), (nth n l), (elt s i), (gethash k ht [def])
+    if vm.syms[hi].name == "aref"
+        || vm.syms[hi].name == "get"
+        || vm.syms[hi].name == "nth"
+        || vm.syms[hi].name == "elt"
+        || vm.syms[hi].name == "gethash"
+    {
+        if !runtime.value.is_cons(rest) { return .Err(sig_wna()) }
+        let a0 = vm.car_fast(rest)
+        let r2 = vm.cdr_fast(rest)
+        if !runtime.value.is_cons(r2) { return .Err(sig_wna()) }
+        let a1 = vm.car_fast(r2)
+        let r3 = vm.cdr_fast(r2)
+        let is_gh = vm.syms[hi].name == "gethash"
+        if !is_gh && r3 != runtime.value.V_NIL { return .Err(sig_wna()) }
+        let t0 = make_sym_c(mut vm, "--p0--")?
+        let t1 = make_sym_c(mut vm, "--p1--")?
+        let b0 = list2(mut vm, t0, a0)?
+        let b1 = list2(mut vm, t1, a1)?
+        let binds = list2(mut vm, b0, b1)?
+        let getter = if is_gh && runtime.value.is_cons(r3) {
+            list4(mut vm, head, t0, t1, vm.car_fast(r3))?
+        } else {
+            list3(mut vm, head, t0, t1)?
+        }
+        let setter_place = list3(mut vm, head, t0, t1)?
+        return .Ok((binds, getter, setter_place))
+    }
+
+    .Err(sig_err(place))
+}
+
+// =========================================================================
+// Core Bootstrap Macro Expanders (504..=519)
+// =========================================================================
+
+priv fn expand_progn_wrapper(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    match args_to_list(mut vm, arg_base, arg_len) {
+        .Ok(body) => match alloc_cons_c(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_PROGN), body) {
+            .Ok(v) => .Ok(v),
+            .Err(sig) => sig,
+        },
+        .Err(sig) => sig,
+    }
+}
+
+priv fn expand_when(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 { return sig_wna() }
+    let cond_e = vm.arg_stack[arg_base]
+    let body = match args_to_list_from(mut vm, arg_base, 1, arg_len) {
+        .Ok(b) => b,
+        .Err(sig) => return sig,
+    }
+    let progn_e = match alloc_cons_c(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_PROGN), body) {
+        .Ok(p) => p,
+        .Err(sig) => return sig,
+    }
+    match list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_IF), cond_e, progn_e) {
+        .Ok(v) => .Ok(v),
+        .Err(sig) => sig,
+    }
+}
+
+priv fn expand_unless(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 { return sig_wna() }
+    let cond_e = vm.arg_stack[arg_base]
+    let body = match args_to_list_from(mut vm, arg_base, 1, arg_len) {
+        .Ok(b) => b,
+        .Err(sig) => return sig,
+    }
+    let c3 = match alloc_cons_c(mut vm, runtime.value.V_NIL, body) {
+        .Ok(c) => c,
+        .Err(sig) => return sig,
+    }
+    let c2 = match alloc_cons_c(mut vm, cond_e, c3) {
+        .Ok(c) => c,
+        .Err(sig) => return sig,
+    }
+    match alloc_cons_c(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_IF), c2) {
+        .Ok(v) => .Ok(v),
+        .Err(sig) => sig,
+    }
+}
+
+priv fn expand_dolist(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 { return sig_wna() }
+    let spec = vm.arg_stack[arg_base]
+    if !runtime.value.is_cons(spec) { return sig_wta(spec) }
+    let var_sym = vm.car_fast(spec)
+    if runtime.symbol.sym_id_of(var_sym) is .None { return sig_wta(var_sym) }
+    let r1 = vm.cdr_fast(spec)
+    if !runtime.value.is_cons(r1) { return sig_wna() }
+    let list_expr = vm.car_fast(r1)
+    let r2 = vm.cdr_fast(r1)
+    let has_result = false
+    let result_expr = runtime.value.V_NIL
+    if runtime.value.is_cons(r2) {
+        if vm.cdr_fast(r2) != runtime.value.V_NIL { return sig_wna() }
+        has_result = true
+        result_expr = vm.car_fast(r2)
+    } else if r2 != runtime.value.V_NIL {
+        return sig_wta(r2)
+    }
+
+    let body = match args_to_list_from(mut vm, arg_base, 1, arg_len) {
+        .Ok(b) => b,
+        .Err(sig) => return sig,
+    }
+    let tail_sym = match make_sym_c(mut vm, "--dolist-tail--") {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    let sym_let = runtime.symbol.sym_val_of(runtime.symbol.SYM_LET)
+    let sym_while = runtime.symbol.sym_val_of(runtime.symbol.SYM_WHILE)
+    let sym_setq = runtime.symbol.sym_val_of(runtime.symbol.SYM_SETQ)
+    let sym_car = runtime.symbol.sym_val_of(runtime.symbol.SYM_CAR)
+    let sym_cdr = runtime.symbol.sym_val_of(runtime.symbol.SYM_CDR)
+
+    // (let ((var (car tail_sym))) body...)
+    let car_tail = match list2(mut vm, sym_car, tail_sym) { .Ok(v) => v, .Err(s) => return s }
+    let var_bind = match list2(mut vm, var_sym, car_tail) { .Ok(v) => v, .Err(s) => return s }
+    let inner_binds = match list1(mut vm, var_bind) { .Ok(v) => v, .Err(s) => return s }
+    let inner_let_rest = match alloc_cons_c(mut vm, inner_binds, body) { .Ok(v) => v, .Err(s) => return s }
+    let inner_let = match alloc_cons_c(mut vm, sym_let, inner_let_rest) { .Ok(v) => v, .Err(s) => return s }
+
+    // (setq tail_sym (cdr tail_sym))
+    let cdr_tail = match list2(mut vm, sym_cdr, tail_sym) { .Ok(v) => v, .Err(s) => return s }
+    let step_setq = match list3(mut vm, sym_setq, tail_sym, cdr_tail) { .Ok(v) => v, .Err(s) => return s }
+
+    // (while tail_sym inner_let step_setq)
+    let while_form = match list4(mut vm, sym_while, tail_sym, inner_let, step_setq) { .Ok(v) => v, .Err(s) => return s }
+
+    // Outer: (let ((tail_sym list_expr)) while_form [(let ((var nil)) result_expr)])
+    let outer_b = match list2(mut vm, tail_sym, list_expr) { .Ok(v) => v, .Err(s) => return s }
+    let outer_binds = match list1(mut vm, outer_b) { .Ok(v) => v, .Err(s) => return s }
+    if has_result {
+        let rb = match list2(mut vm, var_sym, runtime.value.V_NIL) { .Ok(v) => v, .Err(s) => return s }
+        let rbinds = match list1(mut vm, rb) { .Ok(v) => v, .Err(s) => return s }
+        let res_let = match list3(mut vm, sym_let, rbinds, result_expr) { .Ok(v) => v, .Err(s) => return s }
+        return match list4(mut vm, sym_let, outer_binds, while_form, res_let) { .Ok(v) => .Ok(v), .Err(s) => s }
+    }
+    match list3(mut vm, sym_let, outer_binds, while_form) { .Ok(v) => .Ok(v), .Err(s) => s }
+}
+
+priv fn expand_dotimes(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 { return sig_wna() }
+    let spec = vm.arg_stack[arg_base]
+    if !runtime.value.is_cons(spec) { return sig_wta(spec) }
+    let var_sym = vm.car_fast(spec)
+    if runtime.symbol.sym_id_of(var_sym) is .None { return sig_wta(var_sym) }
+    let r1 = vm.cdr_fast(spec)
+    if !runtime.value.is_cons(r1) { return sig_wna() }
+    let count_expr = vm.car_fast(r1)
+    let r2 = vm.cdr_fast(r1)
+    let has_result = false
+    let result_expr = runtime.value.V_NIL
+    if runtime.value.is_cons(r2) {
+        if vm.cdr_fast(r2) != runtime.value.V_NIL { return sig_wna() }
+        has_result = true
+        result_expr = vm.car_fast(r2)
+    } else if r2 != runtime.value.V_NIL {
+        return sig_wta(r2)
+    }
+
+    let limit_sym = match make_sym_c(mut vm, "--dotimes-limit--") {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    let sym_let = runtime.symbol.sym_val_of(runtime.symbol.SYM_LET)
+    let sym_while = runtime.symbol.sym_val_of(runtime.symbol.SYM_WHILE)
+    let sym_setq = runtime.symbol.sym_val_of(runtime.symbol.SYM_SETQ)
+    let sym_lt = runtime.symbol.sym_val_of(runtime.symbol.SYM_LT)
+    let sym_add1 = runtime.symbol.sym_val_of(runtime.symbol.SYM_ADD1)
+
+    // (setq var (1+ var))
+    let inc_expr = match list2(mut vm, sym_add1, var_sym) { .Ok(v) => v, .Err(s) => return s }
+    let step_setq = match list3(mut vm, sym_setq, var_sym, inc_expr) { .Ok(v) => v, .Err(s) => return s }
+
+    // While body: body... + step_setq
+    let wbody = match list1(mut vm, step_setq) { .Ok(v) => v, .Err(s) => return s }
+    let i = arg_len
+    while i > 1 {
+        i -= 1
+        wbody = match alloc_cons_c(mut vm, vm.arg_stack[arg_base + i], wbody) { .Ok(v) => v, .Err(s) => return s }
+    }
+    let test_expr = match list3(mut vm, sym_lt, var_sym, limit_sym) { .Ok(v) => v, .Err(s) => return s }
+    let w_rest = match alloc_cons_c(mut vm, test_expr, wbody) { .Ok(v) => v, .Err(s) => return s }
+    let while_form = match alloc_cons_c(mut vm, sym_while, w_rest) { .Ok(v) => v, .Err(s) => return s }
+
+    // (let ((limit_sym count_expr) (var 0)) while_form [result_expr])
+    let b1 = match list2(mut vm, limit_sym, count_expr) { .Ok(v) => v, .Err(s) => return s }
+    let b2 = match list2(mut vm, var_sym, runtime.value.mk_fix(0)) { .Ok(v) => v, .Err(s) => return s }
+    let binds = match list2(mut vm, b1, b2) { .Ok(v) => v, .Err(s) => return s }
+    if has_result {
+        return match list4(mut vm, sym_let, binds, while_form, result_expr) { .Ok(v) => .Ok(v), .Err(s) => s }
+    }
+    match list3(mut vm, sym_let, binds, while_form) { .Ok(v) => .Ok(v), .Err(s) => s }
+}
+
+priv fn expand_push(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return sig_wna() }
+    let newelt = vm.arg_stack[arg_base]
+    let place = vm.arg_stack[arg_base + 1]
+    let sym_cons = runtime.symbol.sym_val_of(runtime.symbol.SYM_CONS)
+    if runtime.symbol.sym_id_of(place) is .Some(_) {
+        let c = match list3(mut vm, sym_cons, newelt, place) { .Ok(v) => v, .Err(s) => return s }
+        return match list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_SETQ), place, c) {
+            .Ok(v) => .Ok(v),
+            .Err(s) => s,
+        }
+    }
+    let dec = match decompose_compound_place(mut vm, place) { .Ok(d) => d, .Err(s) => return s }
+    let elt_tmp = match make_sym_c(mut vm, "--push-v--") { .Ok(v) => v, .Err(s) => return s }
+    let eb = match list2(mut vm, elt_tmp, newelt) { .Ok(v) => v, .Err(s) => return s }
+    let binds = match alloc_cons_c(mut vm, eb, dec.0) { .Ok(v) => v, .Err(s) => return s }
+    let cons_e = match list3(mut vm, sym_cons, elt_tmp, dec.1) { .Ok(v) => v, .Err(s) => return s }
+    let set_e = match expand_setf_one(mut vm, dec.2, cons_e) { .Ok(v) => v, .Err(s) => return s }
+    match list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_LET), binds, set_e) {
+        .Ok(v) => .Ok(v),
+        .Err(s) => s,
+    }
+}
+
+priv fn expand_pop(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return sig_wna() }
+    let place = vm.arg_stack[arg_base]
+    let sym_car = runtime.symbol.sym_val_of(runtime.symbol.SYM_CAR)
+    let sym_cdr = runtime.symbol.sym_val_of(runtime.symbol.SYM_CDR)
+    if runtime.symbol.sym_id_of(place) is .Some(_) {
+        let car_e = match list2(mut vm, sym_car, place) { .Ok(v) => v, .Err(s) => return s }
+        let cdr_e = match list2(mut vm, sym_cdr, place) { .Ok(v) => v, .Err(s) => return s }
+        let setq_e = match list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_SETQ), place, cdr_e) {
+            .Ok(v) => v,
+            .Err(s) => return s,
+        }
+        return match list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_PROG1), car_e, setq_e) {
+            .Ok(v) => .Ok(v),
+            .Err(s) => s,
+        }
+    }
+    let dec = match decompose_compound_place(mut vm, place) { .Ok(d) => d, .Err(s) => return s }
+    let lst_tmp = match make_sym_c(mut vm, "--pop-l--") { .Ok(v) => v, .Err(s) => return s }
+    let lb = match list2(mut vm, lst_tmp, dec.1) { .Ok(v) => v, .Err(s) => return s }
+    let inner_binds = match list1(mut vm, lb) { .Ok(v) => v, .Err(s) => return s }
+    let cdr_e = match list2(mut vm, sym_cdr, lst_tmp) { .Ok(v) => v, .Err(s) => return s }
+    let set_e = match expand_setf_one(mut vm, dec.2, cdr_e) { .Ok(v) => v, .Err(s) => return s }
+    let car_e = match list2(mut vm, sym_car, lst_tmp) { .Ok(v) => v, .Err(s) => return s }
+    let sym_let = runtime.symbol.sym_val_of(runtime.symbol.SYM_LET)
+    let inner = match list4(mut vm, sym_let, inner_binds, set_e, car_e) { .Ok(v) => v, .Err(s) => return s }
+    match list3(mut vm, sym_let, dec.0, inner) { .Ok(v) => .Ok(v), .Err(s) => s }
+}
+
+priv fn expand_cl_assert(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 { return sig_wna() }
+    let form = vm.arg_stack[arg_base]
+    let sym_if = runtime.symbol.sym_val_of(runtime.symbol.SYM_IF)
+    let sym_error = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR)
+    let err_call: u64 = if arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL {
+        let rest_args = match args_to_list_from(mut vm, arg_base, 2, arg_len) { .Ok(v) => v, .Err(s) => return s }
+        match alloc_cons_c(mut vm, sym_error, rest_args) { .Ok(v) => v, .Err(s) => return s }
+    } else {
+        let msg = match vm.alloc_bytes(b"Assertion failed: %S", true) {
+            .Ok(v) => v,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let qf = match quote_val(mut vm, form) { .Ok(v) => v, .Err(s) => return s }
+        match list3(mut vm, sym_error, msg, qf) { .Ok(v) => v, .Err(s) => return s }
+    }
+    match list4(mut vm, sym_if, form, runtime.value.V_NIL, err_call) { .Ok(v) => .Ok(v), .Err(s) => s }
+}
+
+priv fn expand_prog2(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 2 { return sig_wna() }
+    let f1 = vm.arg_stack[arg_base]
+    let rest = match args_to_list_from(mut vm, arg_base, 1, arg_len) { .Ok(v) => v, .Err(s) => return s }
+    let p1 = match alloc_cons_c(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_PROG1), rest) {
+        .Ok(v) => v,
+        .Err(s) => return s,
+    }
+    match list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_PROGN), f1, p1) {
+        .Ok(v) => .Ok(v),
+        .Err(s) => s,
+    }
+}
+
+priv fn expand_head_rewrite(mut vm: runtime.gc.Vm, target_sid: u32, min_args: u64, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < min_args { return sig_wna() }
+    let rest = match args_to_list(mut vm, arg_base, arg_len) { .Ok(v) => v, .Err(s) => return s }
+    match alloc_cons_c(mut vm, runtime.symbol.sym_val_of(target_sid), rest) {
+        .Ok(v) => .Ok(v),
+        .Err(s) => s,
+    }
+}
+
+priv fn expand_ignore_errors(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    let body = match args_to_list(mut vm, arg_base, arg_len) { .Ok(v) => v, .Err(s) => return s }
+    let progn_e = match alloc_cons_c(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_PROGN), body) {
+        .Ok(v) => v,
+        .Err(s) => return s,
+    }
+    let handler = match list2(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR), runtime.value.V_NIL) {
+        .Ok(v) => v,
+        .Err(s) => return s,
+    }
+    match list4(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_CONDITION_CASE), runtime.value.V_NIL, progn_e, handler) {
+        .Ok(v) => .Ok(v),
+        .Err(s) => s,
+    }
+}
+
+priv fn expand_setf(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len == 0 { return .Ok(runtime.value.V_NIL) }
+    if (arg_len & 1) != 0 { return sig_wna() }
+    if arg_len == 2 {
+        return match expand_setf_one(mut vm, vm.arg_stack[arg_base], vm.arg_stack[arg_base + 1]) {
+            .Ok(v) => .Ok(v),
+            .Err(s) => s,
+        }
+    }
+    let npairs = arg_len >> 1
+    let acc = runtime.value.V_NIL
+    let p = npairs
+    while p > 0 {
+        p -= 1
+        let idx = arg_base + (p << 1)
+        let st = match expand_setf_one(mut vm, vm.arg_stack[idx], vm.arg_stack[idx + 1]) {
+            .Ok(v) => v,
+            .Err(s) => return s,
+        }
+        acc = match alloc_cons_c(mut vm, st, acc) { .Ok(v) => v, .Err(s) => return s }
+    }
+    match alloc_cons_c(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_PROGN), acc) {
+        .Ok(v) => .Ok(v),
+        .Err(s) => s,
+    }
+}
+
+priv fn expand_setq_default(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len == 0 { return .Ok(runtime.value.V_NIL) }
+    if (arg_len & 1) != 0 { return sig_wna() }
+    let sym_sd = match intern_c(mut vm, "set-default") { .Ok(v) => v, .Err(s) => return s }
+    if arg_len == 2 {
+        let s = vm.arg_stack[arg_base]
+        let v = vm.arg_stack[arg_base + 1]
+        if runtime.symbol.sym_id_of(s) is .None { return sig_wta(s) }
+        let qs = match quote_val(mut vm, s) { .Ok(q) => q, .Err(e) => return e }
+        return match list3(mut vm, sym_sd, qs, v) { .Ok(r) => .Ok(r), .Err(e) => e }
+    }
+    let npairs = arg_len >> 1
+    let acc = runtime.value.V_NIL
+    let p = npairs
+    while p > 0 {
+        p -= 1
+        let idx = arg_base + (p << 1)
+        let s = vm.arg_stack[idx]
+        let v = vm.arg_stack[idx + 1]
+        if runtime.symbol.sym_id_of(s) is .None { return sig_wta(s) }
+        let qs = match quote_val(mut vm, s) { .Ok(q) => q, .Err(e) => return e }
+        let call = match list3(mut vm, sym_sd, qs, v) { .Ok(r) => r, .Err(e) => return e }
+        acc = match alloc_cons_c(mut vm, call, acc) { .Ok(r) => r, .Err(e) => return e }
+    }
+    match alloc_cons_c(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_PROGN), acc) {
+        .Ok(v) => .Ok(v),
+        .Err(s) => s,
+    }
+}
+
+priv fn expand_cl_letf(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 { return sig_wna() }
+    let bindings = vm.arg_stack[arg_base]
+    let inner: u64 = if arg_len == 1 {
+        runtime.value.V_NIL
+    } else if arg_len == 2 {
+        vm.arg_stack[arg_base + 1]
+    } else {
+        let body_list = match args_to_list_from(mut vm, arg_base, 1, arg_len) { .Ok(v) => v, .Err(s) => return s }
+        match alloc_cons_c(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_PROGN), body_list) {
+            .Ok(v) => v,
+            .Err(s) => return s,
+        }
+    }
+    if bindings == runtime.value.V_NIL { return .Ok(inner) }
+    if !runtime.value.is_cons(bindings) { return sig_wta(bindings) }
+
+    let blen = match proper_list_len(vm, bindings) { .Ok(n) => n, .Err(s) => return s }
+    let b_vec: Vec<u64> = Vec.with_capacity(blen)
+    let cur = bindings
+    for _ in 0..blen {
+        b_vec.push(vm.car_fast(cur))
+        cur = vm.cdr_fast(cur)
+    }
+
+    let sym_let = runtime.symbol.sym_val_of(runtime.symbol.SYM_LET)
+    let sym_progn = runtime.symbol.sym_val_of(runtime.symbol.SYM_PROGN)
+    let sym_up = runtime.symbol.sym_val_of(runtime.symbol.SYM_UNWIND_PROTECT)
+
+    // 1:1 GNU Emacs 32 parallel `cl-letf`:
+    // Phase 1: evaluate all place subforms in parallel (`place_binds`)
+    // Phase 2: evaluate all old place values & all new values in parallel (`val_binds`) BEFORE any mutation!
+    // Phase 3: bind plain symbol places via parallel `let`, mutate compound places in order, run body,
+    //          and restore all saved old compound values in reverse order inside `unwind-protect`.
+    let place_binds: Vec<u64> = Vec.with_capacity(blen * 2)
+    let val_binds: Vec<u64> = Vec.with_capacity(blen * 2)
+    let sym_binds: Vec<u64> = Vec.with_capacity(blen)
+    let set_news: Vec<u64> = Vec.with_capacity(blen)
+    let set_olds: Vec<u64> = Vec.with_capacity(blen)
+
+    for j in 0..blen {
+        let b = b_vec[j]
+        if !runtime.value.is_cons(b) { return sig_wta(b) }
+        let place = vm.car_fast(b)
+        let brest = vm.cdr_fast(b)
+        let val = if runtime.value.is_cons(brest) {
+            if vm.cdr_fast(brest) != runtime.value.V_NIL { return sig_wna() }
+            vm.car_fast(brest)
+        } else if brest == runtime.value.V_NIL {
+            runtime.value.V_NIL
+        } else {
+            return sig_wta(brest)
+        }
+
+        if runtime.symbol.sym_id_of(place) is .Some(_) {
+            let tmp_sym = match make_sym_c(mut vm, "--letf-val-${j}--") { .Ok(v) => v, .Err(s) => return s }
+            let vb = match list2(mut vm, tmp_sym, val) { .Ok(v) => v, .Err(s) => return s }
+            val_binds.push(vb)
+            let sb = match list2(mut vm, place, tmp_sym) { .Ok(v) => v, .Err(s) => return s }
+            sym_binds.push(sb)
+            continue
+        }
+
+        let dec = match decompose_compound_place(mut vm, place) { .Ok(d) => d, .Err(s) => return s }
+        let dc = dec.0
+        while runtime.value.is_cons(dc) {
+            place_binds.push(vm.car_fast(dc))
+            dc = vm.cdr_fast(dc)
+        }
+        let old_sym = match make_sym_c(mut vm, "--letf-old-${j}--") { .Ok(v) => v, .Err(s) => return s }
+        let new_sym = match make_sym_c(mut vm, "--letf-new-${j}--") { .Ok(v) => v, .Err(s) => return s }
+        let set_new = match expand_setf_one(mut vm, dec.2, new_sym) { .Ok(v) => v, .Err(s) => return s }
+        let set_old = match expand_setf_one(mut vm, dec.2, old_sym) { .Ok(v) => v, .Err(s) => return s }
+
+        let old_b = match list2(mut vm, old_sym, dec.1) { .Ok(v) => v, .Err(s) => return s }
+        let new_b = match list2(mut vm, new_sym, val) { .Ok(v) => v, .Err(s) => return s }
+        val_binds.push(old_b)
+        val_binds.push(new_b)
+        set_news.push(set_new)
+        set_olds.push(set_old)
+    }
+
+    // Wrap body with parallel symbol bindings (if any)
+    if !sym_binds.is_empty() {
+        let sbl = runtime.value.V_NIL
+        let k = sym_binds.len()
+        while k > 0 {
+            k -= 1
+            sbl = match alloc_cons_c(mut vm, sym_binds[k], sbl) { .Ok(v) => v, .Err(s) => return s }
+        }
+        inner = match list3(mut vm, sym_let, sbl, inner) { .Ok(v) => v, .Err(s) => return s }
+    }
+
+    // Wrap with compound mutations + reverse-order unwind-protect restoration (if any)
+    if !set_news.is_empty() {
+        let prot_forms = match list1(mut vm, inner) { .Ok(v) => v, .Err(s) => return s }
+        let k = set_news.len()
+        while k > 0 {
+            k -= 1
+            prot_forms = match alloc_cons_c(mut vm, set_news[k], prot_forms) { .Ok(v) => v, .Err(s) => return s }
+        }
+        let protected = match alloc_cons_c(mut vm, sym_progn, prot_forms) { .Ok(v) => v, .Err(s) => return s }
+
+        // Restore in reverse binding order
+        let restore_list = runtime.value.V_NIL
+        for r_idx in 0..set_olds.len() {
+            restore_list = match alloc_cons_c(mut vm, set_olds[r_idx], restore_list) { .Ok(v) => v, .Err(s) => return s }
+        }
+        let up_tail = match alloc_cons_c(mut vm, protected, restore_list) { .Ok(v) => v, .Err(s) => return s }
+        inner = match alloc_cons_c(mut vm, sym_up, up_tail) { .Ok(v) => v, .Err(s) => return s }
+    }
+
+    // Wrap with parallel value + old-value bindings
+    if !val_binds.is_empty() {
+        let vbl = runtime.value.V_NIL
+        let k = val_binds.len()
+        while k > 0 {
+            k -= 1
+            vbl = match alloc_cons_c(mut vm, val_binds[k], vbl) { .Ok(v) => v, .Err(s) => return s }
+        }
+        inner = match list3(mut vm, sym_let, vbl, inner) { .Ok(v) => v, .Err(s) => return s }
+    }
+
+    // Wrap with place subform bindings (outermost `let`)
+    if !place_binds.is_empty() {
+        let pbl = runtime.value.V_NIL
+        let k = place_binds.len()
+        while k > 0 {
+            k -= 1
+            pbl = match alloc_cons_c(mut vm, place_binds[k], pbl) { .Ok(v) => v, .Err(s) => return s }
+        }
+        inner = match list3(mut vm, sym_let, pbl, inner) { .Ok(v) => v, .Err(s) => return s }
+    }
+
+    .Ok(inner)
+}
+
+priv fn expand_incf_decf(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, is_dec: bool) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 2 { return sig_wna() }
+    let place = vm.arg_stack[arg_base]
+    let op_sid = if is_dec { runtime.symbol.SYM_SUB } else { runtime.symbol.SYM_ADD }
+    let step1_sid = if is_dec { runtime.symbol.SYM_SUB1 } else { runtime.symbol.SYM_ADD1 }
+
+    if runtime.symbol.sym_id_of(place) is .Some(_) {
+        let rhs = if arg_len == 1 {
+            match list2(mut vm, runtime.symbol.sym_val_of(step1_sid), place) { .Ok(v) => v, .Err(s) => return s }
+        } else {
+            match list3(mut vm, runtime.symbol.sym_val_of(op_sid), place, vm.arg_stack[arg_base + 1]) {
+                .Ok(v) => v,
+                .Err(s) => return s,
+            }
+        }
+        return match list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_SETQ), place, rhs) {
+            .Ok(v) => .Ok(v),
+            .Err(s) => s,
+        }
+    }
+
+    let dec = match decompose_compound_place(mut vm, place) { .Ok(d) => d, .Err(s) => return s }
+    let rhs = if arg_len == 1 {
+        match list2(mut vm, runtime.symbol.sym_val_of(step1_sid), dec.1) { .Ok(v) => v, .Err(s) => return s }
+    } else {
+        match list3(mut vm, runtime.symbol.sym_val_of(op_sid), dec.1, vm.arg_stack[arg_base + 1]) {
+            .Ok(v) => v,
+            .Err(s) => return s,
+        }
+    }
+    let set_e = match expand_setf_one(mut vm, dec.2, rhs) { .Ok(v) => v, .Err(s) => return s }
+    match list3(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_LET), dec.0, set_e) {
+        .Ok(v) => .Ok(v),
+        .Err(s) => s,
+    }
+}
+
+// =========================================================================
+// `macroexpand-1`, `macroexpand`, `macroexpand-all` (500..=502)
+// =========================================================================
+
+@overflow(wrap)
+priv fn env_assq(vm: runtime.gc.Vm, key: u64, env: u64) -> Option<u64> {
+    let cur = env
+    let tort = env
+    let steps: u64 = 0
+    let limit: u64 = 2
+    while runtime.value.is_cons(cur) {
+        let entry = vm.car_fast(cur)
+        if runtime.value.is_cons(entry) && vm.car_fast(entry) == key {
+            return .Some(vm.cdr_fast(entry))
+        }
+        cur = vm.cdr_fast(cur)
+        if cur == tort { return .None }
+        steps += 1
+        if steps == limit {
+            tort = cur
+            limit = limit << 1
+            steps = 0
+        }
+    }
+    .None
+}
+
+priv fn is_autoload_form(vm: runtime.gc.Vm, def: u64) -> bool {
+    runtime.value.is_cons(def) && is_sym_named(vm, vm.car_fast(def), "autoload")
+}
+
+/// Checks if `def` is `(autoload file doc interactive type)` where `type` is `t` or `'macro`.
+priv fn is_autoload_macro(vm: runtime.gc.Vm, def: u64) -> bool {
+    if !is_autoload_form(vm, def) { return false }
+    // nth 4: car(cdr(cdr(cdr(cdr def))))
+    let cur = def
+    for _ in 0..4 {
+        if !runtime.value.is_cons(cur) { return false }
+        cur = vm.cdr_fast(cur)
+    }
+    if !runtime.value.is_cons(cur) { return false }
+    let ty = vm.car_fast(cur)
+    ty == runtime.value.V_T || is_sym_named(vm, ty, "macro")
+}
+
+/// Follows symbol alias chain up to `MAX_ALIAS_HOPS` to test whether `sid` resolves to a macro.
+priv fn sym_is_macro_target(vm: runtime.gc.Vm, sid0: u32) -> bool {
+    let sid = sid0
+    let hops: u32 = 0
+    while hops < MAX_ALIAS_HOPS {
+        let si = sid.to_u64()
+        if si >= vm.syms.len() { return false }
+        let fl = vm.syms[si].flags
+        if (fl & runtime.symbol.SYM_MACRO) != 0 { return true }
+        if (fl & runtime.symbol.SYM_FBOUND) == 0 { return false }
+        let def = vm.syms[si].func
+        if is_autoload_macro(vm, def) { return true }
+        if runtime.value.is_cons(def) && is_sym_named(vm, vm.car_fast(def), "macro") {
+            return true
+        }
+        if runtime.symbol.sym_id_of(def) is .Some(next_sid) {
+            sid = next_sid
+            hops += 1
+            continue
+        }
+        return false
+    }
+    false
+}
+
+priv fn invoke_macro_expander(
+    mut vm: runtime.gc.Vm,
+    expander: u64,
+    args: u64
+) -> runtime.control.Control needs { std.sys.Fs } {
+    let n = match proper_list_len(vm, args) {
+        .Ok(len) => len,
+        .Err(sig) => return sig,
+    }
+
+    // Fast path: built-in macro subr in 500..=525 directly on `vm.arg_stack` (0 Vec heap allocs!)
+    if runtime.value.is_subr(expander) {
+        let bid = runtime.value.as_subr_id(expander)
+        if bid >= 500 && bid <= 525 {
+            let arg_mark = vm.arg_stack.len()
+            let cur = args
+            for _ in 0..n {
+                vm.arg_stack.push(vm.car_fast(cur))
+                cur = vm.cdr_fast(cur)
+            }
+            let res = dispatch(mut vm, bid, arg_mark, n)
+            vm.arg_stack.truncate(arg_mark)
+            return res
+        }
+    }
+
+    let arg_vec: Vec<u64> = Vec.with_capacity(n)
+    let cur = args
+    for _ in 0..n {
+        arg_vec.push(vm.car_fast(cur))
+        cur = vm.cdr_fast(cur)
+    }
+    runtime.eval.funcall(mut vm, expander, arg_vec.view_of())
+}
+
+/// Performs at most one macroexpansion step.
+/// Returns `.Ok((did_expand, resulting_form))` or `.Err(Signal/Throw/Quit)`.
+priv fn macroexpand_1_step(
+    mut vm: runtime.gc.Vm,
+    form: u64,
+    env: u64
+) -> Result<(bool, u64), runtime.control.Control> needs { std.sys.Fs } {
+    if !runtime.value.is_cons(form) {
+        return .Ok((false, form))
+    }
+    let head = vm.car_fast(form)
+    let args = vm.cdr_fast(form)
+
+    // 1. Check lexical/explicit macro environment alist first (allows shadowing via `(sym . nil)`!)
+    if env != runtime.value.V_NIL {
+        if env_assq(vm, head, env) is .Some(env_exp) {
+            if env_exp == runtime.value.V_NIL {
+                return .Ok((false, form))
+            }
+            return match invoke_macro_expander(mut vm, env_exp, args) {
+                .Ok(v) => .Ok((true, v)),
+                other => .Err(other),
+            }
+        }
+    }
+
+    // 2. Global symbol macro lookup
+    let .Some(sid) = runtime.symbol.sym_id_of(head) else {
+        return .Ok((false, form))
+    }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() {
+        return .Ok((false, form))
+    }
+    if (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) == 0 {
+        return .Ok((false, form))
+    }
+
+    let def = vm.syms[si].func
+
+    // 3. Autoloaded macro: trigger load ONLY when autoload type is `t` or `'macro`!
+    if is_autoload_form(vm, def) {
+        if !is_autoload_macro(vm, def) {
+            return .Ok((false, form))
+        }
+        match runtime.load.do_autoload(mut vm, head, def) {
+            .Ok(_) => (),
+            other => return .Err(other),
+        }
+        if (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) == 0 {
+            return .Ok((false, form))
+        }
+        def = vm.syms[si].func
+    }
+
+    // 4. Symbol alias pointing to a macro -> 1 step returns `(alias-target . args)`
+    if runtime.symbol.sym_id_of(def) is .Some(target_sid) {
+        if sym_is_macro_target(vm, target_sid) {
+            let aliased = alloc_cons_c(mut vm, def, args)?
+            return .Ok((true, aliased))
+        }
+        return .Ok((false, form))
+    }
+
+    // 5. Bloodmacs fast `SYM_MACRO` flag (`defmacro` closures & zero-alloc built-in macro subrs)
+    if (vm.syms[si].flags & runtime.symbol.SYM_MACRO) != 0 {
+        return match invoke_macro_expander(mut vm, def, args) {
+            .Ok(v) => .Ok((true, v)),
+            other => .Err(other),
+        }
+    }
+
+    // 6. Classic Elisp `(macro . expander)` installed via `fset`
+    if runtime.value.is_cons(def) && is_sym_named(vm, vm.car_fast(def), "macro") {
+        let expander = vm.cdr_fast(def)
+        return match invoke_macro_expander(mut vm, expander, args) {
+            .Ok(v) => .Ok((true, v)),
+            other => .Err(other),
+        }
+    }
+
+    .Ok((false, form))
+}
+
+priv fn macroexpand_loop(
+    mut vm: runtime.gc.Vm,
+    form0: u64,
+    env: u64,
+    max_depth: u32
+) -> runtime.control.Control needs { std.sys.Fs } {
+    let cur = form0
+    let steps: u32 = 0
+    while true {
+        match macroexpand_1_step(mut vm, cur, env) {
+            .Ok(r) => {
+                if !r.0 {
+                    return .Ok(r.1)
+                }
+                steps += 1
+                if steps >= max_depth {
+                    return sig_err(runtime.value.V_NIL)
+                }
+                cur = r.1
+            },
+            .Err(sig) => return sig,
+        }
+    }
+    .Ok(cur)
+}
+
+/// Expands every element of `list` with `macroexpand_all_rec`, preserving structural sharing and improper tails.
+priv fn expand_all_list(
+    mut vm: runtime.gc.Vm,
+    list: u64,
+    env: u64,
+    depth: u32,
+    max_depth: u32
+) -> runtime.control.Control needs { std.sys.Fs } {
+    if !runtime.value.is_cons(list) { return .Ok(list) }
+    let lt = match list_len_and_tail(vm, list) {
+        .Ok(r) => r,
+        .Err(sig) => return sig,
+    }
+    let n = lt.0
+    let tail = lt.1
+    let orig: Vec<u64> = Vec.with_capacity(n)
+    let cur = list
+    for _ in 0..n {
+        orig.push(vm.car_fast(cur))
+        cur = vm.cdr_fast(cur)
+    }
+
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let changed = false
+    for i in 0..n {
+        let item = orig[i]
+        let exp = match macroexpand_all_rec(mut vm, item, env, depth + 1, max_depth) {
+            .Ok(v) => v,
+            other => return other,
+        }
+        if exp != item { changed = true }
+        out.push(exp)
+    }
+    if !changed { return .Ok(list) }
+
+    let acc = tail
+    let j = n
+    while j > 0 {
+        j -= 1
+        acc = match alloc_cons_c(mut vm, out[j], acc) {
+            .Ok(c) => c,
+            .Err(sig) => return sig,
+        }
+    }
+    .Ok(acc)
+}
+
+/// Expands clauses `(c1 c2 ...)`, skipping the first `skip_per_clause` elements of each cons clause.
+priv fn expand_all_clauses(
+    mut vm: runtime.gc.Vm,
+    clauses: u64,
+    skip_per_clause: u64,
+    env: u64,
+    depth: u32,
+    max_depth: u32
+) -> runtime.control.Control needs { std.sys.Fs } {
+    if !runtime.value.is_cons(clauses) { return .Ok(clauses) }
+    let lt = match list_len_and_tail(vm, clauses) {
+        .Ok(r) => r,
+        .Err(sig) => return sig,
+    }
+    let n = lt.0
+    let tail = lt.1
+    let orig: Vec<u64> = Vec.with_capacity(n)
+    let cur = clauses
+    for _ in 0..n {
+        orig.push(vm.car_fast(cur))
+        cur = vm.cdr_fast(cur)
+    }
+
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let changed = false
+    for i in 0..n {
+        let cl = orig[i]
+        let new_cl: u64 = if !runtime.value.is_cons(cl) {
+            cl
+        } else if skip_per_clause == 0 {
+            match expand_all_list(mut vm, cl, env, depth + 1, max_depth) {
+                .Ok(v) => v,
+                other => return other,
+            }
+        } else {
+            let cl_head = vm.car_fast(cl)
+            let cl_rest = vm.cdr_fast(cl)
+            let new_rest = match expand_all_list(mut vm, cl_rest, env, depth + 1, max_depth) {
+                .Ok(v) => v,
+                other => return other,
+            }
+            if new_rest == cl_rest {
+                cl
+            } else {
+                match alloc_cons_c(mut vm, cl_head, new_rest) {
+                    .Ok(v) => v,
+                    .Err(sig) => return sig,
+                }
+            }
+        }
+        if new_cl != cl { changed = true }
+        out.push(new_cl)
+    }
+    if !changed { return .Ok(clauses) }
+
+    let acc = tail
+    let j = n
+    while j > 0 {
+        j -= 1
+        acc = match alloc_cons_c(mut vm, out[j], acc) {
+            .Ok(c) => c,
+            .Err(sig) => return sig,
+        }
+    }
+    .Ok(acc)
+}
+
+priv fn expand_lambda_form(
+    mut vm: runtime.gc.Vm,
+    lam: u64,
+    env: u64,
+    depth: u32,
+    max_depth: u32
+) -> runtime.control.Control needs { std.sys.Fs } {
+    let rest1 = vm.cdr_fast(lam)
+    if !runtime.value.is_cons(rest1) { return .Ok(lam) }
+    let params = vm.car_fast(rest1)
+    let body = vm.cdr_fast(rest1)
+    let new_body = match expand_all_list(mut vm, body, env, depth + 1, max_depth) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    if new_body == body { return .Ok(lam) }
+    let r = match alloc_cons_c(mut vm, params, new_body) { .Ok(v) => v, .Err(s) => return s }
+    match alloc_cons_c(mut vm, vm.car_fast(lam), r) { .Ok(v) => .Ok(v), .Err(s) => s }
+}
+
+priv fn expand_setq_args(
+    mut vm: runtime.gc.Vm,
+    args: u64,
+    env: u64,
+    depth: u32,
+    max_depth: u32
+) -> runtime.control.Control needs { std.sys.Fs } {
+    if !runtime.value.is_cons(args) { return .Ok(args) }
+    let lt = match list_len_and_tail(vm, args) {
+        .Ok(r) => r,
+        .Err(sig) => return sig,
+    }
+    let n = lt.0
+    let tail = lt.1
+    let orig: Vec<u64> = Vec.with_capacity(n)
+    let cur = args
+    for _ in 0..n {
+        orig.push(vm.car_fast(cur))
+        cur = vm.cdr_fast(cur)
+    }
+
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let changed = false
+    for i in 0..n {
+        let item = orig[i]
+        let next_item = if (i & 1) == 0 {
+            item
+        } else {
+            match macroexpand_all_rec(mut vm, item, env, depth + 1, max_depth) {
+                .Ok(v) => v,
+                other => return other,
+            }
+        }
+        if next_item != item { changed = true }
+        out.push(next_item)
+    }
+    if !changed { return .Ok(args) }
+
+    let acc = tail
+    let j = n
+    while j > 0 {
+        j -= 1
+        acc = match alloc_cons_c(mut vm, out[j], acc) {
+            .Ok(c) => c,
+            .Err(sig) => return sig,
+        }
+    }
+    .Ok(acc)
+}
+
+priv fn macroexpand_all_rec(
+    mut vm: runtime.gc.Vm,
+    form: u64,
+    env: u64,
+    depth: u32,
+    max_depth: u32
+) -> runtime.control.Control needs { std.sys.Fs } {
+    if depth >= max_depth {
+        return sig_err(runtime.value.V_NIL)
+    }
+    if !runtime.value.is_cons(form) {
+        return .Ok(form)
+    }
+
+    let exp = match macroexpand_loop(mut vm, form, env, max_depth) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    if !runtime.value.is_cons(exp) {
+        return .Ok(exp)
+    }
+
+    let head = vm.car_fast(exp)
+    let args = vm.cdr_fast(exp)
+
+    if runtime.symbol.sym_id_of(head) is .Some(sid) {
+        // 1. quote: never expand
+        if sid == runtime.symbol.SYM_QUOTE {
+            return .Ok(exp)
+        }
+        // 2. function: expand lambda body inside (function (lambda ...)), otherwise leave intact
+        if sid == runtime.symbol.SYM_FUNCTION {
+            if runtime.value.is_cons(args) && vm.cdr_fast(args) == runtime.value.V_NIL {
+                let target = vm.car_fast(args)
+                if runtime.value.is_cons(target) && vm.car_fast(target) == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA) {
+                    let new_lam = match expand_lambda_form(mut vm, target, env, depth, max_depth) {
+                        .Ok(v) => v,
+                        other => return other,
+                    }
+                    if new_lam == target { return .Ok(exp) }
+                    return match list2(mut vm, head, new_lam) { .Ok(v) => .Ok(v), .Err(s) => s }
+                }
+            }
+            return .Ok(exp)
+        }
+        // 3. lambda: skip params, expand body
+        if sid == runtime.symbol.SYM_LAMBDA {
+            return expand_lambda_form(mut vm, exp, env, depth, max_depth)
+        }
+        // 4. defun / defmacro: skip name and params, expand body
+        if sid == runtime.symbol.SYM_DEFUN || sid == runtime.symbol.SYM_DEFMACRO {
+            if !runtime.value.is_cons(args) { return .Ok(exp) }
+            let name = vm.car_fast(args)
+            let r1 = vm.cdr_fast(args)
+            if !runtime.value.is_cons(r1) { return .Ok(exp) }
+            let params = vm.car_fast(r1)
+            let body = vm.cdr_fast(r1)
+            let new_body = match expand_all_list(mut vm, body, env, depth + 1, max_depth) {
+                .Ok(v) => v,
+                other => return other,
+            }
+            if new_body == body { return .Ok(exp) }
+            let c2 = match alloc_cons_c(mut vm, params, new_body) { .Ok(v) => v, .Err(s) => return s }
+            let c1 = match alloc_cons_c(mut vm, name, c2) { .Ok(v) => v, .Err(s) => return s }
+            return match alloc_cons_c(mut vm, head, c1) { .Ok(v) => .Ok(v), .Err(s) => s }
+        }
+        // 5. let / let*: skip binding variable names, expand binding init forms and body
+        if sid == runtime.symbol.SYM_LET || sid == runtime.symbol.SYM_LET_STAR {
+            if !runtime.value.is_cons(args) { return .Ok(exp) }
+            let bindings = vm.car_fast(args)
+            let body = vm.cdr_fast(args)
+            let new_binds = match expand_all_clauses(mut vm, bindings, 1, env, depth + 1, max_depth) {
+                .Ok(v) => v,
+                other => return other,
+            }
+            let new_body = match expand_all_list(mut vm, body, env, depth + 1, max_depth) {
+                .Ok(v) => v,
+                other => return other,
+            }
+            if new_binds == bindings && new_body == body { return .Ok(exp) }
+            let c1 = match alloc_cons_c(mut vm, new_binds, new_body) { .Ok(v) => v, .Err(s) => return s }
+            return match alloc_cons_c(mut vm, head, c1) { .Ok(v) => .Ok(v), .Err(s) => s }
+        }
+        // 6. cond: expand every form in every clause
+        if sid == runtime.symbol.SYM_COND {
+            let new_clauses = match expand_all_clauses(mut vm, args, 0, env, depth + 1, max_depth) {
+                .Ok(v) => v,
+                other => return other,
+            }
+            if new_clauses == args { return .Ok(exp) }
+            return match alloc_cons_c(mut vm, head, new_clauses) { .Ok(v) => .Ok(v), .Err(s) => s }
+        }
+        // 7. condition-case: skip var and each handler's condition spec; expand bodyform & handler bodies
+        if sid == runtime.symbol.SYM_CONDITION_CASE {
+            if !runtime.value.is_cons(args) { return .Ok(exp) }
+            let var_v = vm.car_fast(args)
+            let r1 = vm.cdr_fast(args)
+            if !runtime.value.is_cons(r1) { return .Ok(exp) }
+            let bodyform = vm.car_fast(r1)
+            let handlers = vm.cdr_fast(r1)
+            let new_bf = match macroexpand_all_rec(mut vm, bodyform, env, depth + 1, max_depth) {
+                .Ok(v) => v,
+                other => return other,
+            }
+            let new_h = match expand_all_clauses(mut vm, handlers, 1, env, depth + 1, max_depth) {
+                .Ok(v) => v,
+                other => return other,
+            }
+            if new_bf == bodyform && new_h == handlers { return .Ok(exp) }
+            let c2 = match alloc_cons_c(mut vm, new_bf, new_h) { .Ok(v) => v, .Err(s) => return s }
+            let c1 = match alloc_cons_c(mut vm, var_v, c2) { .Ok(v) => v, .Err(s) => return s }
+            return match alloc_cons_c(mut vm, head, c1) { .Ok(v) => .Ok(v), .Err(s) => s }
+        }
+        // 8. setq: skip variable names (even positions), expand value expressions (odd positions)
+        if sid == runtime.symbol.SYM_SETQ {
+            let new_args = match expand_setq_args(mut vm, args, env, depth, max_depth) {
+                .Ok(v) => v,
+                other => return other,
+            }
+            if new_args == args { return .Ok(exp) }
+            return match alloc_cons_c(mut vm, head, new_args) { .Ok(v) => .Ok(v), .Err(s) => s }
+        }
+        // 9. defvar / defconst: skip variable name, expand init value (and optional doc)
+        if sid == runtime.symbol.SYM_DEFVAR || sid == runtime.symbol.SYM_DEFCONST {
+            if !runtime.value.is_cons(args) { return .Ok(exp) }
+            let sym_v = vm.car_fast(args)
+            let r1 = vm.cdr_fast(args)
+            let new_r1 = match expand_all_list(mut vm, r1, env, depth + 1, max_depth) {
+                .Ok(v) => v,
+                other => return other,
+            }
+            if new_r1 == r1 { return .Ok(exp) }
+            let c1 = match alloc_cons_c(mut vm, sym_v, new_r1) { .Ok(v) => v, .Err(s) => return s }
+            return match alloc_cons_c(mut vm, head, c1) { .Ok(v) => .Ok(v), .Err(s) => s }
+        }
+        // 10. All other special forms (`if`, `while`, `progn`, `prog1`, `and`, `or`, `catch`, `unwind-protect`)
+        //     and normal function calls: keep `head`, expand all arguments.
+        let new_args = match expand_all_list(mut vm, args, env, depth + 1, max_depth) {
+            .Ok(v) => v,
+            other => return other,
+        }
+        if new_args == args { return .Ok(exp) }
+        return match alloc_cons_c(mut vm, head, new_args) { .Ok(v) => .Ok(v), .Err(s) => s }
+    }
+
+    // Non-symbol head (e.g., inline `((lambda (x) ...) arg)`): expand head and all args
+    let new_head = if runtime.value.is_cons(head) && vm.car_fast(head) == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA) {
+        match expand_lambda_form(mut vm, head, env, depth, max_depth) {
+            .Ok(v) => v,
+            other => return other,
+        }
+    } else {
+        match macroexpand_all_rec(mut vm, head, env, depth + 1, max_depth) {
+            .Ok(v) => v,
+            other => return other,
+        }
+    }
+    let new_args = match expand_all_list(mut vm, args, env, depth + 1, max_depth) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    if new_head == head && new_args == args { return .Ok(exp) }
+    match alloc_cons_c(mut vm, new_head, new_args) { .Ok(v) => .Ok(v), .Err(s) => s }
+}
+
+priv fn subr_macroexpand_1(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len < 1 || arg_len > 2 { return sig_wna() }
+    let form = vm.arg_stack[arg_base]
+    let env = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    match macroexpand_1_step(mut vm, form, env) {
+        .Ok(r) => .Ok(r.1),
+        .Err(sig) => sig,
+    }
+}
+
+priv fn subr_macroexpand(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len < 1 || arg_len > 2 { return sig_wna() }
+    let form = vm.arg_stack[arg_base]
+    let env = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let max_depth = max_eval_depth(vm)
+    macroexpand_loop(mut vm, form, env, max_depth)
+}
+
+priv fn subr_macroexpand_all(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len < 1 || arg_len > 2 { return sig_wna() }
+    let form = vm.arg_stack[arg_base]
+    let env = if arg_len == 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let max_depth = max_eval_depth(vm)
+
+    let spec_mark = vm.specpdl.len().to_u32()
+    if runtime.obarray.intern_soft_str(vm, "macroexpand-all-environment") is .Some(env_sym) {
+        if runtime.symbol.sym_id_of(env_sym) is .Some(env_sid) {
+            runtime.specpdl.specpdl_bind(mut vm, env_sid, env)
+        }
+    }
+    let res = macroexpand_all_rec(mut vm, form, env, 0, max_depth)
+    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+    res
+}
+
+// =========================================================================
+// Flat u16 Subr & Built-in Macro Dispatch (500..=525, strictly unique IDs)
+// =========================================================================
+
+pub fn dispatch(
+    mut vm: runtime.gc.Vm,
+    id: u16,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs } {
+    match id {
+        500 => subr_macroexpand_1(mut vm, arg_base, arg_len),
+        501 => subr_macroexpand(mut vm, arg_base, arg_len),
+        502 => subr_macroexpand_all(mut vm, arg_base, arg_len),
+        503 => {
+            if arg_len != 1 { return sig_wna() }
+            expand_backquote(mut vm, vm.arg_stack[arg_base])
+        },
+        504 | 505 | 506 => expand_progn_wrapper(mut vm, arg_base, arg_len),
+        507 | 508 => .Ok(runtime.value.V_NIL),
+        509 => expand_when(mut vm, arg_base, arg_len),
+        510 => expand_unless(mut vm, arg_base, arg_len),
+        511 => expand_dolist(mut vm, arg_base, arg_len),
+        512 => expand_dotimes(mut vm, arg_base, arg_len),
+        513 => expand_push(mut vm, arg_base, arg_len),
+        514 => expand_pop(mut vm, arg_base, arg_len),
+        515 => expand_cl_assert(mut vm, arg_base, arg_len),
+        516 => expand_prog2(mut vm, arg_base, arg_len),
+        517 => expand_head_rewrite(mut vm, runtime.symbol.SYM_DEFUN, 2, arg_base, arg_len),
+        518 => expand_ignore_errors(mut vm, arg_base, arg_len),
+        519 => expand_head_rewrite(mut vm, runtime.symbol.SYM_CONDITION_CASE, 2, arg_base, arg_len),
+        520 => expand_setf(mut vm, arg_base, arg_len),
+        521 => expand_setq_default(mut vm, arg_base, arg_len),
+        522 => expand_cl_letf(mut vm, arg_base, arg_len),
+        523 => expand_head_rewrite(mut vm, runtime.symbol.SYM_DEFVAR, 1, arg_base, arg_len),
+        524 => expand_incf_decf(mut vm, arg_base, arg_len, false),
+        525 => expand_incf_decf(mut vm, arg_base, arg_len, true),
+        _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.value.V_NIL },
+    }
+}

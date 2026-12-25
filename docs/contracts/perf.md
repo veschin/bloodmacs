@@ -32,4 +32,4 @@
 - **G09–G12 (MVP-2):** байткод-VM `< 0,8x` vs `bytecode.c`; `batch-byte-compile` `< 1,0x` vs Emacs.
 - **G13–G19 (MVP-3):** 1M insert/delete, 10МБ regex, 50МБ file I/O, TTY кадр 200×60 (1 `write`/кадр) и cold TTY start `< 1,0x` vs C.
 - **G20–G29 (MVP-4):** `doom sync` и cold/warm старт Doom Emacs `< 1,0x` vs GNU Emacs C; порт горячих Lisp-библиотек ускоряет их минимум в 2× (`< 0,5x` vs байткод Emacs).
-- **G30–G39 (MVP-5..6):** единый GUI (`pkg/ui`) frame time, `native-compile`, `emacsclient` latency, инкрементальный `treesit` `< 1,0x` vs GNU Emacs C.
+- **G30–G39 (MVP-5..6):** единый GUI (`pkg/ui`) frame time (вкл. O(viewport) на сверхдлинных строках 500k+ без `so-long-mode`), поколенческий/инкрементальный GC (`young-gen` пауза `< 0,2 мс`, 0 `gcmh-mode` костылей), `native-compile`, `emacsclient` latency, инкрементальный `treesit` `< 1,0x` vs GNU Emacs C.
