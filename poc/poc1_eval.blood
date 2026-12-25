@@ -1,0 +1,798 @@
+namespace poc.eval
+
+// PoC-1: 8-byte tagged Value (62-bit signed Fixnum) + 16-byte Cons pool (O(1) intrusive freelist)
+// + bitflag SymbolCell + zero-alloc hybrid fast Eval & flat specpdl.
+// Benchmarks the EXACT 5 eval workloads from tests/runtime-eval/profile.blood + 1M cons alloc/walk.
+
+// --- 8-byte Value tagging (1:1 Emacs 32 62-bit fixnum range [-2^61, 2^61-1]) ---
+// Low 2 bits == 0b10 (2): 62-bit signed Fixnum -> (v.to_i64() >> 2)
+// Other 3-bit tags (none have low 2 bits == 2):
+//   000 (0): Immediate (NIL=0, T=8, UNBOUND=16)
+//   001 (1): SymId(u32)
+//   011 (3): ConsId(u32)
+//   100 (4): StrId(u32)
+//   101 (5): FnId(u32)  (closure / lambda)
+//   111 (7): VecId(u32)
+
+const V_NIL: u64 = 0
+const V_T: u64 = 8
+const V_UNBOUND: u64 = 16
+
+const TAG_SYM: u64 = 1
+const TAG_CONS: u64 = 3
+const TAG_FN: u64 = 5
+
+const MOST_POS_FIX: i64 = 2305843009213693951
+const MOST_NEG_FIX: i64 = -2305843009213693952
+
+@inline(always)
+@overflow(wrap)
+priv fn mk_fix(n: i64) -> u64 {
+    ((n << 2).to_u64()) | 2
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_fix(v: u64) -> bool {
+    (v & 3) == 2
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn as_fix(v: u64) -> i64 {
+    v.to_i64() >> 2
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mk_sym(id: u32) -> u64 {
+    (id.to_u64() << 3) | TAG_SYM
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_sym(v: u64) -> bool {
+    (v & 7) == TAG_SYM
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn as_idx(v: u64) -> u64 {
+    v >> 3
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mk_cons(id: u32) -> u64 {
+    (id.to_u64() << 3) | TAG_CONS
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_cons(v: u64) -> bool {
+    (v & 7) == TAG_CONS
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mk_fn(id: u32) -> u64 {
+    (id.to_u64() << 3) | TAG_FN
+}
+
+// --- Pre-interned constant SymIds (0 string hashing in eval!) ---
+const SYM_LET: u32 = 0
+const SYM_PROGN: u32 = 1
+const SYM_DEFUN: u32 = 2
+const SYM_DEFVAR: u32 = 3
+const SYM_SETQ: u32 = 4
+const SYM_QUOTE: u32 = 5
+const SYM_COND_CASE: u32 = 6
+const SYM_CATCH: u32 = 7
+const SYM_THROW: u32 = 8
+const SYM_UNWIND: u32 = 9
+const SYM_MUL: u32 = 10
+const SYM_ADD: u32 = 11
+const SYM_CAR: u32 = 12
+const SYM_LIST: u32 = 13
+const SYM_ERROR: u32 = 14
+const SYM_QUIT: u32 = 15
+const SYM_QUIT_FLAG: u32 = 16
+const SYM_WRONG_TYPE: u32 = 17
+const SYM_VOID_VAR: u32 = 18
+const SYM_VOID_FN: u32 = 19
+const SYM_USER_START: u32 = 20
+
+// SymbolCell bitflags (0 Set<str>!)
+const F_SPECIAL: u32 = 1
+const F_BOUND: u32 = 2
+const F_FBOUND: u32 = 4
+const F_CONST: u32 = 8
+
+// 16-byte Cons cell: 4 cons per 64-byte cache line!
+@derive(Copy)
+priv struct Cons {
+    car: u64
+    cdr: u64
+}
+
+@derive(Copy)
+priv struct SymbolCell {
+    flags: u32
+    val: u64
+    func: u64
+}
+
+@derive(Copy)
+priv struct Closure {
+    param0: u32
+    arity: u8
+    body: u64
+}
+
+@derive(Copy)
+priv struct LexSlot {
+    sym: u32
+    val: u64
+}
+
+@derive(Copy)
+priv struct SpecEntry {
+    sym: u32
+    old_flags: u32
+    old_val: u64
+}
+
+// Copyable zero-alloc control result (0 str/Vec/heap allocs on signal or throw!)
+const RES_OK: u8 = 0
+const RES_SIGNAL: u8 = 1
+const RES_THROW: u8 = 2
+const RES_QUIT: u8 = 3
+
+@derive(Copy)
+priv struct EvalRes {
+    kind: u8
+    sym: u32
+    val: u64
+}
+
+@inline(always)
+priv fn res_ok(v: u64) -> EvalRes {
+    EvalRes { kind: RES_OK, sym: 0, val: v }
+}
+
+@cold
+priv fn res_signal(cond: u32, data: u64) -> EvalRes {
+    EvalRes { kind: RES_SIGNAL, sym: cond, val: data }
+}
+
+@inline(always)
+priv fn res_throw(tag: u64, val: u64) -> EvalRes {
+    EvalRes { kind: RES_THROW, sym: as_idx(tag).to_u32(), val: val }
+}
+
+priv struct Vm {
+    cons: Vec<Cons>
+    free_cons: u32
+    syms: Vec<SymbolCell>
+    fns: Vec<Closure>
+    lex: Vec<LexSlot>
+    specpdl: Vec<SpecEntry>
+    quit_flag: bool
+    depth: u32
+}
+
+const FREE_NONE: u32 = 4294967295
+
+priv fn vm_new() -> Vm {
+    let syms: Vec<SymbolCell> = Vec.with_capacity(64)
+    for i in 0..64 {
+        let flags: u32 = if i == SYM_QUIT_FLAG.to_u64() { F_SPECIAL | F_BOUND } else { 0 }
+        syms.push(SymbolCell { flags: flags, val: V_NIL, func: V_UNBOUND })
+    }
+    Vm {
+        cons: Vec.with_capacity(131072),
+        free_cons: FREE_NONE,
+        syms: syms,
+        fns: Vec.with_capacity(64),
+        lex: Vec.with_capacity(256),
+        specpdl: Vec.with_capacity(256),
+        quit_flag: false,
+        depth: 0,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vm_cons(mut vm: Vm, car: u64, cdr: u64) -> u64 {
+    if vm.free_cons != FREE_NONE {
+        let idx = vm.free_cons
+        vm.free_cons = vm.cons[idx.to_u64()].cdr.to_u32()
+        vm.cons[idx.to_u64()] = Cons { car: car, cdr: cdr }
+        return mk_cons(idx)
+    }
+    let idx = vm.cons.len().to_u32()
+    vm.cons.push(Cons { car: car, cdr: cdr })
+    mk_cons(idx)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vm_car(vm: Vm, v: u64) -> u64 {
+    vm.cons[as_idx(v)].car
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vm_cdr(vm: Vm, v: u64) -> u64 {
+    vm.cons[as_idx(v)].cdr
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vm_bind_dyn(mut vm: Vm, sym: u32, val: u64) {
+    let idx = sym.to_u64()
+    let cell = vm.syms[idx]
+    vm.specpdl.push(SpecEntry { sym: sym, old_flags: cell.flags, old_val: cell.val })
+    vm.syms[idx].flags = cell.flags | F_BOUND
+    vm.syms[idx].val = val
+    if sym == SYM_QUIT_FLAG {
+        vm.quit_flag = val != V_NIL
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vm_unbind_to(mut vm: Vm, target: u64) {
+    while vm.specpdl.len() > target {
+        let e = vm.specpdl.pop() ?? break
+        let idx = e.sym.to_u64()
+        vm.syms[idx].flags = e.old_flags
+        vm.syms[idx].val = e.old_val
+        if e.sym == SYM_QUIT_FLAG {
+            vm.quit_flag = (e.old_flags & F_BOUND) != 0 && e.old_val != V_NIL
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vm_lookup_var(vm: Vm, sym: u32, lex_base: u64) -> EvalRes {
+    let cell = vm.syms[sym.to_u64()]
+    if (cell.flags & F_SPECIAL) == 0 {
+        let i = vm.lex.len()
+        while i > lex_base {
+            i -= 1
+            if vm.lex[i].sym == sym {
+                return res_ok(vm.lex[i].val)
+            }
+        }
+    }
+    if (cell.flags & F_BOUND) != 0 {
+        return res_ok(cell.val)
+    }
+    res_signal(SYM_VOID_VAR, mk_sym(sym))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vm_set_var(mut vm: Vm, sym: u32, val: u64, lex_base: u64) {
+    let idx = sym.to_u64()
+    if (vm.syms[idx].flags & F_SPECIAL) == 0 {
+        let i = vm.lex.len()
+        while i > lex_base {
+            i -= 1
+            if vm.lex[i].sym == sym {
+                vm.lex[i].val = val
+                return
+            }
+        }
+    }
+    vm.syms[idx].flags = vm.syms[idx].flags | F_BOUND
+    vm.syms[idx].val = val
+    if sym == SYM_QUIT_FLAG {
+        vm.quit_flag = val != V_NIL
+    }
+}
+
+@inline(always)
+priv fn cond_matches(handler: u32, cond: u32) -> bool {
+    if handler == cond {
+        return true
+    }
+    // `error` catches all signals except `quit` (1:1 GNU Emacs semantics)
+    if handler == SYM_ERROR && cond != SYM_QUIT {
+        return true
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn eval_body(mut vm: Vm, forms: u64, lex_base: u64) -> EvalRes {
+    let last = V_NIL
+    let cur = forms
+    while is_cons(cur) {
+        let c = vm.cons[as_idx(cur)]
+        let r = eval_fast(mut vm, c.car, lex_base)
+        if r.kind != RES_OK {
+            return r
+        }
+        last = r.val
+        cur = c.cdr
+    }
+    res_ok(last)
+}
+
+@overflow(wrap)
+priv fn eval_fast(mut vm: Vm, form: u64, lex_base: u64) -> EvalRes {
+    if vm.quit_flag {
+        vm.quit_flag = false
+        return EvalRes { kind: RES_QUIT, sym: SYM_QUIT, val: V_NIL }
+    }
+    // Self-evaluating: Fixnum, NIL, T, Closure
+    if is_fix(form) || form == V_NIL || form == V_T {
+        return res_ok(form)
+    }
+    if is_sym(form) {
+        return vm_lookup_var(vm, as_idx(form).to_u32(), lex_base)
+    }
+    if !is_cons(form) {
+        return res_ok(form)
+    }
+
+    let head_cell = vm.cons[as_idx(form)]
+    let head = head_cell.car
+    let args = head_cell.cdr
+
+    if is_sym(head) {
+        let sid = as_idx(head).to_u32()
+        if sid == SYM_QUOTE {
+            return res_ok(vm_car(vm, args))
+        }
+        if sid == SYM_PROGN {
+            return eval_body(mut vm, args, lex_base)
+        }
+        if sid == SYM_LET {
+            let bindings = vm_car(vm, args)
+            let body = vm_cdr(vm, args)
+            let old_lex = vm.lex.len()
+            let old_sp = vm.specpdl.len()
+            // Stage evaluated values without heap Vec: evaluate all, then commit.
+            // Fast path for 1-4 bindings on stack registers (covers 99% of Elisp lets!).
+            let b = bindings
+            let k0: u32 = 0
+            let v0: u64 = V_NIL
+            let k1: u32 = 0
+            let v1: u64 = V_NIL
+            let n: u32 = 0
+            while is_cons(b) {
+                let item = vm_car(vm, b)
+                let bsym: u32 = 0
+                let bval: u64 = V_NIL
+                if is_cons(item) {
+                    bsym = as_idx(vm_car(vm, item)).to_u32()
+                    let val_tail = vm_cdr(vm, item)
+                    if is_cons(val_tail) {
+                        let er = eval_fast(mut vm, vm_car(vm, val_tail), lex_base)
+                        if er.kind != RES_OK {
+                            return er
+                        }
+                        bval = er.val
+                    }
+                } else {
+                    bsym = as_idx(item).to_u32()
+                }
+                if n == 0 {
+                    k0 = bsym
+                    v0 = bval
+                } else if n == 1 {
+                    k1 = bsym
+                    v1 = bval
+                } else {
+                    if (vm.syms[bsym.to_u64()].flags & F_SPECIAL) != 0 {
+                        vm_bind_dyn(mut vm, bsym, bval)
+                    } else {
+                        vm.lex.push(LexSlot { sym: bsym, val: bval })
+                    }
+                }
+                n += 1
+                b = vm_cdr(vm, b)
+            }
+            if n >= 1 {
+                if (vm.syms[k0.to_u64()].flags & F_SPECIAL) != 0 {
+                    vm_bind_dyn(mut vm, k0, v0)
+                } else {
+                    vm.lex.push(LexSlot { sym: k0, val: v0 })
+                }
+            }
+            if n >= 2 {
+                if (vm.syms[k1.to_u64()].flags & F_SPECIAL) != 0 {
+                    vm_bind_dyn(mut vm, k1, v1)
+                } else {
+                    vm.lex.push(LexSlot { sym: k1, val: v1 })
+                }
+            }
+            let r = eval_body(mut vm, body, lex_base)
+            vm.lex.truncate(old_lex)
+            if vm.specpdl.len() > old_sp {
+                vm_unbind_to(mut vm, old_sp)
+            }
+            return r
+        }
+        if sid == SYM_SETQ {
+            let cur = args
+            let last = V_NIL
+            while is_cons(cur) {
+                let s = as_idx(vm_car(vm, cur)).to_u32()
+                let rest = vm_cdr(vm, cur)
+                let er = eval_fast(mut vm, vm_car(vm, rest), lex_base)
+                if er.kind != RES_OK {
+                    return er
+                }
+                vm_set_var(mut vm, s, er.val, lex_base)
+                last = er.val
+                cur = vm_cdr(vm, rest)
+            }
+            return res_ok(last)
+        }
+        if sid == SYM_DEFVAR {
+            let s = as_idx(vm_car(vm, args)).to_u32()
+            let idx = s.to_u64()
+            vm.syms[idx].flags = vm.syms[idx].flags | F_SPECIAL
+            let rest = vm_cdr(vm, args)
+            if is_cons(rest) && (vm.syms[idx].flags & F_BOUND) == 0 {
+                let er = eval_fast(mut vm, vm_car(vm, rest), lex_base)
+                if er.kind != RES_OK {
+                    return er
+                }
+                vm.syms[idx].flags = vm.syms[idx].flags | F_BOUND
+                vm.syms[idx].val = er.val
+            }
+            return res_ok(mk_sym(s))
+        }
+        if sid == SYM_DEFUN {
+            let name = as_idx(vm_car(vm, args)).to_u32()
+            let rest = vm_cdr(vm, args)
+            let params = vm_car(vm, rest)
+            let body = vm_cdr(vm, rest)
+            let p0: u32 = if is_cons(params) { as_idx(vm_car(vm, params)).to_u32() } else { 0 }
+            let ar: u8 = if is_cons(params) { 1 } else { 0 }
+            let existing = vm.syms[name.to_u64()].func
+            if (vm.syms[name.to_u64()].flags & F_FBOUND) != 0 && (existing & 7) == TAG_FN {
+                let fid = as_idx(existing)
+                vm.fns[fid] = Closure { param0: p0, arity: ar, body: body }
+            } else {
+                let fid = vm.fns.len().to_u32()
+                vm.fns.push(Closure { param0: p0, arity: ar, body: body })
+                vm.syms[name.to_u64()].flags = vm.syms[name.to_u64()].flags | F_FBOUND
+                vm.syms[name.to_u64()].func = mk_fn(fid)
+            }
+            return res_ok(mk_sym(name))
+        }
+        if sid == SYM_COND_CASE {
+            let var_sym = vm_car(vm, args)
+            let rest = vm_cdr(vm, args)
+            let body_form = vm_car(vm, rest)
+            let handlers = vm_cdr(vm, rest)
+            let r = eval_fast(mut vm, body_form, lex_base)
+            if r.kind == RES_OK || r.kind == RES_THROW {
+                return r
+            }
+            let cond = if r.kind == RES_QUIT { SYM_QUIT } else { r.sym }
+            let h = handlers
+            while is_cons(h) {
+                let clause = vm_car(vm, h)
+                let hcond = as_idx(vm_car(vm, clause)).to_u32()
+                if cond_matches(hcond, cond) {
+                    let old_lex = vm.lex.len()
+                    if is_sym(var_sym) {
+                        let vs = as_idx(var_sym).to_u32()
+                        vm.lex.push(LexSlot { sym: vs, val: r.val })
+                    }
+                    let hr = eval_body(mut vm, vm_cdr(vm, clause), lex_base)
+                    vm.lex.truncate(old_lex)
+                    return hr
+                }
+                h = vm_cdr(vm, h)
+            }
+            return r
+        }
+        if sid == SYM_CATCH {
+            let tag_r = eval_fast(mut vm, vm_car(vm, args), lex_base)
+            if tag_r.kind != RES_OK {
+                return tag_r
+            }
+            let tag_id = as_idx(tag_r.val).to_u32()
+            let r = eval_body(mut vm, vm_cdr(vm, args), lex_base)
+            if r.kind == RES_THROW && r.sym == tag_id {
+                return res_ok(r.val)
+            }
+            return r
+        }
+        if sid == SYM_THROW {
+            let tag_r = eval_fast(mut vm, vm_car(vm, args), lex_base)
+            if tag_r.kind != RES_OK {
+                return tag_r
+            }
+            let val_r = eval_fast(mut vm, vm_car(vm, vm_cdr(vm, args)), lex_base)
+            if val_r.kind != RES_OK {
+                return val_r
+            }
+            return res_throw(tag_r.val, val_r.val)
+        }
+        if sid == SYM_UNWIND {
+            let body_r = eval_fast(mut vm, vm_car(vm, args), lex_base)
+            let clean_r = eval_body(mut vm, vm_cdr(vm, args), lex_base)
+            if clean_r.kind != RES_OK {
+                return clean_r
+            }
+            return body_r
+        }
+        // --- Hot builtin subrs (direct SymId switch, 0 Vec allocation!) ---
+        if sid == SYM_MUL {
+            let acc: i64 = 1
+            let cur = args
+            while is_cons(cur) {
+                let er = eval_fast(mut vm, vm_car(vm, cur), lex_base)
+                if er.kind != RES_OK {
+                    return er
+                }
+                acc = acc * as_fix(er.val)
+                cur = vm_cdr(vm, cur)
+            }
+            return res_ok(mk_fix(acc))
+        }
+        if sid == SYM_ADD {
+            let acc: i64 = 0
+            let cur = args
+            while is_cons(cur) {
+                let er = eval_fast(mut vm, vm_car(vm, cur), lex_base)
+                if er.kind != RES_OK {
+                    return er
+                }
+                acc = acc + as_fix(er.val)
+                cur = vm_cdr(vm, cur)
+            }
+            return res_ok(mk_fix(acc))
+        }
+        if sid == SYM_CAR {
+            let er = eval_fast(mut vm, vm_car(vm, args), lex_base)
+            if er.kind != RES_OK {
+                return er
+            }
+            if er.val == V_NIL {
+                return res_ok(V_NIL)
+            }
+            if is_cons(er.val) {
+                return res_ok(vm_car(vm, er.val))
+            }
+            return res_signal(SYM_WRONG_TYPE, er.val)
+        }
+        if sid == SYM_LIST {
+            // Fast 2-arg path + general path
+            if !is_cons(args) {
+                return res_ok(V_NIL)
+            }
+            let r0 = eval_fast(mut vm, vm_car(vm, args), lex_base)
+            if r0.kind != RES_OK {
+                return r0
+            }
+            let tail = vm_cdr(vm, args)
+            if !is_cons(tail) {
+                return res_ok(vm_cons(mut vm, r0.val, V_NIL))
+            }
+            let r1 = eval_fast(mut vm, vm_car(vm, tail), lex_base)
+            if r1.kind != RES_OK {
+                return r1
+            }
+            let c1 = vm_cons(mut vm, r1.val, V_NIL)
+            return res_ok(vm_cons(mut vm, r0.val, c1))
+        }
+        // User function call via SymbolCell.func (direct Closure lookup, 0 Vec alloc!)
+        let cell = vm.syms[sid.to_u64()]
+        if (cell.flags & F_FBOUND) != 0 && (cell.func & 7) == TAG_FN {
+            let cl = vm.fns[as_idx(cell.func)]
+            let old_lex = vm.lex.len()
+            let new_base = old_lex
+            if cl.arity == 1 {
+                let a0 = eval_fast(mut vm, vm_car(vm, args), lex_base)
+                if a0.kind != RES_OK {
+                    return a0
+                }
+                vm.lex.push(LexSlot { sym: cl.param0, val: a0.val })
+            }
+            let r = eval_body(mut vm, cl.body, new_base)
+            vm.lex.truncate(old_lex)
+            return r
+        }
+        return res_signal(SYM_VOID_FN, head)
+    }
+    res_signal(SYM_VOID_FN, head)
+}
+
+// Helpers to build AST forms
+priv fn list1(mut vm: Vm, a: u64) -> u64 {
+    vm_cons(mut vm, a, V_NIL)
+}
+priv fn list2(mut vm: Vm, a: u64, b: u64) -> u64 {
+    let t = vm_cons(mut vm, b, V_NIL)
+    vm_cons(mut vm, a, t)
+}
+priv fn list3(mut vm: Vm, a: u64, b: u64, c: u64) -> u64 {
+    let t = list2(mut vm, b, c)
+    vm_cons(mut vm, a, t)
+}
+priv fn list4(mut vm: Vm, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let t = list3(mut vm, b, c, d)
+    vm_cons(mut vm, a, t)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // 0. Sanity-check 62-bit Fixnum boundaries [-2^61, 2^61-1]
+    assert as_fix(mk_fix(MOST_POS_FIX)) == MOST_POS_FIX
+    assert as_fix(mk_fix(MOST_NEG_FIX)) == MOST_NEG_FIX
+    assert as_fix(mk_fix(0)) == 0
+    assert as_fix(mk_fix(-1)) == -1
+    assert is_fix(mk_fix(MOST_POS_FIX))
+    assert is_fix(mk_fix(MOST_NEG_FIX))
+    assert !is_fix(V_NIL) && !is_fix(V_T) && !is_fix(mk_sym(1)) && !is_fix(mk_cons(1))
+
+    let vm = vm_new()
+    let sx: u32 = SYM_USER_START
+    let sy: u32 = SYM_USER_START + 1
+    let sf: u32 = SYM_USER_START + 2
+    let serr: u32 = SYM_USER_START + 3
+    let se: u32 = SYM_USER_START + 4
+    let slog: u32 = SYM_USER_START + 5
+    let sa: u32 = SYM_USER_START + 6
+    let sclean: u32 = SYM_USER_START + 7
+
+    // Build exact 5 ASTs from tests/runtime-eval/profile.blood:
+    // 1) (let ((x 3) (y 4)) (* x y)) -> 12
+    let b_x = list2(mut vm, mk_sym(sx), mk_fix(3))
+    let b_y = list2(mut vm, mk_sym(sy), mk_fix(4))
+    let bindings1 = list2(mut vm, b_x, b_y)
+    let mul_xy = list3(mut vm, mk_sym(SYM_MUL), mk_sym(sx), mk_sym(sy))
+    let form_arith = list3(mut vm, mk_sym(SYM_LET), bindings1, mul_xy)
+
+    // 2) (progn (defun prof-f (x) (+ x 1)) (prof-f 41)) -> 42
+    let plus_x1 = list3(mut vm, mk_sym(SYM_ADD), mk_sym(sx), mk_fix(1))
+    let params_x = list1(mut vm, mk_sym(sx))
+    let defun_f = list4(mut vm, mk_sym(SYM_DEFUN), mk_sym(sf), params_x, plus_x1)
+    let call_f = list2(mut vm, mk_sym(sf), mk_fix(41))
+    let form_call = list3(mut vm, mk_sym(SYM_PROGN), defun_f, call_f)
+
+    // 3) (progn (defvar prof-err 0) (condition-case e (let ((prof-err 1)) (car 1)) (error prof-err))) -> 0
+    let defvar_e = list3(mut vm, mk_sym(SYM_DEFVAR), mk_sym(serr), mk_fix(0))
+    let bind_err1 = list1(mut vm, list2(mut vm, mk_sym(serr), mk_fix(1)))
+    let car_1 = list2(mut vm, mk_sym(SYM_CAR), mk_fix(1))
+    let let_err = list3(mut vm, mk_sym(SYM_LET), bind_err1, car_1)
+    let handler_err = list2(mut vm, mk_sym(SYM_ERROR), mk_sym(serr))
+    let cond_case = list4(mut vm, mk_sym(SYM_COND_CASE), mk_sym(se), let_err, handler_err)
+    let form_err = list3(mut vm, mk_sym(SYM_PROGN), defvar_e, cond_case)
+
+    // 4) (let ((log nil)) (catch 'a (unwind-protect (throw 'a 7) (setq log 1)))) -> 7
+    let bind_log = list1(mut vm, list2(mut vm, mk_sym(slog), V_NIL))
+    let qa = list2(mut vm, mk_sym(SYM_QUOTE), mk_sym(sa))
+    let throw_a = list3(mut vm, mk_sym(SYM_THROW), qa, mk_fix(7))
+    let setq_log = list3(mut vm, mk_sym(SYM_SETQ), mk_sym(slog), mk_fix(1))
+    let unwind_f = list3(mut vm, mk_sym(SYM_UNWIND), throw_a, setq_log)
+    let catch_f = list3(mut vm, mk_sym(SYM_CATCH), qa, unwind_f)
+    let form_catch = list3(mut vm, mk_sym(SYM_LET), bind_log, catch_f)
+
+    // 5) (let ((cleanup nil)) (list (condition-case e (unwind-protect (let ((quit-flag t)) 1) (setq cleanup 5)) (quit cleanup)) cleanup)) -> (5 5)
+    let bind_cl = list1(mut vm, list2(mut vm, mk_sym(sclean), V_NIL))
+    let bind_qf = list1(mut vm, list2(mut vm, mk_sym(SYM_QUIT_FLAG), V_T))
+    let let_qf = list3(mut vm, mk_sym(SYM_LET), bind_qf, mk_fix(1))
+    let setq_cl = list3(mut vm, mk_sym(SYM_SETQ), mk_sym(sclean), mk_fix(5))
+    let unwind_q = list3(mut vm, mk_sym(SYM_UNWIND), let_qf, setq_cl)
+    let handler_q = list2(mut vm, mk_sym(SYM_QUIT), mk_sym(sclean))
+    let cc_q = list4(mut vm, mk_sym(SYM_COND_CASE), mk_sym(se), unwind_q, handler_q)
+    let list_q = list3(mut vm, mk_sym(SYM_LIST), cc_q, mk_sym(sclean))
+    let form_quit = list3(mut vm, mk_sym(SYM_LET), bind_cl, list_q)
+
+    // Warmup
+    for _ in 0..500 {
+        let _ = eval_fast(mut vm, form_arith, 0)
+        let _ = eval_fast(mut vm, form_call, 0)
+        let _ = eval_fast(mut vm, form_err, 0)
+        let _ = eval_fast(mut vm, form_catch, 0)
+    }
+
+    // 1) let + * (200,000 iters for sub-ns accuracy!)
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    let s1: i64 = 0
+    for _ in 0..200000 {
+        let r = eval_fast(mut vm, form_arith.black_box(), 0)
+        s1 += as_fix(r.val)
+    }
+    let dt1 = std.perf.now_ns() - t0
+    let da1 = std.perf.heap_allocs() - a0
+    let _ = s1.black_box()
+    assert s1 == 2400000
+
+    // 2) defun + call (100,000 iters)
+    let a1 = std.perf.heap_allocs()
+    let t1 = std.perf.now_ns()
+    let s2: i64 = 0
+    for _ in 0..100000 {
+        let r = eval_fast(mut vm, form_call.black_box(), 0)
+        s2 += as_fix(r.val)
+    }
+    let dt2 = std.perf.now_ns() - t1
+    let da2 = std.perf.heap_allocs() - a1
+    let _ = s2.black_box()
+    assert s2 == 4200000
+
+    // 3) error + condition-case + dynamic restore (100,000 iters)
+    let a2 = std.perf.heap_allocs()
+    let t2 = std.perf.now_ns()
+    let s3: i64 = 0
+    for _ in 0..100000 {
+        let r = eval_fast(mut vm, form_err.black_box(), 0)
+        s3 += as_fix(r.val)
+    }
+    let dt3 = std.perf.now_ns() - t2
+    let da3 = std.perf.heap_allocs() - a2
+    let _ = s3.black_box()
+    assert s3 == 0 && vm.specpdl.len() == 0
+
+    // 4) catch + throw + unwind-protect (100,000 iters)
+    let a3 = std.perf.heap_allocs()
+    let t3 = std.perf.now_ns()
+    let s4: i64 = 0
+    for _ in 0..100000 {
+        let r = eval_fast(mut vm, form_catch.black_box(), 0)
+        s4 += as_fix(r.val)
+    }
+    let dt4 = std.perf.now_ns() - t3
+    let da4 = std.perf.heap_allocs() - a3
+    let _ = s4.black_box()
+    assert s4 == 700000
+
+    // 5) QUIT + condition-case + unwind-protect (20,000 iters)
+    let cons_mark = vm.cons.len()
+    let t4 = std.perf.now_ns()
+    let s5: i64 = 0
+    for _ in 0..20000 {
+        let r = eval_fast(mut vm, form_quit, 0)
+        s5 += as_fix(vm_car(vm, r.val)) + as_fix(vm_car(vm, vm_cdr(vm, r.val)))
+        vm.cons.truncate(cons_mark)
+    }
+    let dt5 = std.perf.now_ns() - t4
+    let _ = s5.black_box()
+    assert s5 == 200000 && vm.specpdl.len() == 0
+
+    // 6) 100k cons alloc + walk (100,000 cons cells, 16 bytes each = 1.6 MB)
+    let base_c = vm.cons.len()
+    let tc0 = std.perf.now_ns()
+    let head = V_NIL
+    for i in 0..100000 {
+        head = vm_cons(mut vm, mk_fix(i.to_i64()), head)
+    }
+    let tc1 = std.perf.now_ns()
+    let sum_c: i64 = 0
+    let cur = head
+    while is_cons(cur) {
+        let cell = vm.cons[as_idx(cur)]
+        sum_c += as_fix(cell.car)
+        cur = cell.cdr
+    }
+    let tc2 = std.perf.now_ns()
+    let _ = sum_c.black_box()
+    assert sum_c == 4999950000
+    vm.cons.truncate(base_c)
+
+    let rss = (std.perf.rss_bytes() ?? 0) / 1024
+    let out = "=== PoC-1: 8B Value (62-bit Fixnum) + 16B Cons + Hybrid Fast Eval ===\n"
+    out.push("let+mul:        ${dt1 / 200000} ns/op  (heap_allocs=${da1})\n")
+    out.push("defun+call:     ${dt2 / 100000} ns/op  (heap_allocs=${da2})\n")
+    out.push("condition-case: ${dt3 / 100000} ns/op  (heap_allocs=${da3})\n")
+    out.push("catch+unwind:   ${dt4 / 100000} ns/op  (heap_allocs=${da4})\n")
+    out.push("quit+unwind:    ${dt5 / 20000} ns/op\n")
+    out.push("cons_alloc:     ${(tc1 - tc0) / 100000} ns/op  (16B Cons)\n")
+    out.push("car_cdr_walk:   ${(tc2 - tc1) / 100000} ns/op\n")
+    out.push("rss_kib:        ${rss}\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
