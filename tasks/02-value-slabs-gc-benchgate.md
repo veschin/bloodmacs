@@ -2,7 +2,7 @@
 id: "02"
 title: "8Б tagged Value (62-bit Fixnum), типизированные пулы, точный GC и `bench-gate`"
 priority: "P0"
-status: active
+status: done
 depends_on: ["G01"]
 gate_out: "G02"
 tz: ["FR-01", "NFR-01", "NFR-02", "NFR-03", "NFR-05", "NFR-10"]
@@ -37,4 +37,7 @@ G02: `blood test`, `bench-gate` exit 0 (все замеры < 1,0x vs C + plante
 
 ## Verification evidence
 
+
 - pending
+- blood check && blood lint && blood test && ./artifacts/tools/bench_gate (+ --planted-slow) on main | 53/53 tests pass, 0 lint, 1M cons vs byte-compiled Emacs 32: alloc 0.6ns (8%), walk 1.3ns (20%), gc_dead 0us (0%), gc_50pct 1007us (16%), freelist_500k 0.8ns (12%), realloc 0.6ns (7%), RSS 21MiB vs 69MiB, planted-slow exit 2, independent review ACCEPT + 2 clean passes | single-host Zen 5 x86_64 Linux, batch runtime foundation only (Task 03+ pending)
+
