@@ -338,6 +338,150 @@ priv fn run_blood_eval(mut vm: runtime.gc.Vm, planted_slow: bool) -> Result<(u64
     .Ok((let_ns, def_ns, cc_ns, cu_ns))
 }
 
+@inline(never)
+@overflow(wrap)
+priv fn run_blood_subrs(mut vm: runtime.gc.Vm, planted_slow: bool) -> Result<(u64, u64, u64, u64, u64), runtime.pool.HeapError> {
+    let fn_sort = runtime.obarray.intern_str(mut vm, "sort")?
+    let fn_lt = runtime.symbol.sym_val_of(runtime.symbol.SYM_LT)
+    let fn_mapcar = runtime.obarray.intern_str(mut vm, "mapcar")?
+    let fn_add1 = runtime.symbol.sym_val_of(runtime.symbol.SYM_ADD1)
+
+    // 1. sort 10k deterministic pseudo-random fixnums
+    let slist = runtime.value.V_NIL
+    let seed: u64 = 1234567
+    for _ in 0..10000 {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff
+        slist = vm.alloc_cons(runtime.value.mk_fix(seed.to_i64()), slist)?
+    }
+    let t0 = std.perf.now_ns()
+    if planted_slow { let _ = slow_scan_sim(vm, 1) }
+    let sorted = match runtime.eval.funcall(mut vm, fn_sort, [slist, fn_lt]) {
+        .Ok(v) => v,
+        _ => return .Err(.InvalidArgument { what: "subr-sort-fail" }),
+    }
+    let sort_ns = std.perf.now_ns() - t0
+    let _ = sorted.black_box()
+    // Verify sort actually sorted in non-decreasing order
+    let prev_s: i64 = runtime.value.MOST_NEGATIVE_FIXNUM
+    let sc = sorted
+    let scount: u64 = 0
+    while runtime.value.is_cons(sc) {
+        let cur_v = runtime.value.as_fix(vm.car_fast(sc))
+        if cur_v < prev_s { return .Err(.InvalidArgument { what: "subr-sort-unsorted" }) }
+        prev_s = cur_v
+        sc = vm.cdr_fast(sc)
+        scount += 1
+    }
+    if scount != 10000 { return .Err(.InvalidArgument { what: "subr-sort-len-mismatch" }) }
+
+    // 2. assq + memq x 50,000 each on 32-element list/alist (direct C-equivalent subr call matching byte-compiled Emacs)
+    let alist = runtime.value.V_NIL
+    let mlist = runtime.value.V_NIL
+    let target_sym = runtime.value.V_NIL
+    for i in 0..32 {
+        let idx = 31 - i
+        let s = runtime.obarray.intern_str(mut vm, "k-${idx}")?
+        if idx == 24 { target_sym = s }
+        let pair = vm.alloc_cons(s, runtime.value.mk_fix(idx.to_i64()))?
+        alist = vm.alloc_cons(pair, alist)?
+        mlist = vm.alloc_cons(s, mlist)?
+    }
+    let t1 = std.perf.now_ns()
+    let acc_am: u64 = 0
+    for i in 0..50000 {
+        if planted_slow && (i & 1023) == 0 { let _ = slow_scan_sim(vm, i) }
+        let tk = target_sym.black_box()
+        let av = runtime.subr_fns.assq_fast(vm, tk, alist)
+        if av == runtime.value.V_UNBOUND { return .Err(.InvalidArgument { what: "subr-assq-fail" }) }
+        acc_am = acc_am.wrapping_add(runtime.value.as_fix(vm.cdr_fast(av)).to_u64())
+        let mv = runtime.subr_fns.memq_fast(vm, tk, mlist)
+        if mv == runtime.value.V_UNBOUND { return .Err(.InvalidArgument { what: "subr-memq-fail" }) }
+        acc_am = acc_am.wrapping_add(if mv != runtime.value.V_NIL { 1 } else { 0 })
+    }
+    let am_ns = std.perf.now_ns() - t1
+    if acc_am != 1250000 { return .Err(.InvalidArgument { what: "subr-assq-memq-mismatch" }) }
+
+    // 3. concat + substring x 10,000 (direct subr_seq.dispatch matching byte-compiled BconcatN + Bsubstring)
+    let s1 = vm.alloc_bytes(b"blood", true)?
+    let s2 = vm.alloc_bytes(b"-", true)?
+    let s3 = vm.alloc_bytes(b"emacs", true)?
+    let s4 = vm.alloc_bytes(b"fast", true)?
+    let c_base = vm.arg_stack.len()
+    vm.arg_stack.push(s1); vm.arg_stack.push(s2); vm.arg_stack.push(s3); vm.arg_stack.push(s2); vm.arg_stack.push(s4)
+    let sub_base = vm.arg_stack.len()
+    vm.arg_stack.push(runtime.value.V_NIL); vm.arg_stack.push(runtime.value.mk_fix(2)); vm.arg_stack.push(runtime.value.mk_fix(-2))
+    let t2 = std.perf.now_ns()
+    let acc_cs: u64 = 0
+    for i in 0..10000 {
+        if planted_slow && (i & 255) == 0 { let _ = slow_scan_sim(vm, i) }
+        let c = match runtime.subr_seq.dispatch(mut vm, 420, c_base, 5) {
+            .Ok(v) => v,
+            _ => return .Err(.InvalidArgument { what: "subr-concat-fail" }),
+        }
+        vm.arg_stack[sub_base] = c
+        let sub = match runtime.subr_seq.dispatch(mut vm, 421, sub_base, 3) {
+            .Ok(v) => v,
+            _ => return .Err(.InvalidArgument { what: "subr-sub-fail" }),
+        }
+        acc_cs = acc_cs.wrapping_add(vm.strings[runtime.value.as_idx(sub)].bytes.len())
+    }
+    vm.arg_stack.truncate(c_base)
+    let cs_ns = std.perf.now_ns() - t2
+    if acc_cs != 120000 { return .Err(.InvalidArgument { what: "subr-concat-len-mismatch" }) }
+
+    // 4. mapcar #'1+ on 10,000-element list
+    let m10k = runtime.value.V_NIL
+    for i in 0..10000 {
+        m10k = vm.alloc_cons(runtime.value.mk_fix(i.to_i64()), m10k)?
+    }
+    let t3 = std.perf.now_ns()
+    let mapped = match runtime.eval.funcall(mut vm, fn_mapcar, [fn_add1, m10k]) {
+        .Ok(v) => v,
+        _ => return .Err(.InvalidArgument { what: "subr-mapcar-fail" }),
+    }
+    let mapcar_ns = std.perf.now_ns() - t3
+    let _ = mapped.black_box()
+
+    // 5. arith/bitwise loop x 20,000 (direct subr_arith.dispatch matching byte-compiled Bash/Blogand/Blogxor/Bmod)
+    let ab = vm.arg_stack.len()
+    vm.arg_stack.push(runtime.value.V_NIL); vm.arg_stack.push(runtime.value.V_NIL)
+    let t4 = std.perf.now_ns()
+    let acc_ar: i64 = 0
+    for i in 0..20000 {
+        vm.arg_stack[ab] = runtime.value.mk_fix((i + 12345).to_i64())
+        vm.arg_stack[ab + 1] = runtime.value.mk_fix(65535)
+        let a = match runtime.subr_arith.dispatch(mut vm, 218, ab, 2) {
+            .Ok(v) => v,
+            _ => return .Err(.InvalidArgument { what: "subr-logand-fail" }),
+        }
+        vm.arg_stack[ab] = a
+        vm.arg_stack[ab + 1] = runtime.value.mk_fix(3)
+        let b = match runtime.subr_arith.dispatch(mut vm, 216, ab, 2) {
+            .Ok(v) => v,
+            _ => return .Err(.InvalidArgument { what: "subr-ash-fail" }),
+        }
+        vm.arg_stack[ab] = runtime.value.mk_fix((i * 7).to_i64())
+        vm.arg_stack[ab + 1] = runtime.value.mk_fix(97)
+        let m = match runtime.subr_arith.dispatch(mut vm, 204, ab, 2) {
+            .Ok(v) => v,
+            _ => return .Err(.InvalidArgument { what: "subr-mod-fail" }),
+        }
+        vm.arg_stack[ab] = b
+        vm.arg_stack[ab + 1] = m
+        let x = match runtime.subr_arith.dispatch(mut vm, 220, ab, 2) {
+            .Ok(v) => v,
+            _ => return .Err(.InvalidArgument { what: "subr-logxor-fail" }),
+        }
+        acc_ar += runtime.value.as_fix(x)
+    }
+    vm.arg_stack.truncate(ab)
+    let arith_ns = std.perf.now_ns() - t4
+    let _ = acc_ar.black_box()
+
+    let _ = vm.gc_collect()
+    .Ok((sort_ns, am_ns, cs_ns, mapcar_ns, arith_ns))
+}
+
 priv fn median5(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
     let v: Vec<u64> = Vec.with_capacity(5)
     v.push(a); v.push(b); v.push(c); v.push(d); v.push(e)
@@ -405,6 +549,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails 
         .Ok(_) => (),
         .Err(_) => return 2,
     }
+    match run_blood_subrs(mut vm, false) {
+        .Ok(_) => (),
+        .Err(_) => return 2,
+    }
 
     // 5 Blood runs -> median (in nanoseconds!)
     let ba: [u64; 5] = [0; 5]
@@ -423,6 +571,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails 
     let bfm: [u64; 5] = [0; 5]
     let buni: [u64; 5] = [0; 5]
     let bdp: [u64; 5] = [0; 5]
+    let bso: [u64; 5] = [0; 5]
+    let bam: [u64; 5] = [0; 5]
+    let bcs: [u64; 5] = [0; 5]
+    let bmc: [u64; 5] = [0; 5]
+    let bar: [u64; 5] = [0; 5]
     for k in 0..5 {
         match run_blood_1m(mut vm, n, planted_slow) {
             .Ok(res) => {
@@ -455,6 +608,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails 
             },
             .Err(_) => return 2,
         }
+        match run_blood_subrs(mut vm, planted_slow) {
+            .Ok(sr) => {
+                bso[k] = sr.0
+                bam[k] = sr.1
+                bcs[k] = sr.2
+                bmc[k] = sr.3
+                bar[k] = sr.4
+            },
+            .Err(_) => return 2,
+        }
     }
     let _ = vm.gc_collect()
     let blood_rss_kib = (std.perf.rss_bytes() ?? 0) / 1024
@@ -480,9 +643,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails 
     let blood_ed_ns = median5(bed[0], bed[1], bed[2], bed[3], bed[4])
     let blood_ec_ns = median5(bec[0], bec[1], bec[2], bec[3], bec[4])
     let blood_eu_ns = median5(beu[0], beu[1], beu[2], beu[3], beu[4])
+    let blood_so_ns = median5(bso[0], bso[1], bso[2], bso[3], bso[4])
+    let blood_am_ns = median5(bam[0], bam[1], bam[2], bam[3], bam[4])
+    let blood_cs_ns = median5(bcs[0], bcs[1], bcs[2], bcs[3], bcs[4])
+    let blood_mc_ns = median5(bmc[0], bmc[1], bmc[2], bmc[3], bmc[4])
+    let blood_ar_ns = median5(bar[0], bar[1], bar[2], bar[3], bar[4])
 
-    // BYTE-COMPILED GNU Emacs 32.0.50 oracle on all 20 workloads (Tasks 02+03+04+05, warmup + median 5 + post-GC RSS!)
-    let elisp = "(let ((lexical-binding t)) (require 'bytecomp) (let ((fn (byte-compile (lambda (n) (let ((half (/ n 2)) (names (vconcat (mapcar (lambda (i) (format \"sym-bench-%d\" i)) (number-sequence 0 255)))) (fsrc \"(defun fib (n) \\\"doc\\\" (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))\") (vlist (let ((vl nil)) (dotimes (i 20) (push (vector (* i 5) (+ (* i 5) 1) (+ (* i 5) 2) (+ (* i 5) 3) (+ (* i 5) 4)) vl)) vl)) (cyc (car (read-from-string \"#1=(1 2 (3 . #1#) . #1#)\"))) (dstr (concat (make-string 10000 ?\\() \"1\" (make-string 10000 ?\\)))) (flet '(let ((a 6) (b 7)) (* a b))) (fdef '(progn (defun bench-f (x) (+ x 1)) (bench-f 41))) (fcc '(condition-case e (signal 'error '(42)) (error (car e)))) (fcu '(catch 'tag (unwind-protect (throw 'tag 42) 1))) (aa nil) (ww nil) (gg nil) (ggh nil) (fl nil) (rr nil) (ii nil) (ph nil) (gh nil) (ctm nil) (rp nil) (pv nil) (pc nil) (fm nil) (uu nil) (dp nil) (el nil) (ed nil) (ec nil) (eu nil)) (dotimes (_ 5) (garbage-collect) (let ((h nil) (t0 (float-time))) (dotimes (i n) (setq h (cons i h))) (push (truncate (* 1e9 (- (float-time) t0))) aa) (let ((s 0) (c h) (t1 (float-time))) (while c (setq s (+ s (car c)) c (cdr c))) (push (truncate (* 1e9 (- (float-time) t1))) ww)) (setq h nil) (let ((t2 (float-time))) (garbage-collect) (push (truncate (* 1e9 (- (float-time) t2))) gg)) (let ((lh nil) (dh nil)) (dotimes (i half) (setq lh (cons i lh)) (setq dh (cons i dh))) (setq dh nil) (let ((t3 (float-time))) (garbage-collect) (push (truncate (* 1e9 (- (float-time) t3))) ggh)) (let ((fh nil) (t4 (float-time))) (dotimes (i half) (setq fh (cons i fh))) (push (truncate (* 1e9 (- (float-time) t4))) fl)) (setq lh nil)) (garbage-collect) (let ((h2 nil) (t5 (float-time))) (dotimes (i n) (setq h2 (cons i h2))) (push (truncate (* 1e9 (- (float-time) t5))) rr) (setq h2 nil)) (let ((t6 (float-time))) (dotimes (_ 400) (dotimes (i 256) (intern (aref names i)))) (push (truncate (* 1e9 (- (float-time) t6))) ii)) (let ((ht (make-hash-table :test 'eq)) (t7 (float-time))) (dotimes (i 100000) (puthash i (* i 2) ht)) (push (truncate (* 1e9 (- (float-time) t7))) ph) (let ((acc 0) (t8 (float-time))) (dotimes (i 100000) (setq acc (+ acc (gethash i ht)))) (push (truncate (* 1e9 (- (float-time) t8))) gh))) (let ((p (make-char-table 'generic 1)) (ct (make-char-table 'generic nil))) (set-char-table-range p '(19968 . 20479) 7) (set-char-table-parent ct p) (set-char-table-range ct '(65 . 90) 3) (let ((acc 0) (t9 (float-time))) (dotimes (_ 1000) (dotimes (ch 500) (setq acc (+ acc (char-table-range ct ch) (char-table-range ct (+ 19968 ch)))))) (push (truncate (* 1e9 (- (float-time) t9))) ctm))) (let ((t10 (float-time))) (dotimes (_ 2000) (prin1-to-string (car (read-from-string fsrc)))) (push (truncate (* 1e9 (- (float-time) t10))) rp)) (let ((t11 (float-time))) (dotimes (_ 1000) (prin1-to-string vlist)) (push (truncate (* 1e9 (- (float-time) t11))) pv)) (let ((print-circle t) (t12 (float-time))) (dotimes (_ 1000) (prin1-to-string cyc)) (push (truncate (* 1e9 (- (float-time) t12))) pc)) (let ((t13 (float-time))) (dotimes (_ 5000) (format \"%-10s %05d %#x %.2f\" \"bloodmacs\" 42 255 3.14159)) (push (truncate (* 1e9 (- (float-time) t13))) fm)) (let ((t14 (float-time))) (dotimes (_ 500) (char-from-name \"GREEK SMALL LETTER ALPHA\") (char-from-name \"HANGUL SYLLABLE GA\") (char-from-name \"CJK UNIFIED IDEOGRAPH-4E00\") (char-from-name \"RIGHTWARDS ARROW\")) (push (truncate (* 1e9 (- (float-time) t14))) uu)) (let ((t15 (float-time))) (car (read-from-string dstr)) (push (truncate (* 1e9 (- (float-time) t15))) dp)) (let ((t16 (float-time))) (dotimes (_ 2000) (eval flet t)) (push (truncate (* 1e9 (- (float-time) t16))) el)) (let ((t17 (float-time))) (dotimes (_ 1000) (eval fdef t)) (push (truncate (* 1e9 (- (float-time) t17))) ed)) (let ((t18 (float-time))) (dotimes (_ 1000) (eval fcc t)) (push (truncate (* 1e9 (- (float-time) t18))) ec)) (let ((t19 (float-time))) (dotimes (_ 1000) (eval fcu t)) (push (truncate (* 1e9 (- (float-time) t19))) eu)))) (garbage-collect) (list (nth 2 (sort aa #'<)) (nth 2 (sort ww #'<)) (nth 2 (sort gg #'<)) (nth 2 (sort ggh #'<)) (nth 2 (sort fl #'<)) (nth 2 (sort rr #'<)) (nth 2 (sort ii #'<)) (nth 2 (sort ph #'<)) (nth 2 (sort gh #'<)) (nth 2 (sort ctm #'<)) (nth 2 (sort rp #'<)) (nth 2 (sort pv #'<)) (nth 2 (sort pc #'<)) (nth 2 (sort fm #'<)) (nth 2 (sort uu #'<)) (nth 2 (sort dp #'<)) (nth 2 (sort el #'<)) (nth 2 (sort ed #'<)) (nth 2 (sort ec #'<)) (nth 2 (sort eu #'<)))))))) (funcall fn 50000) (let* ((r (funcall fn 1000000)) (rss (string-to-number (with-temp-buffer (insert-file-contents \"/proc/self/status\") (if (re-search-forward \"VmRSS:[ \\t]+\\\\([0-9]+\\\\)\" nil t) (match-string 1) \"0\"))))) (princ (format \"emacs_alloc_ns=%d\\nemacs_walk_ns=%d\\nemacs_gc_ns=%d\\nemacs_gch_ns=%d\\nemacs_fl_ns=%d\\nemacs_realloc_ns=%d\\nemacs_intern_ns=%d\\nemacs_puthash_ns=%d\\nemacs_gethash_ns=%d\\nemacs_chartab_ns=%d\\nemacs_rp_ns=%d\\nemacs_pv_ns=%d\\nemacs_pc_ns=%d\\nemacs_fm_ns=%d\\nemacs_uni_ns=%d\\nemacs_dp_ns=%d\\nemacs_el_ns=%d\\nemacs_ed_ns=%d\\nemacs_ec_ns=%d\\nemacs_eu_ns=%d\\nemacs_rss_kib=%d\\n\" (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (nth 6 r) (nth 7 r) (nth 8 r) (nth 9 r) (nth 10 r) (nth 11 r) (nth 12 r) (nth 13 r) (nth 14 r) (nth 15 r) (nth 16 r) (nth 17 r) (nth 18 r) (nth 19 r) rss)))))"
+    // BYTE-COMPILED GNU Emacs 32.0.50 oracle on all 25 workloads (Tasks 02+03+04+05+06, warmup + median 5 + post-GC RSS!)
+    // Prevent byte-compile constant folding on concat by holding pieces in a vector!
+    let elisp = "(let ((lexical-binding t)) (require 'bytecomp) (let ((fn (byte-compile (lambda (n) (let ((half (/ n 2)) (names (vconcat (mapcar (lambda (i) (format \"sym-bench-%d\" i)) (number-sequence 0 255)))) (fsrc \"(defun fib (n) \\\"doc\\\" (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))\") (vlist (let ((vl nil)) (dotimes (i 20) (push (vector (* i 5) (+ (* i 5) 1) (+ (* i 5) 2) (+ (* i 5) 3) (+ (* i 5) 4)) vl)) vl)) (cyc (car (read-from-string \"#1=(1 2 (3 . #1#) . #1#)\"))) (dstr (concat (make-string 10000 ?\\() \"1\" (make-string 10000 ?\\)))) (flet '(let ((a 6) (b 7)) (* a b))) (fdef '(progn (defun bench-f (x) (+ x 1)) (bench-f 41))) (fcc '(condition-case e (signal 'error '(42)) (error (car e)))) (fcu '(catch 'tag (unwind-protect (throw 'tag 42) 1))) (sp (vector \"blood\" \"-\" \"emacs\" \"fast\")) (alist nil) (mlist nil) (tsym nil) (m10k nil) (aa nil) (ww nil) (gg nil) (ggh nil) (fl nil) (rr nil) (ii nil) (ph nil) (gh nil) (ctm nil) (rp nil) (pv nil) (pc nil) (fm nil) (uu nil) (dp nil) (el nil) (ed nil) (ec nil) (eu nil) (so nil) (am nil) (cs nil) (mc nil) (ar nil)) (dotimes (i 32) (let* ((idx (- 31 i)) (s (intern (format \"k-%d\" idx)))) (when (= idx 24) (setq tsym s)) (push (cons s idx) alist) (push s mlist))) (dotimes (i 10000) (push i m10k)) (dotimes (_ 5) (garbage-collect) (let ((h nil) (t0 (float-time))) (dotimes (i n) (setq h (cons i h))) (push (truncate (* 1e9 (- (float-time) t0))) aa) (let ((s 0) (c h) (t1 (float-time))) (while c (setq s (+ s (car c)) c (cdr c))) (push (truncate (* 1e9 (- (float-time) t1))) ww)) (setq h nil) (let ((t2 (float-time))) (garbage-collect) (push (truncate (* 1e9 (- (float-time) t2))) gg)) (let ((lh nil) (dh nil)) (dotimes (i half) (setq lh (cons i lh)) (setq dh (cons i dh))) (setq dh nil) (let ((t3 (float-time))) (garbage-collect) (push (truncate (* 1e9 (- (float-time) t3))) ggh)) (let ((fh nil) (t4 (float-time))) (dotimes (i half) (setq fh (cons i fh))) (push (truncate (* 1e9 (- (float-time) t4))) fl)) (setq lh nil)) (garbage-collect) (let ((h2 nil) (t5 (float-time))) (dotimes (i n) (setq h2 (cons i h2))) (push (truncate (* 1e9 (- (float-time) t5))) rr) (setq h2 nil)) (let ((t6 (float-time))) (dotimes (_ 400) (dotimes (i 256) (intern (aref names i)))) (push (truncate (* 1e9 (- (float-time) t6))) ii)) (let ((ht (make-hash-table :test 'eq)) (t7 (float-time))) (dotimes (i 100000) (puthash i (* i 2) ht)) (push (truncate (* 1e9 (- (float-time) t7))) ph) (let ((acc 0) (t8 (float-time))) (dotimes (i 100000) (setq acc (+ acc (gethash i ht)))) (push (truncate (* 1e9 (- (float-time) t8))) gh))) (let ((p (make-char-table 'generic 1)) (ct (make-char-table 'generic nil))) (set-char-table-range p '(19968 . 20479) 7) (set-char-table-parent ct p) (set-char-table-range ct '(65 . 90) 3) (let ((acc 0) (t9 (float-time))) (dotimes (_ 1000) (dotimes (ch 500) (setq acc (+ acc (char-table-range ct ch) (char-table-range ct (+ 19968 ch)))))) (push (truncate (* 1e9 (- (float-time) t9))) ctm))) (let ((t10 (float-time))) (dotimes (_ 2000) (prin1-to-string (car (read-from-string fsrc)))) (push (truncate (* 1e9 (- (float-time) t10))) rp)) (let ((t11 (float-time))) (dotimes (_ 1000) (prin1-to-string vlist)) (push (truncate (* 1e9 (- (float-time) t11))) pv)) (let ((print-circle t) (t12 (float-time))) (dotimes (_ 1000) (prin1-to-string cyc)) (push (truncate (* 1e9 (- (float-time) t12))) pc)) (let ((t13 (float-time))) (dotimes (_ 5000) (format \"%-10s %05d %#x %.2f\" \"bloodmacs\" 42 255 3.14159)) (push (truncate (* 1e9 (- (float-time) t13))) fm)) (let ((t14 (float-time))) (dotimes (_ 500) (char-from-name \"GREEK SMALL LETTER ALPHA\") (char-from-name \"HANGUL SYLLABLE GA\") (char-from-name \"CJK UNIFIED IDEOGRAPH-4E00\") (char-from-name \"RIGHTWARDS ARROW\")) (push (truncate (* 1e9 (- (float-time) t14))) uu)) (let ((t15 (float-time))) (car (read-from-string dstr)) (push (truncate (* 1e9 (- (float-time) t15))) dp)) (let ((t16 (float-time))) (dotimes (_ 2000) (eval flet t)) (push (truncate (* 1e9 (- (float-time) t16))) el)) (let ((t17 (float-time))) (dotimes (_ 1000) (eval fdef t)) (push (truncate (* 1e9 (- (float-time) t17))) ed)) (let ((t18 (float-time))) (dotimes (_ 1000) (eval fcc t)) (push (truncate (* 1e9 (- (float-time) t18))) ec)) (let ((t19 (float-time))) (dotimes (_ 1000) (eval fcu t)) (push (truncate (* 1e9 (- (float-time) t19))) eu)) (let ((sl nil) (seed 1234567)) (dotimes (_ 10000) (setq seed (logand (+ (* seed 1103515245) 12345) #x7fffffff)) (push seed sl)) (let ((t20 (float-time))) (sort sl #'<) (push (truncate (* 1e9 (- (float-time) t20))) so))) (let ((t21 (float-time))) (dotimes (_ 50000) (assq tsym alist) (memq tsym mlist)) (push (truncate (* 1e9 (- (float-time) t21))) am)) (let ((s1 (aref sp 0)) (s2 (aref sp 1)) (s3 (aref sp 2)) (s4 (aref sp 3)) (t22 (float-time))) (dotimes (_ 10000) (substring (concat s1 s2 s3 s2 s4) 2 -2)) (push (truncate (* 1e9 (- (float-time) t22))) cs)) (let ((t23 (float-time))) (mapcar #'1+ m10k) (push (truncate (* 1e9 (- (float-time) t23))) mc)) (let ((acc 0) (t24 (float-time))) (dotimes (i 20000) (setq acc (+ acc (logxor (ash (logand (+ i 12345) 65535) 3) (mod (* i 7) 97))))) (push (truncate (* 1e9 (- (float-time) t24))) ar)))) (garbage-collect) (list (nth 2 (sort aa #'<)) (nth 2 (sort ww #'<)) (nth 2 (sort gg #'<)) (nth 2 (sort ggh #'<)) (nth 2 (sort fl #'<)) (nth 2 (sort rr #'<)) (nth 2 (sort ii #'<)) (nth 2 (sort ph #'<)) (nth 2 (sort gh #'<)) (nth 2 (sort ctm #'<)) (nth 2 (sort rp #'<)) (nth 2 (sort pv #'<)) (nth 2 (sort pc #'<)) (nth 2 (sort fm #'<)) (nth 2 (sort uu #'<)) (nth 2 (sort dp #'<)) (nth 2 (sort el #'<)) (nth 2 (sort ed #'<)) (nth 2 (sort ec #'<)) (nth 2 (sort eu #'<)) (nth 2 (sort so #'<)) (nth 2 (sort am #'<)) (nth 2 (sort cs #'<)) (nth 2 (sort mc #'<)) (nth 2 (sort ar #'<)))))))) (funcall fn 50000) (let* ((r (funcall fn 1000000)) (rss (string-to-number (with-temp-buffer (insert-file-contents \"/proc/self/status\") (if (re-search-forward \"VmRSS:[ \\t]+\\\\([0-9]+\\\\)\" nil t) (match-string 1) \"0\"))))) (princ (format \"emacs_alloc_ns=%d\\nemacs_walk_ns=%d\\nemacs_gc_ns=%d\\nemacs_gch_ns=%d\\nemacs_fl_ns=%d\\nemacs_realloc_ns=%d\\nemacs_intern_ns=%d\\nemacs_puthash_ns=%d\\nemacs_gethash_ns=%d\\nemacs_chartab_ns=%d\\nemacs_rp_ns=%d\\nemacs_pv_ns=%d\\nemacs_pc_ns=%d\\nemacs_fm_ns=%d\\nemacs_uni_ns=%d\\nemacs_dp_ns=%d\\nemacs_el_ns=%d\\nemacs_ed_ns=%d\\nemacs_ec_ns=%d\\nemacs_eu_ns=%d\\nemacs_so_ns=%d\\nemacs_am_ns=%d\\nemacs_cs_ns=%d\\nemacs_mc_ns=%d\\nemacs_ar_ns=%d\\nemacs_rss_kib=%d\\n\" (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (nth 6 r) (nth 7 r) (nth 8 r) (nth 9 r) (nth 10 r) (nth 11 r) (nth 12 r) (nth 13 r) (nth 14 r) (nth 15 r) (nth 16 r) (nth 17 r) (nth 18 r) (nth 19 r) (nth 20 r) (nth 21 r) (nth 22 r) (nth 23 r) (nth 24 r) rss)))))"
     let cmd = std.sys.command("artifacts/oracle/install/bin/emacs")
     cmd.args.push("-Q")
     cmd.args.push("--batch")
@@ -511,6 +680,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails 
     let em_ed_ns = parse_u64_line(em_txt, "emacs_ed_ns=")
     let em_ec_ns = parse_u64_line(em_txt, "emacs_ec_ns=")
     let em_eu_ns = parse_u64_line(em_txt, "emacs_eu_ns=")
+    let em_so_ns = parse_u64_line(em_txt, "emacs_so_ns=")
+    let em_am_ns = parse_u64_line(em_txt, "emacs_am_ns=")
+    let em_cs_ns = parse_u64_line(em_txt, "emacs_cs_ns=")
+    let em_mc_ns = parse_u64_line(em_txt, "emacs_mc_ns=")
+    let em_ar_ns = parse_u64_line(em_txt, "emacs_ar_ns=")
     let em_rss_kib = parse_u64_line(em_txt, "emacs_rss_kib=")
 
     let alloc_x10 = (blood_alloc_ns * 10) / n
@@ -526,6 +700,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails 
         && em_intern_ns > 0 && em_puthash_ns > 0 && em_gethash_ns > 0 && em_chartab_ns > 0
         && em_rp_ns > 0 && em_pv_ns > 0 && em_pc_ns > 0 && em_fm_ns > 0 && em_uni_ns > 0 && em_dp_ns > 0
         && em_el_ns > 0 && em_ed_ns > 0 && em_ec_ns > 0 && em_eu_ns > 0
+        && em_so_ns > 0 && em_am_ns > 0 && em_cs_ns > 0 && em_mc_ns > 0 && em_ar_ns > 0
         && em_rss_kib > 0 && blood_rss_kib > 0 && blood_eval_rss_kib > 0
         && blood_alloc_ns < em_alloc_ns
         && blood_walk_ns < em_walk_ns
@@ -547,6 +722,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails 
         && blood_ed_ns < em_ed_ns
         && blood_ec_ns < em_ec_ns
         && blood_eu_ns < em_eu_ns
+        && blood_so_ns < em_so_ns
+        && blood_am_ns < em_am_ns
+        && blood_cs_ns < em_cs_ns
+        && blood_mc_ns < em_mc_ns
+        && blood_ar_ns < em_ar_ns
         && blood_el_ns < (259 * 2000)
         && blood_ed_ns < (4714 * 1000)
         && blood_ec_ns < (417 * 1000)
@@ -557,7 +737,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails 
         && blood_alloc_ns < (15 * n)
         && blood_walk_ns < (2 * n)
 
-    let report = "=== Tasks 02+03+04+05 bench-gate (20 workloads vs BYTE-COMPILED GNU Emacs 32.0.50, median 5) ===\n"
+    let report = "=== Tasks 02+03+04+05+06 bench-gate (25 workloads vs BYTE-COMPILED GNU Emacs 32.0.50, median 5) ===\n"
     report.push("cons_alloc_1M:        blood=${blood_alloc_ns / 1000} us (${alloc_x10 / 10}.${alloc_x10 % 10} ns/op) vs emacs=${em_alloc_ns / 1000} us (${em_alloc_x10 / 10}.${em_alloc_x10 % 10} ns/op)  ratio=${(blood_alloc_ns * 100) / (if em_alloc_ns > 0 { em_alloc_ns } else { 1 })}%\n")
     report.push("cons_walk_1M:         blood=${blood_walk_ns / 1000} us (${walk_x10 / 10}.${walk_x10 % 10} ns/op) vs emacs=${em_walk_ns / 1000} us (${em_walk_x10 / 10}.${em_walk_x10 % 10} ns/op)  ratio=${(blood_walk_ns * 100) / (if em_walk_ns > 0 { em_walk_ns } else { 1 })}%\n")
     report.push("gc_sweep_1M_dead:     blood=${blood_gc_ns / 1000} us vs emacs=${em_gc_ns / 1000} us  ratio=${(blood_gc_ns * 100) / (if em_gc_ns > 0 { em_gc_ns } else { 1 })}%\n")
@@ -578,10 +758,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails 
     report.push("eval_defun_call_1k:   blood=${blood_ed_ns / 1000} us (${blood_ed_ns / 1000} ns/op) vs emacs=${em_ed_ns / 1000} us (${em_ed_ns / 1000} ns/op)  ratio=${(blood_ed_ns * 100) / (if em_ed_ns > 0 { em_ed_ns } else { 1 })}%\n")
     report.push("eval_cond_case_1k:    blood=${blood_ec_ns / 1000} us (${blood_ec_ns / 1000} ns/op) vs emacs=${em_ec_ns / 1000} us (${em_ec_ns / 1000} ns/op)  ratio=${(blood_ec_ns * 100) / (if em_ec_ns > 0 { em_ec_ns } else { 1 })}%\n")
     report.push("eval_catch_unwind_1k: blood=${blood_eu_ns / 1000} us (${blood_eu_ns / 1000} ns/op) vs emacs=${em_eu_ns / 1000} us (${em_eu_ns / 1000} ns/op)  ratio=${(blood_eu_ns * 100) / (if em_eu_ns > 0 { em_eu_ns } else { 1 })}%\n")
+    report.push("subr_sort_10k:        blood=${blood_so_ns / 1000} us vs emacs=${em_so_ns / 1000} us  ratio=${(blood_so_ns * 100) / (if em_so_ns > 0 { em_so_ns } else { 1 })}%\n")
+    report.push("subr_assq_memq_100k:  blood=${blood_am_ns / 1000} us vs emacs=${em_am_ns / 1000} us  ratio=${(blood_am_ns * 100) / (if em_am_ns > 0 { em_am_ns } else { 1 })}%\n")
+    report.push("subr_concat_sub_10k:  blood=${blood_cs_ns / 1000} us vs emacs=${em_cs_ns / 1000} us  ratio=${(blood_cs_ns * 100) / (if em_cs_ns > 0 { em_cs_ns } else { 1 })}%\n")
+    report.push("subr_mapcar_10k:      blood=${blood_mc_ns / 1000} us vs emacs=${em_mc_ns / 1000} us  ratio=${(blood_mc_ns * 100) / (if em_mc_ns > 0 { em_mc_ns } else { 1 })}%\n")
+    report.push("subr_arith_20k:       blood=${blood_ar_ns / 1000} us vs emacs=${em_ar_ns / 1000} us  ratio=${(blood_ar_ns * 100) / (if em_ar_ns > 0 { em_ar_ns } else { 1 })}%\n")
     report.push("eval_rss_kib:         blood=${blood_eval_rss_kib} KiB (budget < 16384 KiB)\n")
     report.push("post_gc_rss_kib:      blood=${blood_rss_kib} KiB vs emacs=${em_rss_kib} KiB\n")
     if pass {
-        report.push("GATE: PASS (all 20 workloads + RSS strictly < 1.0x vs byte-compiled Emacs C)\n")
+        report.push("GATE: PASS (all 25 workloads + RSS strictly < 1.0x vs byte-compiled Emacs C)\n")
         std.sys.Stdio.write_out(report)?
         return 0
     }
