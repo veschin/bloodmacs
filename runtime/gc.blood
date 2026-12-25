@@ -1,0 +1,1204 @@
+namespace runtime.gc
+
+@derive(Copy, Eq, Show)
+pub enum RootKind {
+    Globals
+    Stack
+}
+
+@derive(Copy, Eq, Show)
+pub struct GcStats {
+    pub live_cons: u64
+    pub live_floats: u64
+    pub live_strings: u64
+    pub live_veclikes: u64
+    pub freed_last: u64
+    pub finalizers_run: u64
+    pub weak_cleared: u64
+}
+
+pub struct Vm {
+    capacity: u64
+    alloc_budget: u64
+    live_total: u64
+    alloc_total: u64
+    pub stats: GcStats
+    pub finalizer_log: Vec<u64>
+
+    // Dense typed pools (Cons = 16B, Float = 8B, RawStr, compact enum VecLikeData)
+    // Cons uses bump-pointer + register-cached 64-bit hardware bitmap freelist (tzcnt/blsr, zero pointer-chasing!)
+    pub cons: Vec<runtime.pool.Cons>
+    cons_free_bits: Vec<u64>
+    cons_free_count: u64
+    cons_free_scan: u64
+    cons_free_word: u64
+    cons_free_base: u64
+    cons_bump_rem: u64
+    cons_bump_start: u64
+    cons_free_rem: u64
+    cons_free_rem_start: u64
+    pub floats: Vec<f64>
+    float_alive: Vec<bool>
+    free_floats: Vec<u32>
+    pub strings: Vec<runtime.pool.RawStr>
+    free_strings: Vec<u32>
+    pub veclikes: Vec<runtime.pool.VecLikeData>
+    free_veclikes: Vec<u32>
+
+    // Explicit GC roots (zero conservative C-stack scanning!)
+    roots_globals: Vec<u64>
+    roots_stack: Vec<u64>
+
+    // Reusable GC scratch buffers (0 reallocs across GC cycles)
+    mark_cons: runtime.pool.MarkBits
+    mark_floats: runtime.pool.MarkBits
+    mark_strings: runtime.pool.MarkBits
+    mark_veclikes: runtime.pool.MarkBits
+    worklist: Vec<u64>
+}
+
+pub fn Vm.new(capacity: u64) -> Vm {
+    let init_cons: u64 = if capacity < 65536 { capacity } else { 65536 }
+    let max_idx_rem = if capacity < runtime.pool.FREE_NONE.to_u64() { capacity } else { runtime.pool.FREE_NONE.to_u64() }
+    Vm {
+        capacity: capacity,
+        alloc_budget: 0,
+        live_total: 0,
+        alloc_total: 0,
+        stats: GcStats { live_cons: 0, live_floats: 0, live_strings: 0, live_veclikes: 0, freed_last: 0, finalizers_run: 0, weak_cleared: 0 },
+        finalizer_log: Vec.new(),
+        cons: Vec.with_capacity(init_cons),
+        cons_free_bits: Vec.new(),
+        cons_free_count: 0,
+        cons_free_scan: 0,
+        cons_free_word: 0,
+        cons_free_base: 0,
+        cons_bump_rem: max_idx_rem,
+        cons_bump_start: 0,
+        cons_free_rem: 0,
+        cons_free_rem_start: 0,
+        floats: Vec.with_capacity(256),
+        float_alive: Vec.with_capacity(256),
+        free_floats: Vec.new(),
+        strings: Vec.with_capacity(256),
+        free_strings: Vec.new(),
+        veclikes: Vec.with_capacity(256),
+        free_veclikes: Vec.new(),
+        roots_globals: Vec.with_capacity(64),
+        roots_stack: Vec.with_capacity(256),
+        mark_cons: runtime.pool.MarkBits.new(),
+        mark_floats: runtime.pool.MarkBits.new(),
+        mark_strings: runtime.pool.MarkBits.new(),
+        mark_veclikes: runtime.pool.MarkBits.new(),
+        worklist: Vec.with_capacity(1024),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sync_cons_bump(mut vm: Vm) {
+    let cur = vm.cons.len()
+    let d_bump = if cur > vm.cons_bump_start { cur - vm.cons_bump_start } else { 0 }
+    let d_free = if vm.cons_free_rem_start > vm.cons_free_rem { vm.cons_free_rem_start - vm.cons_free_rem } else { 0 }
+    let d = d_bump + d_free
+    if d != 0 {
+        vm.live_total += d
+        vm.alloc_total += d
+        vm.stats.live_cons += d
+        vm.cons_free_count -= d_free
+        vm.cons_bump_start = cur
+        vm.cons_free_rem_start = vm.cons_free_rem
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_cons_free(vm: Vm, idx: u64) -> bool {
+    let free_now = vm.cons_free_count - (vm.cons_free_rem_start - vm.cons_free_rem)
+    if free_now == 0 { return false }
+    let w = idx >> 6
+    if w < vm.cons_free_scan { return false }
+    if w == vm.cons_free_scan {
+        return ((vm.cons_free_word >> (idx & 63)) & 1) != 0
+    }
+    if w >= vm.cons_free_bits.len() { return false }
+    ((vm.cons_free_bits[w] >> (idx & 63)) & 1) != 0
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn recompute_cons_bump(mut vm: Vm) {
+    vm.cons_bump_start = vm.cons.len()
+    if vm.live_total >= vm.capacity {
+        vm.cons_bump_rem = 0
+        vm.cons_free_rem = 0
+        vm.cons_free_rem_start = 0
+        return
+    }
+    let rem = vm.capacity - vm.live_total
+    if vm.alloc_budget > 0 {
+        if vm.alloc_total >= vm.alloc_budget {
+            vm.cons_bump_rem = 0
+            vm.cons_free_rem = 0
+            vm.cons_free_rem_start = 0
+            return
+        }
+        let brem = vm.alloc_budget - vm.alloc_total
+        if brem < rem { rem = brem }
+    }
+    if vm.cons_free_count > 0 {
+        vm.cons_bump_rem = 0
+        let f_rem = if vm.cons_free_count < rem { vm.cons_free_count } else { rem }
+        vm.cons_free_rem = f_rem
+        vm.cons_free_rem_start = f_rem
+        return
+    }
+    vm.cons_free_rem = 0
+    vm.cons_free_rem_start = 0
+    let max_idx_rem = if vm.cons.len() < runtime.pool.FREE_NONE.to_u64() {
+        runtime.pool.FREE_NONE.to_u64() - vm.cons.len()
+    } else {
+        0
+    }
+    if max_idx_rem < rem { rem = max_idx_rem }
+    vm.cons_bump_rem = rem
+}
+
+pub fn Vm.capacity(vm: Vm) -> u64 { vm.capacity }
+
+pub fn Vm.alloc_budget(vm: Vm) -> u64 { vm.alloc_budget }
+
+@overflow(wrap)
+pub fn Vm.live_count(vm: Vm) -> u64 {
+    vm.live_total + (vm.cons.len() - vm.cons_bump_start) + (vm.cons_free_rem_start - vm.cons_free_rem)
+}
+
+@overflow(wrap)
+pub fn Vm.alloc_count(vm: Vm) -> u64 {
+    vm.alloc_total + (vm.cons.len() - vm.cons_bump_start) + (vm.cons_free_rem_start - vm.cons_free_rem)
+}
+
+pub fn Vm.set_alloc_budget(mut vm: Vm, limit: u64) {
+    sync_cons_bump(mut vm)
+    vm.alloc_budget = limit
+    recompute_cons_bump(mut vm)
+}
+
+pub fn Vm.root_push(mut vm: Vm, kind: RootKind, v: u64) {
+    match kind {
+        .Globals => vm.roots_globals.push(v),
+        .Stack => vm.roots_stack.push(v),
+    }
+}
+
+pub fn Vm.root_pop(mut vm: Vm, kind: RootKind) -> u64 {
+    match kind {
+        .Globals => vm.roots_globals.pop() ?? runtime.value.V_NIL,
+        .Stack => vm.roots_stack.pop() ?? runtime.value.V_NIL,
+    }
+}
+
+pub fn Vm.root_clear(mut vm: Vm, kind: RootKind) {
+    match kind {
+        .Globals => vm.roots_globals.clear(),
+        .Stack => vm.roots_stack.clear(),
+    }
+}
+
+pub fn Vm.root_get(vm: Vm, kind: RootKind, i: u64) -> u64 {
+    match kind {
+        .Globals => if i < vm.roots_globals.len() { vm.roots_globals[i] } else { runtime.value.V_NIL },
+        .Stack => if i < vm.roots_stack.len() { vm.roots_stack[i] } else { runtime.value.V_NIL },
+    }
+}
+
+@inline(always)
+priv fn check_alloc_limits(vm: Vm) -> Result<(), runtime.pool.HeapError> {
+    if vm.alloc_budget > 0 && vm.alloc_total >= vm.alloc_budget {
+        return .Err(.AllocBudgetExceeded { limit: vm.alloc_budget })
+    }
+    if vm.live_total >= vm.capacity {
+        return .Err(.OutOfMemory { capacity: vm.capacity })
+    }
+    .Ok(())
+}
+
+// =========================================================================
+// O(1) Typed Allocators (single-check bump fast path + O(1) freelist fallback)
+// =========================================================================
+
+@inline(never)
+@overflow(wrap)
+priv fn refill_free_word(mut vm: Vm) -> bool {
+    let nwords = vm.cons_free_bits.len()
+    let w = vm.cons_free_scan + 1
+    let bits_ro = vm.cons_free_bits.view_of()
+    while w < nwords {
+        let b = bits_ro[w]
+        if b != 0 {
+            vm.cons_free_scan = w
+            vm.cons_free_base = w << 6
+            vm.cons_free_word = b
+            return true
+        }
+        w += 1
+    }
+    vm.cons_free_scan = nwords
+    vm.cons_free_word = 0
+    false
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn alloc_cons_slow(mut vm: Vm, car: u64, cdr: u64) -> u64 {
+    if car == runtime.pool.FREE_CONS_SENTINEL {
+        return runtime.value.V_UNBOUND
+    }
+    sync_cons_bump(mut vm)
+    if vm.alloc_budget > 0 && vm.alloc_total >= vm.alloc_budget {
+        return runtime.value.V_UNBOUND
+    }
+    if vm.live_total >= vm.capacity {
+        return runtime.value.V_UNBOUND
+    }
+    if vm.cons_free_count > 0 {
+        if vm.cons_free_word == 0 {
+            let _ = refill_free_word(mut vm)
+        }
+        if vm.cons_free_word != 0 {
+            let bits = vm.cons_free_word
+            let tz = std.u64.trailing_zeros(bits)
+            vm.cons_free_word = std.u64.clear_lowest(bits)
+            vm.cons_free_count -= 1
+            let idx = vm.cons_free_base + tz
+            vm.cons[idx] = runtime.pool.Cons { car: car, cdr: cdr }
+            vm.live_total += 1
+            vm.alloc_total += 1
+            vm.stats.live_cons += 1
+            recompute_cons_bump(mut vm)
+            return runtime.value.mk_cons_u64(idx)
+        }
+        vm.cons_free_count = 0
+    }
+    if vm.cons.len() >= runtime.pool.FREE_NONE.to_u64() {
+        return runtime.value.V_UNBOUND
+    }
+    let idx = vm.cons.len()
+    vm.cons.push(runtime.pool.Cons { car: car, cdr: cdr })
+    vm.live_total += 1
+    vm.alloc_total += 1
+    vm.stats.live_cons += 1
+    recompute_cons_bump(mut vm)
+    runtime.value.mk_cons_u64(idx)
+}
+
+@inline(never)
+priv fn alloc_cons_err(mut vm: Vm, car: u64) -> Result<u64, runtime.pool.HeapError> {
+    if car == runtime.pool.FREE_CONS_SENTINEL {
+        return .Err(.InvalidArgument { what: "reserved-sentinel" })
+    }
+    sync_cons_bump(mut vm)
+    if vm.alloc_budget > 0 && vm.alloc_total >= vm.alloc_budget {
+        return .Err(.AllocBudgetExceeded { limit: vm.alloc_budget })
+    }
+    .Err(.OutOfMemory { capacity: vm.capacity })
+}
+
+/// Zero-overhead cons allocator returning `Value` in a single register (`V_UNBOUND` on error/OOM).
+/// Inlines both O(1) bump-pointer AND cached-word 64-bit hardware bitmap freelist (`tzcnt`/`blsr`, zero pointer-chasing!).
+@inline(always)
+@overflow(wrap)
+pub fn Vm.alloc_cons_fast(mut vm: Vm, car: u64, cdr: u64) -> u64 {
+    if car != runtime.pool.FREE_CONS_SENTINEL {
+        if vm.cons_bump_rem != 0 {
+            vm.cons_bump_rem -= 1
+            let idx = vm.cons.len()
+            vm.cons.push(runtime.pool.Cons { car: car, cdr: cdr })
+            return runtime.value.mk_cons_u64(idx)
+        }
+        if vm.cons_free_rem != 0 {
+            let bits = vm.cons_free_word
+            if bits != 0 || refill_free_word(mut vm) {
+                let b = vm.cons_free_word
+                let tz = std.u64.trailing_zeros(b)
+                vm.cons_free_word = std.u64.clear_lowest(b)
+                vm.cons_free_rem -= 1
+                let idx = vm.cons_free_base + tz
+                vm.cons[idx] = runtime.pool.Cons { car: car, cdr: cdr }
+                return runtime.value.mk_cons_u64(idx)
+            }
+        }
+    }
+    alloc_cons_slow(mut vm, car, cdr)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Vm.alloc_cons(mut vm: Vm, car: u64, cdr: u64) -> Result<u64, runtime.pool.HeapError> {
+    let v = vm.alloc_cons_fast(car, cdr)
+    if v != runtime.value.V_UNBOUND { return .Ok(v) }
+    alloc_cons_err(mut vm, car)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Vm.cons_cell_fast(vm: Vm, v: u64) -> runtime.pool.Cons {
+    vm.cons[runtime.value.as_cons_idx(v)]
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Vm.car_fast(vm: Vm, v: u64) -> u64 {
+    vm.cons[runtime.value.as_cons_idx(v)].car
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Vm.cdr_fast(vm: Vm, v: u64) -> u64 {
+    vm.cons[runtime.value.as_cons_idx(v)].cdr
+}
+
+pub fn Vm.car(vm: Vm, v: u64) -> Result<u64, runtime.pool.HeapError> {
+    if v == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+    if !runtime.value.is_cons(v) {
+        return .Err(.TypeMismatch { expected: "listp", got: "non-list" })
+    }
+    let i = runtime.value.as_cons_idx(v)
+    if i >= vm.cons.len() || is_cons_free(vm, i) {
+        return .Err(.InvalidArgument { what: "dead-cons" })
+    }
+    .Ok(vm.cons[i].car)
+}
+
+pub fn Vm.cdr(vm: Vm, v: u64) -> Result<u64, runtime.pool.HeapError> {
+    if v == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+    if !runtime.value.is_cons(v) {
+        return .Err(.TypeMismatch { expected: "listp", got: "non-list" })
+    }
+    let i = runtime.value.as_cons_idx(v)
+    if i >= vm.cons.len() || is_cons_free(vm, i) {
+        return .Err(.InvalidArgument { what: "dead-cons" })
+    }
+    .Ok(vm.cons[i].cdr)
+}
+
+pub fn Vm.setcar(mut vm: Vm, v: u64, car: u64) -> Result<(), runtime.pool.HeapError> {
+    if car == runtime.pool.FREE_CONS_SENTINEL {
+        return .Err(.InvalidArgument { what: "reserved-sentinel" })
+    }
+    if !runtime.value.is_cons(v) {
+        return .Err(.TypeMismatch { expected: "consp", got: "non-cons" })
+    }
+    let i = runtime.value.as_cons_idx(v)
+    if i >= vm.cons.len() || is_cons_free(vm, i) {
+        return .Err(.InvalidArgument { what: "dead-cons" })
+    }
+    vm.cons[i].car = car
+    .Ok(())
+}
+
+pub fn Vm.setcdr(mut vm: Vm, v: u64, cdr: u64) -> Result<(), runtime.pool.HeapError> {
+    if !runtime.value.is_cons(v) {
+        return .Err(.TypeMismatch { expected: "consp", got: "non-cons" })
+    }
+    let i = runtime.value.as_cons_idx(v)
+    if i >= vm.cons.len() || is_cons_free(vm, i) {
+        return .Err(.InvalidArgument { what: "dead-cons" })
+    }
+    vm.cons[i].cdr = cdr
+    .Ok(())
+}
+
+pub fn Vm.alloc_float(mut vm: Vm, f: f64) -> Result<u64, runtime.pool.HeapError> {
+    sync_cons_bump(mut vm)
+    check_alloc_limits(vm)?
+    if !vm.free_floats.is_empty() {
+        let idx = vm.free_floats.pop() ?? 0
+        vm.floats[idx.to_u64()] = f
+        vm.float_alive[idx.to_u64()] = true
+        vm.live_total += 1
+        vm.alloc_total += 1
+        vm.stats.live_floats += 1
+        recompute_cons_bump(mut vm)
+        return .Ok(runtime.value.mk_float(idx))
+    }
+    if vm.floats.len() >= runtime.pool.FREE_NONE.to_u64() {
+        return .Err(.OutOfMemory { capacity: vm.capacity })
+    }
+    let idx = vm.floats.len().to_u32()
+    vm.floats.push(f)
+    vm.float_alive.push(true)
+    vm.live_total += 1
+    vm.alloc_total += 1
+    vm.stats.live_floats += 1
+    recompute_cons_bump(mut vm)
+    .Ok(runtime.value.mk_float(idx))
+}
+
+pub fn Vm.float_val(vm: Vm, v: u64) -> Result<f64, runtime.pool.HeapError> {
+    if !runtime.value.is_float(v) {
+        return .Err(.TypeMismatch { expected: "floatp", got: "non-float" })
+    }
+    let i = runtime.value.as_idx(v)
+    if i >= vm.floats.len() || !vm.float_alive[i] {
+        return .Err(.InvalidArgument { what: "dead-float" })
+    }
+    .Ok(vm.floats[i])
+}
+
+pub fn Vm.alloc_bytes(mut vm: Vm, raw: [u8], multibyte: bool) -> Result<u64, runtime.pool.HeapError> {
+    sync_cons_bump(mut vm)
+    check_alloc_limits(vm)?
+    let buf: Vec<u8> = raw.to_vec()
+    if !vm.free_strings.is_empty() {
+        let idx = vm.free_strings.pop() ?? 0
+        vm.strings[idx.to_u64()] = runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true }
+        vm.live_total += 1
+        vm.alloc_total += 1
+        vm.stats.live_strings += 1
+        recompute_cons_bump(mut vm)
+        return .Ok(runtime.value.mk_str(idx))
+    }
+    if vm.strings.len() >= runtime.pool.FREE_NONE.to_u64() {
+        return .Err(.OutOfMemory { capacity: vm.capacity })
+    }
+    let idx = vm.strings.len().to_u32()
+    vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true })
+    vm.live_total += 1
+    vm.alloc_total += 1
+    vm.stats.live_strings += 1
+    recompute_cons_bump(mut vm)
+    .Ok(runtime.value.mk_str(idx))
+}
+
+pub fn Vm.str_bytes(vm: Vm, v: u64) -> Result<Vec<u8>, runtime.pool.HeapError> {
+    if !runtime.value.is_str(v) {
+        return .Err(.TypeMismatch { expected: "stringp", got: "non-string" })
+    }
+    let i = runtime.value.as_idx(v)
+    if i >= vm.strings.len() || !vm.strings[i].alive {
+        return .Err(.InvalidArgument { what: "dead-string" })
+    }
+    .Ok(vm.strings[i].bytes.clone())
+}
+
+priv fn alloc_veclike_data(mut vm: Vm, move data: runtime.pool.VecLikeData) -> Result<u64, runtime.pool.HeapError> {
+    sync_cons_bump(mut vm)
+    check_alloc_limits(vm)?
+    if !vm.free_veclikes.is_empty() {
+        let idx = vm.free_veclikes.pop() ?? 0
+        vm.veclikes[idx.to_u64()] = data
+        vm.live_total += 1
+        vm.alloc_total += 1
+        vm.stats.live_veclikes += 1
+        recompute_cons_bump(mut vm)
+        return .Ok(runtime.value.mk_veclike(idx))
+    }
+    if vm.veclikes.len() >= runtime.pool.FREE_NONE.to_u64() {
+        return .Err(.OutOfMemory { capacity: vm.capacity })
+    }
+    let idx = vm.veclikes.len().to_u32()
+    vm.veclikes.push(data)
+    vm.live_total += 1
+    vm.alloc_total += 1
+    vm.stats.live_veclikes += 1
+    recompute_cons_bump(mut vm)
+    .Ok(runtime.value.mk_veclike(idx))
+}
+
+pub fn Vm.alloc_int(mut vm: Vm, n: i64) -> Result<u64, runtime.pool.HeapError> {
+    if runtime.value.fits_fixnum(n) { return .Ok(runtime.value.mk_fix(n)) }
+    vm.alloc_big(move runtime.value.big_from_i64(n))
+}
+
+pub fn Vm.alloc_big(mut vm: Vm, move b: runtime.value.BigInt) -> Result<u64, runtime.pool.HeapError> {
+    if runtime.value.big_to_fixnum(b) is .Some(fn_val) {
+        return .Ok(runtime.value.mk_fix(fn_val))
+    }
+    alloc_veclike_data(mut vm, move runtime.pool.VecLikeData.Bignum(b))
+}
+
+pub fn Vm.alloc_vector(mut vm: Vm, move elems: Vec<u64>) -> Result<u64, runtime.pool.HeapError> {
+    alloc_veclike_data(mut vm, move runtime.pool.VecLikeData.Vector(elems))
+}
+
+pub fn Vm.vec_get(vm: Vm, v: u64, idx: u64) -> Result<u64, runtime.pool.HeapError> {
+    if !runtime.value.is_veclike(v) {
+        return .Err(.TypeMismatch { expected: "vectorp", got: "non-vector" })
+    }
+    let i = runtime.value.as_idx(v)
+    if i >= vm.veclikes.len() { return .Err(.InvalidArgument { what: "dead-vector" }) }
+    match vm.veclikes[i] {
+        .Vector(elems) => {
+            if idx >= elems.len() { return .Err(.IndexOutOfBounds { index: idx, len: elems.len() }) }
+            .Ok(elems[idx])
+        },
+        _ => .Err(.TypeMismatch { expected: "vectorp", got: "non-vector" }),
+    }
+}
+
+pub fn Vm.vec_set(mut vm: Vm, v: u64, idx: u64, val: u64) -> Result<(), runtime.pool.HeapError> {
+    if !runtime.value.is_veclike(v) {
+        return .Err(.TypeMismatch { expected: "vectorp", got: "non-vector" })
+    }
+    let i = runtime.value.as_idx(v)
+    if i >= vm.veclikes.len() { return .Err(.InvalidArgument { what: "dead-vector" }) }
+    let old = std.Vec.replace(mut vm.veclikes, i, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+    match move old {
+        .Vector(elems) => {
+            if idx >= elems.len() {
+                let len = elems.len()
+                let _ = std.Vec.replace(mut vm.veclikes, i, move runtime.pool.VecLikeData.Vector(elems)) ?? runtime.pool.VecLikeData.Free
+                return .Err(.IndexOutOfBounds { index: idx, len: len })
+            }
+            elems[idx] = val
+            let _ = std.Vec.replace(mut vm.veclikes, i, move runtime.pool.VecLikeData.Vector(elems)) ?? runtime.pool.VecLikeData.Free
+            .Ok(())
+        },
+        other => {
+            let _ = std.Vec.replace(mut vm.veclikes, i, move other) ?? runtime.pool.VecLikeData.Free
+            .Err(.TypeMismatch { expected: "vectorp", got: "non-vector" })
+        },
+    }
+}
+
+pub fn Vm.alloc_finalizer(mut vm: Vm, payload: u64) -> Result<u64, runtime.pool.HeapError> {
+    alloc_veclike_data(mut vm, move runtime.pool.VecLikeData.Finalizer { payload: payload, fired: false })
+}
+
+pub fn Vm.alloc_weak_table(mut vm: Vm, w: runtime.pool.Weakness) -> Result<u64, runtime.pool.HeapError> {
+    alloc_veclike_data(mut vm, move runtime.pool.VecLikeData.WeakTable { weakness: w, entries: Vec.new() })
+}
+
+pub fn Vm.weak_put(mut vm: Vm, t: u64, k: u64, v: u64) -> Result<(), runtime.pool.HeapError> {
+    if !is_live_val(vm, k) || !is_live_val(vm, v) {
+        return .Err(.InvalidArgument { what: "dead-value" })
+    }
+    if !runtime.value.is_veclike(t) {
+        return .Err(.TypeMismatch { expected: "weak-table-p", got: "non-weak-table" })
+    }
+    let i = runtime.value.as_idx(t)
+    if i >= vm.veclikes.len() { return .Err(.InvalidArgument { what: "dead-weak-table" }) }
+    let old = std.Vec.replace(mut vm.veclikes, i, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+    match move old {
+        .WeakTable { weakness, entries } => {
+            let found = for j in 0..entries.len() {
+                if entries[j].key == k {
+                    entries[j].val = v
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                entries.push(runtime.pool.WeakEntry { key: k, val: v })
+            }
+            let _ = std.Vec.replace(mut vm.veclikes, i, move runtime.pool.VecLikeData.WeakTable { weakness: weakness, entries: entries }) ?? runtime.pool.VecLikeData.Free
+            .Ok(())
+        },
+        other => {
+            let _ = std.Vec.replace(mut vm.veclikes, i, move other) ?? runtime.pool.VecLikeData.Free
+            .Err(.TypeMismatch { expected: "weak-table-p", got: "non-weak-table" })
+        },
+    }
+}
+
+pub fn Vm.weak_get(vm: Vm, t: u64, k: u64) -> Result<Option<u64>, runtime.pool.HeapError> {
+    if !runtime.value.is_veclike(t) {
+        return .Err(.TypeMismatch { expected: "weak-table-p", got: "non-weak-table" })
+    }
+    let i = runtime.value.as_idx(t)
+    if i >= vm.veclikes.len() { return .Err(.InvalidArgument { what: "dead-weak-table" }) }
+    match vm.veclikes[i] {
+        .WeakTable { entries, .. } => {
+            for j in 0..entries.len() {
+                if entries[j].key == k { return .Ok(.Some(entries[j].val)) }
+            }
+            .Ok(.None)
+        },
+        _ => .Err(.TypeMismatch { expected: "weak-table-p", got: "non-weak-table" }),
+    }
+}
+
+pub fn Vm.weak_len(vm: Vm, t: u64) -> Result<u64, runtime.pool.HeapError> {
+    if !runtime.value.is_veclike(t) {
+        return .Err(.TypeMismatch { expected: "weak-table-p", got: "non-weak-table" })
+    }
+    let i = runtime.value.as_idx(t)
+    if i >= vm.veclikes.len() { return .Err(.InvalidArgument { what: "dead-weak-table" }) }
+    match vm.veclikes[i] {
+        .WeakTable { entries, .. } => .Ok(entries.len()),
+        _ => .Err(.TypeMismatch { expected: "weak-table-p", got: "non-weak-table" }),
+    }
+}
+
+// =========================================================================
+// Arithmetic (Fixnum <-> Bignum <-> Float) & Exact Equality
+// =========================================================================
+
+priv fn as_bigint(vm: Vm, v: u64) -> Result<runtime.value.BigInt, runtime.pool.HeapError> {
+    if runtime.value.is_fix(v) {
+        return .Ok(runtime.value.big_from_i64(runtime.value.as_fix(v)))
+    }
+    if runtime.value.is_veclike(v) {
+        let i = runtime.value.as_idx(v)
+        if i < vm.veclikes.len() {
+            match vm.veclikes[i] {
+                .Bignum(b) => return .Ok(b.clone()),
+                _ => (),
+            }
+        }
+    }
+    .Err(.TypeMismatch { expected: "integerp", got: "non-integer" })
+}
+
+priv fn as_f64(vm: Vm, v: u64) -> Result<f64, runtime.pool.HeapError> {
+    if runtime.value.is_float(v) { return vm.float_val(v) }
+    if runtime.value.is_fix(v) { return .Ok(runtime.value.as_fix(v).to_f64()) }
+    if runtime.value.is_veclike(v) {
+        let i = runtime.value.as_idx(v)
+        if i < vm.veclikes.len() {
+            match vm.veclikes[i] {
+                .Bignum(b) => return .Ok(runtime.value.big_to_f64(b)),
+                _ => (),
+            }
+        }
+    }
+    .Err(.TypeMismatch { expected: "numberp", got: "non-number" })
+}
+
+pub fn Vm.add(mut vm: Vm, a: u64, b: u64) -> Result<u64, runtime.pool.HeapError> {
+    if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
+        if runtime.value.fix_add_checked(a, b) is .Some(v) { return .Ok(v) }
+        let ba = runtime.value.big_from_i64(runtime.value.as_fix(a))
+        let bb = runtime.value.big_from_i64(runtime.value.as_fix(b))
+        return vm.alloc_big(move runtime.value.big_add(ba, bb))
+    }
+    if runtime.value.is_float(a) || runtime.value.is_float(b) {
+        let fa = as_f64(vm, a)?
+        let fb = as_f64(vm, b)?
+        return vm.alloc_float(fa + fb)
+    }
+    let ba = as_bigint(vm, a)?
+    let bb = as_bigint(vm, b)?
+    vm.alloc_big(move runtime.value.big_add(ba, bb))
+}
+
+pub fn Vm.sub(mut vm: Vm, a: u64, b: u64) -> Result<u64, runtime.pool.HeapError> {
+    if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
+        if runtime.value.fix_sub_checked(a, b) is .Some(v) { return .Ok(v) }
+        let ba = runtime.value.big_from_i64(runtime.value.as_fix(a))
+        let bb = runtime.value.big_from_i64(runtime.value.as_fix(b))
+        return vm.alloc_big(move runtime.value.big_sub(ba, bb))
+    }
+    if runtime.value.is_float(a) || runtime.value.is_float(b) {
+        let fa = as_f64(vm, a)?
+        let fb = as_f64(vm, b)?
+        return vm.alloc_float(fa - fb)
+    }
+    let ba = as_bigint(vm, a)?
+    let bb = as_bigint(vm, b)?
+    vm.alloc_big(move runtime.value.big_sub(ba, bb))
+}
+
+pub fn Vm.mul(mut vm: Vm, a: u64, b: u64) -> Result<u64, runtime.pool.HeapError> {
+    if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
+        if runtime.value.fix_mul_checked(a, b) is .Some(v) { return .Ok(v) }
+        let ba = runtime.value.big_from_i64(runtime.value.as_fix(a))
+        let bb = runtime.value.big_from_i64(runtime.value.as_fix(b))
+        return vm.alloc_big(move runtime.value.big_mul(ba, bb))
+    }
+    if runtime.value.is_float(a) || runtime.value.is_float(b) {
+        let fa = as_f64(vm, a)?
+        let fb = as_f64(vm, b)?
+        return vm.alloc_float(fa * fb)
+    }
+    let ba = as_bigint(vm, a)?
+    let bb = as_bigint(vm, b)?
+    vm.alloc_big(move runtime.value.big_mul(ba, bb))
+}
+
+pub fn Vm.neg(mut vm: Vm, a: u64) -> Result<u64, runtime.pool.HeapError> {
+    if runtime.value.is_fix(a) {
+        if runtime.value.fix_neg_checked(a) is .Some(v) { return .Ok(v) }
+        return vm.alloc_big(move runtime.value.big_neg(runtime.value.big_from_i64(runtime.value.as_fix(a))))
+    }
+    if runtime.value.is_float(a) {
+        let fa = vm.float_val(a)?
+        return vm.alloc_float(-fa)
+    }
+    let ba = as_bigint(vm, a)?
+    vm.alloc_big(move runtime.value.big_neg(ba))
+}
+
+pub fn Vm.to_float(mut vm: Vm, a: u64) -> Result<u64, runtime.pool.HeapError> {
+    if runtime.value.is_float(a) {
+        let _ = vm.float_val(a)?
+        return .Ok(a)
+    }
+    let f = as_f64(vm, a)?
+    vm.alloc_float(f)
+}
+
+/// Exact GNU Emacs 32 `=` (`num_eq`): NEVER rounds integers to f64 (so 2^53+1 != 2^53.0 and 2^1024 != +Inf).
+pub fn Vm.num_eq(vm: Vm, a: u64, b: u64) -> Result<bool, runtime.pool.HeapError> {
+    if runtime.value.is_fix(a) && runtime.value.is_fix(b) {
+        return .Ok(a == b)
+    }
+    let a_fl = runtime.value.is_float(a)
+    let b_fl = runtime.value.is_float(b)
+    if a_fl && b_fl {
+        let fa = vm.float_val(a)?
+        let fb = vm.float_val(b)?
+        if std.f64.is_nan(fa) || std.f64.is_nan(fb) { return .Ok(false) }
+        return .Ok(fa == fb)
+    }
+    if a_fl {
+        let fa = vm.float_val(a)?
+        let bb = as_bigint(vm, b)?
+        return .Ok(runtime.value.big_eq_f64(bb, fa))
+    }
+    if b_fl {
+        let fb = vm.float_val(b)?
+        let ba = as_bigint(vm, a)?
+        return .Ok(runtime.value.big_eq_f64(ba, fb))
+    }
+    let ba = as_bigint(vm, a)?
+    let bb = as_bigint(vm, b)?
+    .Ok(runtime.value.big_cmp(ba, bb) == 0)
+}
+
+@inline(always)
+pub fn eq(a: u64, b: u64) -> bool { a == b }
+
+priv fn is_live_val(vm: Vm, v: u64) -> bool {
+    if runtime.value.is_fix(v) || v == runtime.value.V_NIL || v == runtime.value.V_T || runtime.value.is_sym(v) {
+        return true
+    }
+    let tag = v & 7
+    if tag == runtime.value.TAG_CONS {
+        let idx = runtime.value.as_cons_idx(v)
+        return idx < vm.cons.len() && !is_cons_free(vm, idx)
+    }
+    let idx = runtime.value.as_idx(v)
+    if tag == runtime.value.TAG_FLOAT {
+        return idx < vm.floats.len() && vm.float_alive[idx]
+    }
+    if tag == runtime.value.TAG_STR {
+        return idx < vm.strings.len() && vm.strings[idx].alive
+    }
+    if tag == runtime.value.TAG_VECLIKE {
+        return idx < vm.veclikes.len() && runtime.pool.veclike_kind(vm.veclikes[idx]) != .Free
+    }
+    false
+}
+
+pub fn Vm.eql(vm: Vm, a: u64, b: u64) -> bool {
+    if !is_live_val(vm, a) || !is_live_val(vm, b) { return false }
+    if a == b { return true }
+    if runtime.value.is_float(a) && runtime.value.is_float(b) {
+        let ia = runtime.value.as_idx(a)
+        let ib = runtime.value.as_idx(b)
+        return std.f64.to_bits(vm.floats[ia]) == std.f64.to_bits(vm.floats[ib])
+    }
+    if runtime.value.is_veclike(a) && runtime.value.is_veclike(b) {
+        let ia = runtime.value.as_idx(a)
+        let ib = runtime.value.as_idx(b)
+        match vm.veclikes[ia] {
+            .Bignum(ba) => match vm.veclikes[ib] {
+                .Bignum(bb) => return runtime.value.big_cmp(ba, bb) == 0,
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+priv fn all_ascii(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] >= 128 { return false }
+    }
+    true
+}
+
+/// Iterative, cycle-safe, liveness-checked structural `equal` matching GNU Emacs 32.0.50:
+/// - Handles cyclic cons/vector graphs via coinductive visited pair set (returns `true` on bisimilar cycles!).
+/// - Respects multibyte vs unibyte parity: equal if identical bytes AND (same multibyte flag OR pure ASCII).
+pub fn Vm.equal(vm: Vm, a0: u64, b0: u64) -> bool {
+    if vm.eql(a0, b0) { return true }
+    let sa: Vec<u64> = Vec.with_capacity(16)
+    let sb: Vec<u64> = Vec.with_capacity(16)
+    let seen: Set<(u64, u64)> = Set.new()
+    sa.push(a0)
+    sb.push(b0)
+    while !sa.is_empty() {
+        let a = sa.pop() ?? break
+        let b = sb.pop() ?? break
+        if vm.eql(a, b) { continue }
+        if runtime.value.is_cons(a) && runtime.value.is_cons(b) {
+            let ia = runtime.value.as_cons_idx(a)
+            let ib = runtime.value.as_cons_idx(b)
+            if ia >= vm.cons.len() || ib >= vm.cons.len() { return false }
+            if is_cons_free(vm, ia) || is_cons_free(vm, ib) { return false }
+            let ca = vm.cons[ia]
+            let cb = vm.cons[ib]
+            if !seen.insert((a, b)) { continue }
+            sa.push(ca.cdr); sb.push(cb.cdr)
+            sa.push(ca.car); sb.push(cb.car)
+        } else if runtime.value.is_str(a) && runtime.value.is_str(b) {
+            let ia = runtime.value.as_idx(a)
+            let ib = runtime.value.as_idx(b)
+            if ia >= vm.strings.len() || ib >= vm.strings.len() { return false }
+            if !vm.strings[ia].alive || !vm.strings[ib].alive { return false }
+            let ba = vm.strings[ia].bytes.view_of()
+            let bb = vm.strings[ib].bytes.view_of()
+            if !ba.eq(bb) { return false }
+            if vm.strings[ia].multibyte != vm.strings[ib].multibyte && !all_ascii(ba) {
+                return false
+            }
+        } else if runtime.value.is_veclike(a) && runtime.value.is_veclike(b) {
+            let ia = runtime.value.as_idx(a)
+            let ib = runtime.value.as_idx(b)
+            if ia >= vm.veclikes.len() || ib >= vm.veclikes.len() { return false }
+            match vm.veclikes[ia] {
+                .Vector(ea) => match vm.veclikes[ib] {
+                    .Vector(eb) => {
+                        if ea.len() != eb.len() { return false }
+                        if !seen.insert((a, b)) { continue }
+                        let j = ea.len()
+                        while j > 0 {
+                            j -= 1
+                            sa.push(ea[j])
+                            sb.push(eb[j])
+                        }
+                    },
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// =========================================================================
+// Exact Iterative Mark-Sweep GC (Emacs 32 weak-table & finalizer semantics!)
+// =========================================================================
+
+@inline(always)
+priv fn is_heap_marked(vm: Vm, v: u64) -> bool {
+    if runtime.value.is_fix(v) || v == runtime.value.V_NIL || v == runtime.value.V_T || runtime.value.is_sym(v) {
+        return true
+    }
+    let tag = v & 7
+    if tag == runtime.value.TAG_CONS { return vm.mark_cons.get(runtime.value.as_cons_idx(v)) }
+    let idx = runtime.value.as_idx(v)
+    if tag == runtime.value.TAG_FLOAT { return vm.mark_floats.get(idx) }
+    if tag == runtime.value.TAG_STR { return vm.mark_strings.get(idx) }
+    if tag == runtime.value.TAG_VECLIKE { return vm.mark_veclikes.get(idx) }
+    true
+}
+
+/// Marks `v` if it is a live heap object; returns `true` iff a new mark bit transitioned 0 -> 1.
+@inline(always)
+@overflow(wrap)
+priv fn mark_push(mut vm: Vm, v: u64) -> bool {
+    if runtime.value.is_fix(v) || v == runtime.value.V_NIL || v == runtime.value.V_T || runtime.value.is_sym(v) {
+        return false
+    }
+    let tag = v & 7
+    if tag == runtime.value.TAG_CONS {
+        let idx = runtime.value.as_cons_idx(v)
+        if idx < vm.cons.len() && !is_cons_free(vm, idx) && vm.mark_cons.set(idx) {
+            vm.worklist.push(v)
+            return true
+        }
+        return false
+    }
+    let idx = runtime.value.as_idx(v)
+    if tag == runtime.value.TAG_FLOAT {
+        if idx < vm.floats.len() && vm.float_alive[idx] {
+            return vm.mark_floats.set(idx)
+        }
+    } else if tag == runtime.value.TAG_STR {
+        if idx < vm.strings.len() && vm.strings[idx].alive {
+            return vm.mark_strings.set(idx)
+        }
+    } else if tag == runtime.value.TAG_VECLIKE {
+        if idx < vm.veclikes.len() && runtime.pool.veclike_kind(vm.veclikes[idx]) != .Free && vm.mark_veclikes.set(idx) {
+            vm.worklist.push(v)
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn drain_mark_worklist(mut vm: Vm) {
+    let cons_len = vm.cons.len()
+    while !vm.worklist.is_empty() {
+        let v = vm.worklist.pop() ?? break
+        let tag = v & 7
+        if tag == runtime.value.TAG_CONS {
+            // Tail-loop along `cdr` spine: zero worklist push/pop for lists!
+            let cur_idx = runtime.value.as_cons_idx(v)
+            while true {
+                let c = vm.cons[cur_idx]
+                let car = c.car
+                if !runtime.value.is_fix(car) && car != runtime.value.V_NIL && car != runtime.value.V_T && !runtime.value.is_sym(car) {
+                    let _ = mark_push(mut vm, car)
+                }
+                let cdr = c.cdr
+                if runtime.value.is_cons(cdr) {
+                    let ni = runtime.value.as_cons_idx(cdr)
+                    if ni < cons_len && !is_cons_free(vm, ni) && vm.mark_cons.set(ni) {
+                        cur_idx = ni
+                        continue
+                    }
+                    break
+                }
+                if !runtime.value.is_fix(cdr) && cdr != runtime.value.V_NIL && cdr != runtime.value.V_T && !runtime.value.is_sym(cdr) {
+                    let _ = mark_push(mut vm, cdr)
+                }
+                break
+            }
+        } else if tag == runtime.value.TAG_VECLIKE {
+            let idx = runtime.value.as_idx(v)
+            match vm.veclikes[idx] {
+                .Vector(elems) => {
+                    for j in 0..elems.len() { let _ = mark_push(mut vm, elems[j]) }
+                },
+                .Record(elems) => {
+                    for j in 0..elems.len() { let _ = mark_push(mut vm, elems[j]) }
+                },
+                .Closure(elems) => {
+                    for j in 0..elems.len() { let _ = mark_push(mut vm, elems[j]) }
+                },
+                .Finalizer { payload, .. } => {
+                    let _ = mark_push(mut vm, payload)
+                },
+                _ => (),
+            }
+        }
+    }
+}
+
+/// Exact GNU Emacs 32 weakness strong-marking fixpoint (strictly monotone: terminates in <= total_objects steps):
+/// - Key: if key marked -> mark value
+/// - Value: if value marked -> mark key
+/// - KeyOrValue: if EITHER key OR value marked -> mark the other!
+/// - KeyAndValue: mark neither side (entry survives only if BOTH are externally marked!)
+priv fn mark_weak_strong_sides(mut vm: Vm) {
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..vm.veclikes.len() {
+            if !vm.mark_veclikes.get(i) { continue }
+            match vm.veclikes[i] {
+                .WeakTable { weakness, entries } => {
+                    for j in 0..entries.len() {
+                        let e = entries[j]
+                        if weakness == .Key {
+                            if is_heap_marked(vm, e.key) && !is_heap_marked(vm, e.val) {
+                                if mark_push(mut vm, e.val) { changed = true }
+                            }
+                        } else if weakness == .Value {
+                            if is_heap_marked(vm, e.val) && !is_heap_marked(vm, e.key) {
+                                if mark_push(mut vm, e.key) { changed = true }
+                            }
+                        } else if weakness == .KeyOrValue {
+                            let km = is_heap_marked(vm, e.key)
+                            let vm_m = is_heap_marked(vm, e.val)
+                            if km && !vm_m {
+                                if mark_push(mut vm, e.val) { changed = true }
+                            } else if vm_m && !km {
+                                if mark_push(mut vm, e.key) { changed = true }
+                            }
+                        }
+                        // .KeyAndValue marks neither side!
+                    }
+                },
+                _ => (),
+            }
+        }
+        if changed { drain_mark_worklist(mut vm) }
+    }
+}
+
+@overflow(wrap)
+pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
+    sync_cons_bump(mut vm)
+    let prev_live_cons = vm.stats.live_cons
+    vm.mark_cons.reset(vm.cons.len())
+    vm.mark_floats.reset(vm.floats.len())
+    vm.mark_strings.reset(vm.strings.len())
+    vm.mark_veclikes.reset(vm.veclikes.len())
+    vm.worklist.clear()
+
+    // Phase 1: Mark from explicit roots + existing finalizer_log
+    for i in 0..vm.roots_globals.len() { let _ = mark_push(mut vm, vm.roots_globals[i]) }
+    for i in 0..vm.roots_stack.len() { let _ = mark_push(mut vm, vm.roots_stack[i]) }
+    for i in 0..vm.finalizer_log.len() { let _ = mark_push(mut vm, vm.finalizer_log[i]) }
+    drain_mark_worklist(mut vm)
+    mark_weak_strong_sides(mut vm)
+
+    // Phase 2: Fire unmarked Finalizers in fixpoint order: drain & mark weak strong sides
+    // after each firing so a finalizer revived by another finalizer does NOT fire prematurely!
+    let fins_run: u64 = 0
+    for i in 0..vm.veclikes.len() {
+        if vm.mark_veclikes.get(i) { continue }
+        let fired_payload: Option<u64> = match vm.veclikes[i] {
+            .Finalizer { payload, fired } => if !fired { .Some(payload) } else { .None },
+            _ => .None,
+        }
+        if fired_payload is .Some(payload) {
+            vm.veclikes[i] = runtime.pool.VecLikeData.Finalizer { payload: payload, fired: true }
+            vm.finalizer_log.push(payload)
+            let _ = mark_push(mut vm, payload)
+            drain_mark_worklist(mut vm)
+            mark_weak_strong_sides(mut vm)
+            fins_run += 1
+        }
+    }
+
+    // Phase 3: Clear dead entries from live WeakTables IN-PLACE (zero heap allocation during GC!)
+    let weak_cleared: u64 = 0
+    for i in 0..vm.veclikes.len() {
+        if !vm.mark_veclikes.get(i) { continue }
+        if runtime.pool.veclike_kind(vm.veclikes[i]) != .WeakTable { continue }
+        let old = std.Vec.replace(mut vm.veclikes, i, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+        match move old {
+            .WeakTable { weakness, entries } => {
+                let write_idx: u64 = 0
+                for j in 0..entries.len() {
+                    let e = entries[j]
+                    let km = is_heap_marked(vm, e.key)
+                    let vm_m = is_heap_marked(vm, e.val)
+                    let keep = match weakness {
+                        .Key => km,
+                        .Value => vm_m,
+                        .KeyOrValue => km || vm_m,
+                        .KeyAndValue => km && vm_m,
+                    }
+                    if keep {
+                        entries[write_idx] = e
+                        write_idx += 1
+                    } else {
+                        weak_cleared += 1
+                    }
+                }
+                entries.truncate(write_idx)
+                let _ = std.Vec.replace(mut vm.veclikes, i, move runtime.pool.VecLikeData.WeakTable { weakness: weakness, entries: entries }) ?? runtime.pool.VecLikeData.Free
+            },
+            other => {
+                let _ = std.Vec.replace(mut vm.veclikes, i, move other) ?? runtime.pool.VecLikeData.Free
+            },
+        }
+    }
+
+    // Phase 4: Zero-write 64-bit bitmap sweep + tail truncation!
+    // NEVER touches the 16 MB vm.cons slab during sweep: writes only 128 KiB L2 bitmap (free = mark ^ mask)!
+    let freed: u64 = 0
+    let live_cons: u64 = 0
+    let new_cons_len = vm.mark_cons.last_set_len(vm.cons.len())
+    if new_cons_len == 0 {
+        vm.cons.clear()
+        vm.cons_free_bits.clear()
+        vm.cons_free_count = 0
+        vm.cons_free_scan = 0
+        vm.cons_free_word = 0
+        vm.cons_free_base = 0
+        freed += prev_live_cons
+    } else {
+        vm.cons.truncate(new_cons_len)
+        let nwords = (new_cons_len + 63) >> 6
+        if vm.cons_free_bits.len() < nwords {
+            vm.cons_free_bits.reserve(nwords - vm.cons_free_bits.len())
+            while vm.cons_free_bits.len() < nwords {
+                vm.cons_free_bits.push(0)
+            }
+        } else {
+            vm.cons_free_bits.truncate(nwords)
+        }
+        let mark_ro = vm.mark_cons.words.view_of()
+        let free_mut = vm.cons_free_bits.view_of_mut()
+        let first_free_word: u64 = nwords
+        let first_free_bits: u64 = 0
+        for w in 0..nwords {
+            let base = w << 6
+            let rem = new_cons_len - base
+            let word_mask = if rem >= 64 { std.u64.MAX } else { (1u64 << rem) - 1 }
+            let m = mark_ro[w] & word_mask
+            live_cons += std.u64.popcount(m)
+            let dead = m ^ word_mask
+            free_mut[w] = dead
+            if dead != 0 && first_free_word == nwords {
+                first_free_word = w
+                first_free_bits = dead
+            }
+        }
+        vm.cons_free_count = new_cons_len - live_cons
+        vm.cons_free_scan = first_free_word
+        vm.cons_free_base = first_free_word << 6
+        vm.cons_free_word = first_free_bits
+        if prev_live_cons >= live_cons {
+            freed += prev_live_cons - live_cons
+        }
+    }
+
+    let live_floats: u64 = 0
+    for i in 0..vm.floats.len() {
+        if vm.float_alive[i] {
+            if vm.mark_floats.get(i) {
+                live_floats += 1
+            } else {
+                vm.float_alive[i] = false
+                vm.free_floats.push(i.to_u32())
+                freed += 1
+            }
+        }
+    }
+
+    let live_strings: u64 = 0
+    for i in 0..vm.strings.len() {
+        if vm.strings[i].alive {
+            if vm.mark_strings.get(i) {
+                live_strings += 1
+            } else {
+                vm.strings[i].alive = false
+                vm.strings[i].bytes.clear()
+                vm.free_strings.push(i.to_u32())
+                freed += 1
+            }
+        }
+    }
+
+    let live_veclikes: u64 = 0
+    for i in 0..vm.veclikes.len() {
+        if runtime.pool.veclike_kind(vm.veclikes[i]) != .Free {
+            if vm.mark_veclikes.get(i) {
+                live_veclikes += 1
+            } else {
+                vm.veclikes[i] = runtime.pool.VecLikeData.Free
+                vm.free_veclikes.push(i.to_u32())
+                freed += 1
+            }
+        }
+    }
+
+    vm.live_total = live_cons + live_floats + live_strings + live_veclikes
+    vm.stats = GcStats {
+        live_cons: live_cons,
+        live_floats: live_floats,
+        live_strings: live_strings,
+        live_veclikes: live_veclikes,
+        freed_last: freed,
+        finalizers_run: fins_run,
+        weak_cleared: weak_cleared,
+    }
+    recompute_cons_bump(mut vm)
+    vm.stats
+}

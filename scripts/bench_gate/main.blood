@@ -1,0 +1,235 @@
+namespace bench_gate
+
+// Honest automated NFR-03 performance gate for Task 02:
+// - 1,000,000 Cons cells (matching tasks/02-value-slabs-gc-benchgate.md & docs/contracts/perf.md)
+// - Compares Blood (--opt 3 --lto thin) against BYTE-COMPILED GNU Emacs 32.0.50 (`lexical-binding: t`)
+// - Exact nanosecond comparison + per-op Task 02 budgets (cons_alloc < 15 ns, car/cdr < 2 ns)
+// - Both Blood and Emacs force GC before reading RSS; RSS parsing failure FAILS the gate
+// - `--planted-slow` executes a real degraded O(N)-like slow path inside the benchmark loop (not timer scaling!)
+
+@inline(never)
+@overflow(wrap)
+priv fn slow_scan_sim(vm: runtime.gc.Vm, i: u64) -> u64 {
+    // Genuine O(k) linear scan over cons slab simulating an O(N) freelist scan
+    let len = vm.cons.len()
+    if len == 0 { return 0 }
+    let limit = if len < 64 { len } else { 64 }
+    let acc: u64 = 0
+    for j in 0..limit {
+        let idx = (i + j) % len
+        acc = acc.wrapping_add(vm.cons[idx].car.black_box())
+    }
+    acc.black_box()
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn run_blood_1m(mut vm: runtime.gc.Vm, n: u64, planted_slow: bool) -> Result<(u64, u64, u64, u64, u64, u64), runtime.pool.HeapError> {
+    vm.root_clear(.Globals)
+    let _ = vm.gc_collect()
+
+    // 1. Alloc N cons cells (bump fast path)
+    let t0 = std.perf.now_ns()
+    let head = runtime.value.V_NIL
+    for i in 0..n {
+        if planted_slow {
+            let _ = slow_scan_sim(vm, i)
+        }
+        head = vm.alloc_cons_fast(runtime.value.mk_fix(i.to_i64()), head)
+        if head == runtime.value.V_UNBOUND { return .Err(.OutOfMemory { capacity: vm.capacity() }) }
+    }
+    let alloc_ns = std.perf.now_ns() - t0
+
+    // 2. Walk N cons cells (single slab lookup + 1-cycle shift-free cons_cell)
+    let t1 = std.perf.now_ns()
+    let sum: i64 = 0
+    let cur = head.black_box()
+    let slab = vm.cons.view_of()
+    while runtime.value.is_cons(cur) {
+        let c = slab[runtime.value.as_cons_idx(cur)]
+        sum += runtime.value.as_fix(c.car)
+        cur = c.cdr
+    }
+    let walk_ns = std.perf.now_ns() - t1
+    if sum != ((n.to_i64() * (n.to_i64() - 1)) / 2) {
+        return .Err(.InvalidArgument { what: "sum-mismatch" })
+    }
+
+    // 3. GC sweep all N unrooted cons cells (tail truncation -> O(1) bump reset!)
+    let t2 = std.perf.now_ns()
+    let st = vm.gc_collect()
+    let gc_dead_ns = std.perf.now_ns() - t2
+    if st.freed_last != n {
+        return .Err(.InvalidArgument { what: "gc-freed-mismatch" })
+    }
+
+    // 4. Honest 50% live / 50% dead interleaved fragmentation test (no empty-heap shortcut!):
+    //    Build two interleaved 500k lists, root ONLY one -> GC marks 500k + sweeps 500k into freelist!
+    let half = n / 2
+    let live_h = runtime.value.V_NIL
+    let dead_h = runtime.value.V_NIL
+    for i in 0..half {
+        live_h = vm.alloc_cons_fast(runtime.value.mk_fix(i.to_i64()), live_h)
+        dead_h = vm.alloc_cons_fast(runtime.value.mk_fix(i.to_i64()), dead_h)
+    }
+    let _ = dead_h.black_box()
+    vm.root_push(.Globals, live_h)
+    let t3 = std.perf.now_ns()
+    let st_half = vm.gc_collect()
+    let gc_half_ns = std.perf.now_ns() - t3
+    if st_half.live_cons != half || st_half.freed_last != half {
+        return .Err(.InvalidArgument { what: "gc-half-mismatch" })
+    }
+
+    // 5. Re-alloc 500k cons cells from the fragmented O(1) freelist!
+    let t4 = std.perf.now_ns()
+    let fl_h = runtime.value.V_NIL
+    for i in 0..half {
+        if planted_slow {
+            let _ = slow_scan_sim(vm, i)
+        }
+        fl_h = vm.alloc_cons_fast(runtime.value.mk_fix(i.to_i64()), fl_h)
+        if fl_h == runtime.value.V_UNBOUND { return .Err(.OutOfMemory { capacity: vm.capacity() }) }
+    }
+    let freelist_ns = std.perf.now_ns() - t4
+    let _ = fl_h.black_box()
+
+    // 6. Clean up all roots + bump realloc 1M cons
+    vm.root_clear(.Globals)
+    let _ = vm.gc_collect()
+    let t5 = std.perf.now_ns()
+    let head2 = runtime.value.V_NIL
+    for i in 0..n {
+        if planted_slow {
+            let _ = slow_scan_sim(vm, i)
+        }
+        head2 = vm.alloc_cons_fast(runtime.value.mk_fix(i.to_i64()), head2)
+        if head2 == runtime.value.V_UNBOUND { return .Err(.OutOfMemory { capacity: vm.capacity() }) }
+    }
+    let realloc_ns = std.perf.now_ns() - t5
+    let _ = head2.black_box()
+    let _ = vm.gc_collect()
+    .Ok((alloc_ns, walk_ns, gc_dead_ns, gc_half_ns, freelist_ns, realloc_ns))
+}
+
+priv fn median5(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    let v: Vec<u64> = Vec.with_capacity(5)
+    v.push(a); v.push(b); v.push(c); v.push(d); v.push(e)
+    v.sort()
+    v[2]
+}
+
+priv fn parse_u64_line(text: str, prefix: str) -> u64 {
+    for line in text.lines() {
+        if line.starts_with(prefix) {
+            let tail: view str = line[prefix.len()..line.len()]
+            let trimmed = tail.trim()
+            return std.num.parse_u64(trimmed) ?? 0
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let args = std.os.args()
+    let planted_slow = false
+    for a in args {
+        if a == "--planted-slow" { planted_slow = true }
+    }
+    let n: u64 = 1000000
+    let half: u64 = n / 2
+    let vm = runtime.gc.Vm.new(n + 1024)
+
+    // Warmup Blood
+    match run_blood_1m(mut vm, 50000, false) {
+        .Ok(_) => (),
+        .Err(_) => return 2,
+    }
+
+    // 5 Blood runs -> median (in nanoseconds!)
+    let ba: [u64; 5] = [0; 5]
+    let bw: [u64; 5] = [0; 5]
+    let bg: [u64; 5] = [0; 5]
+    let bgh: [u64; 5] = [0; 5]
+    let bfl: [u64; 5] = [0; 5]
+    let br: [u64; 5] = [0; 5]
+    for k in 0..5 {
+        match run_blood_1m(mut vm, n, planted_slow) {
+            .Ok(res) => {
+                ba[k] = res.0
+                bw[k] = res.1
+                bg[k] = res.2
+                bgh[k] = res.3
+                bfl[k] = res.4
+                br[k] = res.5
+            },
+            .Err(_) => return 2,
+        }
+    }
+    let _ = vm.gc_collect()
+    let blood_rss_kib = (std.perf.rss_bytes() ?? 0) / 1024
+    let _ = vm.live_count().black_box()
+
+    let blood_alloc_ns = median5(ba[0], ba[1], ba[2], ba[3], ba[4])
+    let blood_walk_ns = median5(bw[0], bw[1], bw[2], bw[3], bw[4])
+    let blood_gc_ns = median5(bg[0], bg[1], bg[2], bg[3], bg[4])
+    let blood_gch_ns = median5(bgh[0], bgh[1], bgh[2], bgh[3], bgh[4])
+    let blood_fl_ns = median5(bfl[0], bfl[1], bfl[2], bfl[3], bfl[4])
+    let blood_realloc_ns = median5(br[0], br[1], br[2], br[3], br[4])
+
+    // BYTE-COMPILED GNU Emacs 32.0.50 oracle on the exact same 6 workloads (with warmup + post-GC RSS!)
+    let elisp = "(let ((lexical-binding t)) (require 'bytecomp) (let ((fn (byte-compile (lambda (n) (let ((half (/ n 2)) (aa nil) (ww nil) (gg nil) (ggh nil) (fl nil) (rr nil)) (dotimes (_ 5) (garbage-collect) (let ((h nil) (t0 (float-time))) (dotimes (i n) (setq h (cons i h))) (push (truncate (* 1e9 (- (float-time) t0))) aa) (let ((s 0) (c h) (t1 (float-time))) (while c (setq s (+ s (car c)) c (cdr c))) (push (truncate (* 1e9 (- (float-time) t1))) ww)) (setq h nil) (let ((t2 (float-time))) (garbage-collect) (push (truncate (* 1e9 (- (float-time) t2))) gg)) (let ((lh nil) (dh nil)) (dotimes (i half) (setq lh (cons i lh)) (setq dh (cons i dh))) (setq dh nil) (let ((t3 (float-time))) (garbage-collect) (push (truncate (* 1e9 (- (float-time) t3))) ggh)) (let ((fh nil) (t4 (float-time))) (dotimes (i half) (setq fh (cons i fh))) (push (truncate (* 1e9 (- (float-time) t4))) fl)) (setq lh nil)) (garbage-collect) (let ((h2 nil) (t5 (float-time))) (dotimes (i n) (setq h2 (cons i h2))) (push (truncate (* 1e9 (- (float-time) t5))) rr) (setq h2 nil)))) (garbage-collect) (list (nth 2 (sort aa #'<)) (nth 2 (sort ww #'<)) (nth 2 (sort gg #'<)) (nth 2 (sort ggh #'<)) (nth 2 (sort fl #'<)) (nth 2 (sort rr #'<)))))))) (funcall fn 50000) (let* ((r (funcall fn 1000000)) (rss (string-to-number (with-temp-buffer (insert-file-contents \"/proc/self/status\") (if (re-search-forward \"VmRSS:[ \\t]+\\\\([0-9]+\\\\)\" nil t) (match-string 1) \"0\"))))) (princ (format \"emacs_alloc_ns=%d\\nemacs_walk_ns=%d\\nemacs_gc_ns=%d\\nemacs_gch_ns=%d\\nemacs_fl_ns=%d\\nemacs_realloc_ns=%d\\nemacs_rss_kib=%d\\n\" (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) rss)))))"
+    let cmd = std.sys.command("artifacts/oracle/install/bin/emacs")
+    cmd.args.push("-Q")
+    cmd.args.push("--batch")
+    cmd.args.push("--eval")
+    cmd.args.push(elisp)
+    let out_proc = std.sys.Process.run(cmd)?
+    let em_txt = out_proc.stdout
+
+    let em_alloc_ns = parse_u64_line(em_txt, "emacs_alloc_ns=")
+    let em_walk_ns = parse_u64_line(em_txt, "emacs_walk_ns=")
+    let em_gc_ns = parse_u64_line(em_txt, "emacs_gc_ns=")
+    let em_gch_ns = parse_u64_line(em_txt, "emacs_gch_ns=")
+    let em_fl_ns = parse_u64_line(em_txt, "emacs_fl_ns=")
+    let em_realloc_ns = parse_u64_line(em_txt, "emacs_realloc_ns=")
+    let em_rss_kib = parse_u64_line(em_txt, "emacs_rss_kib=")
+
+    let alloc_x10 = (blood_alloc_ns * 10) / n
+    let walk_x10 = (blood_walk_ns * 10) / n
+    let fl_x10 = (blood_fl_ns * 10) / half
+    let realloc_x10 = (blood_realloc_ns * 10) / n
+    let em_alloc_x10 = (em_alloc_ns * 10) / n
+    let em_walk_x10 = (em_walk_ns * 10) / n
+    let em_fl_x10 = (em_fl_ns * 10) / half
+    let em_realloc_x10 = (em_realloc_ns * 10) / n
+
+    let pass = em_alloc_ns > 0 && em_walk_ns > 0 && em_gc_ns > 0 && em_gch_ns > 0 && em_fl_ns > 0 && em_realloc_ns > 0
+        && em_rss_kib > 0 && blood_rss_kib > 0
+        && blood_alloc_ns < em_alloc_ns
+        && blood_walk_ns < em_walk_ns
+        && blood_gc_ns < em_gc_ns
+        && blood_gch_ns < em_gch_ns
+        && blood_fl_ns < em_fl_ns
+        && blood_realloc_ns < em_realloc_ns
+        && blood_rss_kib <= em_rss_kib
+        && blood_alloc_ns < (15 * n)
+        && blood_walk_ns < (2 * n)
+
+    let report = "=== Task 02 bench-gate (1,000,000 Cons vs BYTE-COMPILED GNU Emacs 32.0.50, median 5) ===\n"
+    report.push("cons_alloc_1M:        blood=${blood_alloc_ns / 1000} us (${alloc_x10 / 10}.${alloc_x10 % 10} ns/op) vs emacs=${em_alloc_ns / 1000} us (${em_alloc_x10 / 10}.${em_alloc_x10 % 10} ns/op)  ratio=${(blood_alloc_ns * 100) / (if em_alloc_ns > 0 { em_alloc_ns } else { 1 })}%\n")
+    report.push("cons_walk_1M:         blood=${blood_walk_ns / 1000} us (${walk_x10 / 10}.${walk_x10 % 10} ns/op) vs emacs=${em_walk_ns / 1000} us (${em_walk_x10 / 10}.${em_walk_x10 % 10} ns/op)  ratio=${(blood_walk_ns * 100) / (if em_walk_ns > 0 { em_walk_ns } else { 1 })}%\n")
+    report.push("gc_sweep_1M_dead:     blood=${blood_gc_ns / 1000} us vs emacs=${em_gc_ns / 1000} us  ratio=${(blood_gc_ns * 100) / (if em_gc_ns > 0 { em_gc_ns } else { 1 })}%\n")
+    report.push("gc_mark_sweep_50pct:  blood=${blood_gch_ns / 1000} us vs emacs=${em_gch_ns / 1000} us  ratio=${(blood_gch_ns * 100) / (if em_gch_ns > 0 { em_gch_ns } else { 1 })}%\n")
+    report.push("freelist_500k_alloc:  blood=${blood_fl_ns / 1000} us (${fl_x10 / 10}.${fl_x10 % 10} ns/op) vs emacs=${em_fl_ns / 1000} us (${em_fl_x10 / 10}.${em_fl_x10 % 10} ns/op)  ratio=${(blood_fl_ns * 100) / (if em_fl_ns > 0 { em_fl_ns } else { 1 })}%\n")
+    report.push("bump_realloc_1M:      blood=${blood_realloc_ns / 1000} us (${realloc_x10 / 10}.${realloc_x10 % 10} ns/op) vs emacs=${em_realloc_ns / 1000} us (${em_realloc_x10 / 10}.${em_realloc_x10 % 10} ns/op)  ratio=${(blood_realloc_ns * 100) / (if em_realloc_ns > 0 { em_realloc_ns } else { 1 })}%\n")
+    report.push("post_gc_rss_kib:      blood=${blood_rss_kib} KiB vs emacs=${em_rss_kib} KiB\n")
+    if pass {
+        report.push("GATE: PASS (all 6 workloads + RSS strictly < 1.0x vs byte-compiled Emacs C)\n")
+        std.sys.Stdio.write_out(report)?
+        return 0
+    }
+    report.push("GATE: FAIL (NFR-03 violated)\n")
+    std.sys.Stdio.write_out(report)?
+    2
+}

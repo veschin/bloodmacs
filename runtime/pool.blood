@@ -1,0 +1,156 @@
+namespace runtime.pool
+
+@derive(Eq, Show)
+pub enum HeapError {
+    OutOfMemory { capacity: u64 }
+    AllocBudgetExceeded { limit: u64 }
+    TypeMismatch { expected: str, got: str }
+    IndexOutOfBounds { index: u64, len: u64 }
+    ArithError { condition: str }
+    InvalidArgument { what: str }
+}
+
+pub fn HeapError.condition(e: HeapError) -> str {
+    match e {
+        .OutOfMemory { .. } => "memory-full",
+        .AllocBudgetExceeded { .. } => "memory-full",
+        .TypeMismatch { .. } => "wrong-type-argument",
+        .IndexOutOfBounds { .. } => "args-out-of-range",
+        .ArithError { condition } => condition.clone(),
+        .InvalidArgument { .. } => "error",
+    }
+}
+
+/// Strictly 16-byte Cons cell: 4 cells per 64-byte cache line.
+/// Free slots are tracked in `Vm`'s L2-resident 64-bit hardware bitmap freelist (`tzcnt`/`blsr`).
+@derive(Copy)
+pub struct Cons {
+    pub car: u64
+    pub cdr: u64
+}
+
+pub const FREE_NONE: u32 = 4294967295
+/// Non-colliding sentinel (0xFFFF_FFFF_FFFF_FFF8): outside valid immediate/tag space,
+/// explicitly rejected by `alloc_cons`/`setcar` so a live cell can never alias it.
+pub const FREE_CONS_SENTINEL: u64 = 18446744073709551608
+
+/// Emacs raw string storage (preserves raw non-UTF8 bytes, surrogates, and NUL without loss).
+pub struct RawStr {
+    pub bytes: Vec<u8>
+    pub multibyte: bool
+    pub alive: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum VecLikeKind {
+    Free
+    Bignum
+    Vector
+    Record
+    Closure
+    Finalizer
+    WeakTable
+}
+
+@derive(Copy, Eq, Show)
+pub enum Weakness {
+    Key
+    Value
+    KeyOrValue
+    KeyAndValue
+}
+
+@derive(Copy)
+pub struct WeakEntry {
+    pub key: u64
+    pub val: u64
+}
+
+/// Compact tagged payload for VecLike objects (avoids storing unused Vec headers on Bignum/Finalizer).
+pub enum VecLikeData {
+    Free
+    Bignum(runtime.value.BigInt)
+    Vector(Vec<u64>)
+    Record(Vec<u64>)
+    Closure(Vec<u64>)
+    Finalizer { payload: u64, fired: bool }
+    WeakTable { weakness: Weakness, entries: Vec<WeakEntry> }
+}
+
+pub fn veclike_kind(d: VecLikeData) -> VecLikeKind {
+    match d {
+        .Free => .Free,
+        .Bignum(_) => .Bignum,
+        .Vector(_) => .Vector,
+        .Record(_) => .Record,
+        .Closure(_) => .Closure,
+        .Finalizer { .. } => .Finalizer,
+        .WeakTable { .. } => .WeakTable,
+    }
+}
+
+/// Compact 1-bit-per-object mark bitset used during GC (keeps Cons at 16B and Float at 8B!).
+/// Tracks `dirty_words` high-water mark so empty/sparse GC resets & tail scans are O(dirty), not O(cap).
+pub struct MarkBits {
+    pub words: Vec<u64>
+    pub dirty_words: u64
+}
+
+pub fn MarkBits.new() -> MarkBits {
+    MarkBits { words: Vec.new(), dirty_words: 0 }
+}
+
+@overflow(wrap)
+pub fn MarkBits.reset(mut m: MarkBits, count: u64) {
+    let need = (count + 63) >> 6
+    let clear_end = if m.dirty_words < m.words.len() { m.dirty_words } else { m.words.len() }
+    for i in 0..clear_end {
+        m.words[i] = 0
+    }
+    if m.words.len() < need {
+        m.words.reserve(need - m.words.len())
+        while m.words.len() < need {
+            m.words.push(0)
+        }
+    }
+    m.dirty_words = 0
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn MarkBits.get(m: MarkBits, idx: u64) -> bool {
+    let w = idx >> 6
+    if w >= m.dirty_words { return false }
+    ((m.words[w] >> (idx & 63)) & 1) != 0
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn MarkBits.set(mut m: MarkBits, idx: u64) -> bool {
+    let w = idx >> 6
+    let bit = 1u64 << (idx & 63)
+    let cur = m.words[w]
+    if (cur & bit) != 0 { return false }
+    m.words[w] = cur | bit
+    if w >= m.dirty_words { m.dirty_words = w + 1 }
+    true
+}
+
+/// Returns `1 + highest marked index` in `[0, max_len)` in O(dirty_words) using hardware `lzcnt`.
+@overflow(wrap)
+pub fn MarkBits.last_set_len(m: MarkBits, max_len: u64) -> u64 {
+    if max_len == 0 || m.dirty_words == 0 { return 0 }
+    let max_words = (max_len + 63) >> 6
+    let w = if m.dirty_words < max_words { m.dirty_words } else { max_words }
+    while w > 0 {
+        w -= 1
+        let base = w << 6
+        let rem = max_len - base
+        let mask = if rem >= 64 { std.u64.MAX } else { (1u64 << rem) - 1 }
+        let bits = m.words[w] & mask
+        if bits != 0 {
+            return base + (64 - std.u64.leading_zeros(bits))
+        }
+    }
+    0
+}
