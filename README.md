@@ -53,7 +53,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `floatfns.c` | 100% |
 | `bignum.c` | 100% |
 | `editfns.c` | 60% |
-| `ert.el` | 50% |
+| `ert.el` | 100% |
 | `buffer.c` | 50% |
 | `marker.c` | 50% |
 | `intervals.c` | 50% |
@@ -86,7 +86,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **29%** |
+| **Summary readiness** | **31%** |
 
 ---
 
@@ -119,6 +119,8 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `eval.c` | `catch` + `unwind` | 1k ops (per op) | 113 | **31** | **3.6×** |
 | `macroexp.el` | `macroexpand-all` | 1k ops (per op) | 2,398 | **517** | **4.6×** |
 | `lread.c` | `load range.el` (468 loc) | 50 loads (per op) | 319,000 | **36,000** | **8.8×** |
+| `emacs.c` | `--batch` cold start | 1 run | 14,957,000 | **278,000** | **53.8×** |
+| `ert.el` | `floatfns-tests.el` (29 ERT) | full run | 36,840,000 | **1,324,000** | **27.8×** |
 
 ### Memory (post-GC RSS)
 
@@ -133,6 +135,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 
 ```sh
 blood test
+blood build cli.main --opt 3 --lto thin -o artifacts/tools/bloodmacs
+./artifacts/tools/bloodmacs -Q --batch --eval '(princ (+ 1 2))'
+./artifacts/tools/bloodmacs -Q --batch -l emacs/test/src/floatfns-tests.el -f ert-run-tests-batch-and-exit
 blood build bench_gate.main --opt 3 --lto thin -o artifacts/tools/bench_gate
 ./artifacts/tools/bench_gate
 ```

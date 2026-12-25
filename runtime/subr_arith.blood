@@ -82,6 +82,8 @@ pub fn register(mut vm: runtime.gc.Vm) {
     runtime.obarray.register_subr(mut vm, "expt", 248)
     runtime.obarray.register_subr(mut vm, "sqrt", 249)
     runtime.obarray.register_subr(mut vm, "random", 250)
+    runtime.obarray.register_subr(mut vm, "evenp", 251)
+    runtime.obarray.register_subr(mut vm, "oddp", 252)
 
     // Fixnum bounds (0 heap allocs)
     bind_constant(mut vm, "most-positive-fixnum", runtime.value.mk_fix(runtime.value.MOST_POSITIVE_FIXNUM))
@@ -144,6 +146,8 @@ pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> 
         248 => subr_expt(mut vm, arg_base, arg_len),
         249 => subr_unary_math(mut vm, arg_base, arg_len, 6),
         250 => subr_random(mut vm, arg_base, arg_len),
+        251 => subr_parity(vm, arg_base, arg_len, true),
+        252 => subr_parity(vm, arg_base, arg_len, false),
         _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.value.V_NIL },
     }
 }
@@ -1133,6 +1137,54 @@ priv fn apply_float_round(f: f64, mode: u8) -> f64 {
     else { std.f64.round_ties_even(f) }
 }
 
+priv fn subr_parity(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, want_even: bool) -> runtime.control.Control {
+    if arg_len != 1 {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+    }
+    let v = vm.arg_stack[arg_base]
+    let is_even = if runtime.value.is_fix(v) {
+        (runtime.value.as_fix(v) & 1) == 0
+    } else if runtime.value.is_veclike(v) {
+        let i = runtime.value.as_idx(v)
+        if i < vm.veclikes.len() {
+            match vm.veclikes[i] {
+                .Bignum(b) => b.limbs.is_empty() || (b.limbs[0] & 1) == 0,
+                _ => return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v },
+            }
+        } else {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
+        }
+    } else {
+        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
+    }
+    let ok = if want_even { is_even } else { !is_even }
+    .Ok(if ok { runtime.value.V_T } else { runtime.value.V_NIL })
+}
+
+priv fn exact_f64_to_scaled_big(f: f64) -> (runtime.value.BigInt, i64) {
+    if f == 0.0 {
+        return (runtime.value.big_from_u64(0, false), 0)
+    }
+    let bits = std.f64.to_bits(f)
+    let neg = (bits >> 63) != 0
+    let exp_raw = ((bits >> 52) & 0x7FFu64).to_i64()
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64
+    let mant: u64 = if exp_raw == 0 { frac } else { frac | (1u64 << 52) }
+    let exp2: i64 = if exp_raw == 0 { -1074 } else { exp_raw - 1075 }
+    (runtime.value.big_from_u64(mant, neg), exp2)
+}
+
+priv fn val_to_scaled_big(vm: runtime.gc.Vm, v: u64) -> Option<(runtime.value.BigInt, i64)> {
+    if runtime.value.is_float(v) {
+        let .Some(f) = val_to_f64(vm, v) else { return .None }
+        return .Some(exact_f64_to_scaled_big(f))
+    }
+    match val_to_bigint(vm, v) {
+        .Some(b) => .Some((b, 0)),
+        .None => .None,
+    }
+}
+
 /// mode: 0 = truncate, 1 = floor, 2 = ceiling, 3 = round (ties-to-even).
 @overflow(wrap)
 priv fn subr_round_int(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, mode: u8) -> runtime.control.Control {
@@ -1191,40 +1243,91 @@ priv fn subr_round_int(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, mode:
             .Err(he) => runtime.control.sig_of_heap_err(he),
         }
     }
-    // 2-arg float path (either arg is float)
+    // 2-arg float/mixed path (1:1 exact IEEE-754 + arbitrary-precision GNU Emacs floatfns.c!)
+    let ba_big: runtime.value.BigInt = runtime.value.big_from_u64(0, false)
+    let bb_big: runtime.value.BigInt = runtime.value.big_from_u64(0, false)
     if runtime.value.is_float(a) || runtime.value.is_float(b) {
-        let .Some(fa) = val_to_f64(vm, a) else {
+        // Validate types first
+        let a_is_flt = runtime.value.is_float(a)
+        let b_is_flt = runtime.value.is_float(b)
+        if !a_is_flt && !runtime.value.is_fix(a) && !is_bignum(vm, a) {
             return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
         }
-        let .Some(fb) = val_to_f64(vm, b) else {
+        if !b_is_flt && !runtime.value.is_fix(b) && !is_bignum(vm, b) {
             return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
         }
-        if fb == 0.0 {
-            return match vm.alloc_float(std.f64.copysign(std.f64.NAN, -1.0)) {
-                .Ok(v) => .Ok(v),
-                .Err(he) => runtime.control.sig_of_heap_err(he),
+        // 1:1 GNU Emacs 32: check divisor == 0 FIRST (signals `arith-error` even if dividend is Inf/NaN!)
+        if b_is_flt {
+            let .Some(fb) = val_to_f64(vm, b) else {
+                return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
+            }
+            if fb == 0.0 {
+                return .Signal { sym: runtime.symbol.SYM_ARITH_ERROR, data: runtime.value.V_NIL }
+            }
+            if std.f64.is_nan(fb) {
+                return .Signal { sym: runtime.symbol.SYM_RANGE_ERROR, data: b }
+            }
+        } else if runtime.value.is_fix(b) {
+            if runtime.value.as_fix(b) == 0 {
+                return .Signal { sym: runtime.symbol.SYM_ARITH_ERROR, data: runtime.value.V_NIL }
+            }
+        } else if val_to_bigint(vm, b) is .Some(zb) {
+            if zb.limbs.is_empty() {
+                return .Signal { sym: runtime.symbol.SYM_ARITH_ERROR, data: runtime.value.V_NIL }
             }
         }
-        let q = fa / fb
-        if !std.f64.is_finite(q) {
-            return .Signal { sym: runtime.symbol.SYM_RANGE_ERROR, data: runtime.value.V_NIL }
+        if a_is_flt {
+            let .Some(fa) = val_to_f64(vm, a) else {
+                return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+            }
+            if !std.f64.is_finite(fa) {
+                return .Signal { sym: runtime.symbol.SYM_RANGE_ERROR, data: a }
+            }
         }
-        return f64_int_to_val(mut vm, apply_float_round(q, mode))
+        if b_is_flt {
+            let .Some(fb) = val_to_f64(vm, b) else {
+                return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
+            }
+            if std.f64.is_infinite(fb) {
+                return .Ok(runtime.value.mk_fix(0))
+            }
+        }
+        let .Some(sa) = val_to_scaled_big(vm, a) else {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+        }
+        let .Some(sb) = val_to_scaled_big(vm, b) else {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
+        }
+        if sb.0.limbs.is_empty() {
+            return .Signal { sym: runtime.symbol.SYM_ARITH_ERROR, data: runtime.value.V_NIL }
+        }
+        if sa.0.limbs.is_empty() {
+            return .Ok(runtime.value.mk_fix(0))
+        }
+        ba_big = sa.0
+        bb_big = sb.0
+        if sa.1 > sb.1 {
+            ba_big = runtime.value.big_shl(ba_big, (sa.1 - sb.1).to_u64())
+        } else if sb.1 > sa.1 {
+            bb_big = runtime.value.big_shl(bb_big, (sb.1 - sa.1).to_u64())
+        }
+    } else {
+        let .Some(ba) = val_to_bigint(vm, a) else {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
+        }
+        let .Some(bb) = val_to_bigint(vm, b) else {
+            return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
+        }
+        if bb.limbs.is_empty() {
+            return .Signal { sym: runtime.symbol.SYM_ARITH_ERROR, data: runtime.value.V_NIL }
+        }
+        ba_big = ba
+        bb_big = bb
     }
-    // 2-arg bignum path (exact integer arithmetic)
-    let .Some(ba) = val_to_bigint(vm, a) else {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a }
-    }
-    let .Some(bb) = val_to_bigint(vm, b) else {
-        return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
-    }
-    if bb.limbs.is_empty() {
-        return .Signal { sym: runtime.symbol.SYM_ARITH_ERROR, data: runtime.value.V_NIL }
-    }
-    let dm = big_divmod_trunc(ba, bb)
+    let dm = big_divmod_trunc(ba_big, bb_big)
     let BigDivMod { q, r } = move dm
     if !r.limbs.is_empty() {
-        let same_sign = ba.neg == bb.neg
+        let same_sign = ba_big.neg == bb_big.neg
         if mode == 1 {
             if !same_sign {
                 q = runtime.value.big_sub(q, runtime.value.big_from_u64(1, false))
@@ -1236,7 +1339,7 @@ priv fn subr_round_int(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, mode:
         } else if mode == 3 {
             let abs_r = runtime.value.BigInt { neg: false, limbs: r.limbs.clone() }
             let abs_r2 = runtime.value.big_shl(abs_r, 1)
-            let abs_b = runtime.value.BigInt { neg: false, limbs: bb.limbs.clone() }
+            let abs_b = runtime.value.BigInt { neg: false, limbs: bb_big.limbs.clone() }
             let cmp = runtime.value.big_cmp(abs_r2, abs_b)
             let q_odd = !q.limbs.is_empty() && (q.limbs[0] & 1) != 0
             if cmp > 0 || (cmp == 0 && q_odd) {
@@ -1503,7 +1606,13 @@ priv fn subr_log(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.
         let .Some(fb) = val_to_f64(vm, b) else {
             return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: b }
         }
-        float_div_ieee(std.f64.ln(fa), std.f64.ln(fb))
+        if fb == 10.0 {
+            std.f64.log10(fa)
+        } else if fb == 2.0 {
+            std.f64.log2(fa)
+        } else {
+            float_div_ieee(std.f64.ln(fa), std.f64.ln(fb))
+        }
     }
     match vm.alloc_float(r) {
         .Ok(v) => .Ok(v),
