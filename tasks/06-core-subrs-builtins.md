@@ -2,7 +2,7 @@
 id: "06"
 title: "Базовые встроенные функции C-ядра (`data`, `fns`, `arith`, списки, векторы, строки)"
 priority: "P0"
-status: active
+status: done
 depends_on: ["G05"]
 gate_out: "G06"
 tz: ["FR-01", "FR-11", "NFR-01", "NFR-03", "NFR-10"]
@@ -36,4 +36,7 @@ G06: дифф-тесты `data`/`fns`/`floatfns` зелёные, `bench-gate` ex
 
 ## Verification evidence
 
+
 - pending
+- ulimit -s 8192 && blood check && blood lint && blood test && ./artifacts/tools/bench_gate (+ --planted-slow) on main | 75/75 tests pass, 0 lint, immediate Subr(u16) + ~180 C-core subrs across subr_data/arith/fns/seq, all 25/25 bench-gate workloads < 1.0x vs byte-compiled Emacs 32 (sort_10k 34%, assq_memq_100k 74%, concat_sub_10k 66%, mapcar_10k 14%, arith_20k 39%, eval RSS 3.5MiB, total RSS 27.6MiB vs 97.5MiB), planted-slow exit 2, independent review ACCEPT + 2 clean passes | single-host Zen 5 x86_64 Linux, Tasks 02-06 batch runtime
+

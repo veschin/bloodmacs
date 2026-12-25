@@ -46,10 +46,10 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `lread.c` | 100% |
 | `print.c` | 100% |
 | `eval.c` | 100% |
-| `data.c` | 95% |
-| `fns.c` | 95% |
-| `floatfns.c` | 95% |
-| `bignum.c` | 95% |
+| `data.c` | 100% |
+| `fns.c` | 100% |
+| `floatfns.c` | 100% |
+| `bignum.c` | 100% |
 | `editfns.c` | 60% |
 | `ert.el` | 50% |
 | `buffer.c` | 50% |
@@ -84,7 +84,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **22%** |
+| **Summary readiness** | **26%** |
 
 ---
 
@@ -101,7 +101,11 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `alloc.c` | `car` / `cdr` walk | 1M cons (per op) | 8.3 | **1.3** | **6.4×** |
 | `alloc.c` | GC mark+sweep | 1M cons (50% live) | 7,594,000 | **1,039,000** | **7.3×** |
 | `fns.c` | `gethash` | 100k keys (per op) | 25.4 | **8.3** | **3.1×** |
-| `fns.c` | stable `sort` | 10k items | 1,207,000 | **380,000** | **3.2×** |
+| `fns.c` | stable `sort` | 10k items | 1,240,000 | **418,000** | **3.0×** |
+| `fns.c` | `mapcar #'1+` | 10k items | 110,000 | **16,000** | **6.9×** |
+| `fns.c` | `assq` + `memq` | 100k lookups (per op) | 22.4 | **17.0** | **1.3×** |
+| `fns.c` | `concat` + `substring` | 10k ops (per op) | 45.6 | **30.3** | **1.5×** |
+| `data.c` | bitwise + `mod` loop | 20k ops (per op) | 37.7 | **14.6** | **2.6×** |
 | `chartab.c` | `char-table-range` | 1M lookups (per op) | 12.6 | **3.5** | **3.6×** |
 | `lread.c` | `read` + `prin1` | 2k forms (per op) | 1,411 | **456** | **3.1×** |
 | `print.c` | cyclic `#1=` print | 1k ops (per op) | 1,066 | **140** | **7.6×** |
