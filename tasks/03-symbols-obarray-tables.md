@@ -2,7 +2,7 @@
 id: "03"
 title: "Символы с битовыми флагами, Obarray, `hash-table`, `char-table` и `purecopy`"
 priority: "P0"
-status: active
+status: done
 depends_on: ["G02"]
 gate_out: "G03"
 tz: ["FR-01", "NFR-01", "NFR-03", "NFR-05", "NFR-09", "NFR-10"]
@@ -37,4 +37,7 @@ G03: тесты и `bench-gate` < 1,0x vs C, RETRO-1 (02–03) без откры
 
 ## Verification evidence
 
+
 - pending
+- blood check && blood lint && blood test && ./artifacts/tools/bench_gate (+ --planted-slow) && blood profile --prove on main | 57/57 tests pass, 0 lint, 124 proved (100.0% loop-proved), all 10 workloads <= 0.36x vs byte-compiled Emacs 32 (intern 35%, puthash 35%, gethash 21%, chartab 29%, RSS 30MiB vs 74MiB), independent review ACCEPT, 2 clean passes, RETRO-1 (02-03) clean with 0 open findings | single-host Zen 5 x86_64 Linux, batch foundation Tasks 02-03 only
+
