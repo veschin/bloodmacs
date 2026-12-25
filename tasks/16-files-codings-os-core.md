@@ -1,0 +1,40 @@
+---
+id: "16"
+title: "Файлы, базовые кодировки, атомарная запись (`fsync`+rename), lock/backup и ОС-слой"
+priority: "P0"
+status: pending
+depends_on: ["G13"]
+gate_out: "G16"
+tz: ["FR-05", "NFR-01", "NFR-03", "NFR-04", "NFR-05", "NFR-09", "NFR-10"]
+scenarios: ["scenarios/16-files-codings-os-core.feature"]
+contracts: ["docs/contracts/text-buffer.md", "docs/contracts/perf.md"]
+files: ["os/fileio.blood", "os/coding_core.blood", "os/filelock.blood", "os/sys.blood", "tests/os-files"]
+---
+
+## Outcome
+
+Ядро файлового и ОС-слоя на сервисах Blood (`std.sys.Fs`, `std.sys.Env`, `std.sys.Clock`, линейные `std.os.Fd` + `defer close`): `insert-file-contents`, `write-region`, `expand-file-name`, `file-truename`, `file-attributes`, `directory-files`, `make-directory`, `delete-file`, базовые кодировки (`utf-8`, `raw-text`, `no-conversion`, LF/CRLF/CR), атомарная запись (`tmp + SyncMode.Stable + rename`), `filelock` (`.#lock`), backup и autosave. *(Параллельно с `14–15`!)*
+
+## Architecture & Budgets
+
+- **Stage:** P0.C
+- **C/Elisp источники оракула:** `emacs/src/fileio.c; emacs/src/dired.c; emacs/src/filelock.c; emacs/src/coding.c`
+- **Эталонные ERT-тесты:** `emacs/test/src/fileio-tests.el; emacs/test/src/filelock-tests.el; emacs/test/src/dired-tests.el`
+- **Архитектура, data flow и перф-бюджет:** Zero-copy чтение в gap-buffer (`Fs.read`/`mmap_ro_fd`); линейные `Fd` гарантируют 0 утечек дескрипторов на уровне типов Blood; отказы (`ENOSPC`/`EACCES`/`ELOOP`) тестируются на `MemFs` и tmpfs. Бюджет (`bench-gate`): 50МБ file I/O, `directory-files` 10k, `expand-file-name` строго `< 1,0x` vs GNU Emacs C.
+
+## Subtasks
+
+- Bad path: read-only каталог, ENOSPC или обрыв при write-region -> выполняется сохранение буфера; then исходник обрезан/испорчен или утёк FD; invariant: исходник и backup целы, file-error 1:1 с оракулом, 0 утечек FD.
+- Bad path: цикл симлинков, битый UTF-8 при insert-file-contents, CRLF/LF -> вызываются file-truename и insert-file-contents; then бесконечный цикл или потеря сырых байтов; invariant: сырые байты сохраняются без потерь, ошибки 1:1 с оракулом.
+- Bad path: два процесса правят один файл и аварийный выход владельца lock -> проверяется lock-buffer / unlock-buffer; then чужой файл перезаписан молча или мёртвый lock не распознаётся; invariant: протокол .#lock 1:1 с GNU Emacs 32.0.50.
+- Bad path: bench-gate на 50МБ insert-file-contents/write-region и directory-files 10k -> сравниваются время, syscalls и RSS с GNU Emacs C; then любой замер >= 1,0x vs C; invariant: файловые операции строго < 1,0x vs C, 0 утечек FD.
+- Retro: RETRO-7 после пары 15–16: аудит поиска/regex/файлов, профиль 10МБ regex и 50МБ file I/O против C.
+- Happy path: Файлы, базовые кодировки, атомарная запись и блокировки проходят ERT и быстрее C.
+
+## Exit gate
+
+G16: `fileio`/`filelock`/`dired` ERT зелёные, отказы ENOSPC/read-only пройдены, `bench-gate` < 1,0x vs C, RETRO-7 (15–16).
+
+## Verification evidence
+
+- pending

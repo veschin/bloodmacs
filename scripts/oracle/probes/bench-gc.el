@@ -1,0 +1,26 @@
+;;; bench-gc.el --- garbage collection pause distribution -*- lexical-binding: t; -*-
+
+(defun oracle--rss-kb ()
+  (with-temp-buffer
+    (insert-file-contents "/proc/self/status")
+    (goto-char (point-min))
+    (if (re-search-forward "^VmHWM:[ \t]+\\([0-9]+\\)" nil t)
+        (string-to-number (match-string 1))
+      0)))
+
+(let ((times nil))
+  (dotimes (_ 40)
+    (let ((junk nil))
+      (dotimes (i 20000)
+        (push (list i i i) junk)))
+    (let ((start (float-time)))
+      (garbage-collect)
+      (push (* 1000000.0 (- (float-time) start)) times)))
+  (setq times (sort times #'<))
+  (let* ((n (length times))
+         (p50 (nth (/ n 2) times))
+         (p99 (nth (min (1- n) (/ (* n 99) 100)) times)))
+    (princ (format "gc_p50_us=%.1f\n" p50))
+    (princ (format "gc_p99_us=%.1f\n" p99))
+    (princ (format "gc_runs=%d\n" n))
+    (princ (format "rss_kb=%d\n" (oracle--rss-kb)))))

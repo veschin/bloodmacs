@@ -1,0 +1,918 @@
+namespace oracle
+
+// ---- path helpers ----
+
+fn baseline_dir(root: str) -> str {
+    std.path.join(root, "artifacts/baseline")
+}
+
+fn test_dir(root: str) -> str {
+    std.path.join(root, "emacs/test")
+}
+
+// ---- I/O mapped to the gate error type ----
+
+fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { oracle.manifest.OpError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail oracle.manifest.op_err("io", "read $p"),
+        std.Malformed { .. } => fail oracle.manifest.op_err("malformed", "read $path: not UTF-8"),
+    }
+}
+
+fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { oracle.manifest.OpError } {
+    let parent = std.path.parent(path) ?? "."
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.write_text(path, text)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail oracle.manifest.op_err("io", "write $p"),
+    }
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { oracle.manifest.OpError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail oracle.manifest.op_err("io", "read $p"),
+    }
+}
+
+// ---- process helpers ----
+
+fn run_safe(program: str, args: Vec<str>, cwd: str) -> oracle.runner.ProcResult needs { std.sys.Process } fails { oracle.manifest.OpError } {
+    try {
+        oracle.runner.run_process(program, args, cwd, .None)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail oracle.manifest.op_err("io", "run $p"),
+    }
+}
+
+fn clean_args(root: str, env_extra: Vec<str>, emacs_extra: Vec<str>) -> Vec<str> {
+    let args = Vec.new()
+    args.push("-i")
+    args.push("HOME=/nonexistent")
+    args.push("LANG=C")
+    args.push("LC_ALL=C")
+    args.push("TZ=UTC")
+    args.push("PATH=/usr/bin:/bin")
+    for e in env_extra {
+        args.push(e.clone())
+    }
+    args.push(std.path.join(root, oracle.manifest.ORACLE_BIN_REL))
+    for a in emacs_extra {
+        args.push(a.clone())
+    }
+    args
+}
+
+fn run_clean(root: str, env_extra: Vec<str>, emacs_extra: Vec<str>) -> oracle.runner.ProcResult needs { std.sys.Process } fails { oracle.manifest.OpError } {
+    let args = clean_args(root, env_extra, emacs_extra)
+    run_safe("/usr/bin/env", args, root)?
+}
+
+fn shell_quote(arg: str) -> str {
+    let escaped = arg.replace("'", r"'\''")
+    "'${escaped}'"
+}
+
+fn command_text(root: str, env_extra: Vec<str>, emacs_extra: Vec<str>) -> str {
+    let args = clean_args(root, env_extra, emacs_extra)
+    let out = shell_quote("/usr/bin/env")
+    for a in args {
+        out.push(" ")
+        out.push(shell_quote(a))
+    }
+    out
+}
+
+// ---- oracle identity and frozen corpus ----
+
+fn walk_corpus(dir: str, rel: str, mut out: Vec<oracle.manifest.CorpusEntry>) needs { std.sys.Fs } fails { oracle.manifest.OpError } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail oracle.manifest.op_err("io", "list $p"),
+    }
+    for e in entries {
+        let child_rel = if rel.is_empty() {
+            e.name.clone()
+        } else {
+            std.path.join(rel, e.name)
+        }
+        let child_path = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => walk_corpus(child_path, child_rel, mut out)?,
+            .File => {
+                let data = read_bytes(child_path)?
+                out.push(oracle.manifest.CorpusEntry {
+                    hash: oracle.manifest.sha256_hex(data),
+                    path: child_rel,
+                })
+            },
+            .Symlink => fail oracle.manifest.op_err("corpus_unsupported", "symlink in frozen corpus: $child_rel"),
+            .Other => fail oracle.manifest.op_err("corpus_unsupported", "special file in frozen corpus: $child_rel"),
+        }
+    }
+}
+
+struct Snapshot {
+    observed: oracle.manifest.Observed
+    listing: str
+}
+
+struct OracleProbe {
+    version: str
+    embedded_commit: str
+}
+
+fn probe_version(bin: str) -> OracleProbe needs { std.sys.Process } fails { oracle.manifest.OpError } {
+    let args = Vec.new()
+    args.push("--version")
+    let r = run_safe(bin, args, ".")?
+    if r.code != 0 {
+        fail oracle.manifest.op_err("missing_oracle", "$bin --version exited ${r.code}")
+    }
+    let parsed = oracle.manifest.parse_emacs_version(r.stdout)
+    let .Some(version) = parsed else {
+        fail oracle.manifest.op_err("wrong_version", "cannot parse version from: ${r.stdout.trim()}")
+    }
+    let embedded = oracle.manifest.parse_embedded_commit(r.stdout) ?? ""
+    OracleProbe { version: version, embedded_commit: embedded }
+}
+
+fn git_commit(root: str) -> str needs { std.sys.Process } fails { oracle.manifest.OpError } {
+    let args = Vec.new()
+    args.push("-C")
+    args.push(std.path.join(root, "emacs"))
+    args.push("rev-parse")
+    args.push("HEAD")
+    let r = run_safe("git", args, root)?
+    if r.code != 0 {
+        fail oracle.manifest.op_err("probe_failed", "git rev-parse: ${r.stderr.trim()}")
+    }
+    r.stdout.trim().clone()
+}
+
+fn file_sha256(path: str) -> str needs { std.sys.Fs } fails { oracle.manifest.OpError } {
+    if !file_exists(path) {
+        fail oracle.manifest.op_err("missing_oracle", "no file at $path")
+    }
+    let data = read_bytes(path)?
+    oracle.manifest.sha256_hex(data)
+}
+
+fn observe_with(root: str, rel_bin: str) -> Snapshot needs { std.sys.Fs, std.sys.Process } fails { oracle.manifest.OpError } {
+    let bin = std.path.join(root, rel_bin)
+    if !file_exists(bin) {
+        fail oracle.manifest.op_err("missing_oracle", "no oracle binary at $bin")
+    }
+    let tdir = test_dir(root)
+    if !file_exists(tdir) {
+        fail oracle.manifest.op_err("corpus_drift", "frozen corpus missing: $tdir")
+    }
+    let probe = probe_version(bin)?
+    let commit = git_commit(root)?
+    let oracle_sha = file_sha256(bin)?
+    let entries = Vec.new()
+    walk_corpus(tdir, "", mut entries)?
+    let file_count = entries.len()
+    let listing = oracle.manifest.render_corpus(mut entries)
+    let digest = oracle.manifest.corpus_digest(listing)
+    Snapshot {
+        observed: oracle.manifest.Observed {
+            commit: commit,
+            embedded_commit: probe.embedded_commit,
+            version: probe.version,
+            oracle_sha256: oracle_sha,
+            corpus_sha256: digest,
+            corpus_files: file_count,
+        },
+        listing: listing,
+    }
+}
+
+fn blood_version() -> str needs { std.sys.Process } fails { oracle.manifest.OpError } {
+    let args = Vec.new()
+    args.push("--version")
+    let r = run_safe("blood", args, ".")?
+    if r.code != 0 {
+        fail oracle.manifest.op_err("probe_failed", "blood --version exited ${r.code}")
+    }
+    let lines = r.stdout.lines()
+    if lines.is_empty() {
+        fail oracle.manifest.op_err("probe_failed", "blood --version printed nothing")
+    }
+    lines[0].trim().clone()
+}
+
+fn now_iso() -> str needs { std.sys.Process } fails { oracle.manifest.OpError } {
+    let args = Vec.new()
+    args.push("-u")
+    args.push("+%Y-%m-%dT%H:%M:%SZ")
+    let r = run_safe("date", args, ".")?
+    if r.code != 0 {
+        fail oracle.manifest.op_err("probe_failed", "date exited ${r.code}")
+    }
+    r.stdout.trim().clone()
+}
+
+fn load_pin(root: str) -> oracle.manifest.Pin needs { std.sys.Fs } fails { oracle.manifest.OpError } {
+    let path = std.path.join(baseline_dir(root), "manifest.json")
+    if !file_exists(path) {
+        fail oracle.manifest.op_err("not_pinned", "missing baseline manifest: $path")
+    }
+    let text = read_text_file(path)?
+    try {
+        std.json.decode<oracle.manifest.Pin>(text)?
+    } catch {
+        std.json.Bad { .. } => fail oracle.manifest.op_err("bad_manifest", "invalid manifest JSON: $path"),
+    }
+}
+
+/// Verify the pinned oracle identity and frozen corpus; no baseline output check.
+fn check_pinned_state(root: str) -> oracle.manifest.Pin needs { std.sys.Fs, std.sys.Process } fails { oracle.manifest.OpError } {
+    let pin = load_pin(root)?
+    let snap = observe_with(root, pin.oracle_bin)?
+    let listed_path = std.path.join(baseline_dir(root), "corpus.sha256")
+    if !file_exists(listed_path) {
+        fail oracle.manifest.op_err("baseline_missing", "missing $listed_path")
+    }
+    let listed = read_text_file(listed_path)?
+    oracle.manifest.verify_frozen_state(pin, snap.observed, listed, snap.listing)?
+    pin
+}
+
+fn baseline_probes(root: str) -> Vec<oracle.manifest.BaselineProbe> needs { std.sys.Fs } {
+    let files = Vec.new()
+    files.push("manifest.json")
+    files.push("corpus.sha256")
+    files.push("golden/version.txt")
+    files.push("golden/golden.txt")
+    files.push("golden/ert-smoke.txt")
+    files.push("perf.json")
+    let base = baseline_dir(root)
+    let probes = Vec.new()
+    for f in files {
+        let path = std.path.join(base, f)
+        let exists = file_exists(path)
+        let len: u64 = 0
+        if exists {
+            let text = try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
+            len = text.len()
+        }
+        probes.push(oracle.manifest.BaselineProbe { path: f.clone(), exists: exists, len: len })
+    }
+    probes
+}
+
+fn freeze(root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { oracle.manifest.OpError } {
+    let snap = observe_with(root, oracle.manifest.ORACLE_BIN_REL)?
+    let base = baseline_dir(root)
+    let manifest_path = std.path.join(base, "manifest.json")
+    let listed_path = std.path.join(base, "corpus.sha256")
+    if file_exists(manifest_path) {
+        let existing = load_pin(root)?
+        if !file_exists(listed_path) {
+            fail oracle.manifest.op_err("baseline_missing", "missing $listed_path")
+        }
+        let listed = read_text_file(listed_path)?
+        oracle.manifest.verify_frozen_state(existing, snap.observed, listed, snap.listing)?
+        return "already pinned ${existing.version} ${existing.commit} oracle ${existing.oracle_sha256} corpus ${existing.corpus_sha256} (${existing.corpus_files} files)"
+    }
+    let pin = oracle.manifest.Pin {
+        commit: snap.observed.commit.clone(),
+        version: snap.observed.version.clone(),
+        oracle_bin: oracle.manifest.ORACLE_BIN_REL.clone(),
+        oracle_sha256: snap.observed.oracle_sha256.clone(),
+        corpus_sha256: snap.observed.corpus_sha256.clone(),
+        corpus_files: snap.observed.corpus_files,
+        blood_version: blood_version()?,
+        frozen_at: now_iso()?,
+    }
+    oracle.manifest.verify_pin(pin, snap.observed)?
+    write_text_file(listed_path, snap.listing)?
+    write_text_file(manifest_path, std.json.encode(pin))?
+    "pinned ${pin.version} ${pin.commit} oracle ${pin.oracle_sha256} corpus ${pin.corpus_sha256} (${pin.corpus_files} files)"
+}
+
+fn verify(root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { oracle.manifest.OpError } {
+    let pin = check_pinned_state(root)?
+    let probes = baseline_probes(root)
+    oracle.manifest.verify_baseline(probes)?
+    "ok ${pin.version} ${pin.commit} oracle ${pin.oracle_sha256} corpus ${pin.corpus_sha256} (${pin.corpus_files} files)"
+}
+
+// ---- ERT runner ----
+
+struct ErtRun {
+    raw: oracle.runner.ProcResult
+    summary: Result<oracle.runner.ErtSummary, oracle.manifest.OpError>
+}
+
+fn ert_env_extra(root: str) -> Vec<str> {
+    let tdir = test_dir(root)
+    let env = Vec.new()
+    env.push("EMACS_TEST_DIRECTORY=${tdir}")
+    env
+}
+
+fn ert_emacs_args(root: str, test_file: str, selector: str) -> Vec<str> {
+    let tdir = test_dir(root)
+    let ea = Vec.new()
+    ea.push("--batch")
+    ea.push("--no-init-file")
+    ea.push("--no-site-file")
+    ea.push("--no-site-lisp")
+    ea.push("--module-assertions")
+    ea.push("-L")
+    ea.push(tdir.clone())
+    ea.push("-L")
+    ea.push(std.path.join(tdir, "src"))
+    ea.push("-l")
+    ea.push("ert")
+    ea.push("-l")
+    ea.push(test_file.clone())
+    ea.push("--eval")
+    ea.push(r#"(add-hook 'kill-emacs-hook (lambda () (with-temp-buffer (insert-file-contents "/proc/self/status") (goto-char (point-min)) (when (re-search-forward "^VmHWM:[ \t]+\\([0-9]+\\)" nil t) (message "rss_kb=%s" (match-string 1))))))"#)
+    ea.push("--eval")
+    ea.push("(ert-run-tests-batch-and-exit (quote ${selector}))")
+    ea
+}
+
+fn ert_run(root: str, test_file: str, selector: str, allow_skipped: bool) -> ErtRun needs { std.sys.Process } fails { oracle.manifest.OpError } {
+    let raw = run_clean(root, ert_env_extra(root), ert_emacs_args(root, test_file, selector))?
+    let combined = "${raw.stderr}\n${raw.stdout}"
+    let summary = oracle.runner.verify_ert(raw.code, combined, allow_skipped)
+    ErtRun { raw: raw, summary: summary }
+}
+
+// ---- baseline probes ----
+
+fn probe_args(root: str, probe_name: str) -> Vec<str> {
+    let args = Vec.new()
+    args.push("--batch")
+    args.push("--quick")
+    args.push("-l")
+    args.push(std.path.join(root, "scripts/oracle/probes/${probe_name}.el"))
+    args
+}
+
+fn run_probe(root: str, probe_name: str) -> oracle.runner.ProcResult needs { std.sys.Process } fails { oracle.manifest.OpError } {
+    let no_env = Vec.new()
+    let ea = probe_args(root, probe_name)
+    let r = run_clean(root, no_env, ea)?
+    if r.code != 0 {
+        fail oracle.manifest.op_err("probe_failed", "$probe_name probe exited ${r.code}: ${r.stderr.trim()}")
+    }
+    r
+}
+
+fn probe_rss(r: oracle.runner.ProcResult) -> u64 {
+    let from_out = oracle.runner.kv_u64(r.stdout, "rss_kb")
+    if from_out > 0 {
+        return from_out
+    }
+    oracle.runner.kv_u64(r.stderr, "rss_kb")
+}
+
+fn timed_emacs(root: str, emacs_args: Vec<str>, label: str) -> u64 needs { std.sys.Process } fails { oracle.manifest.OpError } {
+    let no_env = Vec.new()
+    let r = run_clean(root, no_env, emacs_args)?
+    if r.code != 0 {
+        fail oracle.manifest.op_err("probe_failed", "$label exited ${r.code}: ${r.stderr.trim()}")
+    }
+    r.elapsed_ms
+}
+
+@derive(std.Json)
+struct StartupPerf {
+    cold_ms: u64
+    warm_ms: Vec<u64>
+}
+
+@derive(std.Json)
+struct EditPerf {
+    edit_ms: f64
+    lines: u64
+    bytes: u64
+    rss_kb: u64
+}
+
+@derive(std.Json)
+struct SearchPerf {
+    search_ms: f64
+    lines: u64
+    passes: u64
+    hits: u64
+    rss_kb: u64
+}
+
+@derive(std.Json)
+struct GcPerf {
+    gc_p50_us: f64
+    gc_p99_us: f64
+    gc_runs: u64
+    rss_kb: u64
+}
+
+@derive(std.Json)
+struct ProbeRecord {
+    name: str
+    command: str
+    exit_code: i32
+    elapsed_ms: u64
+    rss_kb: u64
+    stdout: str
+    stderr: str
+}
+
+@derive(std.Json)
+struct PerfBaseline {
+    measured_at: str
+    oracle_sha256: str
+    startup: StartupPerf
+    startup_command: str
+    batch_eval_ms: Vec<u64>
+    batch_eval_command: str
+    edit_1m: EditPerf
+    search_regexp: SearchPerf
+    gc_pause: GcPerf
+    ert_smoke: oracle.runner.ErtSummary
+    runs: Vec<ProbeRecord>
+    not_measured: Vec<str>
+}
+
+fn not_measured() -> Vec<str> {
+    let v = Vec.new()
+    v.push("doom-startup: Doom Emacs stand belongs to task 26")
+    v.push("tty-latency: TTY redisplay belongs to task 11")
+    v.push("gui-startup: GUI backend belongs to task 29")
+    v
+}
+
+// ---- baseline ----
+
+fn baseline(root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { oracle.manifest.OpError } {
+    let pin = check_pinned_state(root)?
+    let base = baseline_dir(root)
+    let golden_dir = std.path.join(base, "golden")
+
+    let ver_args = Vec.new()
+    ver_args.push("--version")
+    let no_env = Vec.new()
+    let ver = run_clean(root, no_env, ver_args)?
+    if ver.code != 0 {
+        fail oracle.manifest.op_err("probe_failed", "emacs --version exited ${ver.code}")
+    }
+    write_text_file(std.path.join(golden_dir, "version.txt"), ver.stdout)?
+
+    let golden = run_probe(root, "golden")?
+    if golden.stdout.trim().is_empty() {
+        fail oracle.manifest.op_err("probe_failed", "golden probe produced no stdout")
+    }
+    write_text_file(std.path.join(golden_dir, "golden.txt"), golden.stdout)?
+
+    let ert = ert_run(root, "emacs/test/src/eval-tests.el", "t", false)?
+    let ert_command = command_text(root, ert_env_extra(root), ert_emacs_args(root, "emacs/test/src/eval-tests.el", "t"))
+    let ert_text = "${ert.raw.stderr}${ert.raw.stdout}"
+    write_text_file(std.path.join(golden_dir, "ert-smoke.txt"), ert_text)?
+    let ert_summary = match ert.summary {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+
+    let edit = run_probe(root, "bench-edit")?
+    let search = run_probe(root, "bench-search")?
+    let gc = run_probe(root, "bench-gc")?
+
+    let edit_record = ProbeRecord {
+        name: "bench-edit",
+        command: command_text(root, Vec.new(), probe_args(root, "bench-edit")),
+        exit_code: edit.code,
+        elapsed_ms: edit.elapsed_ms,
+        rss_kb: probe_rss(edit),
+        stdout: edit.stdout.clone(),
+        stderr: edit.stderr.clone(),
+    }
+    let search_record = ProbeRecord {
+        name: "bench-search",
+        command: command_text(root, Vec.new(), probe_args(root, "bench-search")),
+        exit_code: search.code,
+        elapsed_ms: search.elapsed_ms,
+        rss_kb: probe_rss(search),
+        stdout: search.stdout.clone(),
+        stderr: search.stderr.clone(),
+    }
+    let gc_record = ProbeRecord {
+        name: "bench-gc",
+        command: command_text(root, Vec.new(), probe_args(root, "bench-gc")),
+        exit_code: gc.code,
+        elapsed_ms: gc.elapsed_ms,
+        rss_kb: probe_rss(gc),
+        stdout: gc.stdout.clone(),
+        stderr: gc.stderr.clone(),
+    }
+    let golden_record = ProbeRecord {
+        name: "golden",
+        command: command_text(root, Vec.new(), probe_args(root, "golden")),
+        exit_code: golden.code,
+        elapsed_ms: golden.elapsed_ms,
+        rss_kb: probe_rss(golden),
+        stdout: golden.stdout.clone(),
+        stderr: golden.stderr.clone(),
+    }
+    let ert_record = ProbeRecord {
+        name: "ert-smoke",
+        command: ert_command,
+        exit_code: ert.raw.code,
+        elapsed_ms: ert.raw.elapsed_ms,
+        rss_kb: oracle.runner.kv_u64(ert.raw.stderr, "rss_kb"),
+        stdout: ert.raw.stdout.clone(),
+        stderr: ert.raw.stderr.clone(),
+    }
+    let runs = Vec.new()
+    runs.push(golden_record)
+    runs.push(edit_record)
+    runs.push(search_record)
+    runs.push(gc_record)
+    runs.push(ert_record)
+
+    let startup_args = Vec.new()
+    startup_args.push("--batch")
+    startup_args.push("--quick")
+    startup_args.push("--eval")
+    startup_args.push("(princ \"ok\")")
+    let cold_ms = timed_emacs(root, startup_args.clone(), "startup cold")?
+    let warm_ms = Vec.new()
+    for _ in 0..5 {
+        warm_ms.push(timed_emacs(root, startup_args.clone(), "startup warm")?)
+    }
+
+    let eval_args = Vec.new()
+    eval_args.push("--batch")
+    eval_args.push("--quick")
+    eval_args.push("--eval")
+    eval_args.push("(progn (dotimes (i 100000) (+ i 1)) (princ \"ok\"))")
+    let batch_eval_ms = Vec.new()
+    for _ in 0..5 {
+        batch_eval_ms.push(timed_emacs(root, eval_args.clone(), "batch eval")?)
+    }
+
+    let edit_ms = oracle.runner.kv_f64(edit.stdout, "edit_ms")
+    let edit_lines = oracle.runner.kv_u64(edit.stdout, "lines")
+    let edit_bytes = oracle.runner.kv_u64(edit.stdout, "bytes")
+    let edit_rss = oracle.runner.kv_u64(edit.stdout, "rss_kb")
+    let search_ms = oracle.runner.kv_f64(search.stdout, "search_ms")
+    let search_lines = oracle.runner.kv_u64(search.stdout, "lines")
+    let search_passes = oracle.runner.kv_u64(search.stdout, "passes")
+    let search_hits = oracle.runner.kv_u64(search.stdout, "hits")
+    let search_rss = oracle.runner.kv_u64(search.stdout, "rss_kb")
+    let gc_p50 = oracle.runner.kv_f64(gc.stdout, "gc_p50_us")
+    let gc_p99 = oracle.runner.kv_f64(gc.stdout, "gc_p99_us")
+    let gc_runs = oracle.runner.kv_u64(gc.stdout, "gc_runs")
+    let gc_rss = oracle.runner.kv_u64(gc.stdout, "rss_kb")
+
+    let ert_ran = ert_summary.ran
+    let perf = PerfBaseline {
+        measured_at: now_iso()?,
+        oracle_sha256: pin.oracle_sha256.clone(),
+        startup: StartupPerf { cold_ms: cold_ms, warm_ms: warm_ms },
+        startup_command: command_text(root, Vec.new(), startup_args),
+        batch_eval_ms: batch_eval_ms,
+        batch_eval_command: command_text(root, Vec.new(), eval_args),
+        edit_1m: EditPerf { edit_ms: edit_ms, lines: edit_lines, bytes: edit_bytes, rss_kb: edit_rss },
+        search_regexp: SearchPerf {
+            search_ms: search_ms,
+            lines: search_lines,
+            passes: search_passes,
+            hits: search_hits,
+            rss_kb: search_rss,
+        },
+        gc_pause: GcPerf { gc_p50_us: gc_p50, gc_p99_us: gc_p99, gc_runs: gc_runs, rss_kb: gc_rss },
+        ert_smoke: ert_summary,
+        runs: runs,
+        not_measured: not_measured(),
+    }
+    write_text_file(std.path.join(base, "perf.json"), std.json.encode(perf))?
+    "baseline recorded: startup cold ${cold_ms}ms, edit ${edit_ms}ms, search ${search_ms}ms, gc p50 ${gc_p50}us, ert ran ${ert_ran}"
+}
+
+// ---- reproducibility gate ----
+
+fn walk_blood(dir: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { oracle.manifest.OpError } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail oracle.manifest.op_err("io", "list $p"),
+    }
+    for e in entries {
+        let child_rel = if rel.is_empty() {
+            e.name.clone()
+        } else {
+            std.path.join(rel, e.name)
+        }
+        let child_path = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => walk_blood(child_path, child_rel, mut out)?,
+            .File => {
+                if e.name.ends_with(".blood") {
+                    out.push(child_rel.clone())
+                }
+            },
+            .Symlink => fail oracle.manifest.op_err("io", "symlink in source tree: $child_rel"),
+            .Other => (),
+        }
+    }
+}
+
+fn blood_sources(root: str) -> Vec<str> needs { std.sys.Fs } fails { oracle.manifest.OpError } {
+    let sources = Vec.new()
+    sources.push("workspace.blood")
+    sources.push("package.blood")
+    sources.push("package.lock")
+    let found = Vec.new()
+    walk_blood(std.path.join(root, "scripts/oracle"), "scripts/oracle", mut found)?
+    for f in found {
+        sources.push(f.clone())
+    }
+    sources
+}
+
+fn copy_sources(root: str, dest: str, sources: Vec<str>) needs { std.sys.Fs } fails { oracle.manifest.OpError } {
+    for src in sources {
+        let from = std.path.join(root, src)
+        let to = std.path.join(dest, src)
+        let text = read_text_file(from)?
+        write_text_file(to, text)?
+    }
+}
+
+fn build_variant(root: str, variant: str, sources: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { oracle.manifest.OpError } {
+    let dir = std.path.join(root, "artifacts/oracle/repro/${variant}")
+    let rm_args = Vec.new()
+    rm_args.push("-rf")
+    rm_args.push(dir.clone())
+    let _ = run_safe("/bin/rm", rm_args, root)?
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail oracle.manifest.op_err("io", "mkdir $p"),
+    }
+    copy_sources(root, dir, sources)?
+    // The oracle tool is its own package; member packages of the wider workspace
+    // (runtime, tests) are not inputs to this binary.
+    write_text_file(std.path.join(dir, "workspace.blood"), "Workspace {\n    members: [\".\"]\n    toolchain: \"0.0.22\"\n}\n")?
+    let db = std.path.join(dir, ".blood")
+    let check_args = Vec.new()
+    check_args.push("--db")
+    check_args.push(db.clone())
+    check_args.push("check")
+    let checked = run_safe("blood", check_args, dir)?
+    if checked.code != 0 {
+        fail oracle.manifest.op_err("repro_build_failed", "blood check in $dir: ${checked.stderr.trim()}")
+    }
+    let out_bin = std.path.join(dir, "oracle")
+    let args = Vec.new()
+    args.push("--db")
+    args.push(db)
+    args.push("--frozen")
+    args.push("build")
+    args.push("oracle.main")
+    args.push("-o")
+    args.push(out_bin.clone())
+    let r = run_safe("blood", args, dir)?
+    if r.code != 0 {
+        fail oracle.manifest.op_err("repro_build_failed", "blood build in $dir: ${r.stderr.trim()}")
+    }
+    file_sha256(out_bin)?
+}
+
+fn repro(root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { oracle.manifest.OpError } {
+    let sources = blood_sources(root)?
+    let first = build_variant(root, "a", sources)?
+    let second = build_variant(root, "b", sources)?
+    oracle.manifest.verify_repro(first, second)?
+    "reproducible binary sha256 $first (two independent builds)"
+}
+
+// ---- offline gate ----
+
+fn offline_argv(args: Vec<str>) -> Vec<str> {
+    let uargs = Vec.new()
+    uargs.push("-rn")
+    uargs.push("--")
+    for a in args {
+        uargs.push(a.clone())
+    }
+    uargs
+}
+
+fn offline(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("oracle offline: usage: oracle offline -- <command> [args...]")
+        return 2
+    }
+    let uargs = offline_argv(args)
+    let r = try run_safe("/usr/bin/unshare", uargs, ".")
+    match r {
+        .Ok(run) => {
+            say(run.stdout)
+            if !run.stderr.is_empty() {
+                eprint_raw(run.stderr)
+            }
+            if run.code == 0 {
+                0
+            } else {
+                1
+            }
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("oracle offline: FAILED [${e.code}] ${e.detail}")
+            1
+        },
+    }
+}
+
+// ---- CLI plumbing ----
+
+fn say(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(text) ?? ()
+}
+
+fn eprint_raw(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(text)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+fn report(what: str, r: Result<str, oracle.manifest.OpError>) -> u8 needs { std.sys.Stdio } {
+    match r {
+        .Ok(msg) => {
+            say("oracle $what: $msg\n")
+            0
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("oracle $what: FAILED [${e.code}] ${e.detail}")
+            1
+        },
+    }
+}
+
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: oracle <freeze|verify|baseline|ert|repro|offline> [options]")
+    std.sys.Stdio.eprintln("  freeze|verify|baseline|repro [--root DIR]")
+    std.sys.Stdio.eprintln("  ert [--root DIR] [--selector SEL] [--allow-skipped] [--log FILE] <test-file>")
+    std.sys.Stdio.eprintln("  offline -- <command> [args...]")
+    2
+}
+
+fn parse_root_only(args: Vec<str>) -> Option<str> {
+    let root: str = "."
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--root" && i + 1 < args.len() {
+            root = args[i + 1].clone()
+            i += 2
+        } else {
+            return .None
+        }
+    }
+    .Some(root)
+}
+
+struct ErtOptions {
+    root: str
+    test_file: str
+    selector: str
+    allow_skipped: bool
+    log: str
+}
+
+fn parse_ert_args(args: Vec<str>) -> Option<ErtOptions> {
+    let root: str = "."
+    let test_file: str = ""
+    let selector: str = "t"
+    let allow = false
+    let log: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--root" && i + 1 < args.len() {
+            root = args[i + 1].clone()
+            i += 2
+        } else if a == "--selector" && i + 1 < args.len() {
+            selector = args[i + 1].clone()
+            i += 2
+        } else if a == "--log" && i + 1 < args.len() {
+            log = args[i + 1].clone()
+            i += 2
+        } else if a == "--allow-skipped" {
+            allow = true
+            i += 1
+        } else if a.starts_with("--") {
+            return .None
+        } else if test_file.is_empty() {
+            test_file = a.clone()
+            i += 1
+        } else {
+            return .None
+        }
+    }
+    if test_file.is_empty() {
+        return .None
+    } else {
+        .Some(ErtOptions { root: root, test_file: test_file, selector: selector, allow_skipped: allow, log: log })
+    }
+}
+
+fn parse_offline_args(args: Vec<str>) -> Option<Vec<str>> {
+    if args.is_empty() || args[0] != "--" {
+        return .None
+    }
+    let out = Vec.new()
+    for i in 1..args.len() {
+        out.push(args[i].clone())
+    }
+    .Some(out)
+}
+
+fn cmd_ert(opts: ErtOptions) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let r = try ert_run(opts.root, opts.test_file, opts.selector, opts.allow_skipped)
+    match r {
+        .Ok(run) => {
+            let out_text = "${run.raw.stderr}${run.raw.stdout}"
+            if !opts.log.is_empty() {
+                let wrote = try write_text_file(opts.log, out_text)
+                if wrote is .Err(e) {
+                    std.sys.Stdio.eprintln("oracle ert: FAILED [${e.code}] ${e.detail}")
+                    return 1
+                }
+            }
+            say(out_text)
+            match run.summary {
+                .Ok(s) => {
+                    say("oracle ert: ok ran=${s.ran} expected=${s.expected} unexpected=${s.unexpected} skipped=${s.skipped}\n")
+                    0
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("oracle ert: FAILED [${e.code}] ${e.detail}")
+                    1
+                },
+            }
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("oracle ert: FAILED [${e.code}] ${e.detail}")
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() {
+        return usage()
+    }
+    let cmd = args[0]
+    let rest = Vec.new()
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+    if cmd == "freeze" {
+        let .Some(root) = parse_root_only(rest) else { return usage() }
+        return report("freeze", try freeze(root))
+    }
+    if cmd == "verify" {
+        let .Some(root) = parse_root_only(rest) else { return usage() }
+        return report("verify", try verify(root))
+    }
+    if cmd == "baseline" {
+        let .Some(root) = parse_root_only(rest) else { return usage() }
+        return report("baseline", try baseline(root))
+    }
+    if cmd == "repro" {
+        let .Some(root) = parse_root_only(rest) else { return usage() }
+        return report("repro", try repro(root))
+    }
+    if cmd == "ert" {
+        let .Some(opts) = parse_ert_args(rest) else { return usage() }
+        return cmd_ert(opts)
+    }
+    if cmd == "offline" {
+        let .Some(cargs) = parse_offline_args(rest) else { return usage() }
+        return offline(cargs)
+    }
+    usage()
+}
