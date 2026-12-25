@@ -20,7 +20,7 @@ files: ["gui/surface.blood", "gui/font.blood", "gui/image.blood", "gui/linux.blo
 - **Stage:** P2
 - **C/Elisp источники оракула:** `emacs/src/xterm.c; xfns.c; pgtkterm.c; ftfont.c; image.c`
 - **Эталонные ERT-тесты:** `emacs/test/src/image-tests.el; GUI/Xvfb интеграционные тесты фреймов, child-frame и Doom GUI`
-- **Архитектура, data flow и перф-бюджет:** Дисплейная раскладка и дифф общие с TTY (`18`), отрисовка только грязных прямоугольников на GPU-поверхности; адаптеры macOS (`36`) и Windows (`37`) подключаются к тому же интерфейсу `gui/surface.blood` без дублирования! Бюджет (`bench-gate`): cold GUI start, 1000 кадров скролла (Xvfb/Wayland) и RSS строго `< 1,0x` vs GNU Emacs C.
+- **Архитектура, data flow и перф-бюджет:** Дисплейная раскладка и дифф общие с TTY (`18`) с **O(viewport) на сверхдлинных строках 500k+ без `so-long-mode`** и ленивым `bidi`; отрисовка только грязных прямоугольников на GPU-поверхности; адаптеры macOS (`36`) и Windows (`37`) подключаются к тому же интерфейсу `gui/surface.blood` без дублирования! Бюджет (`bench-gate`): cold GUI start, 1000 кадров скролла (Xvfb/Wayland) и RSS строго `< 1,0x` vs GNU Emacs C.
 
 ## Subtasks
 

@@ -1,0 +1,1657 @@
+namespace runtime.load
+
+// GNU Emacs 32.0.50 Loader, Feature System, Autoload, and Path Primitives (Task 07, subr IDs 520..=535):
+// - Single `std.sys.Fs.read(path)` -> zero-copy `[u8]` into `runtime.reader.read_from_bytes` loop
+// - 1:1 `load-path`, `load-suffixes`, `load-prefer-newer` mtime comparison (`lstat.modified.ns`)
+// - File-local `-*- lexical-binding: t/nil -*-` header cookie detection (line 1 or line 2 after `#!`)
+// - Cyclic `load` / `require` detection + `recursive-load-depth-limit`
+// - Atomic rollback of `features` and `load-history` on any mid-file signal/throw/quit
+// - `autoload` & `do_autoload` preserving original autoload definition on any failure
+// - Zero heap allocations in `register()` so `Vm.new(16)` keeps `live_total == 0`
+
+priv const VAR_LOADING_FILES: str = "--bloodmacs-loading-files--"
+priv const VAR_REQUIRING_FEATURES: str = "--bloodmacs-requiring-features--"
+
+// =========================================================================
+// Registration (Zero Heap Allocations!)
+// =========================================================================
+
+priv fn init_special(mut vm: runtime.gc.Vm, name: str, val: u64) {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(sym_v) => {
+            if runtime.symbol.sym_id_of(sym_v) is .Some(sid) {
+                let i = sid.to_u64()
+                vm.syms[i].val = val
+                vm.syms[i].flags = vm.syms[i].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+pub fn register(mut vm: runtime.gc.Vm) {
+    runtime.obarray.register_subr(mut vm, "load", 526)
+    runtime.obarray.register_subr(mut vm, "load-file", 527)
+    runtime.obarray.register_subr(mut vm, "require", 528)
+    runtime.obarray.register_subr(mut vm, "provide", 529)
+    runtime.obarray.register_subr(mut vm, "autoload", 530)
+    runtime.obarray.register_subr(mut vm, "eval-after-load", 531)
+    runtime.obarray.register_subr(mut vm, "featurep", 532)
+    runtime.obarray.register_subr(mut vm, "locate-file", 533)
+    runtime.obarray.register_subr(mut vm, "file-exists-p", 534)
+    runtime.obarray.register_subr(mut vm, "file-readable-p", 535)
+    runtime.obarray.register_subr(mut vm, "file-directory-p", 536)
+    runtime.obarray.register_subr(mut vm, "file-regular-p", 537)
+    runtime.obarray.register_subr(mut vm, "file-newer-than-file-p", 538)
+    runtime.obarray.register_subr(mut vm, "expand-file-name", 539)
+    runtime.obarray.register_subr(mut vm, "file-name-directory", 540)
+    runtime.obarray.register_subr(mut vm, "file-name-nondirectory", 541)
+
+    // Standard loader special variables (0 heap allocations: all V_NIL or fixnum!)
+    init_special(mut vm, "load-path", runtime.value.V_NIL)
+    init_special(mut vm, "load-prefer-newer", runtime.value.V_NIL)
+    init_special(mut vm, "features", runtime.value.V_NIL)
+    init_special(mut vm, "load-history", runtime.value.V_NIL)
+    init_special(mut vm, "current-load-list", runtime.value.V_NIL)
+    init_special(mut vm, "load-file-name", runtime.value.V_NIL)
+    init_special(mut vm, "load-in-progress", runtime.value.V_NIL)
+    init_special(mut vm, "after-load-alist", runtime.value.V_NIL)
+    init_special(mut vm, "load-suffixes", runtime.value.V_NIL)
+    init_special(mut vm, "recursive-load-depth-limit", runtime.value.mk_fix(50))
+    init_special(mut vm, "default-directory", runtime.value.V_NIL)
+
+    // Internal dynamic cycle-tracking stacks (automatically GC-rooted & specpdl-unwound!)
+    init_special(mut vm, VAR_LOADING_FILES, runtime.value.V_NIL)
+    init_special(mut vm, VAR_REQUIRING_FEATURES, runtime.value.V_NIL)
+}
+
+// =========================================================================
+// Shared Error, Symbol, String, and List Helpers
+// =========================================================================
+
+@inline(always)
+priv fn sig_arity() -> runtime.control.Control {
+    .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+}
+
+@inline(always)
+priv fn sig_type(v: u64) -> runtime.control.Control {
+    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
+}
+
+@inline(always)
+priv fn bool_val(b: bool) -> u64 {
+    if b { runtime.value.V_T } else { runtime.value.V_NIL }
+}
+
+@inline(never)
+priv fn sig_file_missing(mut vm: runtime.gc.Vm, msg: str, path: str) -> runtime.control.Control {
+    let p_v = match alloc_lisp_str(mut vm, path) {
+        .Ok(sv) => sv,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    let m_v = match alloc_lisp_str(mut vm, msg) {
+        .Ok(sv) => sv,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    let tail = match vm.alloc_cons(p_v, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    let data = match vm.alloc_cons(m_v, tail) {
+        .Ok(c) => c,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    .Signal { sym: runtime.symbol.SYM_FILE_MISSING, data: data }
+}
+
+@inline(never)
+priv fn sig_error_msg(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
+    let data = match alloc_lisp_str(mut vm, msg) {
+        .Ok(sv) => match vm.alloc_cons(sv, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(_) => runtime.value.V_NIL,
+        },
+        .Err(_) => runtime.value.V_NIL,
+    }
+    .Signal { sym: runtime.symbol.SYM_ERROR, data: data }
+}
+
+priv fn extract_lisp_str(vm: runtime.gc.Vm, v: u64) -> Option<str> {
+    if !runtime.value.is_str(v) { return .None }
+    let i = runtime.value.as_idx(v)
+    if i >= vm.strings.len() || !vm.strings[i].alive { return .None }
+    .Some(std.text.from_utf8_lossy(vm.strings[i].bytes.view_of()))
+}
+
+priv fn alloc_lisp_str(mut vm: runtime.gc.Vm, s: str) -> Result<u64, runtime.pool.HeapError> {
+    let bs: [u8] = s
+    vm.alloc_bytes(bs, true)
+}
+
+priv fn get_sym_id(vm: runtime.gc.Vm, name: str) -> Option<u32> {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
+        return runtime.symbol.sym_id_of(sv)
+    }
+    .None
+}
+
+priv fn get_var_val(vm: runtime.gc.Vm, name: str) -> u64 {
+    if get_sym_id(vm, name) is .Some(sid) {
+        let i = sid.to_u64()
+        if i < vm.syms.len() && (vm.syms[i].flags & runtime.symbol.SYM_BOUND) != 0 {
+            return vm.syms[i].val
+        }
+    }
+    runtime.value.V_NIL
+}
+
+priv fn set_var_val(mut vm: runtime.gc.Vm, name: str, val: u64) {
+    if get_sym_id(vm, name) is .Some(sid) {
+        let i = sid.to_u64()
+        if i < vm.syms.len() {
+            vm.syms[i].val = val
+            vm.syms[i].flags = vm.syms[i].flags | runtime.symbol.SYM_BOUND
+        }
+        return
+    }
+    if runtime.obarray.intern_str(mut vm, name) is .Ok(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let i = sid.to_u64()
+            vm.syms[i].val = val
+            vm.syms[i].flags = vm.syms[i].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+        }
+    }
+}
+
+priv fn specbind_named(mut vm: runtime.gc.Vm, name: str, val: u64) {
+    if get_sym_id(vm, name) is .Some(sid) {
+        runtime.specpdl.specpdl_bind(mut vm, sid, val)
+        return
+    }
+    if runtime.obarray.intern_str(mut vm, name) is .Ok(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let i = sid.to_u64()
+            vm.syms[i].flags = vm.syms[i].flags | runtime.symbol.SYM_SPECIAL
+            runtime.specpdl.specpdl_bind(mut vm, sid, val)
+        }
+    }
+}
+
+/// Cycle-safe `memq` check returning `bool`.
+priv fn memq_has(vm: runtime.gc.Vm, item: u64, list: u64) -> bool {
+    let slow = list
+    let fast = list
+    let step: u64 = 0
+    while runtime.value.is_cons(fast) {
+        if vm.car_fast(fast) == item { return true }
+        fast = vm.cdr_fast(fast)
+        step += 1
+        if (step & 1) == 0 && runtime.value.is_cons(slow) {
+            slow = vm.cdr_fast(slow)
+            if fast == slow { return false }
+        }
+    }
+    false
+}
+
+/// Cycle-safe `member` (`equal`) check returning `bool`.
+priv fn member_has(vm: runtime.gc.Vm, item: u64, list: u64) -> bool {
+    let slow = list
+    let fast = list
+    let step: u64 = 0
+    while runtime.value.is_cons(fast) {
+        if vm.equal(vm.car_fast(fast), item) { return true }
+        fast = vm.cdr_fast(fast)
+        step += 1
+        if (step & 1) == 0 && runtime.value.is_cons(slow) {
+            slow = vm.cdr_fast(slow)
+            if fast == slow { return false }
+        }
+    }
+    false
+}
+
+priv fn list_has_str(vm: runtime.gc.Vm, list: u64, target: str) -> bool {
+    let slow = list
+    let fast = list
+    let step: u64 = 0
+    while runtime.value.is_cons(fast) {
+        if extract_lisp_str(vm, vm.car_fast(fast)) is .Some(s) {
+            if s == target { return true }
+        }
+        fast = vm.cdr_fast(fast)
+        step += 1
+        if (step & 1) == 0 && runtime.value.is_cons(slow) {
+            slow = vm.cdr_fast(slow)
+            if fast == slow { return false }
+        }
+    }
+    false
+}
+
+priv fn list_len_safe(vm: runtime.gc.Vm, list: u64) -> u64 {
+    let slow = list
+    let fast = list
+    let count: u64 = 0
+    while runtime.value.is_cons(fast) {
+        fast = vm.cdr_fast(fast)
+        count += 1
+        if (count & 1) == 0 && runtime.value.is_cons(slow) {
+            slow = vm.cdr_fast(slow)
+            if fast == slow { return count }
+        }
+    }
+    count
+}
+
+priv fn nreverse_list(mut vm: runtime.gc.Vm, list: u64) -> u64 {
+    let prev = runtime.value.V_NIL
+    let cur = list
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 1048576 {
+        let next = vm.cdr_fast(cur)
+        vm.cons[runtime.value.as_cons_idx(cur)].cdr = prev
+        prev = cur
+        cur = next
+        steps += 1
+    }
+    prev
+}
+
+priv fn plist_get_eq(vm: runtime.gc.Vm, plist: u64, key: u64) -> u64 {
+    let cur = plist
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { return runtime.value.V_NIL }
+        if k == key { return vm.car_fast(rest) }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    runtime.value.V_NIL
+}
+
+priv fn plist_put_eq(mut vm: runtime.gc.Vm, sym_i: u64, key: u64, val: u64) -> Result<(), runtime.pool.HeapError> {
+    let cur = vm.syms[sym_i].plist
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        if k == key {
+            vm.cons[runtime.value.as_cons_idx(rest)].car = val
+            return .Ok(())
+        }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    let tail = vm.alloc_cons(val, vm.syms[sym_i].plist)?
+    let head = vm.alloc_cons(key, tail)?
+    vm.syms[sym_i].plist = head
+    .Ok(())
+}
+
+// =========================================================================
+// Path & Filesystem Helpers
+// =========================================================================
+
+priv fn find_last_slash(s: str) -> Option<u64> {
+    let n = s.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '/' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn path_dir(s: str) -> Option<str> {
+    if find_last_slash(s) is .Some(idx) {
+        let head: view str = s[0..idx + 1]
+        return .Some(head.to_owned())
+    }
+    .None
+}
+
+priv fn path_nondir(s: str) -> str {
+    if find_last_slash(s) is .Some(idx) {
+        let tail: view str = s[idx + 1..s.len()]
+        return tail.to_owned()
+    }
+    s.clone()
+}
+
+priv fn join_dir_file(dir: str, file: str) -> str {
+    if dir.is_empty() { return file.clone() }
+    if file.is_empty() { return dir.clone() }
+    if dir.ends_with("/") {
+        return "${dir}${file}"
+    }
+    "${dir}/${file}"
+}
+
+priv fn normalize_path(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let is_abs = raw.starts_with("/")
+    let keep_trailing = raw.len() > 1 && raw.ends_with("/")
+    let segs = raw.split("/")
+    let parts: Vec<str> = Vec.with_capacity(segs.len())
+    for seg in segs {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                parts.truncate(parts.len() - 1)
+            } else if !is_abs {
+                parts.push("..")
+            }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    let out = ""
+    if is_abs {
+        out.push("/")
+    }
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        out.push(parts[i])
+    }
+    if out.is_empty() {
+        if is_abs { return "/" }
+        return "."
+    }
+    if keep_trailing && !out.ends_with("/") {
+        out.push("/")
+    }
+    out
+}
+
+priv fn expand_file_path(vm: runtime.gc.Vm, name: str, dir_opt: Option<str>) -> str {
+    if name.starts_with("/") {
+        return normalize_path(name)
+    }
+    let base_dir = match dir_opt {
+        .Some(d) => d,
+        .None => extract_lisp_str(vm, get_var_val(vm, "default-directory")) ?? "",
+    }
+    if base_dir.is_empty() {
+        return normalize_path(name)
+    }
+    normalize_path(join_dir_file(base_dir, name))
+}
+
+priv fn strip_el_suffix(path: str) -> str {
+    if path.ends_with(".elc") && path.len() >= 4 {
+        let stem: view str = path[0..path.len() - 4]
+        return stem.to_owned()
+    }
+    if path.ends_with(".el") && path.len() >= 3 {
+        let stem: view str = path[0..path.len() - 3]
+        return stem.to_owned()
+    }
+    path.clone()
+}
+
+priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        match st.kind {
+            .Dir => true,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn is_regular_path(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        match st.kind {
+            .File => true,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Returns `true` if `path` exists (following symlinks) and is NOT a directory.
+priv fn is_loadable_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        match st.kind {
+            .Dir => false,
+            _ => true,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// 1:1 GNU Emacs `file-newer-than-file-p`:
+/// - false if `p1` does not exist
+/// - true if `p1` exists and `p2` does not exist
+/// - `mtime(p1) > mtime(p2)` otherwise (follows symlinks via `stat`)
+priv fn is_file_newer(p1: str, p2: str) -> bool needs { std.sys.Fs } {
+    try {
+        let s1 = std.sys.Fs.stat(p1)?
+        try {
+            let s2 = std.sys.Fs.stat(p2)?
+            s1.modified.ns > s2.modified.ns
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Strictly newer check when BOTH files exist (used by `load-prefer-newer`, follows symlinks).
+priv fn is_strictly_newer(cand: str, prev: str) -> bool needs { std.sys.Fs } {
+    try {
+        let s1 = std.sys.Fs.stat(cand)?
+        let s2 = std.sys.Fs.stat(prev)?
+        s1.modified.ns > s2.modified.ns
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// =========================================================================
+// File-Local `-*- lexical-binding: t/nil -*-` Cookie & EOF Whitespace Scanner
+// =========================================================================
+
+@inline(always)
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+@inline(always)
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn find_cookie_marker(line: [u8], from: u64) -> Option<u64> {
+    let n = line.len()
+    if from + 3 > n { return .None }
+    let i = from
+    while i + 3 <= n {
+        if line[i] == '-' && line[i + 1] == '*' && line[i + 2] == '-' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn trim_ascii_slice(bs: [u8], start0: u64, end0: u64) -> (u64, u64) {
+    let s = start0
+    let e = end0
+    while s < e && (bs[s] == ' ' || bs[s] == '\t' || bs[s] == '\r') {
+        s += 1
+    }
+    while e > s && (bs[e - 1] == ' ' || bs[e - 1] == '\t' || bs[e - 1] == '\r') {
+        e -= 1
+    }
+    (s, e)
+}
+
+priv fn slice_eq_bytes(bs: [u8], start: u64, end: u64, target: [u8]) -> bool {
+    if end - start != target.len() { return false }
+    for i in 0..target.len() {
+        if bs[start + i] != target[i] { return false }
+    }
+    true
+}
+
+/// Detects Emacs file-local `-*- lexical-binding: t/nil -*-` cookie on line 1 (or line 2 after `#!`).
+priv fn detect_lexical_cookie(src: [u8]) -> Option<bool> {
+    let n = src.len()
+    if n == 0 { return .None }
+    let line_start: u64 = 0
+    let line_end = std.bytes.find_byte(src, 0, n, '\n')
+    if line_end >= 2 && src[0] == '#' && src[1] == '!' {
+        if line_end + 1 >= n { return .None }
+        line_start = line_end + 1
+        line_end = std.bytes.find_byte(src, line_start, n, '\n')
+    }
+    let line = src[line_start..line_end]
+    let .Some(open_pos) = find_cookie_marker(line, 0) else { return .None }
+    let .Some(close_pos) = find_cookie_marker(line, open_pos + 3) else { return .None }
+
+    let pos = open_pos + 3
+    while pos < close_pos {
+        let seg_end = pos
+        while seg_end < close_pos && line[seg_end] != ';' {
+            seg_end += 1
+        }
+        let colon = pos
+        while colon < seg_end && line[colon] != ':' {
+            colon += 1
+        }
+        if colon < seg_end {
+            let kt = trim_ascii_slice(line, pos, colon)
+            if slice_eq_bytes(line, kt.0, kt.1, b"lexical-binding") {
+                let vt = trim_ascii_slice(line, colon + 1, seg_end)
+                if vt.0 < vt.1 {
+                    if slice_eq_bytes(line, vt.0, vt.1, b"nil") {
+                        return .Some(false)
+                    }
+                    return .Some(true)
+                }
+            }
+        }
+        pos = seg_end + 1
+    }
+    .None
+}
+
+/// Matches `runtime.reader.skip_ws_and_comments` so clean trailing whitespace/comments at EOF
+/// are distinguished from premature `EndOfFile` inside an unclosed form.
+priv fn skip_ws_and_comments_eof(src: [u8], start: u64) -> Result<u64, runtime.pool.HeapError> {
+    let n = src.len()
+    let pos = start
+    while pos < n {
+        let b = src[pos]
+        if is_ws_byte(b) {
+            pos += 1
+            continue
+        }
+        if b == 194 && pos + 1 < n && src[pos + 1] == 160 {
+            pos += 2
+            continue
+        }
+        if b == ';' {
+            pos += 1
+            pos = std.bytes.find_byte(src, pos, n, '\n')
+            if pos < n { pos += 1 }
+            continue
+        }
+        if b == '#' && pos + 1 < n {
+            let nxt = src[pos + 1]
+            if nxt == '@' {
+                pos += 2
+                if pos >= n || !is_ascii_digit(src[pos]) {
+                    return .Err(.InvalidReadSyntax { detail: "invalid-#@-comment" })
+                }
+                let skip_n: u64 = 0
+                let sat = false
+                while pos < n && is_ascii_digit(src[pos]) {
+                    let d = (src[pos] - '0').to_u64()
+                    if !sat {
+                        if skip_n > (std.u64.MAX - d) / 10 {
+                            sat = true
+                        } else {
+                            skip_n = skip_n * 10 + d
+                        }
+                    }
+                    pos += 1
+                }
+                if skip_n == 0 && !sat {
+                    pos = n
+                } else if sat || skip_n >= n - pos {
+                    pos = n
+                } else {
+                    pos += skip_n
+                }
+                continue
+            }
+            if nxt == '!' {
+                pos += 2
+                pos = std.bytes.find_byte(src, pos, n, '\n')
+                if pos < n { pos += 1 }
+                continue
+            }
+        }
+        break
+    }
+    .Ok(pos)
+}
+
+// =========================================================================
+// After-Load Hooks (`eval-after-load` & `after-load-alist`)
+// =========================================================================
+
+priv fn is_callable_after_load(vm: runtime.gc.Vm, v: u64) -> bool {
+    if runtime.value.is_subr(v) { return true }
+    if runtime.value.is_veclike(v) {
+        let i = runtime.value.as_idx(v)
+        if i < vm.veclikes.len() {
+            let k = runtime.pool.veclike_kind(vm.veclikes[i])
+            return k == .Closure || k == .Subr
+        }
+        return false
+    }
+    if runtime.value.is_cons(v) {
+        let h = vm.car_fast(v)
+        return h == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA)
+            || h == runtime.symbol.sym_val_of(runtime.symbol.SYM_CLOSURE)
+    }
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let i = sid.to_u64()
+        if i < vm.syms.len() {
+            return (vm.syms[i].flags & (runtime.symbol.SYM_FBOUND | runtime.symbol.SYM_MACRO)) == runtime.symbol.SYM_FBOUND
+        }
+    }
+    false
+}
+
+priv fn run_after_load_item(mut vm: runtime.gc.Vm, item: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if is_callable_after_load(vm, item) {
+        let no_args: Vec<u64> = []
+        return runtime.eval.funcall(mut vm, item, no_args.view_of())
+    }
+    runtime.eval.eval(mut vm, item)
+}
+
+priv fn file_key_matches_loaded(key_str: str, loaded_path: str, file_arg: str) -> bool {
+    if key_str == loaded_path || key_str == file_arg { return true }
+    let key_stem = strip_el_suffix(key_str)
+    let loaded_stem = strip_el_suffix(loaded_path)
+    if key_stem == loaded_stem { return true }
+    let loaded_base = path_nondir(loaded_path)
+    let loaded_base_stem = strip_el_suffix(loaded_base)
+    if key_str == loaded_base || key_stem == loaded_base_stem { return true }
+    let slash_key = "/${key_str}"
+    if loaded_path.ends_with(slash_key) { return true }
+    let slash_stem = "/${key_stem}"
+    loaded_stem.ends_with(slash_stem)
+}
+
+priv fn load_history_matches_file(vm: runtime.gc.Vm, key_str: str) -> bool {
+    let lh = get_var_val(vm, "load-history")
+    let cur = lh
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        let entry = vm.car_fast(cur)
+        if runtime.value.is_cons(entry) {
+            if extract_lisp_str(vm, vm.car_fast(entry)) is .Some(loaded_path) {
+                if file_key_matches_loaded(key_str, loaded_path, loaded_path) {
+                    return true
+                }
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    false
+}
+
+priv fn run_hook_vec(mut vm: runtime.gc.Vm, hooks: Vec<u64>) -> runtime.control.Control needs { std.sys.Fs } {
+    let n = hooks.len()
+    if n == 0 { return .Ok(runtime.value.V_NIL) }
+    for i in 0..n {
+        vm.root_push(.Stack, hooks[i])
+    }
+    let res: runtime.control.Control = .Ok(runtime.value.V_NIL)
+    for i in 0..n {
+        match run_after_load_item(mut vm, hooks[i]) {
+            .Ok(v) => { res = .Ok(v) },
+            other => {
+                for _ in 0..n { let _ = vm.root_pop(.Stack) }
+                return other
+            },
+        }
+    }
+    for _ in 0..n { let _ = vm.root_pop(.Stack) }
+    res
+}
+
+priv fn run_after_load_for_feature(mut vm: runtime.gc.Vm, feature: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    let alist = get_var_val(vm, "after-load-alist")
+    let hooks: Vec<u64> = Vec.with_capacity(8)
+    let cur = alist
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        let entry = vm.car_fast(cur)
+        if runtime.value.is_cons(entry) && vm.car_fast(entry) == feature {
+            let forms = vm.cdr_fast(entry)
+            let fsteps: u64 = 0
+            hooks.reserve(4)
+            while runtime.value.is_cons(forms) && fsteps < 4096 {
+                hooks.push(vm.car_fast(forms))
+                forms = vm.cdr_fast(forms)
+                fsteps += 1
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    run_hook_vec(mut vm, hooks)
+}
+
+priv fn run_after_load_for_file(mut vm: runtime.gc.Vm, loaded_path: str, file_arg: str) -> runtime.control.Control needs { std.sys.Fs } {
+    let alist = get_var_val(vm, "after-load-alist")
+    let hooks: Vec<u64> = Vec.with_capacity(8)
+    let cur = alist
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        let entry = vm.car_fast(cur)
+        if runtime.value.is_cons(entry) {
+            let k = vm.car_fast(entry)
+            if extract_lisp_str(vm, k) is .Some(key_str) {
+                if file_key_matches_loaded(key_str, loaded_path, file_arg) {
+                    let forms = vm.cdr_fast(entry)
+                    let fsteps: u64 = 0
+                    hooks.reserve(4)
+                    while runtime.value.is_cons(forms) && fsteps < 4096 {
+                        hooks.push(vm.car_fast(forms))
+                        forms = vm.cdr_fast(forms)
+                        fsteps += 1
+                    }
+                }
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    run_hook_vec(mut vm, hooks)
+}
+
+priv fn register_after_load(mut vm: runtime.gc.Vm, key: u64, form: u64) -> Result<(), runtime.pool.HeapError> {
+    let alist = get_var_val(vm, "after-load-alist")
+    let cur = alist
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        let entry = vm.car_fast(cur)
+        if runtime.value.is_cons(entry) && vm.equal(vm.car_fast(entry), key) {
+            // Append `form` to tail of entry's form list (FIFO execution order)
+            let tail = entry
+            let tsteps: u64 = 0
+            while runtime.value.is_cons(vm.cdr_fast(tail)) && tsteps < 4096 {
+                tail = vm.cdr_fast(tail)
+                tsteps += 1
+            }
+            let node = vm.alloc_cons(form, runtime.value.V_NIL)?
+            vm.cons[runtime.value.as_cons_idx(tail)].cdr = node
+            return .Ok(())
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    let fnode = vm.alloc_cons(form, runtime.value.V_NIL)?
+    let entry = vm.alloc_cons(key, fnode)?
+    let next_alist = vm.alloc_cons(entry, alist)?
+    set_var_val(mut vm, "after-load-alist", next_alist)
+    .Ok(())
+}
+
+// =========================================================================
+// Load Candidate Resolution (`load-path`, `load-suffixes`, `load-prefer-newer`)
+// =========================================================================
+
+priv fn collect_load_suffixes(vm: runtime.gc.Vm, file_str: str, nosuffix: bool, must_suffix: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(4)
+    if nosuffix {
+        out.push("")
+        return out
+    }
+    let ls = get_var_val(vm, "load-suffixes")
+    if runtime.value.is_cons(ls) {
+        let cur = ls
+        let steps: u64 = 0
+        out.reserve(4)
+        while runtime.value.is_cons(cur) && steps < 256 {
+            if extract_lisp_str(vm, vm.car_fast(cur)) is .Some(s) {
+                out.push(s)
+            }
+            cur = vm.cdr_fast(cur)
+            steps += 1
+        }
+    }
+    if out.is_empty() {
+        out.push(".elc")
+        out.push(".el")
+    }
+    if !must_suffix {
+        out.push("")
+    } else {
+        let already_has = for s in out {
+            if !s.is_empty() && file_str.ends_with(s) {
+                break true
+            }
+        } else {
+            false
+        }
+        if already_has {
+            out.push("")
+        }
+    }
+    out
+}
+
+priv fn find_candidate_in_base(base: str, suffixes: [str], prefer_newer: bool) -> Option<str> needs { std.sys.Fs } {
+    if !prefer_newer {
+        for suf in suffixes {
+            let cand = if suf.is_empty() { base.clone() } else { "${base}${suf}" }
+            if is_loadable_file(cand) {
+                return .Some(cand)
+            }
+        }
+        return .None
+    }
+    let best: Option<str> = .None
+    for suf in suffixes {
+        let cand = if suf.is_empty() { base.clone() } else { "${base}${suf}" }
+        if !is_loadable_file(cand) { continue }
+        let replace = match best {
+            .None => true,
+            .Some(prev) => is_strictly_newer(cand, prev),
+        }
+        if replace {
+            best = .Some(cand)
+        }
+    }
+    best
+}
+
+priv fn resolve_load_file(
+    vm: runtime.gc.Vm,
+    file_str: str,
+    nosuffix: bool,
+    must_suffix: bool,
+    direct_only: bool
+) -> Option<str> needs { std.sys.Fs } {
+    let suffixes = collect_load_suffixes(vm, file_str, nosuffix, must_suffix)
+    let prefer_newer = get_var_val(vm, "load-prefer-newer") != runtime.value.V_NIL
+    let is_direct = direct_only
+        || file_str.starts_with("/")
+        || file_str.starts_with("./")
+        || file_str.starts_with("../")
+    if is_direct {
+        return find_candidate_in_base(file_str, suffixes.view_of(), prefer_newer)
+    }
+
+    let lp = get_var_val(vm, "load-path")
+    let cur = lp
+    let slow = lp
+    let step: u64 = 0
+    while runtime.value.is_cons(cur) {
+        let dir_v = vm.car_fast(cur)
+        let base_opt: Option<str> = if dir_v == runtime.value.V_NIL {
+            .Some(file_str.clone())
+        } else if extract_lisp_str(vm, dir_v) is .Some(dir) {
+            .Some(join_dir_file(dir, file_str))
+        } else {
+            .None
+        }
+        if base_opt is .Some(base) {
+            if find_candidate_in_base(base, suffixes.view_of(), prefer_newer) is .Some(found) {
+                return .Some(found)
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        step += 1
+        if (step & 1) == 0 && runtime.value.is_cons(slow) {
+            slow = vm.cdr_fast(slow)
+            if cur == slow { break }
+        }
+    }
+    .None
+}
+
+// =========================================================================
+// `current-load-list` Recording & Core `load_internal`
+// =========================================================================
+
+priv fn attach_current_load_list(mut vm: runtime.gc.Vm, item: u64) -> Result<(), runtime.pool.HeapError> {
+    let cur = get_var_val(vm, "current-load-list")
+    let next = vm.alloc_cons(item, cur)?
+    set_var_val(mut vm, "current-load-list", next)
+    .Ok(())
+}
+
+priv fn record_top_level_def(mut vm: runtime.gc.Vm, form: u64) -> Result<(), runtime.pool.HeapError> {
+    if !runtime.value.is_cons(form) { return .Ok(()) }
+    let head = vm.car_fast(form)
+    let rest = vm.cdr_fast(form)
+    if !runtime.value.is_cons(rest) { return .Ok(()) }
+    let name = vm.car_fast(rest)
+    if runtime.symbol.sym_id_of(name) is .None { return .Ok(()) }
+    if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFUN)
+        || head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFMACRO)
+    {
+        let pair = vm.alloc_cons(head, name)?
+        return attach_current_load_list(mut vm, pair)
+    }
+    if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFVAR)
+        || head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFCONST)
+    {
+        return attach_current_load_list(mut vm, name)
+    }
+    .Ok(())
+}
+
+priv fn load_internal(
+    mut vm: runtime.gc.Vm,
+    file_str: str,
+    noerror: bool,
+    nosuffix: bool,
+    must_suffix: bool,
+    direct_only: bool
+) -> runtime.control.Control needs { std.sys.Fs } {
+    let .Some(resolved_path) = resolve_load_file(vm, file_str, nosuffix, must_suffix, direct_only) else {
+        if noerror { return .Ok(runtime.value.V_NIL) }
+        return sig_file_missing(mut vm, "Cannot open load file", file_str)
+    }
+    let norm_path = normalize_path(resolved_path)
+
+    // Cyclic load & recursive-load-depth-limit guard
+    let active_files = get_var_val(vm, VAR_LOADING_FILES)
+    if list_has_str(vm, active_files, norm_path) {
+        return sig_error_msg(mut vm, "Recursive load: ${norm_path}")
+    }
+    let limit_v = get_var_val(vm, "recursive-load-depth-limit")
+    if runtime.value.is_fix(limit_v) {
+        let lim = runtime.value.as_fix(limit_v)
+        if lim > 0 && list_len_safe(vm, active_files) >= lim.to_u64() {
+            return sig_error_msg(mut vm, "Recursive load depth limit exceeded: ${norm_path}")
+        }
+    }
+
+    // Single `std.sys.Fs.read` -> zero-copy `[u8]` slice into reader
+    let raw_bytes: Vec<u8> = try {
+        std.sys.Fs.read(resolved_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            if noerror { return .Ok(runtime.value.V_NIL) }
+            return sig_file_missing(mut vm, "Cannot open load file", file_str)
+        },
+    }
+
+    let path_v = match alloc_lisp_str(mut vm, norm_path) {
+        .Ok(v) => v,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let new_active = match vm.alloc_cons(path_v, active_files) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+
+    // Detect file-local `-*- lexical-binding: t/nil -*-` cookie
+    let file_lex_v = match detect_lexical_cookie(raw_bytes.view_of()) {
+        .Some(true) => runtime.value.V_T,
+        .Some(false) => runtime.value.V_NIL,
+        .None => vm.syms[runtime.symbol.SYM_LEXICAL_BINDING.to_u64()].val,
+    }
+
+    // Snapshot `features` and `load-history` for atomic rollback on any mid-file error!
+    let old_features = get_var_val(vm, "features")
+    let old_load_history = get_var_val(vm, "load-history")
+    vm.root_push(.Stack, old_features)
+    vm.root_push(.Stack, old_load_history)
+
+    let spec_mark = vm.specpdl.len().to_u32()
+    specbind_named(mut vm, "load-file-name", path_v)
+    specbind_named(mut vm, "load-in-progress", runtime.value.V_T)
+    specbind_named(mut vm, "current-load-list", runtime.value.V_NIL)
+    specbind_named(mut vm, VAR_LOADING_FILES, new_active)
+    runtime.specpdl.specpdl_bind(mut vm, runtime.symbol.SYM_LEXICAL_BINDING, file_lex_v)
+
+    let src = raw_bytes.view_of()
+    let n = src.len()
+    let pos: u64 = 0
+    let fail_ctrl: Option<runtime.control.Control> = .None
+
+    while pos < n {
+        let next_pos = match skip_ws_and_comments_eof(src, pos) {
+            .Ok(p) => p,
+            .Err(he) => {
+                fail_ctrl = .Some(runtime.control.sig_of_heap_err(he))
+                break
+            },
+        }
+        if next_pos >= n { break }
+
+        let read_pair = match runtime.reader.read_from_bytes(mut vm, src, next_pos) {
+            .Ok(r) => r,
+            .Err(he) => {
+                fail_ctrl = .Some(runtime.control.sig_of_heap_err(he))
+                break
+            },
+        }
+        let form = read_pair.0
+        pos = read_pair.1
+
+        vm.root_push(.Stack, form)
+        let ev_res = runtime.eval.eval(mut vm, form)
+        let _ = vm.root_pop(.Stack)
+
+        match ev_res {
+            .Ok(_) => {
+                if record_top_level_def(mut vm, form) is .Err(he) {
+                    fail_ctrl = .Some(runtime.control.sig_of_heap_err(he))
+                    break
+                }
+            },
+            other => {
+                fail_ctrl = .Some(other)
+                break
+            },
+        }
+    }
+
+    // ATOMIC ROLLBACK on any read/eval signal, throw, or quit!
+    if fail_ctrl is .Some(err_ctrl) {
+        runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+        set_var_val(mut vm, "features", old_features)
+        set_var_val(mut vm, "load-history", old_load_history)
+        let _ = vm.root_pop(.Stack)
+        let _ = vm.root_pop(.Stack)
+        return err_ctrl
+    }
+
+    // Success: commit `(cons loaded-file (nreverse current-load-list))` to `load-history`
+    let cur_list = get_var_val(vm, "current-load-list")
+    let rev_list = nreverse_list(mut vm, cur_list)
+    let entry_res = vm.alloc_cons(path_v, rev_list)
+
+    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+    let _ = vm.root_pop(.Stack)
+    let _ = vm.root_pop(.Stack)
+
+    let entry = match entry_res {
+        .Ok(e) => e,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let lh = get_var_val(vm, "load-history")
+    match vm.alloc_cons(entry, lh) {
+        .Ok(new_lh) => set_var_val(mut vm, "load-history", new_lh),
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+
+    // Collect any `(provide . feature)` entries committed during this load BEFORE running hooks
+    let provided_feats: Vec<u64> = Vec.with_capacity(4)
+    let pscan = rev_list
+    let psteps: u64 = 0
+    while runtime.value.is_cons(pscan) && psteps < 65536 {
+        let item = vm.car_fast(pscan)
+        if runtime.value.is_cons(item) {
+            let tag = vm.car_fast(item)
+            if runtime.symbol.sym_id_of(tag) is .Some(tsid) {
+                let ti = tsid.to_u64()
+                if ti < vm.syms.len() && vm.syms[ti].name == "provide" {
+                    provided_feats.push(vm.cdr_fast(item))
+                }
+            }
+        }
+        pscan = vm.cdr_fast(pscan)
+        psteps += 1
+    }
+
+    // Run `after-load-alist` hooks for file & provided features ONLY AFTER atomic commit!
+    match run_after_load_for_file(mut vm, norm_path, file_str) {
+        .Ok(_) => (),
+        other => return other,
+    }
+    for pf in provided_feats {
+        match run_after_load_for_feature(mut vm, pf) {
+            .Ok(_) => (),
+            other => return other,
+        }
+    }
+    .Ok(runtime.value.V_T)
+}
+
+// =========================================================================
+// Autoload Detection & `do_autoload`
+// =========================================================================
+
+priv fn is_autoload_obj(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_cons(v) { return false }
+    let head = vm.car_fast(v)
+    if runtime.symbol.sym_id_of(head) is .Some(sid) {
+        let i = sid.to_u64()
+        if i < vm.syms.len() {
+            if vm.syms[i].name == "autoload" { return true }
+            if vm.syms[i].name == "macro" {
+                let inner = vm.cdr_fast(v)
+                if runtime.value.is_cons(inner) {
+                    if runtime.symbol.sym_id_of(vm.car_fast(inner)) is .Some(isid) {
+                        let ii = isid.to_u64()
+                        return ii < vm.syms.len() && vm.syms[ii].name == "autoload"
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Resolves an autoload definition `(autoload FILE ...)` on `sym_v`:
+/// - Loads `FILE` via `load_internal`
+/// - On load failure OR if `FILE` fails to redefine `sym_v`, restores original `autoload_def` and signals error
+/// - On success returns `.Ok(new_func)`
+pub fn do_autoload(mut vm: runtime.gc.Vm, sym_v: u64, autoload_def: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
+        return sig_type(sym_v)
+    }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return sig_type(sym_v) }
+    let def_cell = autoload_def
+    if !runtime.value.is_cons(def_cell) {
+        return sig_error_msg(mut vm, "Invalid autoload definition")
+    }
+    if runtime.symbol.sym_id_of(vm.car_fast(def_cell)) is .Some(hsid) {
+        let hi = hsid.to_u64()
+        if hi < vm.syms.len() && vm.syms[hi].name == "macro" {
+            def_cell = vm.cdr_fast(def_cell)
+            if !runtime.value.is_cons(def_cell) {
+                return sig_error_msg(mut vm, "Invalid autoload definition")
+            }
+        }
+    }
+    let tail = vm.cdr_fast(def_cell)
+    if !runtime.value.is_cons(tail) {
+        return sig_error_msg(mut vm, "Invalid autoload definition")
+    }
+    let file_v = vm.car_fast(tail)
+    let .Some(file_str) = extract_lisp_str(vm, file_v) else {
+        return sig_type(file_v)
+    }
+
+    let orig_flags = vm.syms[si].flags
+    vm.root_push(.Stack, autoload_def)
+
+    let load_res = load_internal(mut vm, file_str, false, false, false, false)
+    match load_res {
+        .Ok(_) => (),
+        other => {
+            vm.syms[si].func = autoload_def
+            vm.syms[si].flags = orig_flags
+            let _ = vm.root_pop(.Stack)
+            return other
+        },
+    }
+
+    let new_func = vm.syms[si].func
+    let new_flags = vm.syms[si].flags
+    if (new_flags & runtime.symbol.SYM_FBOUND) == 0 || new_func == autoload_def || is_autoload_obj(vm, new_func) {
+        vm.syms[si].func = autoload_def
+        vm.syms[si].flags = orig_flags
+        let _ = vm.root_pop(.Stack)
+        return sig_error_msg(mut vm, "Autoloading file failed to define function")
+    }
+
+    let _ = vm.root_pop(.Stack)
+    .Ok(new_func)
+}
+
+// =========================================================================
+// Subr Implementations (520..=535)
+// =========================================================================
+
+// 520: (load FILE &optional NOERROR NOMESSAGE NOSUFFIX MUST-SUFFIX)
+priv fn subr_load(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len < 1 || arg_len > 5 { return sig_arity() }
+    let file_v = vm.arg_stack[arg_base]
+    let .Some(file_str) = extract_lisp_str(vm, file_v) else { return sig_type(file_v) }
+    let noerror = arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL
+    let nosuffix = arg_len >= 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL
+    let must_suffix = arg_len >= 5 && vm.arg_stack[arg_base + 4] != runtime.value.V_NIL
+    load_internal(mut vm, file_str, noerror, nosuffix, must_suffix, false)
+}
+
+// 521: (load-file FILE)
+priv fn subr_load_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return sig_arity() }
+    let file_v = vm.arg_stack[arg_base]
+    let .Some(file_str) = extract_lisp_str(vm, file_v) else { return sig_type(file_v) }
+    let expanded = expand_file_path(vm, file_str, .None)
+    load_internal(mut vm, expanded, false, true, false, true)
+}
+
+// 522: (require FEATURE &optional FILENAME NOERROR)
+priv fn subr_require(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len < 1 || arg_len > 3 { return sig_arity() }
+    let feature = vm.arg_stack[arg_base]
+    let .Some(feat_sid) = runtime.symbol.sym_id_of(feature) else { return sig_type(feature) }
+    let filename_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    let noerror = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
+
+    // Record `(require . feature)` in `current-load-list` if inside a `load`
+    if get_var_val(vm, "load-in-progress") != runtime.value.V_NIL {
+        if runtime.obarray.intern_str(mut vm, "require") is .Ok(req_sym) {
+            if vm.alloc_cons(req_sym, feature) is .Ok(pair) {
+                let cll = get_var_val(vm, "current-load-list")
+                if !member_has(vm, pair, cll) {
+                    let _ = attach_current_load_list(mut vm, pair)
+                }
+            }
+        }
+    }
+
+    // Fast path: already provided!
+    if memq_has(vm, feature, get_var_val(vm, "features")) {
+        return .Ok(feature)
+    }
+
+    // Cycle check on active `require` stack (A -> B -> A detected immediately!)
+    let active_reqs = get_var_val(vm, VAR_REQUIRING_FEATURES)
+    if memq_has(vm, feature, active_reqs) {
+        let fname = vm.syms[feat_sid.to_u64()].name.clone()
+        return sig_error_msg(mut vm, "Recursive require for feature: ${fname}")
+    }
+
+    let file_str: str = ""
+    let must_suffix = false
+    if filename_v != runtime.value.V_NIL {
+        let .Some(fs) = extract_lisp_str(vm, filename_v) else { return sig_type(filename_v) }
+        file_str = fs
+    } else {
+        file_str = vm.syms[feat_sid.to_u64()].name.clone()
+        must_suffix = true
+    }
+
+    let new_reqs = match vm.alloc_cons(feature, active_reqs) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let spec_mark = vm.specpdl.len().to_u32()
+    specbind_named(mut vm, VAR_REQUIRING_FEATURES, new_reqs)
+
+    let load_res = load_internal(mut vm, file_str, noerror, false, must_suffix, false)
+    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+
+    match load_res {
+        .Ok(v) => {
+            if v == runtime.value.V_NIL {
+                return .Ok(runtime.value.V_NIL)
+            }
+        },
+        other => return other,
+    }
+
+    if !memq_has(vm, feature, get_var_val(vm, "features")) {
+        if noerror { return .Ok(runtime.value.V_NIL) }
+        let fname = vm.syms[feat_sid.to_u64()].name.clone()
+        return sig_error_msg(mut vm, "Required feature '${fname}' was not provided")
+    }
+
+    .Ok(feature)
+}
+
+// 523: (provide FEATURE &optional SUBFEATURES)
+priv fn subr_provide(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len < 1 || arg_len > 2 { return sig_arity() }
+    let feature = vm.arg_stack[arg_base]
+    let .Some(feat_sid) = runtime.symbol.sym_id_of(feature) else { return sig_type(feature) }
+    let subfeatures = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    if subfeatures != runtime.value.V_NIL && !runtime.value.is_cons(subfeatures) {
+        return sig_type(subfeatures)
+    }
+
+    let feats = get_var_val(vm, "features")
+    if !memq_has(vm, feature, feats) {
+        match vm.alloc_cons(feature, feats) {
+            .Ok(nf) => set_var_val(mut vm, "features", nf),
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    if subfeatures != runtime.value.V_NIL {
+        let sub_key = match runtime.obarray.intern_str(mut vm, "subfeatures") {
+            .Ok(k) => k,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        if plist_put_eq(mut vm, feat_sid.to_u64(), sub_key, subfeatures) is .Err(he) {
+            return runtime.control.sig_of_heap_err(he)
+        }
+    }
+
+    let in_load = get_var_val(vm, "load-in-progress") != runtime.value.V_NIL
+    if in_load {
+        // Record `(provide . feature)` in `current-load-list` ONLY while loading a file!
+        let prov_sym = match runtime.obarray.intern_str(mut vm, "provide") {
+            .Ok(s) => s,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let pair = match vm.alloc_cons(prov_sym, feature) {
+            .Ok(c) => c,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        if attach_current_load_list(mut vm, pair) is .Err(he) {
+            return runtime.control.sig_of_heap_err(he)
+        }
+        // Defer `after-load-alist` feature hooks until `load_internal` commits cleanly!
+        return .Ok(feature)
+    }
+
+    // Outside of `load`, fire `after-load-alist` hooks registered for `feature` immediately
+    match run_after_load_for_feature(mut vm, feature) {
+        .Ok(_) => .Ok(feature),
+        other => other,
+    }
+}
+
+// 524: (autoload FUNCTION FILE &optional DOCSTRING INTERACTIVE TYPE)
+priv fn subr_autoload(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 2 || arg_len > 5 { return sig_arity() }
+    let fn_sym = vm.arg_stack[arg_base]
+    let .Some(sid) = runtime.symbol.sym_id_of(fn_sym) else { return sig_type(fn_sym) }
+    let file_v = vm.arg_stack[arg_base + 1]
+    if !runtime.value.is_str(file_v) { return sig_type(file_v) }
+    let doc_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let int_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+    let type_v = if arg_len >= 5 { vm.arg_stack[arg_base + 4] } else { runtime.value.V_NIL }
+
+    let si = sid.to_u64()
+    if si >= vm.syms.len() { return sig_type(fn_sym) }
+
+    // 1:1 Emacs 32: if already fbound to a non-autoload, do nothing and return nil!
+    if (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) != 0 && !is_autoload_obj(vm, vm.syms[si].func) {
+        return .Ok(runtime.value.V_NIL)
+    }
+
+    let auto_sym = match runtime.obarray.intern_str(mut vm, "autoload") {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+
+    // Build `(autoload file docstring interactive type)`
+    let c4 = match vm.alloc_cons(type_v, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let c3 = match vm.alloc_cons(int_v, c4) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let c2 = match vm.alloc_cons(doc_v, c3) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let c1 = match vm.alloc_cons(file_v, c2) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let auto_obj = match vm.alloc_cons(auto_sym, c1) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+
+    let is_macro = if type_v == runtime.value.V_T {
+        true
+    } else if runtime.symbol.sym_id_of(type_v) is .Some(tsid) {
+        let ti = tsid.to_u64()
+        ti < vm.syms.len() && vm.syms[ti].name == "macro"
+    } else {
+        false
+    }
+
+    vm.syms[si].func = auto_obj
+    let base_flags = vm.syms[si].flags & (runtime.symbol.SYM_MACRO ^ 0xFFFFFFFFu32)
+    vm.syms[si].flags = if is_macro {
+        base_flags | runtime.symbol.SYM_FBOUND | runtime.symbol.SYM_MACRO
+    } else {
+        base_flags | runtime.symbol.SYM_FBOUND
+    }
+    // 1:1 GNU Emacs 32: `(autoload 'foo "bar")` returns `foo` (`FUNCTION`).
+    .Ok(fn_sym)
+}
+
+// 531: (eval-after-load FILE FORM)
+priv fn subr_eval_after_load(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 2 { return sig_arity() }
+    let file_or_feat = vm.arg_stack[arg_base]
+    let form = vm.arg_stack[arg_base + 1]
+
+    let already = if runtime.symbol.sym_id_of(file_or_feat) is .Some(_) {
+        memq_has(vm, file_or_feat, get_var_val(vm, "features"))
+    } else if extract_lisp_str(vm, file_or_feat) is .Some(key_str) {
+        load_history_matches_file(vm, key_str)
+    } else {
+        return sig_type(file_or_feat)
+    }
+
+    // 1:1 GNU Emacs 32: ALWAYS register in `after-load-alist` (even when `already` is true)
+    if register_after_load(mut vm, file_or_feat, form) is .Err(he) {
+        return runtime.control.sig_of_heap_err(he)
+    }
+
+    if already {
+        return run_after_load_item(mut vm, form)
+    }
+
+    .Ok(form)
+}
+
+// 526: (featurep FEATURE &optional SUBFEATURE)
+priv fn subr_featurep(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 2 { return sig_arity() }
+    let feature = vm.arg_stack[arg_base]
+    let .Some(sid) = runtime.symbol.sym_id_of(feature) else { return sig_type(feature) }
+    if !memq_has(vm, feature, get_var_val(vm, "features")) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if arg_len == 2 {
+        let sub = vm.arg_stack[arg_base + 1]
+        if sub != runtime.value.V_NIL {
+            let .Some(sub_key) = runtime.obarray.intern_soft_str(vm, "subfeatures") else {
+                return .Ok(runtime.value.V_NIL)
+            }
+            let subs = plist_get_eq(vm, vm.syms[sid.to_u64()].plist, sub_key)
+            return .Ok(bool_val(member_has(vm, sub, subs)))
+        }
+    }
+    .Ok(runtime.value.V_T)
+}
+
+// 527: (locate-file FILENAME PATH &optional SUFFIXES PREDICATE)
+priv fn subr_locate_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len < 2 || arg_len > 4 { return sig_arity() }
+    let filename_v = vm.arg_stack[arg_base]
+    let .Some(filename) = extract_lisp_str(vm, filename_v) else { return sig_type(filename_v) }
+    let path_v = vm.arg_stack[arg_base + 1]
+    if path_v != runtime.value.V_NIL && !runtime.value.is_cons(path_v) {
+        return sig_type(path_v)
+    }
+    let suffixes_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    if suffixes_v != runtime.value.V_NIL && !runtime.value.is_cons(suffixes_v) {
+        return sig_type(suffixes_v)
+    }
+    let pred_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
+
+    let suffixes: Vec<str> = Vec.with_capacity(4)
+    if runtime.value.is_cons(suffixes_v) {
+        let sc = suffixes_v
+        let ssteps: u64 = 0
+        suffixes.reserve(4)
+        while runtime.value.is_cons(sc) && ssteps < 256 {
+            if extract_lisp_str(vm, vm.car_fast(sc)) is .Some(s) {
+                suffixes.push(s)
+            }
+            sc = vm.cdr_fast(sc)
+            ssteps += 1
+        }
+    }
+    if suffixes.is_empty() {
+        suffixes.push("")
+    }
+
+    let dirs: Vec<str> = Vec.with_capacity(8)
+    if filename.starts_with("/") {
+        dirs.push("")
+    } else {
+        let dc = path_v
+        let slow = path_v
+        let dsteps: u64 = 0
+        dirs.reserve(8)
+        while runtime.value.is_cons(dc) {
+            let dv = vm.car_fast(dc)
+            if dv == runtime.value.V_NIL {
+                dirs.push("")
+            } else if extract_lisp_str(vm, dv) is .Some(d) {
+                dirs.push(d)
+            }
+            dc = vm.cdr_fast(dc)
+            dsteps += 1
+            if (dsteps & 1) == 0 && runtime.value.is_cons(slow) {
+                slow = vm.cdr_fast(slow)
+                if dc == slow { break }
+            }
+        }
+    }
+
+    let is_simple_pred = false
+    if runtime.symbol.sym_id_of(pred_v) is .Some(psid) {
+        let psi = psid.to_u64()
+        if psi < vm.syms.len() {
+            let pn = vm.syms[psi].name
+            if pn == "dir-ok" || pn == "exists" || pn == "readable" {
+                is_simple_pred = true
+            }
+        }
+    }
+
+    for dir in dirs {
+        let base_owned = if dir.is_empty() { "" } else { join_dir_file(dir, filename) }
+        let base: view str = if dir.is_empty() { filename } else { base_owned }
+        for suf in suffixes {
+            let cand_owned = if suf.is_empty() { "" } else { "${base}${suf}" }
+            let cand: view str = if suf.is_empty() { base } else { cand_owned }
+            let matched = if pred_v == runtime.value.V_NIL {
+                is_loadable_file(cand)
+            } else if is_simple_pred {
+                std.sys.Fs.exists(cand) ?? false
+            } else {
+                let cand_v = match alloc_lisp_str(mut vm, cand) {
+                    .Ok(v) => v,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
+                let cargs: [u64; 1] = [cand_v]
+                match runtime.eval.funcall(mut vm, pred_v, cargs) {
+                    .Ok(r) => r != runtime.value.V_NIL,
+                    other => return other,
+                }
+            }
+            if matched {
+                return match alloc_lisp_str(mut vm, cand) {
+                    .Ok(v) => .Ok(v),
+                    .Err(he) => runtime.control.sig_of_heap_err(he),
+                }
+            }
+        }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 528: (file-exists-p FILENAME)
+priv fn subr_file_exists_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return sig_arity() }
+    let v = vm.arg_stack[arg_base]
+    let .Some(path) = extract_lisp_str(vm, v) else { return sig_type(v) }
+    .Ok(bool_val(std.sys.Fs.exists(path) ?? false))
+}
+
+// 529: (file-readable-p FILENAME)
+priv fn subr_file_readable_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return sig_arity() }
+    let v = vm.arg_stack[arg_base]
+    let .Some(path) = extract_lisp_str(vm, v) else { return sig_type(v) }
+    .Ok(bool_val(std.sys.Fs.exists(path) ?? false))
+}
+
+// 530: (file-directory-p FILENAME)
+priv fn subr_file_directory_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return sig_arity() }
+    let v = vm.arg_stack[arg_base]
+    let .Some(path) = extract_lisp_str(vm, v) else { return sig_type(v) }
+    .Ok(bool_val(is_dir_path(path)))
+}
+
+// 531: (file-regular-p FILENAME)
+priv fn subr_file_regular_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 1 { return sig_arity() }
+    let v = vm.arg_stack[arg_base]
+    let .Some(path) = extract_lisp_str(vm, v) else { return sig_type(v) }
+    .Ok(bool_val(is_regular_path(path)))
+}
+
+// 532: (file-newer-than-file-p FILE1 FILE2)
+priv fn subr_file_newer_than_file_p(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    if arg_len != 2 { return sig_arity() }
+    let v1 = vm.arg_stack[arg_base]
+    let v2 = vm.arg_stack[arg_base + 1]
+    let .Some(f1) = extract_lisp_str(vm, v1) else { return sig_type(v1) }
+    let .Some(f2) = extract_lisp_str(vm, v2) else { return sig_type(v2) }
+    .Ok(bool_val(is_file_newer(f1, f2)))
+}
+
+// 533: (expand-file-name NAME &optional DEFAULT-DIRECTORY)
+priv fn subr_expand_file_name(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 2 { return sig_arity() }
+    let name_v = vm.arg_stack[arg_base]
+    let .Some(name) = extract_lisp_str(vm, name_v) else { return sig_type(name_v) }
+    let dir_opt: Option<str> = if arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL {
+        let dv = vm.arg_stack[arg_base + 1]
+        let .Some(ds) = extract_lisp_str(vm, dv) else { return sig_type(dv) }
+        .Some(ds)
+    } else {
+        .None
+    }
+    let res = expand_file_path(vm, name, dir_opt)
+    match alloc_lisp_str(mut vm, res) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// 534: (file-name-directory FILENAME)
+priv fn subr_file_name_directory(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return sig_arity() }
+    let v = vm.arg_stack[arg_base]
+    let .Some(path) = extract_lisp_str(vm, v) else { return sig_type(v) }
+    match path_dir(path) {
+        .None => .Ok(runtime.value.V_NIL),
+        .Some(d) => match alloc_lisp_str(mut vm, d) {
+            .Ok(sv) => .Ok(sv),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        },
+    }
+}
+
+// 535: (file-name-nondirectory FILENAME)
+priv fn subr_file_name_nondirectory(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return sig_arity() }
+    let v = vm.arg_stack[arg_base]
+    let .Some(path) = extract_lisp_str(vm, v) else { return sig_type(v) }
+    let nd = path_nondir(path)
+    match alloc_lisp_str(mut vm, nd) {
+        .Ok(sv) => .Ok(sv),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+// =========================================================================
+// Public Subr Dispatcher (526..=549)
+// =========================================================================
+
+pub fn dispatch(mut vm: runtime.gc.Vm, id: u16, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+    match id {
+        526 => subr_load(mut vm, arg_base, arg_len),
+        527 => subr_load_file(mut vm, arg_base, arg_len),
+        528 => subr_require(mut vm, arg_base, arg_len),
+        529 => subr_provide(mut vm, arg_base, arg_len),
+        530 => subr_autoload(mut vm, arg_base, arg_len),
+        531 => subr_eval_after_load(mut vm, arg_base, arg_len),
+        532 => subr_featurep(vm, arg_base, arg_len),
+        533 => subr_locate_file(mut vm, arg_base, arg_len),
+        534 => subr_file_exists_p(vm, arg_base, arg_len),
+        535 => subr_file_readable_p(vm, arg_base, arg_len),
+        536 => subr_file_directory_p(vm, arg_base, arg_len),
+        537 => subr_file_regular_p(vm, arg_base, arg_len),
+        538 => subr_file_newer_than_file_p(vm, arg_base, arg_len),
+        539 => subr_expand_file_name(mut vm, arg_base, arg_len),
+        540 => subr_file_name_directory(mut vm, arg_base, arg_len),
+        541 => subr_file_name_nondirectory(mut vm, arg_base, arg_len),
+        _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.value.V_NIL },
+    }
+}

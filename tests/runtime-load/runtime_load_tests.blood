@@ -1,0 +1,318 @@
+namespace runtime_load_tests
+
+// TDD Bad-Paths-First test suite for Task 07 (`scenarios/07-macros-load-env.feature`)
+
+test "bad: missing file, cyclic require A->B->A, and mid-file error rollback features & load-history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t07-bad1-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dpath = dir.path()
+
+        // Write cyclic A -> B -> A and broken mid-file C
+        std.sys.Fs.write("${dpath}/cyc-a.el", b"(require 'cyc-b)\n(provide 'cyc-a)\n")?
+        std.sys.Fs.write("${dpath}/cyc-b.el", b"(require 'cyc-a)\n(provide 'cyc-b)\n")?
+        std.sys.Fs.write("${dpath}/broken-c.el", b"(defun broken-before () 1)\n(provide 'broken-c)\n(signal 'error '(\"boom\"))\n")?
+
+        let vm = runtime.gc.Vm.new(65536)
+        let _ = runtime.eval.eval_str(mut vm, "(setq load-path (list \"${dpath}\"))")
+
+        // 1. Missing file signals file-error / error when noerror is nil, returns nil when noerror is t
+        assert match runtime.eval.eval_str(mut vm, "(load \"does-not-exist-xyz\")") {
+            .Signal { .. } => true,
+            _ => false,
+        }
+        assert match runtime.eval.eval_str(mut vm, "(load \"does-not-exist-xyz\" t)") {
+            .Ok(v) => v == runtime.value.V_NIL,
+            _ => false,
+        }
+
+        // 2. Cyclic require A -> B -> A signals error (no infinite recursion!) and marks NEITHER loaded
+        assert match runtime.eval.eval_str(mut vm, "(require 'cyc-a)") {
+            .Signal { .. } => true,
+            _ => false,
+        }
+        assert match runtime.eval.eval_str(mut vm, "(list (featurep 'cyc-a) (featurep 'cyc-b))") {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(nil nil)",
+            _ => false,
+        }
+
+        // 3. Mid-file error rolls back features & load-history atomically!
+        assert match runtime.eval.eval_str(mut vm, "(load \"broken-c\")") {
+            .Signal { .. } => true,
+            _ => false,
+        }
+        assert match runtime.eval.eval_str(mut vm, "(list (featurep 'broken-c) (null load-history))") {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(nil t)",
+            _ => false,
+        }
+    }
+}
+
+test "bad: load-prefer-newer nil vs t chooses exact .el/.elc by mtime and respects load-path order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t07-mtime-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dpath = dir.path()
+
+        // Create older .elc first, then newer .el, and set .elc mtime strictly older via touch!
+        std.sys.Fs.write("${dpath}/pref-mod.elc", b"(setq pref-which 'from-elc)\n")?
+        std.sys.Fs.write("${dpath}/pref-mod.el", b"(setq pref-which 'from-el)\n")?
+        let tcmd = std.sys.command("touch")
+        tcmd.args.push("-d")
+        tcmd.args.push("2020-01-01 00:00:00")
+        tcmd.args.push("${dpath}/pref-mod.elc")
+        let _ = std.sys.Process.run(tcmd)?
+        // Also verify load-path order: dir1 shadows dir2
+        let dir2 = std.r#test.TempDir.with_prefix("bm-t07-path2-")?
+        defer std.r#test.TempDir.close(move dir2)?
+        let dpath2 = dir2.path()
+        std.sys.Fs.write("${dpath}/shadow.el", b"(setq shadow-val 1)\n")?
+        std.sys.Fs.write("${dpath2}/shadow.el", b"(setq shadow-val 2)\n")?
+
+        let vm = runtime.gc.Vm.new(65536)
+        let _ = runtime.eval.eval_str(mut vm, "(setq load-path (list \"${dpath}\" \"${dpath2}\"))")
+
+        // When load-prefer-newer is nil, .elc suffix comes first in load-suffixes!
+        let r1 = runtime.eval.eval_str(mut vm, "(let ((load-prefer-newer nil)) (load \"pref-mod\") pref-which)")
+        assert match r1 {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "from-elc",
+            _ => false,
+        }
+        // When load-prefer-newer is t, strictly newer .el wins over older .elc!
+        let r1b = runtime.eval.eval_str(mut vm, "(let ((load-prefer-newer t)) (load \"pref-mod\") pref-which)")
+        assert match r1b {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "from-el",
+            _ => false,
+        }
+        // load-path order: first directory wins
+        let r2 = runtime.eval.eval_str(mut vm, "(progn (load \"shadow\") shadow-val)")
+        assert match r2 {
+            .Ok(v) => v == runtime.value.mk_fix(1),
+            _ => false,
+        }
+    }
+}
+
+test "bad: infinite defmacro expansion limit and failed autoload preserves original autoload definition" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t07-auto-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dpath = dir.path()
+        std.sys.Fs.write("${dpath}/good-auto.el", b"(defun auto-ok (x) (* x 10))\n")?
+        std.sys.Fs.write("${dpath}/empty-auto.el", b"(setq auto-loaded-flag t)\n")?
+
+        let vm = runtime.gc.Vm.new(65536)
+        let _ = runtime.eval.eval_str(mut vm, "(setq load-path (list \"${dpath}\"))")
+
+        // 1. Recursive macro expansion hits depth limit cleanly (no hang / stack overflow)
+        let _ = runtime.eval.eval_str(mut vm, "(defmacro loop-m () '(loop-m))")
+        assert match runtime.eval.eval_str(mut vm, "(macroexpand '(loop-m))") {
+            .Signal { sym, .. } => sym == runtime.symbol.SYM_ERROR,
+            _ => false,
+        }
+
+        // 2. Autoload pointing to missing file signals error AND preserves original autoload definition!
+        let _ = runtime.eval.eval_str(mut vm, "(autoload 'missing-fn \"no-such-auto-file\")")
+        assert match runtime.eval.eval_str(mut vm, "(missing-fn 1)") {
+            .Signal { .. } => true,
+            _ => false,
+        }
+        assert match runtime.eval.eval_str(mut vm, "(car (symbol-function 'missing-fn))") {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "autoload",
+            _ => false,
+        }
+
+        // 3. Autoload pointing to file that fails to define symbol signals error AND preserves autoload!
+        let _ = runtime.eval.eval_str(mut vm, "(autoload 'undef-fn \"empty-auto\")")
+        assert match runtime.eval.eval_str(mut vm, "(undef-fn 1)") {
+            .Signal { .. } => true,
+            _ => false,
+        }
+        assert match runtime.eval.eval_str(mut vm, "(car (symbol-function 'undef-fn))") {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "autoload",
+            _ => false,
+        }
+
+        // 4. Valid autoload loads file and executes function transparently!
+        let _ = runtime.eval.eval_str(mut vm, "(autoload 'auto-ok \"good-auto\")")
+        assert match runtime.eval.eval_str(mut vm, "(auto-ok 7)") {
+            .Ok(v) => v == runtime.value.mk_fix(70),
+            _ => false,
+        }
+    }
+}
+
+test "happy: backquote (nested, splice, vectors), macroexpand-1/all, core macros, require/provide, eval-after-load" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t07-happy-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dpath = dir.path()
+        std.sys.Fs.write("${dpath}/my-lib.el", b"(defun my-double (x) (+ x x))\n(provide 'my-lib)\n")?
+
+        let vm = runtime.gc.Vm.new(65536)
+        let _ = runtime.eval.eval_str(mut vm, "(setq load-path (list \"${dpath}\"))")
+
+        // Backquote: plain, unquote, splice, dotted, vector, nested backquote!
+        let r1 = runtime.eval.eval_str(mut vm, "(let ((x 2) (xs '(3 4))) (list `(1 ,x ,@xs 5) `(1 . ,x) `[a ,x b]))")
+        assert match r1 {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "((1 2 3 4 5) (1 . 2) [a 2 b])",
+            _ => false,
+        }
+
+        // macroexpand-1, macroexpand, macroexpand-all
+        let _ = runtime.eval.eval_str(mut vm, "(defmacro m1 (x) `(m2 ,x))")
+        let _ = runtime.eval.eval_str(mut vm, "(defmacro m2 (x) `(+ ,x 10))")
+        let r2 = runtime.eval.eval_str(mut vm, "(list (macroexpand-1 '(m1 5)) (macroexpand '(m1 5)) (macroexpand-all '(let ((a 1)) (m1 a))))")
+        assert match r2 {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "((m2 5) (+ 5 10) (let ((a 1)) (+ a 10)))",
+            _ => false,
+        }
+
+        // Core bootstrap macros: when, unless, dolist, dotimes, push, pop
+        let r3 = runtime.eval.eval_str(mut vm, "(let ((acc nil) (sum 0)) (when t (push 1 acc)) (unless nil (push 2 acc)) (dotimes (i 4) (setq sum (+ sum i))) (dolist (e '(10 20)) (setq sum (+ sum e))) (list (pop acc) acc sum))")
+        assert match r3 {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(2 (1) 36)",
+            _ => false,
+        }
+
+        // require / provide / eval-after-load / load-history
+        let r4 = runtime.eval.eval_str(mut vm, "(progn (setq after-hit nil) (eval-after-load 'my-lib (lambda () (setq after-hit 'fired))) (require 'my-lib) (list (featurep 'my-lib) (my-double 21) after-hit (not (null load-history))))")
+        assert match r4 {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(t 42 fired t)",
+            _ => false,
+        }
+    }
+}
+
+test "parity: nested backquote, unique macro subrs, parallel cl-letf, setf/incf/decf, prog2, ignore-errors" {
+    provide { std.sys.Host } {
+        let vm = runtime.gc.Vm.new(65536)
+
+        // 1. Nested backquote ``(x ,a ,,b) -> `(x ,a ,2) and evaluating with lexical env ((a . 1)) -> (x 1 2)
+        let r_nbq = runtime.eval.eval_str(mut vm, "(let ((b 2)) (let ((inner ``(x ,a ,,b))) (list (equal inner '(\\` (x (\\, a) (\\, 2)))) (eval inner '((a . 1))))))")
+        assert match r_nbq {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(t (x 1 2))",
+            _ => false,
+        }
+
+        // 2. Unique macro SubrIds (no collisions between push/pop, setf/setq-default, cl-letf/defvar-local)
+        let r_uniq = runtime.eval.eval_str(mut vm, "(list (eq (symbol-function 'push) (symbol-function 'pop)) (eq (symbol-function 'setf) (symbol-function 'setq-default)) (eq (symbol-function 'cl-letf) (symbol-function 'defvar-local)))")
+        assert match r_uniq {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(nil nil nil)",
+            _ => false,
+        }
+        assert match runtime.eval.eval_str(mut vm, "(push 1)") {
+            .Signal { sym, .. } => sym == runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS,
+            _ => false,
+        }
+        assert match runtime.eval.eval_str(mut vm, "(pop a b)") {
+            .Signal { sym, .. } => sym == runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS,
+            _ => false,
+        }
+
+        // 3. Parallel cl-letf (both plain symbols and compound places + unwind-protect restoration on error)
+        let r_letf1 = runtime.eval.eval_str(mut vm, "(let ((x 1) (y 2)) (cl-letf ((x 10) (y x)) (list x y)))")
+        assert match r_letf1 {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(10 1)",
+            _ => false,
+        }
+        let r_letf2 = runtime.eval.eval_str(mut vm, "(let ((a (list 1 2))) (let ((res (cl-letf (((car a) 99) ((nth 1 a) (car a))) (list (car a) (nth 1 a))))) (list res a)))")
+        assert match r_letf2 {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "((99 1) (1 2))",
+            _ => false,
+        }
+        let r_letf_up = runtime.eval.eval_str(mut vm, "(let ((a (list 7 8))) (ignore-errors (cl-letf (((car a) 99)) (signal 'error '(\"fail\")))) a)")
+        assert match r_letf_up {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(7 8)",
+            _ => false,
+        }
+
+        // 4. setf, cl-incf, cl-decf, prog2, ignore-errors, infinite macro guard in macroexpand-all & eval
+        let r_misc = runtime.eval.eval_str(mut vm, "(let ((v (vector 10 20)) (n 5)) (setf (aref v 1) 42) (cl-incf n 3) (cl-decf n) (list (aref v 1) n (prog2 1 2 3) (ignore-errors (signal 'error '(1)))))")
+        assert match r_misc {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(42 7 2 nil)",
+            _ => false,
+        }
+        let _ = runtime.eval.eval_str(mut vm, "(defmacro inf-m () '(inf-m))")
+        assert match runtime.eval.eval_str(mut vm, "(macroexpand-all '(inf-m))") {
+            .Signal { sym, .. } => sym == runtime.symbol.SYM_ERROR,
+            _ => false,
+        }
+        assert match runtime.eval.eval_str(mut vm, "(inf-m)") {
+            .Signal { sym, .. } => sym == runtime.symbol.SYM_ERROR,
+            _ => false,
+        }
+    }
+}
+
+test "parity: file-missing/file-error, cyclic load, eval-after-load rollback & already, autoload t/macro/functionp, lexical cookie, real range.el" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t07-par-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dpath = dir.path()
+
+        std.sys.Fs.write("${dpath}/cload-a.el", b"(load \"cload-b\")\n")?
+        std.sys.Fs.write("${dpath}/cload-b.el", b"(load \"cload-a\")\n")?
+        std.sys.Fs.write("${dpath}/broken-eal.el", b"(provide 'broken-eal)\n(signal 'error '(\"mid-fail\"))\n")?
+        std.sys.Fs.write("${dpath}/ok-eal.el", b"(provide 'ok-eal)\n")?
+        std.sys.Fs.write("${dpath}/mac-auto.el", b"(defmacro my-mac-a (x) `(+ ,x 100))\n")?
+        std.sys.Fs.write("${dpath}/lex-t.el", b";;; -*- lexical-binding: t; -*-\n(setq lex-t-fn (let ((x 10)) (lambda () x)))\n")?
+        std.sys.Fs.write("${dpath}/lex-nil.el", b";;; -*- lexical-binding: nil; -*-\n(setq lex-nil-val lexical-binding)\n")?
+        std.sys.Fs.write("${dpath}/custom.myext", b"(setq custom-ext-loaded 77)\n")?
+
+        let vm = runtime.gc.Vm.new(65536)
+        let _ = runtime.eval.eval_str(mut vm, "(setq load-path (list \"${dpath}\"))")
+
+        // 1. Missing file caught by BOTH file-missing and file-error
+        let r_fm = runtime.eval.eval_str(mut vm, "(list (condition-case e (load \"no-such-xyz\") (file-missing (car e))) (condition-case e (load \"no-such-xyz\") (file-error (car e))))")
+        assert match r_fm {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(file-missing file-missing)",
+            _ => false,
+        }
+
+        // 2. Direct cyclic load A -> B -> A signals error
+        assert match runtime.eval.eval_str(mut vm, "(load \"cload-a\")") {
+            .Signal { .. } => true,
+            _ => false,
+        }
+
+        // 3. eval-after-load MUST NOT fire when file errors mid-file after (provide 'broken-eal)!
+        let _ = runtime.eval.eval_str(mut vm, "(progn (setq eal-bad-hit nil) (eval-after-load 'broken-eal (lambda () (setq eal-bad-hit t))))")
+        assert match runtime.eval.eval_str(mut vm, "(load \"broken-eal\")") {
+            .Signal { .. } => true,
+            _ => false,
+        }
+        assert match runtime.eval.eval_str(mut vm, "(list eal-bad-hit (featurep 'broken-eal))") {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(nil nil)",
+            _ => false,
+        }
+
+        // 4. eval-after-load when already loaded fires AND registers in after-load-alist!
+        let r_eal_al = runtime.eval.eval_str(mut vm, "(progn (require 'ok-eal) (setq eal-al-cnt 0) (eval-after-load 'ok-eal (lambda () (setq eal-al-cnt (1+ eal-al-cnt)))) (list eal-al-cnt (not (null (assq 'ok-eal after-load-alist)))))")
+        assert match r_eal_al {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(1 t)",
+            _ => false,
+        }
+
+        // 5. autoload return value, type = t macro autoload, functionp parity
+        let r_auto = runtime.eval.eval_str(mut vm, "(list (autoload 'fn-a \"ok-eal\") (functionp 'fn-a) (autoload 'my-mac-a \"mac-auto\" nil nil t) (functionp 'my-mac-a) (my-mac-a 5))")
+        assert match r_auto {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(fn-a t my-mac-a nil 105)",
+            _ => false,
+        }
+
+        // 6. -*- lexical-binding: t/nil -*- file cookies & custom load-suffixes
+        let r_lex = runtime.eval.eval_str(mut vm, "(progn (load \"lex-t\") (load \"lex-nil\") (let ((load-suffixes '(\".myext\"))) (load \"custom\" nil t nil t)) (list (funcall lex-t-fn) lex-nil-val custom-ext-loaded))")
+        assert match r_lex {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(10 nil 77)",
+            _ => false,
+        }
+
+        // 7. Load & execute real unmodified frozen GNU Emacs 32.0.50 `emacs/lisp/emacs-lisp/range.el`!
+        let r_real = runtime.eval.eval_str(mut vm, "(progn (load \"./emacs/lisp/emacs-lisp/range.el\" nil t t) (list (featurep 'range) (range-concat '(1 . 3) '(4 . 6)) (range-length '((2 . 5) 9))))")
+        assert match r_real {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(t ((1 . 6)) 5)",
+            _ => false,
+        }
+    }
+}

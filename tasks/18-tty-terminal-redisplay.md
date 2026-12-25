@@ -20,7 +20,7 @@ files: ["ui/frame.blood", "ui/window.blood", "ui/redisplay.blood", "ui/tty.blood
 - **Stage:** P0.C
 - **C/Elisp источники оракула:** `emacs/src/frame.c; emacs/src/window.c; emacs/src/dispnew.c; emacs/src/xdisp.c; emacs/src/term.c`
 - **Эталонные ERT-тесты:** `emacs/test/src/window-tests.el; emacs/test/src/xdisp-tests.el`
-- **Архитектура, data flow и перф-бюджет:** Две плоские матрицы `Vec<GlyphCell>` (current vs desired) + сборка минимального ANSI-диффа в один переиспользуемый `Bytes` буфер (**ровно 1 `write` syscall на кадр!**, `@budget(max_heap_allocs: 0)` на стабильный кадр). Бюджет (`bench-gate`): кадр 200×60 и скролл 10k строк строго `< 1,0x` vs GNU Emacs C.
+- **Архитектура, data flow и перф-бюджет:** Две плоские матрицы `Vec<GlyphCell>` (current vs desired) + сборка минимального ANSI-диффа в один переиспользуемый `Bytes` буфер (**ровно 1 `write` syscall на кадр!**, `@budget(max_heap_allocs: 0)` на стабильный кадр). **O(viewport) на сверхдлинных строках (500k+ символов без `so-long-mode`)** и ленивый `bidi` (0 затрат на LTR). Бюджет (`bench-gate`): кадр 200×60, длинная строка 500k и скролл 10k строк строго `< 1,0x` vs GNU Emacs C.
 
 ## Subtasks
 
