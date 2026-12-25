@@ -2,7 +2,7 @@
 id: "06"
 title: "Базовые встроенные функции C-ядра (`data`, `fns`, `arith`, списки, векторы, строки)"
 priority: "P0"
-status: pending
+status: active
 depends_on: ["G05"]
 gate_out: "G06"
 tz: ["FR-01", "FR-11", "NFR-01", "NFR-03", "NFR-10"]
