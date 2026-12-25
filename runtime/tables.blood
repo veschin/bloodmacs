@@ -1,0 +1,791 @@
+namespace runtime.tables
+
+pub const MAX_CHAR: i64 = 4194303
+pub const SUB_NONE: u32 = 4294967295
+pub const HT_EMPTY: u8 = 0
+pub const HT_DELETED: u8 = 1
+
+@derive(Copy, Eq, Show)
+pub enum HashTest {
+    Eq
+    Eql
+    Equal
+}
+
+@derive(Copy, Eq, Show)
+pub enum TableWeakness {
+    None
+    Key
+    Value
+    KeyOrValue
+    KeyAndValue
+}
+
+// =========================================================================
+// Open-Addressed SwissTable-style HashTable (dedicated Vm slab, ZERO clones!)
+// =========================================================================
+
+pub struct HashTableData {
+    pub test_kind: HashTest
+    pub weakness: TableWeakness
+    pub ctrl: Vec<u8>
+    pub keys: Vec<u64>
+    pub vals: Vec<u64>
+    pub hashes: Vec<u64>
+    pub count: u64
+    pub tombstones: u64
+    pub mask: u64
+}
+
+priv fn next_pow2_ht(n: u64) -> u64 {
+    let p: u64 = 16
+    while p < n { p = p << 1 }
+    p
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_u64(k: u64) -> u64 {
+    let x = k ^ (k >> 33)
+    x = x * 18397679294719823053
+    x ^ (x >> 33)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ht_h2(h: u64) -> u8 {
+    (((h >> 57) & 127).to_u8()) + 2
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_combine(seed: u64, v: u64) -> u64 {
+    seed ^ (v + 11400714819323198485 + (seed << 6) + (seed >> 2))
+}
+
+@overflow(wrap)
+priv fn hash_bigint(b: runtime.value.BigInt) -> u64 {
+    let h: u64 = if b.neg { 305419896 } else { 19088743 }
+    for i in 0..b.limbs.len() {
+        h = hash_combine(h, b.limbs[i].to_u64())
+    }
+    hash_u64(h)
+}
+
+@overflow(wrap)
+priv fn hash_eql(vm: runtime.gc.Vm, v: u64) -> u64 {
+    if runtime.value.is_float(v) {
+        let i = runtime.value.as_idx(v)
+        if i < vm.floats.len() {
+            return hash_u64(std.f64.to_bits(vm.floats[i]) ^ 1193046)
+        }
+    }
+    if runtime.value.is_veclike(v) {
+        let i = runtime.value.as_idx(v)
+        if i < vm.veclikes.len() {
+            match vm.veclikes[i] {
+                .Bignum(b) => return hash_bigint(b),
+                _ => (),
+            }
+        }
+    }
+    hash_u64(v)
+}
+
+priv fn all_ascii_bytes(bs: [u8]) -> bool {
+    for i in 0..bs.len() {
+        if bs[i] >= 128 { return false }
+    }
+    true
+}
+
+/// Depth/breadth-bounded structural hash matching GNU Emacs `sxhash-equal`:
+/// Guarantees `vm.equal(a, b) => sxhash_equal(vm, a) == sxhash_equal(vm, b)` EVEN on bisimilar cyclic graphs!
+@overflow(wrap)
+priv fn sxhash_equal_rec(vm: runtime.gc.Vm, v: u64, depth: u32) -> u64 {
+    if runtime.value.is_fix(v) || v == runtime.value.V_NIL || v == runtime.value.V_T || runtime.value.is_sym(v) {
+        return hash_u64(v)
+    }
+    if runtime.value.is_float(v) {
+        return hash_eql(vm, v)
+    }
+    if runtime.value.is_str(v) {
+        let i = runtime.value.as_idx(v)
+        if i < vm.strings.len() && vm.strings[i].alive {
+            let bs = vm.strings[i].bytes.view_of()
+            let h = runtime.obarray.hash_bytes(bs)
+            if vm.strings[i].multibyte && !all_ascii_bytes(bs) {
+                return hash_combine(h, 4294967291)
+            }
+            return h
+        }
+        return hash_u64(v)
+    }
+    if depth == 0 { return 16777619 }
+    if runtime.value.is_cons(v) {
+        let h: u64 = 2166136261
+        let cur = v
+        let steps: u32 = 0
+        while runtime.value.is_cons(cur) && steps < 16 {
+            let idx = runtime.value.as_cons_idx(cur)
+            if idx >= vm.cons.len() { break }
+            let c = vm.cons[idx]
+            h = hash_combine(h, sxhash_equal_rec(vm, c.car, depth - 1))
+            cur = c.cdr
+            steps += 1
+        }
+        if steps < 16 && cur != runtime.value.V_NIL {
+            h = hash_combine(h, sxhash_equal_rec(vm, cur, depth - 1))
+        }
+        return hash_u64(h)
+    }
+    if runtime.value.is_veclike(v) {
+        let i = runtime.value.as_idx(v)
+        if i < vm.veclikes.len() {
+            match vm.veclikes[i] {
+                .Bignum(b) => return hash_bigint(b),
+                .Vector(elems) => {
+                    let h = hash_u64(elems.len() ^ 918273645)
+                    let lim = if elems.len() < 16 { elems.len() } else { 16 }
+                    for j in 0..lim {
+                        h = hash_combine(h, sxhash_equal_rec(vm, elems[j], depth - 1))
+                    }
+                    return hash_u64(h)
+                },
+                _ => (),
+            }
+        }
+    }
+    hash_u64(v)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_key(vm: runtime.gc.Vm, kind: HashTest, key: u64) -> u64 {
+    match kind {
+        .Eq => hash_u64(key),
+        .Eql => hash_eql(vm, key),
+        .Equal => sxhash_equal_rec(vm, key, 3),
+    }
+}
+
+@inline(always)
+priv fn keys_match(vm: runtime.gc.Vm, kind: HashTest, a: u64, b: u64) -> bool {
+    match kind {
+        .Eq => a == b,
+        .Eql => vm.eql(a, b),
+        .Equal => vm.equal(a, b),
+    }
+}
+
+@inline(always)
+priv fn ht_slab_id(vm: runtime.gc.Vm, ht_val: u64) -> Result<u64, runtime.pool.HeapError> {
+    if !runtime.value.is_veclike(ht_val) {
+        return .Err(.TypeMismatch { expected: "hash-table-p", got: "non-hash-table" })
+    }
+    let idx = runtime.value.as_idx(ht_val)
+    if idx >= vm.veclikes.len() {
+        return .Err(.InvalidArgument { what: "dead-hash-table" })
+    }
+    match vm.veclikes[idx] {
+        .HashTable(hid) => .Ok(hid.to_u64()),
+        _ => .Err(.TypeMismatch { expected: "hash-table-p", got: "non-hash-table" }),
+    }
+}
+
+pub fn make_hash_table(mut vm: runtime.gc.Vm, test_kind: HashTest, weakness: TableWeakness, init_cap: u64) -> Result<u64, runtime.pool.HeapError> {
+    let cap = next_pow2_ht(if init_cap < 16 { 16 } else { init_cap })
+    let ht = HashTableData {
+        test_kind: test_kind,
+        weakness: weakness,
+        ctrl: Vec.filled(cap, HT_EMPTY),
+        keys: Vec.filled(cap, runtime.value.V_NIL),
+        vals: Vec.filled(cap, runtime.value.V_NIL),
+        hashes: Vec.filled(cap, 0u64),
+        count: 0,
+        tombstones: 0,
+        mask: cap - 1,
+    }
+    vm.alloc_hash_table_slab(move ht)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ht_rehash(mut ht: HashTableData, new_cap: u64) {
+    let cap = next_pow2_ht(new_cap)
+    let nctrl: Vec<u8> = Vec.filled(cap, HT_EMPTY)
+    let nkeys: Vec<u64> = Vec.filled(cap, runtime.value.V_NIL)
+    let nvals: Vec<u64> = Vec.filled(cap, runtime.value.V_NIL)
+    let nhashes: Vec<u64> = Vec.filled(cap, 0u64)
+    let nmask = cap - 1
+    let octrl = ht.ctrl.view_of()
+    let okeys = ht.keys.view_of()
+    let ovals = ht.vals.view_of()
+    let ohashes = ht.hashes.view_of()
+    let c_mut = nctrl.view_of_mut()
+    let k_mut = nkeys.view_of_mut()
+    let v_mut = nvals.view_of_mut()
+    let h_mut = nhashes.view_of_mut()
+    for i in 0..octrl.len() {
+        let c = octrl[i]
+        if c >= 2 {
+            let h = ohashes[i]
+            let slot = h & nmask
+            while c_mut[slot] != HT_EMPTY {
+                slot = (slot + 1) & nmask
+            }
+            c_mut[slot] = c
+            k_mut[slot] = okeys[i]
+            v_mut[slot] = ovals[i]
+            h_mut[slot] = h
+        }
+    }
+    ht.ctrl = nctrl
+    ht.keys = nkeys
+    ht.vals = nvals
+    ht.hashes = nhashes
+    ht.tombstones = 0
+    ht.mask = nmask
+}
+
+/// Zero-copy read-only probe directly over `vm.hash_tables[hi]` (NO clones, NO Box indirection!).
+@inline(always)
+@overflow(wrap)
+priv fn ht_probe_ro(vm: runtime.gc.Vm, hi: u64, key: u64) -> (bool, u64, u64) {
+    let kind = vm.hash_tables[hi].test_kind
+    let h = hash_key(vm, kind, key)
+    let tag = ht_h2(h)
+    let mask = vm.hash_tables[hi].mask
+    let ctrl = vm.hash_tables[hi].ctrl.view_of()
+    let keys = vm.hash_tables[hi].keys.view_of()
+    let slot = h & mask
+    let first_tomb: u64 = std.u64.MAX
+    if kind == .Eq {
+        while true {
+            let c = ctrl[slot]
+            if c == HT_EMPTY {
+                let target = if first_tomb != std.u64.MAX { first_tomb } else { slot }
+                return (false, target, h)
+            }
+            if c == HT_DELETED {
+                if first_tomb == std.u64.MAX { first_tomb = slot }
+            } else if c == tag && keys[slot] == key {
+                return (true, slot, h)
+            }
+            slot = (slot + 1) & mask
+        }
+    } else {
+        let hashes = vm.hash_tables[hi].hashes.view_of()
+        while true {
+            let c = ctrl[slot]
+            if c == HT_EMPTY {
+                let target = if first_tomb != std.u64.MAX { first_tomb } else { slot }
+                return (false, target, h)
+            }
+            if c == HT_DELETED {
+                if first_tomb == std.u64.MAX { first_tomb = slot }
+            } else if c == tag && hashes[slot] == h && keys_match(vm, kind, keys[slot], key) {
+                return (true, slot, h)
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+    (false, 0, h)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn gethash(vm: runtime.gc.Vm, ht_val: u64, key: u64, default_val: u64) -> Result<u64, runtime.pool.HeapError> {
+    let hi = ht_slab_id(vm, ht_val)?
+    let probe = ht_probe_ro(vm, hi, key)
+    if !probe.0 { return .Ok(default_val) }
+    .Ok(vm.hash_tables[hi].vals[probe.1])
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result<u64, runtime.pool.HeapError> {
+    if !vm.is_live_val(key) || !vm.is_live_val(val) {
+        return .Err(.InvalidArgument { what: "dead-value" })
+    }
+    let hi = ht_slab_id(vm, ht_val)?
+    let probe = ht_probe_ro(vm, hi, key)
+    let found = probe.0
+    let target = probe.1
+    let h = probe.2
+    let tag = ht_h2(h)
+
+    if found {
+        vm.hash_tables[hi].vals[target] = val
+        return .Ok(val)
+    }
+    let cap = vm.hash_tables[hi].ctrl.len()
+    if (vm.hash_tables[hi].count + vm.hash_tables[hi].tombstones + 1) * 4 >= cap * 3 {
+        let next_cap = if vm.hash_tables[hi].count * 2 >= cap { cap << 1 } else { cap }
+        ht_rehash(mut vm.hash_tables[hi], next_cap)
+        let nmask = vm.hash_tables[hi].mask
+        let slot = h & nmask
+        while vm.hash_tables[hi].ctrl[slot] != HT_EMPTY {
+            slot = (slot + 1) & nmask
+        }
+        vm.hash_tables[hi].ctrl[slot] = tag
+        vm.hash_tables[hi].keys[slot] = key
+        vm.hash_tables[hi].vals[slot] = val
+        vm.hash_tables[hi].hashes[slot] = h
+        vm.hash_tables[hi].count += 1
+        return .Ok(val)
+    }
+    if vm.hash_tables[hi].ctrl[target] == HT_DELETED {
+        vm.hash_tables[hi].tombstones -= 1
+    }
+    vm.hash_tables[hi].ctrl[target] = tag
+    vm.hash_tables[hi].keys[target] = key
+    vm.hash_tables[hi].vals[target] = val
+    vm.hash_tables[hi].hashes[target] = h
+    vm.hash_tables[hi].count += 1
+    .Ok(val)
+}
+
+@overflow(wrap)
+pub fn remhash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64) -> Result<bool, runtime.pool.HeapError> {
+    let hi = ht_slab_id(vm, ht_val)?
+    let probe = ht_probe_ro(vm, hi, key)
+    if !probe.0 { return .Ok(false) }
+    let target = probe.1
+    vm.hash_tables[hi].ctrl[target] = HT_DELETED
+    vm.hash_tables[hi].keys[target] = runtime.value.V_NIL
+    vm.hash_tables[hi].vals[target] = runtime.value.V_NIL
+    vm.hash_tables[hi].count -= 1
+    vm.hash_tables[hi].tombstones += 1
+    .Ok(true)
+}
+
+pub fn hash_table_count(vm: runtime.gc.Vm, ht_val: u64) -> Result<u64, runtime.pool.HeapError> {
+    let hi = ht_slab_id(vm, ht_val)?
+    .Ok(vm.hash_tables[hi].count)
+}
+
+/// Returns all active `(key, val)` pairs for `maphash` iteration (skips empty/deleted slots).
+pub fn hash_table_entries(vm: runtime.gc.Vm, ht_val: u64) -> Result<Vec<(u64, u64)>, runtime.pool.HeapError> {
+    let hi = ht_slab_id(vm, ht_val)?
+    let n = vm.hash_tables[hi].ctrl.len()
+    let out: Vec<(u64, u64)> = Vec.with_capacity(vm.hash_tables[hi].count)
+    let ctrl = vm.hash_tables[hi].ctrl.view_of()
+    let keys = vm.hash_tables[hi].keys.view_of()
+    let vals = vm.hash_tables[hi].vals.view_of()
+    for i in 0..n {
+        if ctrl[i] >= 2 {
+            out.push((keys[i], vals[i]))
+        }
+    }
+    .Ok(out)
+}
+
+pub fn clrhash(mut vm: runtime.gc.Vm, ht_val: u64) -> Result<(), runtime.pool.HeapError> {
+    let hi = ht_slab_id(vm, ht_val)?
+    let n = vm.hash_tables[hi].ctrl.len()
+    for i in 0..n {
+        vm.hash_tables[hi].ctrl[i] = HT_EMPTY
+        vm.hash_tables[hi].keys[i] = runtime.value.V_NIL
+        vm.hash_tables[hi].vals[i] = runtime.value.V_NIL
+    }
+    vm.hash_tables[hi].count = 0
+    vm.hash_tables[hi].tombstones = 0
+    .Ok(())
+}
+
+// =========================================================================
+// 3-Tier Lazy Uniform-Block CharTable (dedicated Vm slab, ZERO clones!)
+// =========================================================================
+
+pub struct CharBlock {
+    pub vals: Vec<u64>
+    pub sub: Vec<u32>
+}
+
+pub struct CharLeaf {
+    pub vals: Vec<u64>
+}
+
+pub struct CharTableData {
+    pub purpose: u64
+    pub defalt: u64
+    pub parent: u64
+    pub extras: Vec<u64>
+    pub ascii: Vec<u64>
+    pub super_vals: Vec<u64>
+    pub super_sub: Vec<u32>
+    pub blocks: Vec<CharBlock>
+    pub leaves: Vec<CharLeaf>
+}
+
+@inline(always)
+priv fn ct_slab_id(vm: runtime.gc.Vm, ct_val: u64) -> Result<u64, runtime.pool.HeapError> {
+    if !runtime.value.is_veclike(ct_val) {
+        return .Err(.TypeMismatch { expected: "char-table-p", got: "non-char-table" })
+    }
+    let idx = runtime.value.as_idx(ct_val)
+    if idx >= vm.veclikes.len() {
+        return .Err(.InvalidArgument { what: "dead-char-table" })
+    }
+    match vm.veclikes[idx] {
+        .CharTable(cid) => .Ok(cid.to_u64()),
+        _ => .Err(.TypeMismatch { expected: "char-table-p", got: "non-char-table" }),
+    }
+}
+
+pub fn make_char_table(mut vm: runtime.gc.Vm, purpose: u64, init_val: u64, extra_slots: u64) -> Result<u64, runtime.pool.HeapError> {
+    if extra_slots > 64 {
+        return .Err(.InvalidArgument { what: "char-table-extra-slots-limit" })
+    }
+    let ct = CharTableData {
+        purpose: purpose,
+        defalt: init_val,
+        parent: runtime.value.V_NIL,
+        extras: Vec.filled(extra_slots, runtime.value.V_NIL),
+        ascii: Vec.filled(128, init_val),
+        super_vals: Vec.filled(64, init_val),
+        super_sub: Vec.filled(64, SUB_NONE),
+        blocks: Vec.new(),
+        leaves: Vec.new(),
+    }
+    vm.alloc_char_table_slab(move ct)
+}
+
+pub fn set_char_table_parent(mut vm: runtime.gc.Vm, ct_val: u64, parent: u64) -> Result<(), runtime.pool.HeapError> {
+    let ci = ct_slab_id(vm, ct_val)?
+    if parent != runtime.value.V_NIL {
+        let _ = ct_slab_id(vm, parent)?
+        // Parent links form an acyclic chain by induction; walk all the way to V_NIL to forbid any cycle!
+        let cur = parent
+        while cur != runtime.value.V_NIL {
+            if cur == ct_val {
+                return .Err(.InvalidArgument { what: "char-table-parent-cycle" })
+            }
+            let p_id = ct_slab_id(vm, cur)?
+            cur = vm.char_tables[p_id].parent
+        }
+    }
+    vm.char_tables[ci].parent = parent
+    .Ok(())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ct_raw_lookup_slab(vm: runtime.gc.Vm, ci: u64, ch: u64) -> u64 {
+    if ch < 128 { return vm.char_tables[ci].ascii[ch] }
+    let s = ch >> 16
+    let sb = vm.char_tables[ci].super_sub[s]
+    if sb == SUB_NONE { return vm.char_tables[ci].super_vals[s] }
+    let b_idx = (ch >> 8) & 255
+    let lf = vm.char_tables[ci].blocks[sb.to_u64()].sub[b_idx]
+    if lf == SUB_NONE { return vm.char_tables[ci].blocks[sb.to_u64()].vals[b_idx] }
+    vm.char_tables[ci].leaves[lf.to_u64()].vals[ch & 255]
+}
+
+@overflow(wrap)
+priv fn ct_set_single(mut ct: CharTableData, ch: u64, val: u64) {
+    if ch < 128 { ct.ascii[ch] = val }
+    let s = ch >> 16
+    let sb = ct.super_sub[s]
+    if sb == SUB_NONE {
+        if ct.super_vals[s] == val { return }
+        let new_sb = ct.blocks.len().to_u32()
+        ct.blocks.push(CharBlock { vals: Vec.filled(256, ct.super_vals[s]), sub: Vec.filled(256, SUB_NONE) })
+        ct.super_sub[s] = new_sb
+        sb = new_sb
+    }
+    let b_idx = (ch >> 8) & 255
+    let lf = ct.blocks[sb.to_u64()].sub[b_idx]
+    if lf == SUB_NONE {
+        let cur_bval = ct.blocks[sb.to_u64()].vals[b_idx]
+        if cur_bval == val { return }
+        let new_lf = ct.leaves.len().to_u32()
+        ct.leaves.push(CharLeaf { vals: Vec.filled(256, cur_bval) })
+        ct.blocks[sb.to_u64()].sub[b_idx] = new_lf
+        lf = new_lf
+    }
+    ct.leaves[lf.to_u64()].vals[ch & 255] = val
+}
+
+@overflow(wrap)
+priv fn ct_set_range_span(mut ct: CharTableData, from: u64, to: u64, val: u64) {
+    if from < 128 {
+        let a_end = if to < 127 { to } else { 127 }
+        for ch in from..=a_end { ct.ascii[ch] = val }
+    }
+    let cur = from
+    while cur <= to {
+        if (cur & 65535) == 0 && (cur + 65535) <= to {
+            let s = cur >> 16
+            ct.super_vals[s] = val
+            ct.super_sub[s] = SUB_NONE
+            cur += 65536
+            continue
+        }
+        if (cur & 255) == 0 && (cur + 255) <= to {
+            let s = cur >> 16
+            let sb = ct.super_sub[s]
+            if sb == SUB_NONE {
+                if ct.super_vals[s] == val {
+                    cur += 256
+                    continue
+                }
+                let new_sb = ct.blocks.len().to_u32()
+                ct.blocks.push(CharBlock { vals: Vec.filled(256, ct.super_vals[s]), sub: Vec.filled(256, SUB_NONE) })
+                ct.super_sub[s] = new_sb
+                sb = new_sb
+            }
+            let b_idx = (cur >> 8) & 255
+            ct.blocks[sb.to_u64()].vals[b_idx] = val
+            ct.blocks[sb.to_u64()].sub[b_idx] = SUB_NONE
+            cur += 256
+            continue
+        }
+        ct_set_single(mut ct, cur, val)
+        cur += 1
+    }
+}
+
+pub fn set_char_table_range(mut vm: runtime.gc.Vm, ct_val: u64, range_spec: u64, val: u64) -> Result<(), runtime.pool.HeapError> {
+    let ci = ct_slab_id(vm, ct_val)?
+    if range_spec == runtime.value.V_NIL {
+        vm.char_tables[ci].defalt = val
+        return .Ok(())
+    }
+    if range_spec == runtime.value.V_T {
+        for i in 0..128 { vm.char_tables[ci].ascii[i] = val }
+        for i in 0..64 {
+            vm.char_tables[ci].super_vals[i] = val
+            vm.char_tables[ci].super_sub[i] = SUB_NONE
+        }
+        vm.char_tables[ci].blocks.clear()
+        vm.char_tables[ci].leaves.clear()
+        return .Ok(())
+    }
+    if runtime.value.is_fix(range_spec) {
+        let c = runtime.value.as_fix(range_spec)
+        if c < 0 || c > MAX_CHAR {
+            return .Err(.InvalidArgument { what: "char-out-of-range" })
+        }
+        ct_set_single(mut vm.char_tables[ci], c.to_u64(), val)
+        return .Ok(())
+    }
+    if runtime.value.is_cons(range_spec) {
+        let a = vm.car(range_spec)?
+        let b = vm.cdr(range_spec)?
+        if !runtime.value.is_fix(a) || !runtime.value.is_fix(b) {
+            return .Err(.TypeMismatch { expected: "characterp", got: "non-char" })
+        }
+        let ca = runtime.value.as_fix(a)
+        let cb = runtime.value.as_fix(b)
+        if ca < 0 || ca > MAX_CHAR || cb < 0 || cb > MAX_CHAR || ca > cb {
+            return .Err(.InvalidArgument { what: "char-range-invalid" })
+        }
+        ct_set_range_span(mut vm.char_tables[ci], ca.to_u64(), cb.to_u64(), val)
+        return .Ok(())
+    }
+    .Err(.InvalidArgument { what: "invalid-char-table-range" })
+}
+
+/// Fast direct char lookup matching GNU Emacs 32 `char_table_ref` (ZERO clones, L1 ASCII array!):
+@inline(always)
+@overflow(wrap)
+pub fn char_table_ref_fast(vm: runtime.gc.Vm, ct_val: u64, ch: u64) -> u64 {
+    let cur = ct_val
+    while cur != runtime.value.V_NIL {
+        let idx = runtime.value.as_idx(cur)
+        match vm.veclikes[idx] {
+            .CharTable(cid) => {
+                let ci = cid.to_u64()
+                let v = ct_raw_lookup_slab(vm, ci, ch)
+                if v != runtime.value.V_NIL { return v }
+                let d = vm.char_tables[ci].defalt
+                if d != runtime.value.V_NIL { return d }
+                cur = vm.char_tables[ci].parent
+            },
+            _ => return runtime.value.V_NIL,
+        }
+    }
+    runtime.value.V_NIL
+}
+
+pub fn char_table_range(vm: runtime.gc.Vm, ct_val: u64, range_spec: u64) -> Result<u64, runtime.pool.HeapError> {
+    let ci = ct_slab_id(vm, ct_val)?
+    if range_spec == runtime.value.V_NIL {
+        return .Ok(vm.char_tables[ci].defalt)
+    }
+    if runtime.value.is_fix(range_spec) {
+        let ch = runtime.value.as_fix(range_spec)
+        if ch < 0 || ch > MAX_CHAR {
+            return .Err(.InvalidArgument { what: "char-out-of-range" })
+        }
+        return .Ok(char_table_ref_fast(vm, ct_val, ch.to_u64()))
+    }
+    if runtime.value.is_cons(range_spec) {
+        let a = vm.car(range_spec)?
+        let b = vm.cdr(range_spec)?
+        if !runtime.value.is_fix(a) || !runtime.value.is_fix(b) {
+            return .Err(.TypeMismatch { expected: "characterp", got: "non-char" })
+        }
+        let ca = runtime.value.as_fix(a)
+        let cb = runtime.value.as_fix(b)
+        if ca < 0 || ca > MAX_CHAR || cb < 0 || cb > MAX_CHAR {
+            return .Err(.InvalidArgument { what: "char-out-of-range" })
+        }
+        return .Ok(char_table_ref_fast(vm, ct_val, ca.to_u64()))
+    }
+    .Err(.InvalidArgument { what: "invalid-char-table-range" })
+}
+
+pub fn char_table_extra_slot(vm: runtime.gc.Vm, ct_val: u64, n: u64) -> Result<u64, runtime.pool.HeapError> {
+    let ci = ct_slab_id(vm, ct_val)?
+    let ex = vm.char_tables[ci].extras.view_of()
+    if n >= ex.len() { return .Err(.IndexOutOfBounds { index: n, len: ex.len() }) }
+    .Ok(ex[n])
+}
+
+pub fn set_char_table_extra_slot(mut vm: runtime.gc.Vm, ct_val: u64, n: u64, val: u64) -> Result<(), runtime.pool.HeapError> {
+    let ci = ct_slab_id(vm, ct_val)?
+    let len = vm.char_tables[ci].extras.len()
+    if n >= len { return .Err(.IndexOutOfBounds { index: n, len: len }) }
+    vm.char_tables[ci].extras[n] = val
+    .Ok(())
+}
+
+priv fn emit_run(mut out: Vec<(i64, i64, u64)>, from: i64, to: i64, val: u64) {
+    if val == runtime.value.V_NIL { return }
+    if !out.is_empty() {
+        let last = out.len() - 1
+        if out[last].2 == val && out[last].1 + 1 == from {
+            out[last] = (out[last].0, to, val)
+            return
+        }
+    }
+    out.push((from, to, val))
+}
+
+@overflow(wrap)
+priv fn emit_resolved_span(vm: runtime.gc.Vm, ci: u64, from: i64, to: i64, raw_val: u64, mut out: Vec<(i64, i64, u64)>) {
+    if raw_val != runtime.value.V_NIL {
+        emit_run(mut out, from, to, raw_val)
+        return
+    }
+    let defalt = vm.char_tables[ci].defalt
+    if defalt != runtime.value.V_NIL {
+        emit_run(mut out, from, to, defalt)
+        return
+    }
+    let parent = vm.char_tables[ci].parent
+    if parent != runtime.value.V_NIL {
+        if ct_slab_id(vm, parent) is .Ok(pi) {
+            map_ct_subrange(vm, pi, from, to, mut out)
+        }
+    }
+}
+
+/// Coalesced O(allocated_blocks) range iteration over `[from, to]` honoring `defalt` and `parent` 1:1 with Emacs 32!
+@overflow(wrap)
+priv fn map_ct_subrange(vm: runtime.gc.Vm, ci: u64, from: i64, to: i64, mut out: Vec<(i64, i64, u64)>) {
+    if from > to { return }
+    let s_start = (from >> 16).to_u64()
+    let s_end = (to >> 16).to_u64()
+    for s in s_start..=s_end {
+        let s_base = (s << 16).to_i64()
+        let s_lo = if from > s_base { from } else { s_base }
+        let s_hi = if to < (s_base + 65535) { to } else { s_base + 65535 }
+        let sb = vm.char_tables[ci].super_sub[s]
+        if sb == SUB_NONE {
+            emit_resolved_span(vm, ci, s_lo, s_hi, vm.char_tables[ci].super_vals[s], mut out)
+        } else {
+            let bi_slab = sb.to_u64()
+            let b_start = ((s_lo - s_base) >> 8).to_u64()
+            let b_end = ((s_hi - s_base) >> 8).to_u64()
+            for bi in b_start..=b_end {
+                let b_base = s_base + (bi << 8).to_i64()
+                let b_lo = if s_lo > b_base { s_lo } else { b_base }
+                let b_hi = if s_hi < (b_base + 255) { s_hi } else { b_base + 255 }
+                let lf = vm.char_tables[ci].blocks[bi_slab].sub[bi]
+                if lf == SUB_NONE {
+                    emit_resolved_span(vm, ci, b_lo, b_hi, vm.char_tables[ci].blocks[bi_slab].vals[bi], mut out)
+                } else {
+                    let li_slab = lf.to_u64()
+                    let c_start = (b_lo - b_base).to_u64()
+                    let c_end = (b_hi - b_base).to_u64()
+                    for ci_off in c_start..=c_end {
+                        let ch = b_base + ci_off.to_i64()
+                        emit_resolved_span(vm, ci, ch, ch, vm.char_tables[ci].leaves[li_slab].vals[ci_off], mut out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn map_char_table_entries(vm: runtime.gc.Vm, ct_val: u64) -> Result<Vec<(i64, i64, u64)>, runtime.pool.HeapError> {
+    let ci = ct_slab_id(vm, ct_val)?
+    let out: Vec<(i64, i64, u64)> = Vec.new()
+    map_ct_subrange(vm, ci, 0, MAX_CHAR, mut out)
+    .Ok(out)
+}
+
+// =========================================================================
+// Cycle-Safe `purecopy` with String Deduplication
+// =========================================================================
+
+priv fn purecopy_inner(mut vm: runtime.gc.Vm, v: u64, mut seen: Map<u64, u64>) -> Result<u64, runtime.pool.HeapError> {
+    if runtime.value.is_fix(v) || v == runtime.value.V_NIL || v == runtime.value.V_T || runtime.value.is_sym(v) || runtime.value.is_float(v) {
+        return .Ok(v)
+    }
+    if seen.lookup(v) is .Some(mapped) {
+        return .Ok(mapped)
+    }
+    if runtime.value.is_str(v) {
+        if vm.pure_str_table == runtime.value.V_NIL {
+            vm.pure_str_table = make_hash_table(mut vm, .Equal, .None, 64)?
+        }
+        let existing = gethash(vm, vm.pure_str_table, v, runtime.value.V_UNBOUND)?
+        if existing != runtime.value.V_UNBOUND {
+            return .Ok(existing)
+        }
+        let _ = puthash(mut vm, vm.pure_str_table, v, v)?
+        return .Ok(v)
+    }
+    if runtime.value.is_cons(v) {
+        let placeholder = vm.alloc_cons(runtime.value.V_NIL, runtime.value.V_NIL)?
+        seen.insert(v, placeholder)
+        let orig_car = vm.car(v)?
+        let orig_cdr = vm.cdr(v)?
+        let new_car = purecopy_inner(mut vm, orig_car, mut seen)?
+        let new_cdr = purecopy_inner(mut vm, orig_cdr, mut seen)?
+        vm.setcar(placeholder, new_car)?
+        vm.setcdr(placeholder, new_cdr)?
+        return .Ok(placeholder)
+    }
+    if runtime.value.is_veclike(v) {
+        let idx = runtime.value.as_idx(v)
+        if idx < vm.veclikes.len() {
+            let elems_opt: Option<Vec<u64>> = match vm.veclikes[idx] {
+                .Vector(elems) => .Some(elems.clone()),
+                _ => .None,
+            }
+            if elems_opt is .Some(elems) {
+                let n = elems.len()
+                let nv = vm.alloc_vector(move Vec.filled(n, runtime.value.V_NIL))?
+                seen.insert(v, nv)
+                for j in 0..n {
+                    let elem = purecopy_inner(mut vm, elems[j], mut seen)?
+                    vm.vec_set(nv, j, elem)?
+                }
+                return .Ok(nv)
+            }
+        }
+    }
+    .Ok(v)
+}
+
+pub fn purecopy(mut vm: runtime.gc.Vm, v: u64) -> Result<u64, runtime.pool.HeapError> {
+    let seen: Map<u64, u64> = Map.new()
+    purecopy_inner(mut vm, v, mut seen)
+}
