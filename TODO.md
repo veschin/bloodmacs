@@ -15,7 +15,7 @@
 - [x] 01 Оракул, TDD-корпус, стенд 1:1 и каркас сборки -- `tasks/01-oracle-tdd.md` -- no deps -> G01 -- `scenarios/01-oracle-tdd.feature`
 - [x] 02 8Б tagged Value (62-bit Fixnum), типизированные пулы, точный GC и `bench-gate` -- `tasks/02-value-slabs-gc-benchgate.md` -- G01 -> G02 -- `scenarios/02-value-slabs-gc-benchgate.feature`
 - [x] 03 Символы с битовыми флагами, Obarray, `hash-table`, `char-table` и `purecopy` -- `tasks/03-symbols-obarray-tables.md` -- G02 -> G03 -- `scenarios/03-symbols-obarray-tables.feature`
-- [ ] 04 Zero-copy `[u8]` Reader, `Bytes` Printer, `format` и компактный Unicode -- `tasks/04-reader-printer-format.md` -- G03 -> G04 -- `scenarios/04-reader-printer-format.feature`
+- [-] 04 Zero-copy `[u8]` Reader, `Bytes` Printer, `format` и компактный Unicode -- `tasks/04-reader-printer-format.md` -- G03 -> G04 -- `scenarios/04-reader-printer-format.feature`
 - [ ] 05 Гибридный zero-alloc вычислитель, `lex_stack`/`specpdl` и единый `HandlerStack` -- `tasks/05-evaluator-control-hybrid.md` -- G04 -> G05 -- `scenarios/05-evaluator-control-hybrid.feature`
 - [ ] 06 Базовые встроенные функции C-ядра (`data`, `fns`, `arith`, списки, векторы, строки) -- `tasks/06-core-subrs-builtins.md` -- G05 -> G06 -- `scenarios/06-core-subrs-builtins.feature`
 - [ ] 07 Макросы, backquote, `macroexp`, `load`/`require`/`autoload` и `load-history` -- `tasks/07-macros-load-env.md` -- G06 -> G07 -- `scenarios/07-macros-load-env.feature`

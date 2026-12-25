@@ -2,7 +2,7 @@
 id: "04"
 title: "Zero-copy `[u8]` Reader, `Bytes` Printer, `format` и компактный Unicode"
 priority: "P0"
-status: pending
+status: active
 depends_on: ["G03"]
 gate_out: "G04"
 tz: ["FR-01", "NFR-01", "NFR-03", "NFR-04", "NFR-05", "NFR-10"]

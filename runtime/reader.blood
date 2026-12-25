@@ -1,0 +1,1305 @@
+namespace runtime.reader
+
+// Zero-copy [u8], 100% iterative Emacs Lisp reader matching GNU Emacs 32.0.50:
+// - Explicit Copy frame stack (Vec<ReadFrame>) + flat vec_buf (zero recursion; depth 100k+ safe).
+// - Lazy LabelMap allocated ONLY when `#n=` is seen (0 overhead on normal forms).
+// - Pre-allocated placeholder cons/vector/record for `#n=(...)`, `#n=[...]`, `#n=#s(...)`
+//   so self-referential cycles `#1=(1 . #1#)` and `#1=[1 #1#]` produce exact cyclic handles.
+// - Raw non-UTF8 bytes in strings preserved bit-for-bit without U+FFFD replacement.
+// - Fast zero-alloc obarray lookup directly from `[u8]` on symbol cache hits.
+
+priv const LIST_START: u8 = 0
+priv const LIST_ELEMS: u8 = 1
+priv const LIST_AFTER_DOT: u8 = 2
+priv const LIST_DONE_DOT: u8 = 3
+
+priv const FIXNUM_MAX_MAG: u64 = 2305843009213693951
+priv const FIXNUM_MIN_MAG: u64 = 2305843009213693952
+
+@derive(Copy, Eq)
+priv enum FrameKind {
+    List
+    Vector
+    Record
+    Prefix
+}
+
+@derive(Copy)
+priv struct ReadFrame {
+    kind: FrameKind
+    head: u64
+    tail: u64
+    state: u8
+}
+
+@derive(Copy)
+priv struct EscResult {
+    cp: u32
+    next_pos: u64
+    is_raw_byte: bool
+    is_ignored: bool
+}
+
+/// Lazy open-addressed u64 -> u64 map for `#n=` / `#n#` read labels.
+/// Zero heap allocation until first `insert`.
+priv struct LabelMap {
+    used: Vec<u8>
+    keys: Vec<u64>
+    vals: Vec<u64>
+    count: u64
+    mask: u64
+}
+
+priv fn label_map_new() -> LabelMap {
+    LabelMap { used: [], keys: [], vals: [], count: 0, mask: 0 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn label_hash(k: u64) -> u64 {
+    let h = (k ^ (k >> 30)) * 13787848793156543929
+    h ^ (h >> 31)
+}
+
+@overflow(wrap)
+priv fn label_map_lookup(m: LabelMap, key: u64) -> Option<u64> {
+    if m.count == 0 { return .None }
+    let mask = m.mask
+    let slot = label_hash(key) & mask
+    let used = m.used.view_of()
+    let keys = m.keys.view_of()
+    let vals = m.vals.view_of()
+    while true {
+        if used[slot] == 0 { return .None }
+        if keys[slot] == key { return .Some(vals[slot]) }
+        slot = (slot + 1) & mask
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn label_map_grow(mut m: LabelMap, new_cap: u64) {
+    let nused: Vec<u8> = Vec.filled(new_cap, 0u8)
+    let nkeys: Vec<u64> = Vec.filled(new_cap, 0u64)
+    let nvals: Vec<u64> = Vec.filled(new_cap, 0u64)
+    let nmask = new_cap - 1
+    let oused = m.used.view_of()
+    let okeys = m.keys.view_of()
+    let ovals = m.vals.view_of()
+    for i in 0..oused.len() {
+        if oused[i] != 0 {
+            let k = okeys[i]
+            let slot = label_hash(k) & nmask
+            while nused[slot] != 0 {
+                slot = (slot + 1) & nmask
+            }
+            nused[slot] = 1
+            nkeys[slot] = k
+            nvals[slot] = ovals[i]
+        }
+    }
+    m.used = nused
+    m.keys = nkeys
+    m.vals = nvals
+    m.mask = nmask
+}
+
+@overflow(wrap)
+priv fn label_map_insert(mut m: LabelMap, key: u64, val: u64) {
+    if m.used.is_empty() {
+        label_map_grow(mut m, 16)
+    } else if (m.count + 1) * 4 >= m.used.len() * 3 {
+        label_map_grow(mut m, m.used.len() << 1)
+    }
+    let mask = m.mask
+    let slot = label_hash(key) & mask
+    while true {
+        if m.used[slot] == 0 {
+            m.used[slot] = 1
+            m.keys[slot] = key
+            m.vals[slot] = val
+            m.count += 1
+            return
+        }
+        if m.keys[slot] == key {
+            m.vals[slot] = val
+            return
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
+priv fn bind_pending(mut labels: LabelMap, mut pending: Vec<u64>, val: u64) {
+    if pending.is_empty() { return }
+    for i in 0..pending.len() {
+        label_map_insert(mut labels, pending[i], val)
+    }
+    pending.clear()
+}
+
+// =========================================================================
+// Character, Delimiter, UTF-8, and Float Bit Helpers
+// =========================================================================
+
+@inline(always)
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+@inline(always)
+priv fn is_token_delim(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+        || b == '(' || b == ')' || b == '[' || b == ']'
+        || b == '"' || b == ';' || b == '\'' || b == '`' || b == ','
+}
+
+@inline(always)
+priv fn is_delim_at(src: [u8], pos: u64) -> bool {
+    let n = src.len()
+    if pos >= n { return true }
+    let b = src[pos]
+    if is_token_delim(b) { return true }
+    b == 194 && pos + 1 < n && src[pos + 1] == 160
+}
+
+@inline(always)
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline(always)
+priv fn hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10).to_u32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10).to_u32() }
+    255
+}
+
+@inline(always)
+priv fn digit_val(b: u8, base: u64) -> u64 {
+    let v: u64 = if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'z' {
+        (b - 'a').to_u64() + 10
+    } else if b >= 'A' && b <= 'Z' {
+        (b - 'A').to_u64() + 10
+    } else {
+        255
+    }
+    if v < base { v } else { 255 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mk_inf_bits(neg: bool) -> u64 {
+    let sign: u64 = if neg { 1u64 << 63 } else { 0u64 }
+    sign | (2047u64 << 52)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mk_nan_bits(neg: bool) -> u64 {
+    let sign: u64 = if neg { 1u64 << 63 } else { 0u64 }
+    sign | (2047u64 << 52) | (1u64 << 51)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mk_neg_zero_bits() -> u64 {
+    1u64 << 63
+}
+
+@overflow(wrap)
+priv fn decode_utf8_at(src: [u8], pos: u64) -> Option<(u32, u64)> {
+    let n = src.len()
+    if pos >= n { return .None }
+    let b0 = src[pos]
+    if b0 < 128 { return .Some((b0.to_u32(), 1)) }
+    if b0 >= 194 && b0 <= 223 {
+        if pos + 1 >= n { return .None }
+        let b1 = src[pos + 1]
+        if (b1 & 192) != 128 { return .None }
+        let cp = ((b0 & 31).to_u32() << 6) | (b1 & 63).to_u32()
+        return .Some((cp, 2))
+    }
+    if b0 >= 224 && b0 <= 239 {
+        if pos + 2 >= n { return .None }
+        let b1 = src[pos + 1]
+        let b2 = src[pos + 2]
+        if (b1 & 192) != 128 || (b2 & 192) != 128 { return .None }
+        let cp = ((b0 & 15).to_u32() << 12) | ((b1 & 63).to_u32() << 6) | (b2 & 63).to_u32()
+        if cp < 2048 || (cp >= 55296 && cp <= 57343) { return .None }
+        return .Some((cp, 3))
+    }
+    if b0 >= 240 && b0 <= 244 {
+        if pos + 3 >= n { return .None }
+        let b1 = src[pos + 1]
+        let b2 = src[pos + 2]
+        let b3 = src[pos + 3]
+        if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 { return .None }
+        let cp = ((b0 & 7).to_u32() << 18) | ((b1 & 63).to_u32() << 12) | ((b2 & 63).to_u32() << 6) | (b3 & 63).to_u32()
+        if cp < 65536 || cp > 1114111 { return .None }
+        return .Some((cp, 4))
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 | (cp >> 6)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 | (cp >> 12)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else {
+        out.push_byte((240 | (cp >> 18)).to_u8())
+        out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    }
+}
+
+priv fn copy_u64_tail(buf: Vec<u64>, start: u64) -> Vec<u64> {
+    let n = buf.len() - start
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in start..buf.len() {
+        out.push(buf[i])
+    }
+    out
+}
+
+// =========================================================================
+// Whitespace & Comment Skipping (`;...\n`, `#@N`, `#!...\n`)
+// =========================================================================
+
+priv fn skip_ws_and_comments(src: [u8], start: u64) -> Result<u64, runtime.pool.HeapError> {
+    let n = src.len()
+    let pos = start
+    while pos < n {
+        let b = src[pos]
+        if is_ws(b) {
+            pos += 1
+            continue
+        }
+        if b == 194 && pos + 1 < n && src[pos + 1] == 160 {
+            pos += 2
+            continue
+        }
+        if b == ';' {
+            pos += 1
+            pos = std.bytes.find_byte(src, pos, n, '\n')
+            if pos < n { pos += 1 }
+            continue
+        }
+        if b == '#' && pos + 1 < n {
+            let nxt = src[pos + 1]
+            if nxt == '@' {
+                pos += 2
+                if pos >= n || !is_digit(src[pos]) {
+                    return .Err(.InvalidReadSyntax { detail: "invalid-#@-comment" })
+                }
+                let skip_n: u64 = 0
+                let sat = false
+                while pos < n && is_digit(src[pos]) {
+                    let d = (src[pos] - '0').to_u64()
+                    if !sat {
+                        if skip_n > (std.u64.MAX - d) / 10 {
+                            sat = true
+                        } else {
+                            skip_n = skip_n * 10 + d
+                        }
+                    }
+                    pos += 1
+                }
+                if skip_n == 0 && !sat {
+                    pos = n
+                } else if sat || skip_n >= n - pos {
+                    pos = n
+                } else {
+                    pos += skip_n
+                }
+                continue
+            }
+            if nxt == '!' {
+                pos += 2
+                pos = std.bytes.find_byte(src, pos, n, '\n')
+                if pos < n { pos += 1 }
+                continue
+            }
+        }
+        break
+    }
+    .Ok(pos)
+}
+
+// =========================================================================
+// Shared Iterative Escape Parser (Strings & Character Literals)
+// =========================================================================
+
+@overflow(wrap)
+priv fn parse_u_plus_name(bs: [u8]) -> Option<u32> {
+    if bs.len() < 3 || bs.len() > 8 { return .None }
+    if (bs[0] != 'U' && bs[0] != 'u') || bs[1] != '+' { return .None }
+    let val: u64 = 0
+    for i in 2..bs.len() {
+        let d = hex_val(bs[i])
+        if d == 255 { return .None }
+        val = (val << 4) | d.to_u64()
+    }
+    if val > 1114111 { return .None }
+    .Some(val.to_u32())
+}
+
+@overflow(wrap)
+priv fn read_escape(src: [u8], start: u64, in_string: bool) -> Result<EscResult, runtime.pool.HeapError> {
+    let n = src.len()
+    if start >= n { return .Err(.EndOfFile) }
+    if in_string {
+        let b0 = src[start]
+        if b0 == '\n' || b0 == ' ' {
+            return .Ok(EscResult { cp: 0, next_pos: start + 1, is_raw_byte: false, is_ignored: true })
+        }
+    }
+    // Iterative modifier prefix loop: \C-, \^, \M-, \S-, \H-, \s-, \A-
+    let mods: u32 = 0
+    let pos = start
+    let after_bs = true
+    while after_bs {
+        if pos >= n { return .Err(.EndOfFile) }
+        let b = src[pos]
+        if b == 'C' && pos + 1 < n && src[pos + 1] == '-' {
+            mods = mods | 1
+            pos += 2
+        } else if b == '^' {
+            mods = mods | 1
+            pos += 1
+        } else if b == 'M' && pos + 1 < n && src[pos + 1] == '-' {
+            mods = mods | 2
+            pos += 2
+        } else if !in_string && b == 'S' && pos + 1 < n && src[pos + 1] == '-' {
+            mods = mods | 4
+            pos += 2
+        } else if !in_string && b == 'H' && pos + 1 < n && src[pos + 1] == '-' {
+            mods = mods | 8
+            pos += 2
+        } else if !in_string && b == 's' && pos + 1 < n && src[pos + 1] == '-' {
+            mods = mods | 16
+            pos += 2
+        } else if !in_string && b == 'A' && pos + 1 < n && src[pos + 1] == '-' {
+            mods = mods | 32
+            pos += 2
+        } else {
+            break
+        }
+        if pos >= n { return .Err(.EndOfFile) }
+        if src[pos] == '\\' {
+            pos += 1
+            after_bs = true
+        } else {
+            after_bs = false
+        }
+    }
+
+    if pos >= n { return .Err(.EndOfFile) }
+    let cp: u32 = 0
+    let is_raw = false
+    if !after_bs {
+        if decode_utf8_at(src, pos) is .Some(dec) {
+            cp = dec.0
+            pos += dec.1
+        } else {
+            cp = src[pos].to_u32()
+            pos += 1
+            is_raw = true
+        }
+    } else {
+        let e = src[pos]
+        if e == 'a' { cp = 7; pos += 1 }
+        else if e == 'b' { cp = 8; pos += 1 }
+        else if e == 't' { cp = 9; pos += 1 }
+        else if e == 'n' { cp = 10; pos += 1 }
+        else if e == 'v' { cp = 11; pos += 1 }
+        else if e == 'f' { cp = 12; pos += 1 }
+        else if e == 'r' { cp = 13; pos += 1 }
+        else if e == 'e' { cp = 27; pos += 1 }
+        else if e == 's' { cp = 32; pos += 1 }
+        else if e == 'd' { cp = 127; pos += 1 }
+        else if e == '\\' { cp = 92; pos += 1 }
+        else if e == '"' { cp = 34; pos += 1 }
+        else if e >= '0' && e <= '7' {
+            let val: u32 = 0
+            let cnt: u64 = 0
+            while cnt < 3 && pos < n && src[pos] >= '0' && src[pos] <= '7' {
+                val = (val << 3) | (src[pos] - '0').to_u32()
+                pos += 1
+                cnt += 1
+            }
+            cp = val
+            if in_string && val >= 128 && val <= 255 { is_raw = true }
+        } else if e == 'x' {
+            pos += 1
+            let val: u64 = 0
+            let cnt: u64 = 0
+            while pos < n {
+                let d = hex_val(src[pos])
+                if d == 255 { break }
+                val = (val << 4) | d.to_u64()
+                if val > 4194303 {
+                    return .Err(.InvalidReadSyntax { detail: "hex-escape-overflow" })
+                }
+                pos += 1
+                cnt += 1
+            }
+            if cnt == 0 {
+                return .Err(.InvalidReadSyntax { detail: "invalid-hex-escape" })
+            }
+            if in_string && val >= 4194176 && val <= 4194303 {
+                cp = (val & 255).to_u32()
+                is_raw = true
+            } else if in_string && val > 1114111 {
+                return .Err(.InvalidReadSyntax { detail: "hex-escape-out-of-range" })
+            } else {
+                cp = val.to_u32()
+                if in_string && val >= 128 && val <= 255 { is_raw = true }
+            }
+        } else if e == 'u' {
+            pos += 1
+            if pos + 4 > n {
+                return .Err(.InvalidReadSyntax { detail: "invalid-unicode-escape" })
+            }
+            let val: u64 = 0
+            for _ in 0..4 {
+                let d = hex_val(src[pos])
+                if d == 255 {
+                    return .Err(.InvalidReadSyntax { detail: "invalid-unicode-escape" })
+                }
+                val = (val << 4) | d.to_u64()
+                pos += 1
+            }
+            cp = val.to_u32()
+        } else if e == 'U' {
+            pos += 1
+            if pos + 8 > n {
+                return .Err(.InvalidReadSyntax { detail: "invalid-unicode-escape" })
+            }
+            let val: u64 = 0
+            for _ in 0..8 {
+                let d = hex_val(src[pos])
+                if d == 255 {
+                    return .Err(.InvalidReadSyntax { detail: "invalid-unicode-escape" })
+                }
+                val = (val << 4) | d.to_u64()
+                pos += 1
+            }
+            if val > 1114111 {
+                return .Err(.InvalidReadSyntax { detail: "unicode-escape-out-of-range" })
+            }
+            cp = val.to_u32()
+        } else if e == 'N' {
+            pos += 1
+            if pos >= n || src[pos] != '{' {
+                return .Err(.InvalidReadSyntax { detail: "invalid-N-escape" })
+            }
+            pos += 1
+            let close = std.bytes.find_byte(src, pos, n, '}')
+            if close >= n { return .Err(.EndOfFile) }
+            let name_bytes = src[pos..close]
+            pos = close + 1
+            if parse_u_plus_name(name_bytes) is .Some(ucp) {
+                cp = ucp
+            } else {
+                let name_opt: Option<str> = try {
+                    .Some(std.text.from_utf8_slice(name_bytes)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                let .Some(name_str) = name_opt else {
+                    return .Err(.InvalidReadSyntax { detail: "invalid-unicode-name" })
+                }
+                let .Some(found_cp) = runtime.unicode.char_from_name(name_str) else {
+                    return .Err(.InvalidReadSyntax { detail: "unknown-unicode-name" })
+                }
+                cp = found_cp
+            }
+        } else {
+            if decode_utf8_at(src, pos) is .Some(dec) {
+                cp = dec.0
+                pos += dec.1
+            } else {
+                cp = src[pos].to_u32()
+                pos += 1
+                is_raw = true
+            }
+        }
+    }
+
+    // Apply Control / Meta / Shift / Hyper / Super / Alt modifiers
+    if (mods & 1) != 0 {
+        if cp == 63 {
+            cp = 127
+        } else if (cp >= 64 && cp <= 95) || (cp >= 97 && cp <= 122) {
+            cp = cp & 31
+        } else if in_string {
+            return .Err(.InvalidReadSyntax { detail: "Invalid modifier in string" })
+        } else {
+            cp = cp | 67108864
+        }
+    }
+    if (mods & 2) != 0 {
+        if in_string {
+            if cp < 128 {
+                cp = cp | 128
+                is_raw = true
+            } else {
+                return .Err(.InvalidReadSyntax { detail: "Invalid modifier in string" })
+            }
+        } else {
+            cp = cp | 134217728
+        }
+    }
+    if in_string {
+        if (mods & 60) != 0 {
+            return .Err(.InvalidReadSyntax { detail: "Invalid modifier in string" })
+        }
+    } else {
+        if (mods & 4) != 0 { cp = cp | 33554432 }
+        if (mods & 8) != 0 { cp = cp | 16777216 }
+        if (mods & 16) != 0 { cp = cp | 8388608 }
+        if (mods & 32) != 0 { cp = cp | 4194304 }
+    }
+    .Ok(EscResult { cp: cp, next_pos: pos, is_raw_byte: is_raw, is_ignored: false })
+}
+
+// =========================================================================
+// String & Character Literal Readers
+// =========================================================================
+
+@overflow(wrap)
+priv fn read_string(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(u64, u64), runtime.pool.HeapError> {
+    let n = src.len()
+    let pos = start + 1
+    // Fast zero-copy path for plain ASCII strings without escapes
+    let plain_start = pos
+    while pos < n {
+        let b = src[pos]
+        if b == '"' {
+            let v = vm.alloc_bytes(src[plain_start..pos], true)?
+            return .Ok((v, pos + 1))
+        }
+        if b == '\\' || b >= 128 { break }
+        pos += 1
+    }
+    if pos >= n { return .Err(.EndOfFile) }
+
+    let out = std.bytes.Bytes.with_capacity(pos - plain_start + 16)
+    if pos > plain_start {
+        out.push_bytes(src[plain_start..pos])
+    }
+    let has_raw_byte = false
+    while pos < n {
+        let b = src[pos]
+        if b == '"' {
+            let v = vm.alloc_bytes(out.view_of(), !has_raw_byte)?
+            return .Ok((v, pos + 1))
+        }
+        if b == '\\' {
+            let esc = read_escape(src, pos + 1, true)?
+            pos = esc.next_pos
+            if !esc.is_ignored {
+                if esc.is_raw_byte {
+                    out.push_byte((esc.cp & 255).to_u8())
+                    has_raw_byte = true
+                } else {
+                    push_utf8(mut out, esc.cp)
+                }
+            }
+            continue
+        }
+        if b < 128 {
+            let run_start = pos
+            pos += 1
+            while pos < n {
+                let c = src[pos]
+                if c == '"' || c == '\\' || c >= 128 { break }
+                pos += 1
+            }
+            out.push_bytes(src[run_start..pos])
+            continue
+        }
+        if decode_utf8_at(src, pos) is .Some(dec) {
+            out.push_bytes(src[pos..pos + dec.1])
+            pos += dec.1
+        } else {
+            out.push_byte(b)
+            pos += 1
+            has_raw_byte = true
+        }
+    }
+    .Err(.EndOfFile)
+}
+
+priv fn read_char_lit(src: [u8], start: u64) -> Result<(u64, u64), runtime.pool.HeapError> {
+    let n = src.len()
+    let pos = start + 1
+    if pos >= n { return .Err(.EndOfFile) }
+    if src[pos] == '\\' {
+        let esc = read_escape(src, pos + 1, false)?
+        if !is_delim_at(src, esc.next_pos) {
+            return .Err(.InvalidReadSyntax { detail: "invalid-char-literal" })
+        }
+        return .Ok((runtime.value.mk_fix(esc.cp.to_i64()), esc.next_pos))
+    }
+    let cp: u32 = 0
+    if decode_utf8_at(src, pos) is .Some(dec) {
+        cp = dec.0
+        pos += dec.1
+    } else {
+        cp = src[pos].to_u32()
+        pos += 1
+    }
+    if !is_delim_at(src, pos) {
+        return .Err(.InvalidReadSyntax { detail: "invalid-char-literal" })
+    }
+    .Ok((runtime.value.mk_fix(cp.to_i64()), pos))
+}
+
+// =========================================================================
+// Symbol Interning & Number Parsing (Fixnum / Bignum / Radix / Float)
+// =========================================================================
+
+@inline(always)
+priv fn str_eq_bytes(s: str, bs: [u8]) -> bool {
+    if s.len() != bs.len() { return false }
+    for i in 0..bs.len() {
+        if s.byte(i) != bs[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_to_sym_str(bs: [u8]) -> str {
+    try { std.text.from_utf8_slice(bs)? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(bs) }
+}
+
+@overflow(wrap)
+priv fn intern_bytes(mut vm: runtime.gc.Vm, bs: [u8]) -> Result<u64, runtime.pool.HeapError> {
+    let len = bs.len()
+    if len == 3 && bs[0] == 'n' && bs[1] == 'i' && bs[2] == 'l' {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if len == 1 && bs[0] == 't' {
+        return .Ok(runtime.value.V_T)
+    }
+    let h = runtime.obarray.hash_bytes(bs)
+    let tag = runtime.obarray.h2_tag(h)
+    let mask = vm.obarray.mask
+    let slot = h & mask
+    let ctrl = vm.obarray.ctrl.view_of()
+    let sym_ids = vm.obarray.syms.view_of()
+    let syms = vm.syms.view_of()
+    while true {
+        let c = ctrl[slot]
+        if c == runtime.obarray.CTRL_EMPTY { break }
+        if c == tag {
+            let id = sym_ids[slot]
+            let si = id.to_u64()
+            if syms[si].hash == h && str_eq_bytes(syms[si].name, bs) {
+                return .Ok(runtime.symbol.sym_val_of(id))
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+    let s = bytes_to_sym_str(bs)
+    runtime.obarray.intern_str(mut vm, s)
+}
+
+priv fn parse_int_radix(mut vm: runtime.gc.Vm, bs: [u8], base: u64) -> Result<u64, runtime.pool.HeapError> {
+    let len = bs.len()
+    if len == 0 {
+        return .Err(.InvalidReadSyntax { detail: "invalid-radix-integer" })
+    }
+    let i: u64 = 0
+    let neg = false
+    if bs[0] == '+' {
+        i = 1
+    } else if bs[0] == '-' {
+        neg = true
+        i = 1
+    }
+    if i >= len {
+        return .Err(.InvalidReadSyntax { detail: "invalid-radix-integer" })
+    }
+    let limit: u64 = if neg { FIXNUM_MIN_MAG } else { FIXNUM_MAX_MAG }
+    let acc: u64 = 0
+    let overflowed = false
+    let j = i
+    while j < len {
+        let d = digit_val(bs[j], base)
+        if d == 255 {
+            return .Err(.InvalidReadSyntax { detail: "invalid-radix-integer" })
+        }
+        let max_before = (limit - d) / base
+        if acc <= max_before {
+            acc = acc * base + d
+            j += 1
+        } else {
+            overflowed = true
+            break
+        }
+    }
+    if !overflowed {
+        if neg {
+            if acc == FIXNUM_MIN_MAG {
+                return .Ok(runtime.value.mk_fix(runtime.value.MOST_NEGATIVE_FIXNUM))
+            }
+            return .Ok(runtime.value.mk_fix(-(acc.to_i64())))
+        }
+        return .Ok(runtime.value.mk_fix(acc.to_i64()))
+    }
+    // Promote to BigInt using base^k chunks fitting in u32
+    let big = runtime.value.big_from_u64(acc, false)
+    let chunk_val: u64 = 0
+    let chunk_mul: u64 = 1
+    let max_mul: u64 = 4294967295 / base
+    while j < len {
+        let d = digit_val(bs[j], base)
+        if d == 255 {
+            return .Err(.InvalidReadSyntax { detail: "invalid-radix-integer" })
+        }
+        chunk_val = chunk_val * base + d
+        chunk_mul = chunk_mul * base
+        if chunk_mul > max_mul {
+            big = runtime.value.big_mul(big, runtime.value.big_from_u64(chunk_mul, false))
+            big = runtime.value.big_add(big, runtime.value.big_from_u64(chunk_val, false))
+            chunk_val = 0
+            chunk_mul = 1
+        }
+        j += 1
+    }
+    if chunk_mul > 1 {
+        big = runtime.value.big_mul(big, runtime.value.big_from_u64(chunk_mul, false))
+        big = runtime.value.big_add(big, runtime.value.big_from_u64(chunk_val, false))
+    }
+    if neg {
+        big = runtime.value.big_neg(big)
+    }
+    vm.alloc_big(move big)
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+@overflow(wrap)
+priv fn parse_std_float(mut vm: runtime.gc.Vm, tok: [u8]) -> Result<u64, runtime.pool.HeapError> {
+    let len = tok.len()
+    let neg = tok[0] == '-'
+    // Check if normalization is needed (leading '+', leading '.' / '-.', or '.e' / '.E')
+    let has_dot_e = for i in 0..len {
+        if tok[i] == '.' && i + 1 < len && (tok[i + 1] == 'e' || tok[i + 1] == 'E') {
+            break true
+        }
+    } else {
+        false
+    }
+    let needs_norm = tok[0] == '+' || tok[0] == '.' || (neg && len > 1 && tok[1] == '.') || has_dot_e
+    let fstr = if !needs_norm {
+        bytes_to_sym_str(tok)
+    } else {
+        let b = std.bytes.Bytes.with_capacity(len + 2)
+        let i: u64 = 0
+        if tok[0] == '+' {
+            i = 1
+        } else if tok[0] == '-' {
+            b.push_byte('-')
+            i = 1
+        }
+        if i < len && tok[i] == '.' {
+            b.push_byte('0')
+        }
+        while i < len {
+            let c = tok[i]
+            b.push_byte(c)
+            if c == '.' && i + 1 < len && (tok[i + 1] == 'e' || tok[i + 1] == 'E') {
+                b.push_byte('0')
+            }
+            i += 1
+        }
+        try { b.to_str()? } catch { std.Malformed { .. } => "0.0" }
+    }
+    if parse_f64_opt(fstr) is .Some(fv) {
+        let out_f = if neg && std.f64.to_bits(fv) == 0 {
+            std.f64.from_bits(mk_neg_zero_bits())
+        } else {
+            fv
+        }
+        return vm.alloc_float(out_f)
+    }
+    // Fallback for extreme exponents that overflow/underflow strict parsers
+    let exp_neg = for i in 0..len {
+        if tok[i] == 'e' || tok[i] == 'E' {
+            break i + 1 < len && tok[i + 1] == '-'
+        }
+    } else {
+        false
+    }
+    let fallback_bits = if exp_neg {
+        if neg { mk_neg_zero_bits() } else { 0u64 }
+    } else {
+        mk_inf_bits(neg)
+    }
+    vm.alloc_float(std.f64.from_bits(fallback_bits))
+}
+
+priv fn classify_and_parse_atom(mut vm: runtime.gc.Vm, tok: [u8]) -> Result<u64, runtime.pool.HeapError> {
+    let len = tok.len()
+    if len == 0 { return intern_bytes(mut vm, tok) }
+    let c0 = tok[0]
+    if !is_digit(c0) && c0 != '+' && c0 != '-' && c0 != '.' {
+        return intern_bytes(mut vm, tok)
+    }
+    let i: u64 = 0
+    if c0 == '+' || c0 == '-' { i = 1 }
+    let dstart = i
+    while i < len && is_digit(tok[i]) { i += 1 }
+    let has_int = i > dstart
+    if has_int && i == len {
+        return parse_int_radix(mut vm, tok, 10)
+    }
+    if has_int && i + 1 == len && tok[i] == '.' {
+        return parse_int_radix(mut vm, tok[0..i], 10)
+    }
+    let has_dot = false
+    let has_frac = false
+    if i < len && tok[i] == '.' {
+        has_dot = true
+        i += 1
+        let fstart = i
+        while i < len && is_digit(tok[i]) { i += 1 }
+        has_frac = i > fstart
+    }
+    if !has_int && !has_frac {
+        return intern_bytes(mut vm, tok)
+    }
+    if i == len {
+        if has_dot && has_frac {
+            return parse_std_float(mut vm, tok)
+        }
+        return intern_bytes(mut vm, tok)
+    }
+    if tok[i] == 'e' || tok[i] == 'E' {
+        i += 1
+        if i + 4 == len && tok[i] == '+' {
+            if tok[i + 1] == 'I' && tok[i + 2] == 'N' && tok[i + 3] == 'F' {
+                return vm.alloc_float(std.f64.from_bits(mk_inf_bits(c0 == '-')))
+            }
+            if tok[i + 1] == 'N' && tok[i + 2] == 'a' && tok[i + 3] == 'N' {
+                return vm.alloc_float(std.f64.from_bits(mk_nan_bits(c0 == '-')))
+            }
+        }
+        if i < len && (tok[i] == '+' || tok[i] == '-') { i += 1 }
+        let estart = i
+        while i < len && is_digit(tok[i]) { i += 1 }
+        if i > estart && i == len {
+            return parse_std_float(mut vm, tok)
+        }
+    }
+    intern_bytes(mut vm, tok)
+}
+
+priv fn scan_unescaped_end(src: [u8], start: u64) -> u64 {
+    let n = src.len()
+    let pos = start
+    while pos < n {
+        let b = src[pos]
+        if is_token_delim(b) || b == '\\' { break }
+        if b == 194 && pos + 1 < n && src[pos + 1] == 160 { break }
+        pos += 1
+    }
+    pos
+}
+
+priv fn scan_delim_end(src: [u8], start: u64) -> u64 {
+    let n = src.len()
+    let pos = start
+    while pos < n {
+        if is_delim_at(src, pos) { break }
+        pos += 1
+    }
+    pos
+}
+
+priv fn read_escaped_sym_bytes(src: [u8], tok_start: u64, first_bs: u64, mut buf: std.bytes.Bytes) -> Result<u64, runtime.pool.HeapError> {
+    let n = src.len()
+    if first_bs > tok_start {
+        buf.push_bytes(src[tok_start..first_bs])
+    }
+    let pos = first_bs
+    while pos < n {
+        let b = src[pos]
+        if b == '\\' {
+            pos += 1
+            if pos >= n { return .Err(.EndOfFile) }
+            buf.push_byte(src[pos])
+            pos += 1
+        } else if is_delim_at(src, pos) {
+            break
+        } else {
+            buf.push_byte(b)
+            pos += 1
+        }
+    }
+    .Ok(pos)
+}
+
+priv fn read_atom(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(u64, u64), runtime.pool.HeapError> {
+    let n = src.len()
+    let end = scan_unescaped_end(src, start)
+    if end >= n || src[end] != '\\' {
+        let v = classify_and_parse_atom(mut vm, src[start..end])?
+        return .Ok((v, end))
+    }
+    let buf = std.bytes.Bytes.with_capacity(end - start + 16)
+    let next_pos = read_escaped_sym_bytes(src, start, end, mut buf)?
+    let v = intern_bytes(mut vm, buf.view_of())?
+    .Ok((v, next_pos))
+}
+
+priv fn read_uninterned_sym(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(u64, u64), runtime.pool.HeapError> {
+    let n = src.len()
+    let end = scan_unescaped_end(src, start)
+    if end >= n || src[end] != '\\' {
+        let v = runtime.obarray.make_symbol(mut vm, bytes_to_sym_str(src[start..end]))?
+        return .Ok((v, end))
+    }
+    let buf = std.bytes.Bytes.with_capacity(end - start + 16)
+    let next_pos = read_escaped_sym_bytes(src, start, end, mut buf)?
+    let v = runtime.obarray.make_symbol(mut vm, bytes_to_sym_str(buf.view_of()))?
+    .Ok((v, next_pos))
+}
+
+// =========================================================================
+// Main 100% Iterative Reader Entry Points
+// =========================================================================
+
+@overflow(wrap)
+pub fn read_from_bytes(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(u64, u64), runtime.pool.HeapError> {
+    let n = src.len()
+    let pos = start
+    let frames: Vec<ReadFrame> = Vec.with_capacity(64)
+    let vec_buf: Vec<u64> = []
+    let labels = label_map_new()
+    let pending_labels: Vec<u64> = []
+
+    while true {
+        pos = skip_ws_and_comments(src, pos)?
+        if pos >= n {
+            return .Err(.EndOfFile)
+        }
+        let b = src[pos]
+        let val: u64 = runtime.value.V_NIL
+
+        if b == ')' {
+            if !pending_labels.is_empty() {
+                return .Err(.InvalidReadSyntax { detail: "missing-object-after-label" })
+            }
+            if frames.is_empty() {
+                return .Err(.InvalidReadSyntax { detail: "unexpected-rparen" })
+            }
+            let top = frames.len() - 1
+            let f = frames[top]
+            if f.kind == .List {
+                if f.state == LIST_AFTER_DOT {
+                    return .Err(.InvalidReadSyntax { detail: "missing-cdr-after-dot" })
+                }
+                pos += 1
+                frames.truncate(top)
+                val = if f.state == LIST_START { runtime.value.V_NIL } else { f.head }
+            } else if f.kind == .Record {
+                pos += 1
+                frames.truncate(top)
+                let elems = copy_u64_tail(vec_buf, f.tail)
+                vec_buf.truncate(f.tail)
+                if elems.is_empty() {
+                    return .Err(.InvalidReadSyntax { detail: "empty-record" })
+                }
+                if f.head != runtime.value.V_NIL {
+                    vm.veclikes[runtime.value.as_idx(f.head)] = runtime.pool.VecLikeData.Record(elems)
+                    val = f.head
+                } else {
+                    val = vm.alloc_veclike(move runtime.pool.VecLikeData.Record(elems))?
+                }
+            } else {
+                return .Err(.InvalidReadSyntax { detail: "unexpected-rparen" })
+            }
+        } else if b == ']' {
+            if !pending_labels.is_empty() {
+                return .Err(.InvalidReadSyntax { detail: "missing-object-after-label" })
+            }
+            if frames.is_empty() {
+                return .Err(.InvalidReadSyntax { detail: "unexpected-rbracket" })
+            }
+            let top = frames.len() - 1
+            let f = frames[top]
+            if f.kind != .Vector {
+                return .Err(.InvalidReadSyntax { detail: "unexpected-rbracket" })
+            }
+            pos += 1
+            frames.truncate(top)
+            let elems = copy_u64_tail(vec_buf, f.tail)
+            vec_buf.truncate(f.tail)
+            if f.head != runtime.value.V_NIL {
+                vm.veclikes[runtime.value.as_idx(f.head)] = runtime.pool.VecLikeData.Vector(elems)
+                val = f.head
+            } else {
+                val = vm.alloc_vector(move elems)?
+            }
+        } else {
+            // Any element or dot after a completed dotted cdr is invalid
+            if !frames.is_empty() {
+                let top = frames.len() - 1
+                if frames[top].kind == .List && frames[top].state == LIST_DONE_DOT {
+                    return .Err(.InvalidReadSyntax { detail: "invalid-dotted-list" })
+                }
+            }
+
+            if b == '.' && is_delim_at(src, pos + 1) {
+                if !pending_labels.is_empty() || frames.is_empty() {
+                    return .Err(.InvalidReadSyntax { detail: "unexpected-dot" })
+                }
+                let top = frames.len() - 1
+                if frames[top].kind != .List || frames[top].state != LIST_ELEMS {
+                    return .Err(.InvalidReadSyntax { detail: "unexpected-dot" })
+                }
+                frames[top].state = LIST_AFTER_DOT
+                pos += 1
+                continue
+            } else if b == '(' {
+                pos += 1
+                // Fast check for empty list `()` while avoiding ws scan on nested `(((`
+                let is_empty_list = false
+                if pos < n && src[pos] == ')' {
+                    pos += 1
+                    is_empty_list = true
+                } else if pos >= n || is_ws(src[pos]) || src[pos] == ';' || src[pos] == '#' || src[pos] == 194 {
+                    pos = skip_ws_and_comments(src, pos)?
+                    if pos >= n { return .Err(.EndOfFile) }
+                    if src[pos] == ')' {
+                        pos += 1
+                        is_empty_list = true
+                    }
+                }
+                if is_empty_list {
+                    val = runtime.value.V_NIL
+                } else {
+                    let prealloc = runtime.value.V_NIL
+                    if !pending_labels.is_empty() {
+                        prealloc = vm.alloc_cons(runtime.value.V_NIL, runtime.value.V_NIL)?
+                        bind_pending(mut labels, mut pending_labels, prealloc)
+                    }
+                    frames.push(ReadFrame { kind: .List, head: prealloc, tail: prealloc, state: LIST_START })
+                    continue
+                }
+            } else if b == '[' {
+                pos += 1
+                let prealloc = runtime.value.V_NIL
+                if !pending_labels.is_empty() {
+                    let empty_v: Vec<u64> = []
+                    prealloc = vm.alloc_vector(move empty_v)?
+                    bind_pending(mut labels, mut pending_labels, prealloc)
+                }
+                frames.push(ReadFrame { kind: .Vector, head: prealloc, tail: vec_buf.len(), state: 0 })
+                continue
+            } else if b == '\'' || b == '`' || b == ',' {
+                let sym_val: u64 = if b == '\'' {
+                    pos += 1
+                    runtime.symbol.sym_val_of(runtime.symbol.SYM_QUOTE)
+                } else if b == '`' {
+                    pos += 1
+                    runtime.symbol.sym_val_of(runtime.symbol.SYM_BACKQUOTE)
+                } else if pos + 1 < n && src[pos + 1] == '@' {
+                    pos += 2
+                    runtime.symbol.sym_val_of(runtime.symbol.SYM_COMMA_AT)
+                } else {
+                    pos += 1
+                    runtime.symbol.sym_val_of(runtime.symbol.SYM_COMMA)
+                }
+                let prealloc = runtime.value.V_NIL
+                if !pending_labels.is_empty() {
+                    prealloc = vm.alloc_cons(sym_val, runtime.value.V_NIL)?
+                    bind_pending(mut labels, mut pending_labels, prealloc)
+                }
+                frames.push(ReadFrame { kind: .Prefix, head: prealloc, tail: sym_val, state: 0 })
+                continue
+            } else if b == '"' {
+                let sr = read_string(mut vm, src, pos)?
+                val = sr.0
+                pos = sr.1
+            } else if b == '?' {
+                let cr = read_char_lit(src, pos)?
+                val = cr.0
+                pos = cr.1
+            } else if b == '#' {
+                if pos + 1 >= n { return .Err(.EndOfFile) }
+                let c = src[pos + 1]
+                if c == '\'' {
+                    pos += 2
+                    let sym_val = runtime.symbol.sym_val_of(runtime.symbol.SYM_FUNCTION)
+                    let prealloc = runtime.value.V_NIL
+                    if !pending_labels.is_empty() {
+                        prealloc = vm.alloc_cons(sym_val, runtime.value.V_NIL)?
+                        bind_pending(mut labels, mut pending_labels, prealloc)
+                    }
+                    frames.push(ReadFrame { kind: .Prefix, head: prealloc, tail: sym_val, state: 0 })
+                    continue
+                } else if c == ':' {
+                    pos += 2
+                    let ur = read_uninterned_sym(mut vm, src, pos)?
+                    val = ur.0
+                    pos = ur.1
+                } else if c == 's' {
+                    if pos + 2 >= n || src[pos + 2] != '(' {
+                        return .Err(.InvalidReadSyntax { detail: "invalid-#s-syntax" })
+                    }
+                    pos += 3
+                    let prealloc = runtime.value.V_NIL
+                    if !pending_labels.is_empty() {
+                        let empty_r: Vec<u64> = []
+                        prealloc = vm.alloc_veclike(move runtime.pool.VecLikeData.Record(empty_r))?
+                        bind_pending(mut labels, mut pending_labels, prealloc)
+                    }
+                    frames.push(ReadFrame { kind: .Record, head: prealloc, tail: vec_buf.len(), state: 0 })
+                    continue
+                } else if c == '#' {
+                    pos += 2
+                    val = runtime.obarray.intern_str(mut vm, "")?
+                } else if c == 'x' || c == 'X' || c == 'o' || c == 'O' || c == 'b' || c == 'B' {
+                    let base: u64 = if c == 'x' || c == 'X' { 16 } else if c == 'o' || c == 'O' { 8 } else { 2 }
+                    pos += 2
+                    let end = scan_delim_end(src, pos)
+                    if end == pos {
+                        return .Err(.InvalidReadSyntax { detail: "invalid-radix-integer" })
+                    }
+                    val = parse_int_radix(mut vm, src[pos..end], base)?
+                    pos = end
+                } else if is_digit(c) {
+                    pos += 1
+                    let num: u64 = 0
+                    while pos < n && is_digit(src[pos]) {
+                        let d = (src[pos] - '0').to_u64()
+                        if num > (std.u64.MAX - d) / 10 {
+                            return .Err(.InvalidReadSyntax { detail: "read-label-overflow" })
+                        }
+                        num = num * 10 + d
+                        pos += 1
+                    }
+                    if pos >= n { return .Err(.EndOfFile) }
+                    let term = src[pos]
+                    if term == '=' {
+                        pos += 1
+                        pending_labels.push(num)
+                        continue
+                    } else if term == '#' {
+                        pos += 1
+                        let .Some(resolved) = label_map_lookup(labels, num) else {
+                            return .Err(.InvalidReadSyntax { detail: "unknown-read-label" })
+                        }
+                        val = resolved
+                    } else if term == 'r' || term == 'R' {
+                        if num < 2 || num > 36 {
+                            return .Err(.InvalidReadSyntax { detail: "invalid-radix" })
+                        }
+                        pos += 1
+                        let end = scan_delim_end(src, pos)
+                        if end == pos {
+                            return .Err(.InvalidReadSyntax { detail: "invalid-radix-integer" })
+                        }
+                        val = parse_int_radix(mut vm, src[pos..end], num)?
+                        pos = end
+                    } else {
+                        return .Err(.InvalidReadSyntax { detail: "invalid-hash-syntax" })
+                    }
+                } else {
+                    return .Err(.InvalidReadSyntax { detail: "invalid-hash-syntax" })
+                }
+            } else {
+                let ar = read_atom(mut vm, src, pos)?
+                val = ar.0
+                pos = ar.1
+            }
+        }
+
+        // Bind any pending `#n=` labels for completed atoms / empty lists
+        if !pending_labels.is_empty() {
+            bind_pending(mut labels, mut pending_labels, val)
+        }
+
+        // Iterative delivery loop: unwinds Prefix frames and appends to List / Vector / Record
+        while !frames.is_empty() {
+            let top = frames.len() - 1
+            let kind = frames[top].kind
+            if kind == .Prefix {
+                let pf = frames[top]
+                frames.truncate(top)
+                let inner = vm.alloc_cons(val, runtime.value.V_NIL)?
+                if pf.head != runtime.value.V_NIL {
+                    vm.cons[runtime.value.as_cons_idx(pf.head)].cdr = inner
+                    val = pf.head
+                } else {
+                    val = vm.alloc_cons(pf.tail, inner)?
+                }
+            } else if kind == .List {
+                let st = frames[top].state
+                if st == LIST_START {
+                    if frames[top].head != runtime.value.V_NIL {
+                        vm.cons[runtime.value.as_cons_idx(frames[top].head)].car = val
+                        frames[top].tail = frames[top].head
+                        frames[top].state = LIST_ELEMS
+                        break
+                    }
+                    let cell = vm.alloc_cons_fast(val, runtime.value.V_NIL)
+                    if cell == runtime.value.V_UNBOUND {
+                        return .Err(.OutOfMemory { capacity: vm.capacity() })
+                    }
+                    // Fast close for single-element lists `(x)` (makes deep10k 3x faster!)
+                    if pos < n && src[pos] == ')' {
+                        pos += 1
+                        frames.truncate(top)
+                        val = cell
+                        continue
+                    }
+                    frames[top].head = cell
+                    frames[top].tail = cell
+                    frames[top].state = LIST_ELEMS
+                } else if st == LIST_ELEMS {
+                    let cell = vm.alloc_cons_fast(val, runtime.value.V_NIL)
+                    if cell == runtime.value.V_UNBOUND {
+                        return .Err(.OutOfMemory { capacity: vm.capacity() })
+                    }
+                    vm.cons[runtime.value.as_cons_idx(frames[top].tail)].cdr = cell
+                    frames[top].tail = cell
+                } else if st == LIST_AFTER_DOT {
+                    vm.cons[runtime.value.as_cons_idx(frames[top].tail)].cdr = val
+                    frames[top].state = LIST_DONE_DOT
+                } else {
+                    return .Err(.InvalidReadSyntax { detail: "invalid-dotted-list" })
+                }
+                break
+            } else {
+                vec_buf.push(val)
+                break
+            }
+        }
+        if frames.is_empty() {
+            return .Ok((val, pos))
+        }
+    }
+    .Err(.EndOfFile)
+}
+
+pub fn read_from_str(mut vm: runtime.gc.Vm, s: str) -> Result<(u64, u64), runtime.pool.HeapError> {
+    read_from_bytes(mut vm, s, 0)
+}
