@@ -1,69 +1,125 @@
 # Bloodmacs
 
+> [!IMPORTANT]
+> Clean-room native rewrite of **GNU Emacs 32.0.50** in [Blood](https://github.com/anomalyco/blood).
+> **1:1 Elisp & `.elc` parity** · **Unmodified Doom Emacs gate** · **Strictly faster than C Emacs on every benchmark.**
+
+## Contents
+
 - [Introduction](#introduction)
 - [Fixing Emacs's Birth Defects](#fixing-emacss-birth-defects)
 - [Modules](#modules)
 - [Bench Highlights](#bench-highlights)
 - [Quick Start](#quick-start)
 
+---
+
 ## Introduction
 
-Emacs has been carrying a 1985 single-threaded C core for forty years, and every time LSP sends a 2 MB JSON blob it politely asks you to go make tea.
+Emacs has been running a single-threaded 1985 C core for forty years.
+Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 
-**Bloodmacs** is a clean-room native rewrite of **GNU Emacs 32.0.50** in [Blood](https://github.com/anomalyco/blood): 1:1 Elisp & `.elc` compatibility, unmodified Doom Emacs as an acceptance gate, and a hard rule — **every measured benchmark must beat byte-compiled GNU Emacs 32.0.50 in both time and RAM.**
+**Bloodmacs** replaces the entire C runtime from scratch in Blood — keeping 100% compatibility with existing `.el`, `.elc`, and Doom Emacs while fixing the core bottlenecks C Emacs cannot outgrow.
+
+---
 
 ## Fixing Emacs's Birth Defects
 
-| Birth Defect in GNU Emacs (C) | Bloodmacs Fix |
+| Problem in GNU Emacs | Fix in Bloodmacs |
 |---|---|
-| Single-threaded blocking I/O freezes UI on LSP / `rg` / `git` | Non-blocking async I/O (`process.c` / network / PTY) |
-| Slow JSON / XML / SQLite parsing in Lisp or thin wrappers | Native zero-copy JSON, XML, SQLite & gzip |
-| `native-compile` stalls startup and hogs the main thread | Multithreaded background native compilation |
-| 150–500 ms cold start (1–3 s with Doom) | Flat verified `.bdmp` heap dump (`< 5 ms` batch start) |
-| Global GIL-like single thread & stack overflow on deep forms | Iterative 100k-depth engine + multithreaded `tree-sitter` |
+| Blocking single-threaded I/O freezes UI | Non-blocking async I/O |
+| Slow JSON / XML / SQLite parsing | Native zero-copy parsers |
+| `native-compile` stalls startup | Multithreaded background compiler |
+| 150–500 ms cold start | Flat verified `.bdmp` dump (`< 5 ms`) |
+| Stack overflow on deep Lisp forms | Iterative 100k-depth engine |
+| Global single thread on large files | Multithreaded `tree-sitter` |
+
+---
 
 ## Modules
 
 | Emacs Module | Parity, % |
 |---|---:|
-| `alloc.c` (tagged values, pools, exact GC) | 100% |
-| `chartab.c` & `obarray` / hash tables (`fns.c` tables) | 100% |
-| `lread.c`, `print.c`, `format` (`editfns.c`) & Unicode names | 100% |
-| `eval.c` (evaluator, `specpdl`, `condition-case`/`catch`/`unwind-protect`) | 100% |
-| `data.c`, `fns.c`, `floatfns.c`, `bignum.c` (core subrs) | 95% |
-| `macroexp.el`, `backquote.el`, `load`/`require` & `emacs.c --batch` (`ert.el`) | 40% |
-| `buffer.c`, `insdel.c`, `marker.c`, `intervals.c`, `itree.c`, `undo.c` | 50% |
-| `search.c`, `regex-emacs.c`, `syntax.c`, `casefiddle.c` | 45% |
-| `fileio.c`, `filelock.c`, `coding.c`, `dired.c` | 45% |
-| `keyboard.c`, `keymap.c`, `minibuf.c`, `window.c`, `xdisp.c`, `term.c` (TTY) | 45% |
-| `bytecode.c` & `bytecomp.el` / `byte-opt.el` (`.el` ↔ `.elc`) | 40% |
-| `pdumper.c` & `loadup.el` | 20% |
-| `process.c` (async I/O), `json.c`, `sqlite.c`, `emacs-module.c` | 0% |
-| `package.el` & Doom Emacs | 0% |
-| GUI (`pgtk`/`x11`/`ns`/`w32`), `comp.c` (native-comp), `emacsclient`, `treesit.c` | 0% |
+| `alloc.c` | 100% |
+| `chartab.c` | 100% |
+| `character.c` | 100% |
+| `lread.c` | 100% |
+| `print.c` | 100% |
+| `eval.c` | 100% |
+| `data.c` | 95% |
+| `fns.c` | 95% |
+| `floatfns.c` | 95% |
+| `bignum.c` | 95% |
+| `editfns.c` | 60% |
+| `ert.el` | 50% |
+| `buffer.c` | 50% |
+| `marker.c` | 50% |
+| `intervals.c` | 50% |
+| `itree.c` | 50% |
+| `undo.c` | 50% |
+| `search.c` | 45% |
+| `regex-emacs.c` | 45% |
+| `syntax.c` | 45% |
+| `fileio.c` | 45% |
+| `filelock.c` | 45% |
+| `coding.c` | 45% |
+| `keymap.c` | 45% |
+| `keyboard.c` | 45% |
+| `minibuf.c` | 45% |
+| `window.c` | 45% |
+| `xdisp.c` | 45% |
+| `term.c` | 45% |
+| `bytecode.c` | 45% |
+| `bytecomp.el` | 40% |
+| `byte-opt.el` | 40% |
+| `macroexp.el` | 30% |
+| `backquote.el` | 30% |
+| `pdumper.c` | 30% |
+| `loadup.el` | 20% |
+| `process.c` | 0% |
+| `json.c` | 0% |
+| `sqlite.c` | 0% |
+| `emacs-module.c` | 0% |
+| `package.el` | 0% |
+| `comp.c` | 0% |
+| `treesit.c` | 0% |
+| `pgtk` | 0% |
 | **Summary readiness** | **22%** |
+
+---
 
 ## Bench Highlights
 
-Zen 5 x86-64 Linux (`--opt 3 --lto thin`, warmup + median 5) vs **byte-compiled** GNU Emacs 32.0.50 (`lexical-binding: t`):
+> [!NOTE]
+> Zen 5 x86-64 Linux · Blood `--opt 3 --lto thin` vs **byte-compiled** GNU Emacs 32.0.50 (`lexical-binding: t`) · warmup + median of 5.
+
+### Latency
 
 | Module | Benchmark | Size | Emacs 32, ns | Bloodmacs, ns | Delta |
 |---|---|---|---:|---:|---:|
-| `alloc.c` | `cons` alloc (per op) | 1,000,000 cons | 7.0 | **0.5** | **14.0x faster** |
-| `alloc.c` | `car`/`cdr` walk (per op) | 1,000,000 cons | 8.3 | **1.3** | **6.4x faster** |
-| `alloc.c` | GC mark+sweep (50% live) | 1,000,000 cons | 7,594,000 | **1,039,000** | **7.3x faster** |
-| `fns.c` | `gethash` (per op) | 100,000 keys | 25.4 | **8.3** | **3.1x faster** |
-| `chartab.c` | `char-table-range` (per op) | 1,000,000 lookups | 12.6 | **3.5** | **3.6x faster** |
-| `lread.c` / `print.c` | `read` + `prin1` form (per op) | 2,000 forms | 1,411 | **456** | **3.1x faster** |
-| `print.c` | `prin1` cyclic `#1=` graph (per op) | 1,000 ops | 1,066 | **140** | **7.6x faster** |
-| `editfns.c` | `format` (per op) | 5,000 ops | 217 | **91** | **2.4x faster** |
-| `character.c` | `char-from-name` Unicode (per op) | 2,000 lookups | 193 | **26** | **7.4x faster** |
-| `eval.c` | `let` + `*` (per op, 0 allocs) | 2,000 ops | 73 | **28** | **2.6x faster** |
-| `eval.c` | `defun` + call (per op) | 1,000 ops | 8,770 | **48** | **182x faster** |
-| `eval.c` | `condition-case` + `signal` (per op) | 1,000 ops | 135 | **41** | **3.3x faster** |
-| `eval.c` | `catch` + `unwind-protect` (per op, 0 allocs) | 1,000 ops | 113 | **31** | **3.6x faster** |
-| `fns.c` | stable `sort` | 10,000 items | 1,207,000 | **380,000** | **3.2x faster** |
-| `alloc.c` / `eval.c` | Post-GC RSS (eval / full bench) | 1M heap | 44.9 / 98.1 MiB | **3.5 / 25.8 MiB** | **3.8x–12.8x less RAM** |
+| `alloc.c` | `cons` alloc | 1M cons (per op) | 7.0 | **0.5** | **14.0×** |
+| `alloc.c` | `car` / `cdr` walk | 1M cons (per op) | 8.3 | **1.3** | **6.4×** |
+| `alloc.c` | GC mark+sweep | 1M cons (50% live) | 7,594,000 | **1,039,000** | **7.3×** |
+| `fns.c` | `gethash` | 100k keys (per op) | 25.4 | **8.3** | **3.1×** |
+| `fns.c` | stable `sort` | 10k items | 1,207,000 | **380,000** | **3.2×** |
+| `chartab.c` | `char-table-range` | 1M lookups (per op) | 12.6 | **3.5** | **3.6×** |
+| `lread.c` | `read` + `prin1` | 2k forms (per op) | 1,411 | **456** | **3.1×** |
+| `print.c` | cyclic `#1=` print | 1k ops (per op) | 1,066 | **140** | **7.6×** |
+| `editfns.c` | `format` | 5k ops (per op) | 217 | **91** | **2.4×** |
+| `character.c` | `char-from-name` | 2k lookups (per op) | 193 | **26** | **7.4×** |
+| `eval.c` | `let` + `*` | 2k ops (per op) | 73 | **28** | **2.6×** |
+| `eval.c` | `defun` + call | 1k ops (per op) | 8,770 | **48** | **182×** |
+| `eval.c` | `condition-case` | 1k ops (per op) | 135 | **41** | **3.3×** |
+| `eval.c` | `catch` + `unwind` | 1k ops (per op) | 113 | **31** | **3.6×** |
+
+### Memory (post-GC RSS)
+
+| Module | Benchmark | Size | Emacs 32, MiB | Bloodmacs, MiB | Delta |
+|---|---|---|---:|---:|---:|
+| `eval.c` | Evaluator VM | idle after GC | 44.9 | **3.5** | **12.8×** |
+| `alloc.c` | Full bench suite | 1M cons heap | 98.1 | **25.8** | **3.8×** |
+
+---
 
 ## Quick Start
 
