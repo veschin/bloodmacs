@@ -76,3 +76,14 @@ Every rule below was live-verified against `artifacts/oracle/install/bin/emacs` 
   - `(upcase ?\u0131) => 305` (`ı` unchanged by `upcase`), while `(capitalize "\u0131") => "I"`.
   - Ligatures `ﬅ`/`ﬆ` (`U+FB05`/`U+FB06`) expand to `"ST"` / `"St"`; titlecase digraphs `ǅ`/`ǈ`/`ǋ`/`ǲ` preserve titlecase.
   - Greek contextual final sigma (`Σ -> ς`) skips `Case_Ignorable` combining marks (`(downcase "Α\u0301Σ") => "α\u0301ς"`).
+
+## 8. Keymaps, Command Loop, `interactive` & Minibuffer (Task 17)
+- **`define-key` `nil` vs `remove` (`keymap.c:778-788, 1076-1081`):** `(define-key child key nil)` stores explicit `BINDING_NIL` that **shadows** parent bindings (`(lookup-key child "a") => nil`, `(lookup-key child (kbd "C-x a")) => 1` when `C-x` is `nil`); ONLY `remove = t` deletes the entry so parent shines through. Across distinct active maps (minor vs global), `nil` in minor DOES fall through to global.
+- **`lookup-key` (`keymap.c:420-480, 1278-1304`):**
+  - Mid-sequence unbound/nil returns `.TooLong(offset + 1)` (`(lookup-key m (kbd "C-x 4 f")) => 2` when only `C-x a` is bound; `(lookup-key m (kbd "C-x 4")) => nil`).
+  - `[t]` `default_binding` is ignored unless `accept-default` is non-nil; even WITH `accept-default = t`, specific bindings across the entire `parent` chain beat child's `[t]`.
+  - Child prefix `C-x` + parent non-prefix `C-x` does NOT return `.TooLong(1)` from parent (`C-x b => nil`, `C-x b c => 2`).
+- **Active keymap precedence (`keymap.c:1710-1830`):** `overriding-local-map` suppresses minor & local maps (`overriding -> global`), whereas `overriding-terminal-local-map` prepends above `minor -> local -> global`. `key-binding` merges prefixes step-by-step across active maps and returns `nil` (not `TooLong`) when a higher-precedence non-prefix shadows a longer sequence.
+- **`interactive` & `safe_run_hooks` (`callint.c`, `keyboard.c`):** `'R'` (active region, arity 2 -> `nil nil` if inactive) and leading `'-'` (ignored) are valid; `call-interactively` saves `current-prefix-arg` before minibuffer I/O; `safe_run_hooks` catches errors and **removes** the failing hook from `pre-command-hook`/`post-command-hook`.
+- **`try-completion` with `completion-ignore-case = t` (`minibuf.c:1779-1820`):** Count byte-distinct matches (so `("Foo" "foo")` has 2 matches -> returns `"foo"` / `"Foo"`, NEVER `t`!), prefer a candidate preserving `prefix`'s exact case (`("FOObar" "foobar")` + `"foo"` -> `"foobar"`), and fold Unicode (`"é"` -> `"Éclair"`).
+- **`completing-read` empty `RET` (`minibuf.c:2014-2016`):** Pressing `RET` on empty input `""` ALWAYS exits immediately returning `def`/`""`, even when `require-match = t`.
