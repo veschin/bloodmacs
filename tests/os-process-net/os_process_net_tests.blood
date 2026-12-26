@@ -1,0 +1,1355 @@
+namespace os_process_net_tests
+
+// TDD Bad-Paths-First + Happy-Path Test Suite for Task 21
+// (`tasks/21-process-pty-net-tls-timers.md`, `scenarios/21-process-pty-net-tls-timers.feature`)
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_warning(ws: Vec<os_layer.net.CertWarning>, want: os_layer.net.CertWarning) -> bool {
+    for i in 0..ws.len() {
+        if ws[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn run_openssl(args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("openssl")
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out_opt {
+        .Some(o) => o.status == .Code(0),
+        .None => false,
+    }
+}
+
+/// Waits via `std.sys.Poll` until `fd` is readable or `timeout_ns` expires (zero busy-spin).
+priv fn wait_fd_readable(fd: i32, timeout_ns: u64) -> bool needs { std.sys.Poll } {
+    if fd < 0 {
+        return false
+    }
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    let tok = std.sys.Token { raw: 1u64 }
+    if (try std.sys.Poll.register(mut poller, fd, tok, std.sys.Interest.of(.Readable))) is .Err(_) {
+        return false
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let start = std.perf.now_ns()
+    loop {
+        let now = std.perf.now_ns()
+        let elapsed = if now >= start { now - start } else { 0u64 }
+        if elapsed >= timeout_ns {
+            return false
+        }
+        let rem = timeout_ns - elapsed
+        evs.clear()
+        match try std.sys.Poll.wait(mut poller, mut evs, .Some(rem)) {
+            .Ok(n) => {
+                if n > 0 {
+                    return true
+                }
+                if poller.was_interrupted() {
+                    continue
+                }
+                continue
+            },
+            .Err(e) => {
+                if e.is_interrupted() {
+                    continue
+                }
+                return false
+            },
+        }
+    }
+}
+
+/// Drives a non-blocking TLS client and server over a connected loopback TCP pair in a single
+/// thread using `std.sys.Poll` (zero spin-loops, zero flakiness under `nice -n 19`).
+priv fn drive_loopback_tls(
+    mut client: os_layer.net.TlsStream,
+    mut server: os_layer.net.TlsStream,
+    verify_peer: bool,
+    verify_host: bool
+) -> Result<(), os_layer.net.TlsError> needs { os_layer.net.GnuTlsSys, std.sys.Net, std.sys.Poll } {
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(e) => {
+            client.close()
+            server.close()
+            return .Err(.Io { kind: e.kind, message: e.path })
+        },
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+
+    let c_done = false
+    let s_done = false
+    let c_reg = false
+    let s_reg = false
+    let c_want = std.sys.Interest.of(.Readable)
+    let s_want = std.sys.Interest.of(.Readable)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let start = std.perf.now_ns()
+    let timeout_ns: u64 = 5_000_000_000u64
+
+    loop {
+        let progressed = false
+        if !c_done {
+            match try client.step_handshake(os_layer.net.TlsVerifyMode { verify_peer: verify_peer, verify_hostname: verify_host }) {
+                .Ok(st) => {
+                    match st {
+                        .Complete => {
+                            c_done = true
+                            progressed = true
+                            if c_reg && client.fd >= 0 {
+                                let _ = try std.sys.Poll.deregister(mut poller, client.fd)
+                                c_reg = false
+                            }
+                        },
+                        .WantRead => {
+                            c_want = std.sys.Interest.of(.Readable)
+                        },
+                        .WantWrite => {
+                            c_want = std.sys.Interest.of(.Writable)
+                        },
+                    }
+                },
+                .Err(e) => {
+                    server.close()
+                    return .Err(move e)
+                },
+            }
+        }
+        if !s_done {
+            match try server.step_handshake(os_layer.net.TlsVerifyMode { verify_peer: false, verify_hostname: false }) {
+                .Ok(st) => {
+                    match st {
+                        .Complete => {
+                            s_done = true
+                            progressed = true
+                            if s_reg && server.fd >= 0 {
+                                let _ = try std.sys.Poll.deregister(mut poller, server.fd)
+                                s_reg = false
+                            }
+                        },
+                        .WantRead => {
+                            s_want = std.sys.Interest.of(.Readable)
+                        },
+                        .WantWrite => {
+                            s_want = std.sys.Interest.of(.Writable)
+                        },
+                    }
+                },
+                .Err(_) => {
+                    s_done = true
+                    progressed = true
+                    if s_reg && server.fd >= 0 {
+                        let _ = try std.sys.Poll.deregister(mut poller, server.fd)
+                        s_reg = false
+                    }
+                },
+            }
+        }
+        if c_done && s_done {
+            return .Ok(())
+        }
+        if progressed {
+            continue
+        }
+
+        let now = std.perf.now_ns()
+        let elapsed = if now >= start { now - start } else { 0u64 }
+        if elapsed >= timeout_ns {
+            client.close()
+            server.close()
+            return .Err(.TimedOut)
+        }
+        let rem = timeout_ns - elapsed
+
+        if !c_done && client.fd >= 0 {
+            let tok = std.sys.Token { raw: 1u64 }
+            if c_reg {
+                let _ = try std.sys.Poll.modify(mut poller, client.fd, tok, c_want)
+            } else {
+                let _ = try std.sys.Poll.register(mut poller, client.fd, tok, c_want)
+                c_reg = true
+            }
+        }
+        if !s_done && server.fd >= 0 {
+            let tok = std.sys.Token { raw: 2u64 }
+            if s_reg {
+                let _ = try std.sys.Poll.modify(mut poller, server.fd, tok, s_want)
+            } else {
+                let _ = try std.sys.Poll.register(mut poller, server.fd, tok, s_want)
+                s_reg = true
+            }
+        }
+
+        ready.clear()
+        let _ = try std.sys.Poll.wait(mut poller, mut ready, .Some(rem))
+    }
+}
+
+/// Connects a loopback TCP client to `listener` and accepts the server half non-blockingly.
+priv fn accept_loopback_pair(
+    listener: os_layer.net.NetSocket
+) -> (os_layer.net.NetSocket, os_layer.net.NetSocket) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(listener.local_port)
+    let client = os_layer.net.tcp_connect_timeout(addr, 2_000_000_000u64)?
+    errdefer client.close()
+
+    let poller = std.sys.Poll.open()?
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+    std.sys.Poll.register(mut poller, listener.fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let start = std.perf.now_ns()
+    loop {
+        if listener.accept_tcp_nonblock()? is .Some(srv) {
+            return (move client, move srv)
+        }
+        let elapsed = std.perf.now_ns() - start
+        if elapsed >= 2_000_000_000u64 {
+            fail std.sys.io(.TimedOut, "accept_loopback_pair")
+        }
+        evs.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut evs, .Some(50_000_000u64))?
+    }
+}
+
+// ============================================================================
+// BAD-PATH TESTS
+// ============================================================================
+
+test "bad: mass spawn + SIGKILL/delete_process -> 0 zombies, 0 FD leaks, all sentinels" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.sys.ProcSys,
+        os_layer.pty.PtySys
+    } {
+        let fds_before = os_layer.process.count_open_fds_self()?
+
+        let tbl = os_layer.process.ProcessTable.new()?
+        let count: u64 = 32
+        let ids: Vec<u64> = Vec.with_capacity(count)
+        let pids: Vec<i32> = Vec.with_capacity(count)
+
+        for i in 0..count {
+            let args: Vec<str> = Vec.with_capacity(1)
+            args.push("30")
+            let opts = os_layer.process.MakeProcessOpts {
+                name: "sleeper-${i}",
+                program: "/bin/sleep",
+                args: move args,
+                connection_type: .Pipe,
+                sentinel_id: 1u64,
+            }
+            let id = tbl.make_process(opts)?
+            let p = tbl.pid(id)
+            assert p > 0
+            ids.push(id)
+            pids.push(p)
+        }
+
+        // Kill first half via SIGKILL and reap via accept_process_output.
+        let half = count / 2
+        for i in 0..half {
+            tbl.kill_process(ids[i])?
+        }
+
+        let sentinel_hits: u64 = 0
+        let timers = os_layer.timers.TimerQueue.new()
+        let deadline = std.perf.now_ns() + 3_000_000_000u64
+        while std.perf.now_ns() < deadline {
+            let all_dead = true
+            for i in 0..half {
+                if tbl.is_live(ids[i]) {
+                    all_dead = false
+                    break
+                }
+            }
+            if all_dead {
+                break
+            }
+            let _ = tbl.accept_process_output_with(
+                .None,
+                .Some(100_000_000u64),
+                mut timers,
+                { _id, _chunk => .Ok(()) },
+                { _id, ev => {
+                    if ev == "killed\n" {
+                        sentinel_hits += 1
+                    }
+                    .Ok(())
+                } },
+                { _tid, _tag => .Ok(()) }
+            )
+        }
+
+        // Delete second half directly via delete_process_with.
+        for i in half..count {
+            tbl.delete_process_with(ids[i], { _id, ev => {
+                if ev == "killed\n" {
+                    sentinel_hits += 1
+                }
+                .Ok(())
+            } })
+        }
+
+        // Verify ALL 32 processes are terminated with SIGKILL, sentinels fired, 0 zombies.
+        assert sentinel_hits == count
+        for i in 0..count {
+            assert !tbl.is_live(ids[i])
+            assert tbl.status(ids[i]) == .Some(.Signal { sig: 9 })
+            assert tbl.last_event(ids[i]) == "killed\n"
+            assert !os_layer.process.is_pid_zombie(pids[i])
+        }
+
+        tbl.close()
+
+        let fds_after = os_layer.process.count_open_fds_self()?
+        assert fds_after == fds_before
+    }
+}
+
+test "bad: TCP RST closes network process and delivers exact Emacs sentinel with 0 FD leaks" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.sys.ProcSys,
+        os_layer.net.NetSockSys
+    } {
+        let fds_before = os_layer.process.count_open_fds_self()?
+
+        let listener = os_layer.net.tcp_listen(std.sys.SocketAddr.localhost(0u16), 16)?
+        defer listener.close()
+
+        let (client, server) = accept_loopback_pair(listener)?
+
+        let tbl = os_layer.process.ProcessTable.new()?
+        let net_id = tbl.register_network_socket("rst-client", mut client, 0u64, 1u64)?
+        assert tbl.status(net_id) == .Some(.Open)
+
+        // Server forces an immediate kernel TCP RST via SO_LINGER {1, 0}.
+        server.abort_rst()
+
+        let got_sentinel = ""
+        let timers = os_layer.timers.TimerQueue.new()
+        let ok = tbl.accept_process_output_with(
+            .Some(net_id),
+            .Some(2_000_000_000u64),
+            mut timers,
+            { _id, _chunk => .Ok(()) },
+            { _id, ev => {
+                got_sentinel = ev.clone()
+                .Ok(())
+            } },
+            { _tid, _tag => .Ok(()) }
+        )
+
+        assert ok
+        assert tbl.status(net_id) == .Some(.Closed)
+        assert tbl.exit_status(net_id) == 256
+        assert got_sentinel == "connection broken by remote peer\n"
+        assert tbl.last_event(net_id) == "connection broken by remote peer\n"
+
+        tbl.close()
+        listener.close()
+
+        let fds_after = os_layer.process.count_open_fds_self()?
+        assert fds_after == fds_before
+    }
+}
+
+test "bad: signaling process filter and signaling repeating timer are isolated" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.sys.ProcSys,
+        os_layer.pty.PtySys
+    } {
+        let fds_before = os_layer.process.count_open_fds_self()?
+        let tbl = os_layer.process.ProcessTable.new()?
+
+        let bad_args: Vec<str> = Vec.with_capacity(2)
+        bad_args.push("-c")
+        bad_args.push("echo bad1; sleep 0.02; echo bad2")
+        let p_bad = tbl.make_process(os_layer.process.MakeProcessOpts {
+            name: "bad-proc",
+            program: "/bin/sh",
+            args: move bad_args,
+            connection_type: .Pipe,
+            filter_id: 10u64,
+            sentinel_id: 11u64,
+        })?
+
+        let good_args: Vec<str> = Vec.with_capacity(2)
+        good_args.push("-c")
+        good_args.push("sleep 0.03; printf 'healthy-output'")
+        let p_good = tbl.make_process(os_layer.process.MakeProcessOpts {
+            name: "good-proc",
+            program: "/bin/sh",
+            args: move good_args,
+            connection_type: .Pipe,
+            filter_id: 20u64,
+            sentinel_id: 21u64,
+        })?
+
+        let timers = os_layer.timers.TimerQueue.new()
+        let t_bad = timers.run_at_time(5_000_000u64, 10_000_000u64, 100u64, "bad-timer")
+        let t_good = timers.run_at_time(5_000_000u64, 10_000_000u64, 200u64, "good-timer")
+
+        let good_received = std.bytes.Bytes.new()
+        let bad_timer_ticks: u64 = 0
+        let good_timer_ticks: u64 = 0
+        let good_sentinel = ""
+
+        let deadline = std.perf.now_ns() + 3_000_000_000u64
+        while std.perf.now_ns() < deadline {
+            if !tbl.is_live(p_bad) && !tbl.is_live(p_good) && good_timer_ticks >= 3 && bad_timer_ticks >= 3 {
+                break
+            }
+            let _ = tbl.accept_process_output_with(
+                .None,
+                .Some(100_000_000u64),
+                mut timers,
+                { id, chunk => {
+                    if id == p_bad {
+                        return .Err("boom in filter")
+                    }
+                    if id == p_good {
+                        good_received.push_bytes(chunk)
+                    }
+                    .Ok(())
+                } },
+                { id, ev => {
+                    if id == p_bad {
+                        return .Err("boom in sentinel")
+                    }
+                    if id == p_good {
+                        good_sentinel = ev.clone()
+                    }
+                    .Ok(())
+                } },
+                { _tid, tag => {
+                    if tag == 100u64 {
+                        bad_timer_ticks += 1
+                        return .Err("boom in timer")
+                    }
+                    if tag == 200u64 {
+                        good_timer_ticks += 1
+                    }
+                    .Ok(())
+                } }
+            )
+        }
+
+        // Healthy process & timer completed despite errors in bad filter, bad sentinel, and bad timer!
+        assert !tbl.is_live(p_bad)
+        assert !tbl.is_live(p_good)
+        assert good_sentinel == "finished\n"
+        assert bytes_eq(good_received.view_of(), b"healthy-output")
+        assert good_timer_ticks >= 3
+        assert bad_timer_ticks >= 3
+        assert timers.is_active(t_bad)
+        assert timers.is_active(t_good)
+
+        let proc_errs = tbl.drain_callback_errors()
+        assert proc_errs.len() >= 2
+        let timer_errs = timers.drain_errors()
+        assert timer_errs.len() >= 3
+        assert timer_errs[0].message == "Error running timer `bad-timer': boom in timer"
+
+        tbl.close()
+        let fds_after = os_layer.process.count_open_fds_self()?
+        assert fds_after == fds_before
+    }
+}
+
+test "bad: system TLS rejects untrusted, wrong-hostname, expired certs and enforces handshake timeout" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.sys.ProcSys,
+        os_layer.net.GnuTlsSys
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bm_tls21_")?
+        defer {
+            let _ = try tmp.close()
+        }
+
+        let ca_key = tmp.join("ca.key")?
+        let ca_crt = tmp.join("ca.crt")?
+        let srv_key = tmp.join("srv.key")?
+        let srv_csr = tmp.join("srv.csr")?
+        let srv_crt = tmp.join("srv.crt")?
+        let exp_crt = tmp.join("exp.crt")?
+        let self_key = tmp.join("self.key")?
+        let self_crt = tmp.join("self.crt")?
+        let ext_file = tmp.join("v3.ext")?
+
+        // Write X.509 v3 SAN extension file for CN=localhost.
+        std.sys.write_text(ext_file, "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n")?
+
+        // 1. Generate ephemeral CA.
+        assert run_openssl([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", ca_key.clone(), "-out", ca_crt.clone(),
+            "-days", "1", "-subj", "/CN=BloodmacsTestCA"
+        ])
+        // 2. Generate valid server cert signed by CA for DNS:localhost.
+        assert run_openssl([
+            "req", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", srv_key.clone(), "-out", srv_csr.clone(),
+            "-subj", "/CN=localhost"
+        ])
+        assert run_openssl([
+            "x509", "-req", "-in", srv_csr.clone(),
+            "-CA", ca_crt.clone(), "-CAkey", ca_key.clone(), "-CAcreateserial",
+            "-out", srv_crt.clone(), "-days", "1", "-extfile", ext_file.clone()
+        ])
+        // 3. Generate EXPIRED server cert signed by the same CA (2020-01-01..2020-01-02).
+        assert run_openssl([
+            "x509", "-req", "-in", srv_csr.clone(),
+            "-CA", ca_crt.clone(), "-CAkey", ca_key.clone(), "-CAcreateserial",
+            "-out", exp_crt.clone(),
+            "-not_before", "20200101000000Z", "-not_after", "20200102000000Z",
+            "-extfile", ext_file.clone()
+        ])
+        // 4. Generate untrusted self-signed cert.
+        assert run_openssl([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", self_key.clone(), "-out", self_crt.clone(),
+            "-days", "1", "-subj", "/CN=localhost"
+        ])
+
+        let fds_before = os_layer.process.count_open_fds_self()?
+        let listener = os_layer.net.tcp_listen(std.sys.SocketAddr.localhost(0u16), 16)?
+
+        // Case A (BAD): Untrusted self-signed cert with default strict verify_peer=true -> REJECTED!
+        {
+            let (c_sock, s_sock) = accept_loopback_pair(listener)?
+            let c_tls = os_layer.net.TlsStream.start_client(mut c_sock, os_layer.net.TlsConfig {
+                hostname: "localhost",
+                verify_peer: true,
+                verify_hostname: true,
+                use_system_trust: true,
+            })?
+            let s_tls = os_layer.net.TlsStream.start_server(mut s_sock, os_layer.net.TlsConfig {
+                cert_file: self_crt.clone(),
+                key_file: self_key.clone(),
+            })?
+            let res = drive_loopback_tls(mut c_tls, mut s_tls, true, true)
+            let rejected_unknown_ca = match res {
+                .Err(.CertVerifyFailed { status, warnings, .. }) => {
+                    status != 0u32 && has_warning(warnings, .UnknownCa)
+                },
+                _ => false,
+            }
+            assert rejected_unknown_ca
+            c_tls.close()
+            s_tls.close()
+        }
+
+        // Case B (BAD): Trusted CA cert for "localhost", connected as "wrong.example" -> REJECTED (NoHostMatch)!
+        {
+            let (c_sock, s_sock) = accept_loopback_pair(listener)?
+            let trust: Vec<str> = Vec.with_capacity(1)
+            trust.push(ca_crt.clone())
+            let c_tls = os_layer.net.TlsStream.start_client(mut c_sock, os_layer.net.TlsConfig {
+                hostname: "wrong.example",
+                verify_peer: true,
+                verify_hostname: true,
+                use_system_trust: false,
+                trustfiles: move trust,
+            })?
+            let s_tls = os_layer.net.TlsStream.start_server(mut s_sock, os_layer.net.TlsConfig {
+                cert_file: srv_crt.clone(),
+                key_file: srv_key.clone(),
+            })?
+            let res = drive_loopback_tls(mut c_tls, mut s_tls, true, true)
+            let rejected_host = match res {
+                .Err(.CertVerifyFailed { status, warnings, .. }) => {
+                    status != 0u32 && has_warning(warnings, .NoHostMatch)
+                },
+                _ => false,
+            }
+            assert rejected_host
+            c_tls.close()
+            s_tls.close()
+        }
+
+        // Case C (BAD): Trusted CA-signed EXPIRED cert -> REJECTED (Expired)!
+        {
+            let (c_sock, s_sock) = accept_loopback_pair(listener)?
+            let trust: Vec<str> = Vec.with_capacity(1)
+            trust.push(ca_crt.clone())
+            let c_tls = os_layer.net.TlsStream.start_client(mut c_sock, os_layer.net.TlsConfig {
+                hostname: "localhost",
+                verify_peer: true,
+                verify_hostname: true,
+                use_system_trust: false,
+                trustfiles: move trust,
+            })?
+            let s_tls = os_layer.net.TlsStream.start_server(mut s_sock, os_layer.net.TlsConfig {
+                cert_file: exp_crt.clone(),
+                key_file: srv_key.clone(),
+            })?
+            let res = drive_loopback_tls(mut c_tls, mut s_tls, true, true)
+            let rejected_expired = match res {
+                .Err(.CertVerifyFailed { status, warnings, .. }) => {
+                    status != 0u32 && has_warning(warnings, .Expired)
+                },
+                _ => false,
+            }
+            assert rejected_expired
+            c_tls.close()
+            s_tls.close()
+        }
+
+        // Case D (BAD): Silent TCP server -> handshake times out cleanly without hanging!
+        {
+            let (c_sock, silent_srv) = accept_loopback_pair(listener)?
+            let res = try os_layer.net.tls_negotiate_client(mut c_sock, os_layer.net.TlsConfig {
+                hostname: "localhost",
+                timeout_ns: 60_000_000u64,
+            })
+            let timed_out = match res {
+                .Err(.TimedOut) => true,
+                _ => false,
+            }
+            assert timed_out
+            silent_srv.close()
+        }
+
+        // Case E (HAPPY): Valid CA-signed cert + matching hostname -> SUCCEEDS + encrypted echo!
+        {
+            let (c_sock, s_sock) = accept_loopback_pair(listener)?
+            let trust: Vec<str> = Vec.with_capacity(1)
+            trust.push(ca_crt.clone())
+            let c_tls = os_layer.net.TlsStream.start_client(mut c_sock, os_layer.net.TlsConfig {
+                hostname: "localhost",
+                verify_peer: true,
+                verify_hostname: true,
+                use_system_trust: false,
+                trustfiles: move trust,
+            })?
+            let s_tls = os_layer.net.TlsStream.start_server(mut s_sock, os_layer.net.TlsConfig {
+                cert_file: srv_crt.clone(),
+                key_file: srv_key.clone(),
+            })?
+            let res = drive_loopback_tls(mut c_tls, mut s_tls, true, true)
+            assert res is .Ok(_)
+            assert c_tls.verify_status == 0u32
+
+            let sent = c_tls.send_nonblock(b"secret-tls-payload")
+            assert sent == .Bytes { n: 18u64 }
+
+            let rx = std.bytes.Bytes.new()
+            let deadline = std.perf.now_ns() + 2_000_000_000u64
+            while std.perf.now_ns() < deadline {
+                if s_tls.recv_nonblock(mut rx, 1024) is .Bytes { .. } {
+                    break
+                }
+                let _ = wait_fd_readable(s_tls.fd, 200_000_000u64)
+            }
+            assert bytes_eq(rx.view_of(), b"secret-tls-payload")
+            assert s_tls.pending_bytes() == 0u64
+
+            c_tls.close()
+            s_tls.close()
+        }
+
+        listener.close()
+        let fds_after = os_layer.process.count_open_fds_self()?
+        assert fds_after == fds_before
+    }
+}
+
+// ============================================================================
+// HAPPY-PATH TESTS
+// ============================================================================
+
+test "happy: synchronous call_process handles stdout, stderr, large stdin, and exit codes with 0 leaks" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.sys.ProcSys
+    } {
+        let fds_before = os_layer.process.count_open_fds_self()?
+
+        let empty_in: [u8] = b""
+        let empty_args: Vec<str> = Vec.new()
+
+        let r1 = os_layer.process.call_process("/bin/echo", ["hello", "bloodmacs"], empty_in, "", true)?
+        assert r1.exit_code == 0
+        assert r1.signal_name is .None
+        assert bytes_eq(r1.stdout.view_of(), b"hello bloodmacs\n")
+
+        let r2 = os_layer.process.call_process("/bin/sh", ["-c", "exit 42"], empty_in, "", true)?
+        assert r2.exit_code == 42
+
+        let r3 = os_layer.process.call_process(
+            "/bin/sh",
+            ["-c", "printf out_ok; printf err_ok >&2"],
+            empty_in,
+            "",
+            false
+        )?
+        assert r3.exit_code == 0
+        assert bytes_eq(r3.stdout.view_of(), b"out_ok")
+        assert bytes_eq(r3.stderr.view_of(), b"err_ok")
+
+        // 256 KiB stdin -> stdout round-trip through /bin/cat (proves no pipe deadlock!).
+        let big_len: u64 = 262144u64
+        let big_in: Vec<u8> = Vec.with_capacity(big_len)
+        for i in 0..big_len {
+            big_in.push(((i % 251u64) + 1u64).to_u8())
+        }
+        let r4 = os_layer.process.call_process("/bin/cat", empty_args.view_of(), big_in.view_of(), "", true)?
+        assert r4.exit_code == 0
+        assert bytes_eq(r4.stdout.view_of(), big_in.view_of())
+
+        let fds_after = os_layer.process.count_open_fds_self()?
+        assert fds_after == fds_before
+    }
+}
+
+test "happy: async pipe streaming, send_string, send_eof, and finished sentinel" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.sys.ProcSys,
+        os_layer.pty.PtySys
+    } {
+        let fds_before = os_layer.process.count_open_fds_self()?
+        let tbl = os_layer.process.ProcessTable.new()?
+
+        let empty_args: Vec<str> = Vec.new()
+        let id = tbl.start_process("cat-async", "/bin/cat", empty_args.view_of())?
+        let p = tbl.pid(id)
+        assert p > 0
+        assert tbl.is_live(id)
+
+        tbl.process_send_string(id, b"line-1\n")?
+        tbl.process_send_string(id, b"line-2\n")?
+        tbl.process_send_eof(id)?
+
+        let deadline = std.perf.now_ns() + 3_000_000_000u64
+        while tbl.is_live(id) && std.perf.now_ns() < deadline {
+            let _ = tbl.accept_process_output(.Some(id), .Some(100_000_000u64))
+        }
+
+        assert !tbl.is_live(id)
+        assert tbl.status(id) == .Some(.Exit { code: 0 })
+        assert tbl.last_event(id) == "finished\n"
+        assert !os_layer.process.is_pid_zombie(p)
+
+        let out = tbl.take_output(id)
+        assert bytes_eq(out.view_of(), b"line-1\nline-2\n")
+
+        tbl.close()
+        let fds_after = os_layer.process.count_open_fds_self()?
+        assert fds_after == fds_before
+    }
+}
+
+test "happy: PTY allocation, TIOCSWINSZ resize, echo toggle, and PTY child process lifecycle" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.sys.ProcSys,
+        os_layer.pty.PtySys
+    } {
+        let fds_before = os_layer.process.count_open_fds_self()?
+
+        // 1. Direct PtyPair resize + echo toggle + clean close.
+        let pair = os_layer.pty.open_pty(os_layer.pty.WinSize.new(30u16, 100u16))?
+        assert pair.slave_path.starts_with("/dev/pts/")
+        let sz1 = pair.get_size()?
+        assert sz1.rows == 30u16
+        assert sz1.cols == 100u16
+
+        pair.resize(os_layer.pty.WinSize.new(45u16, 132u16))?
+        let sz2 = pair.get_size()?
+        assert sz2.rows == 45u16
+        assert sz2.cols == 132u16
+
+        pair.set_echo(false)?
+        assert !pair.is_echo_enabled()?
+        pair.set_echo(true)?
+        assert pair.is_echo_enabled()?
+        pair.close()
+
+        // 2. Spawn PTY child in ProcessTable, verify controlling TTY size reported by `stty size`.
+        let tbl = os_layer.process.ProcessTable.new()?
+        let args: Vec<str> = Vec.with_capacity(2)
+        args.push("-c")
+        args.push("stty size")
+        let pty_id = tbl.make_process(os_layer.process.MakeProcessOpts {
+            name: "pty-stty",
+            program: "/bin/sh",
+            args: move args,
+            connection_type: .Pty,
+            pty_size: os_layer.pty.WinSize.new(37u16, 111u16),
+        })?
+        let pty_pid = tbl.pid(pty_id)
+        assert pty_pid > 0
+
+        let deadline = std.perf.now_ns() + 3_000_000_000u64
+        while tbl.is_live(pty_id) && std.perf.now_ns() < deadline {
+            let _ = tbl.accept_process_output(.Some(pty_id), .Some(100_000_000u64))
+        }
+
+        assert !tbl.is_live(pty_id)
+        assert tbl.status(pty_id) == .Some(.Exit { code: 0 })
+        assert !os_layer.process.is_pid_zombie(pty_pid)
+        let out_bytes = tbl.take_output(pty_id)
+        let out_str = std.text.from_utf8_lossy(out_bytes.view_of())
+        assert out_str.contains("37 111")
+
+        tbl.close()
+        let fds_after = os_layer.process.count_open_fds_self()?
+        assert fds_after == fds_before
+    }
+}
+
+test "happy: TCP, UDP, and Unix domain sockets loopback with 0 FD leaks" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.sys.ProcSys
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("bm_net21_")?
+        defer {
+            let _ = try tmp.close()
+        }
+        let fds_before = os_layer.process.count_open_fds_self()?
+
+        // 1. TCP loopback
+        {
+            let listener = os_layer.net.tcp_listen(std.sys.SocketAddr.localhost(0u16), 16)?
+            assert listener.local_port > 0u16
+            let (client, server) = accept_loopback_pair(listener)?
+
+            let tx = std.bytes.Bytes.new()
+            tx.push_str("ping-tcp")
+            assert client.write_nonblock(tx, 0u64) == .Bytes { n: 8u64 }
+
+            let rx = std.bytes.Bytes.new()
+            let deadline = std.perf.now_ns() + 2_000_000_000u64
+            while std.perf.now_ns() < deadline {
+                if server.read_nonblock(mut rx, 64) is .Bytes { .. } {
+                    break
+                }
+                let _ = wait_fd_readable(server.fd, 200_000_000u64)
+            }
+            assert bytes_eq(rx.view_of(), b"ping-tcp")
+            client.shutdown_write()?
+            client.close()
+            server.close()
+            listener.close()
+        }
+
+        // 2. UDP loopback
+        {
+            let a = os_layer.net.udp_bind(std.sys.SocketAddr.localhost(0u16))?
+            let b = os_layer.net.udp_bind(std.sys.SocketAddr.localhost(0u16))?
+            let dst = std.sys.SocketAddr.localhost(b.local_port)
+            let sent = a.udp_send_to(dst, b"udp-hello")?
+            assert sent == 9u64
+
+            let rx = std.bytes.Bytes.new()
+            let got = false
+            let deadline = std.perf.now_ns() + 2_000_000_000u64
+            while std.perf.now_ns() < deadline {
+                if b.udp_recv_from(mut rx, 64)? is .Some(info) {
+                    assert info.len == 9u64
+                    got = true
+                    break
+                }
+                let _ = wait_fd_readable(b.fd, 200_000_000u64)
+            }
+            assert got
+            assert bytes_eq(rx.view_of(), b"udp-hello")
+            a.close()
+            b.close()
+        }
+
+        // 3. Unix domain socket loopback
+        {
+            let sock_path = tmp.join("bm.sock")?
+            let u_srv = os_layer.net.unix_listen(sock_path, 16)?
+            let u_cli = os_layer.net.unix_connect(sock_path)?
+            let u_acc = u_srv.accept_unix_nonblock()?
+            let .Some(u_peer) = u_acc else {
+                assert false
+                u_cli.close()
+                u_srv.close()
+                return
+            }
+
+            let tx = std.bytes.Bytes.new()
+            tx.push_str("unix-stream-ok")
+            assert u_cli.write_nonblock(tx, 0u64) == .Bytes { n: 14u64 }
+
+            let rx = std.bytes.Bytes.new()
+            let deadline = std.perf.now_ns() + 2_000_000_000u64
+            while std.perf.now_ns() < deadline {
+                if u_peer.read_nonblock(mut rx, 64) is .Bytes { .. } {
+                    break
+                }
+                let _ = wait_fd_readable(u_peer.fd, 200_000_000u64)
+            }
+            assert bytes_eq(rx.view_of(), b"unix-stream-ok")
+            u_peer.close()
+            u_cli.close()
+            u_srv.close()
+        }
+
+        let fds_after = os_layer.process.count_open_fds_self()?
+        assert fds_after == fds_before
+    }
+}
+
+test "happy: TimerQueue min-heap ordering, exact deadlines, repeat, idle timers, and cancellation" {
+    let q = os_layer.timers.TimerQueue.new()
+    let t0: u64 = 1_000_000_000u64
+
+    // Empty queue returns .None -> zero busy-wait in Poll!
+    assert q.next_deadline_ns(t0) is .None
+    assert q.active_count() == 0
+
+    // Schedule out-of-order timers + tie-breaking FIFO.
+    let id_late = q.run_at_time_at(t0, 50_000_000u64, 0u64, 3u64, "late")
+    let id_first = q.run_at_time_at(t0, 10_000_000u64, 0u64, 1u64, "first")
+    let id_tie = q.run_at_time_at(t0, 10_000_000u64, 0u64, 2u64, "tie")
+    let id_rep = q.run_at_time_at(t0, 20_000_000u64, 20_000_000u64, 99u64, "rep")
+
+    assert q.active_count() == 4
+    assert q.next_deadline_ns(t0) == .Some(10_000_000u64)
+    assert q.next_deadline_ns(t0 + 15_000_000u64) == .Some(0u64)
+
+    let order: Vec<u64> = Vec.with_capacity(8)
+    let n1 = q.dispatch_due(t0 + 10_000_000u64, { _id, tag => {
+        order.push(tag)
+        .Ok(())
+    } })
+    assert n1 == 2
+    assert order.len() == 2
+    assert order[0] == 1u64
+    assert order[1] == 2u64
+    assert !q.is_active(id_first)
+    assert !q.is_active(id_tie)
+
+    // Next deadline is repeating timer at t0 + 20ms.
+    assert q.next_deadline_ns(t0 + 10_000_000u64) == .Some(10_000_000u64)
+
+    // Cancel late timer before it fires.
+    assert q.cancel_timer(id_late)
+    assert !q.cancel_timer(id_late)
+
+    // Repeating timer fires at +20ms and +40ms, then cancelled by tag (cancel-function-timers).
+    let rep_hits: u64 = 0
+    let _ = q.dispatch_due(t0 + 20_000_000u64, { _id, tag => {
+        if tag == 99u64 { rep_hits += 1 }
+        .Ok(())
+    } })
+    let _ = q.dispatch_due(t0 + 40_000_000u64, { _id, tag => {
+        if tag == 99u64 { rep_hits += 1 }
+        .Ok(())
+    } })
+    assert rep_hits == 2
+    assert q.cancel_function_timers(99u64) == 1
+    assert !q.is_active(id_rep)
+    assert q.next_deadline_ns(t0 + 50_000_000u64) is .None
+
+    // Idle timer: does not fire until idle_delay_ns elapsed; fires once per idle period;
+    // re-arms after note_user_activity().
+    let idle_id = q.run_with_idle_timer(30_000_000u64, true, 500u64, "idle-fn")
+    assert q.is_active(idle_id)
+    assert q.next_deadline_ns(t0 + 100_000_000u64) is .None
+
+    let idle_hits: u64 = 0
+    q.enter_idle(t0 + 100_000_000u64)
+    assert q.next_deadline_ns(t0 + 110_000_000u64) == .Some(20_000_000u64)
+    let _ = q.dispatch_due(t0 + 120_000_000u64, { _id, tag => {
+        if tag == 500u64 { idle_hits += 1 }
+        .Ok(())
+    } })
+    assert idle_hits == 0
+
+    let _ = q.dispatch_due(t0 + 130_000_000u64, { _id, tag => {
+        if tag == 500u64 { idle_hits += 1 }
+        .Ok(())
+    } })
+    assert idle_hits == 1
+
+    // Same idle period: must NOT re-fire!
+    let _ = q.dispatch_due(t0 + 200_000_000u64, { _id, tag => {
+        if tag == 500u64 { idle_hits += 1 }
+        .Ok(())
+    } })
+    assert idle_hits == 1
+
+    // User activity resets idle state and re-arms repeating idle timer!
+    q.note_user_activity()
+    q.enter_idle(t0 + 300_000_000u64)
+    let _ = q.dispatch_due(t0 + 330_000_000u64, { _id, tag => {
+        if tag == 500u64 { idle_hits += 1 }
+        .Ok(())
+    } })
+    assert idle_hits == 2
+    assert q.cancel_timer(idle_id)
+
+    // Non-positive repeat_secs rejected (1:1 Emacs timer.el).
+    assert (try q.run_with_timer_at(t0, 0.1, .Some(0.0), 1u64, "zero-rep")) is .Err(_)
+    assert (try q.run_with_timer_at(t0, 0.1, .Some(-1.0), 1u64, "neg-rep")) is .Err(_)
+
+    // Slot freelist reuses expired/cancelled slots so memory stays bounded.
+    let cap_before = q.slot_count()
+    for _k in 0..200u64 {
+        let tid = q.run_at_time_at(t0, 1_000u64, 0u64, 77u64, "ephemeral")
+        assert q.cancel_timer(tid)
+    }
+    assert q.slot_count() <= cap_before + 2u64
+}
+
+test "bad: PTY child SIGKILL and SIGHUP hangup leave 0 zombies and 0 FD leaks" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.sys.ProcSys,
+        os_layer.pty.PtySys
+    } {
+        let fds_before = os_layer.process.count_open_fds_self()?
+
+        // 1. Direct PtyChild.close_and_reap(true) sends SIGKILL and reaps cleanly.
+        let direct_args: Vec<str> = Vec.with_capacity(1)
+        direct_args.push("30")
+        let pty_child = os_layer.pty.spawn_pty(
+            "/bin/sleep",
+            direct_args.view_of(),
+            "",
+            .None,
+            os_layer.pty.WinSize.new(24u16, 80u16)
+        )?
+        let direct_pid = pty_child.pid
+        assert direct_pid > 0
+        let direct_exit = pty_child.close_and_reap(true)
+        assert direct_exit == .Signal { number: 9u8 }
+        assert !os_layer.process.is_pid_zombie(direct_pid)
+
+        // 2. ProcessTable PTY children: one killed with SIGKILL, one with SIGHUP.
+        let tbl = os_layer.process.ProcessTable.new()?
+        let a1: Vec<str> = Vec.with_capacity(1)
+        a1.push("30")
+        let id_kill = tbl.make_process(os_layer.process.MakeProcessOpts {
+            name: "pty-sigkill",
+            program: "/bin/sleep",
+            args: move a1,
+            connection_type: .Pty,
+        })?
+        let pid_kill = tbl.pid(id_kill)
+        assert pid_kill > 0
+
+        let a2: Vec<str> = Vec.with_capacity(1)
+        a2.push("30")
+        let id_hup = tbl.make_process(os_layer.process.MakeProcessOpts {
+            name: "pty-sighup",
+            program: "/bin/sleep",
+            args: move a2,
+            connection_type: .Pty,
+        })?
+        let pid_hup = tbl.pid(id_hup)
+        assert pid_hup > 0
+
+        tbl.kill_process(id_kill)?
+        tbl.signal_process(id_hup, std.os.SIGHUP, true)?
+
+        let deadline = std.perf.now_ns() + 3_000_000_000u64
+        while (tbl.is_live(id_kill) || tbl.is_live(id_hup)) && std.perf.now_ns() < deadline {
+            let _ = tbl.accept_process_output(.None, .Some(100_000_000u64))
+        }
+
+        assert !tbl.is_live(id_kill)
+        assert tbl.status(id_kill) == .Some(.Signal { sig: 9 })
+        assert tbl.last_event(id_kill) == "killed\n"
+        assert !os_layer.process.is_pid_zombie(pid_kill)
+
+        assert !tbl.is_live(id_hup)
+        assert tbl.status(id_hup) == .Some(.Signal { sig: 1 })
+        assert tbl.last_event(id_hup) == "hangup\n"
+        assert !os_layer.process.is_pid_zombie(pid_hup)
+
+        tbl.close()
+        let fds_after = os_layer.process.count_open_fds_self()?
+        assert fds_after == fds_before
+    }
+}
+
+test "bad: call_process survives child exiting early with large stdin (SIGPIPE) and resets child SIGPIPE" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.sys.ProcSys
+    } {
+        let fds_before = os_layer.process.count_open_fds_self()?
+
+        // 512 KiB stdin into /bin/true which exits immediately without reading stdin:
+        // must NOT kill Bloodmacs with SIGPIPE!
+        let payload_len: u64 = 524288u64
+        let payload: Vec<u8> = Vec.with_capacity(payload_len)
+        for i in 0..payload_len {
+            payload.push((65u64 + (i % 26u64)).to_u8())
+        }
+        let empty_args: Vec<str> = Vec.new()
+        let r_pipe = os_layer.process.call_process(
+            "/bin/true",
+            empty_args.view_of(),
+            payload.view_of(),
+            "",
+            true
+        )?
+        assert r_pipe.exit_code == 0
+
+        // Verify spawned child has SIGPIPE reset to SIG_DFL (`yes | head -n 1` terminates cleanly).
+        let empty_in: [u8] = b""
+        let r_dfl = os_layer.process.call_process(
+            "/bin/sh",
+            ["-c", "yes x | head -n 1"],
+            empty_in,
+            "",
+            true
+        )?
+        assert r_dfl.exit_code == 0
+        assert bytes_eq(r_dfl.stdout.view_of(), b"x\n")
+
+        let fds_after = os_layer.process.count_open_fds_self()?
+        assert fds_after == fds_before
+    }
+}
+
+test "happy+bad: tcp_connect_timeout connects cleanly and fails with 0 FD leaks on closed port" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.sys.ProcSys
+    } {
+        let fds_before = os_layer.process.count_open_fds_self()?
+
+        // 1. Happy path: connects to live loopback listener.
+        let listener = os_layer.net.tcp_listen(std.sys.SocketAddr.localhost(0u16), 16)?
+        let live_port = listener.local_port
+        let connected = os_layer.net.tcp_connect_timeout(
+            std.sys.SocketAddr.localhost(live_port),
+            2_000_000_000u64
+        )?
+        assert connected.status == .Open
+        connected.close()
+        listener.close()
+
+        // 2. Closed port fails cleanly with 0 FD leaks.
+        let closed_res = try os_layer.net.tcp_connect_timeout(
+            std.sys.SocketAddr.localhost(live_port),
+            200_000_000u64
+        )
+        assert closed_res is .Err(_)
+
+        let fds_after = os_layer.process.count_open_fds_self()?
+        assert fds_after == fds_before
+    }
+}
+
+test "happy: accept_process_output with timeout .Some(0) polls non-blockingly and separate_stderr drains cleanly" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.sys.ProcSys,
+        os_layer.pty.PtySys
+    } {
+        let fds_before = os_layer.process.count_open_fds_self()?
+        let tbl = os_layer.process.ProcessTable.new()?
+
+        // 1. Subprocess emits immediately and stays alive; wait until stdout fd is ready,
+        // then verify accept_process_output(..., .Some(0)) performs a poll pass and returns true!
+        let args: Vec<str> = Vec.with_capacity(2)
+        args.push("-c")
+        args.push("printf ready-zero; sleep 5")
+        let id = tbl.make_process(os_layer.process.MakeProcessOpts {
+            name: "zero-timeout",
+            program: "/bin/sh",
+            args: move args,
+            connection_type: .Pipe,
+        })?
+
+        // Wait until child actually wrote to its stdout pipe before testing .Some(0).
+        let got_fd_ready = false
+        let deadline = std.perf.now_ns() + 2_000_000_000u64
+        while std.perf.now_ns() < deadline {
+            if tbl.procs[0].stdout_fd >= 0 && wait_fd_readable(tbl.procs[0].stdout_fd, 200_000_000u64) {
+                got_fd_ready = true
+                break
+            }
+        }
+        assert got_fd_ready
+
+        // Non-blocking poll (.Some(0)) MUST drain the already-ready bytes and return true!
+        assert tbl.accept_process_output(.Some(id), .Some(0u64))
+        let out = tbl.take_output(id)
+        assert bytes_eq(out.view_of(), b"ready-zero")
+
+        // Second .Some(0) with nothing ready MUST return false immediately without blocking.
+        assert !tbl.accept_process_output(.Some(id), .Some(0u64))
+        tbl.delete_process(id)
+
+        // 2. Separate stderr drains cleanly before process exit and is retrievable via take_stderr.
+        let sargs: Vec<str> = Vec.with_capacity(2)
+        sargs.push("-c")
+        sargs.push("printf out-sep; printf err-sep >&2")
+        let sep_id = tbl.make_process(os_layer.process.MakeProcessOpts {
+            name: "sep-stderr",
+            program: "/bin/sh",
+            args: move sargs,
+            connection_type: .Pipe,
+            separate_stderr: true,
+        })?
+        let dl2 = std.perf.now_ns() + 3_000_000_000u64
+        while tbl.is_live(sep_id) && std.perf.now_ns() < dl2 {
+            let _ = tbl.accept_process_output(.Some(sep_id), .Some(100_000_000u64))
+        }
+        assert !tbl.is_live(sep_id)
+        assert bytes_eq(tbl.take_output(sep_id).view_of(), b"out-sep")
+        assert bytes_eq(tbl.take_stderr(sep_id).view_of(), b"err-sep")
+
+        // 3. ProcessTable reuses deleted slots via freelist.
+        tbl.delete_process(sep_id)
+        let slots_before = tbl.procs.len()
+        for _k in 0..8u64 {
+            let a_loop: Vec<str> = Vec.with_capacity(1)
+            a_loop.push("5")
+            let tmp_id = tbl.make_process(os_layer.process.MakeProcessOpts {
+                name: "reuse-slot",
+                program: "/bin/sleep",
+                args: move a_loop,
+                connection_type: .Pipe,
+            })?
+            tbl.delete_process(tmp_id)
+        }
+        assert tbl.procs.len() == slots_before
+
+        tbl.close()
+        let fds_after = os_layer.process.count_open_fds_self()?
+        assert fds_after == fds_before
+    }
+}
+
+test "happy: async .Connect and .Listen in ProcessTable with 0 FD leaks and Emacs exit statuses" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.sys.ProcSys
+    } {
+        let fds_before = os_layer.process.count_open_fds_self()?
+        let tbl = os_layer.process.ProcessTable.new()?
+
+        // 1. Register a TCP .Listen server in ProcessTable.
+        let listener = os_layer.net.tcp_listen(std.sys.SocketAddr.localhost(0u16), 16)?
+        let port = listener.local_port
+        let srv_id = tbl.register_network_socket("async-srv", mut listener, 0u64, 1u64)?
+        assert tbl.status(srv_id) == .Some(.Listen)
+
+        // 2. Start a non-blocking TCP client (.Connect or immediate .Open) and register in ProcessTable.
+        let cli_sock = os_layer.net.tcp_connect_start(std.sys.SocketAddr.localhost(port))?
+        let started_connecting = cli_sock.status is .Connect
+        let cli_id = tbl.register_network_socket("async-cli", mut cli_sock, 0u64, 2u64)?
+
+        let got_cli_open_sentinel = false
+        let accepted: Vec<u64> = Vec.with_capacity(4)
+        let timers = os_layer.timers.TimerQueue.new()
+        let deadline = std.perf.now_ns() + 3_000_000_000u64
+        while std.perf.now_ns() < deadline {
+            let _ = tbl.accept_process_output_with(
+                .None,
+                .Some(100_000_000u64),
+                mut timers,
+                { _id, _chunk => .Ok(()) },
+                { id, ev => {
+                    if id == cli_id && ev == "open\n" {
+                        got_cli_open_sentinel = true
+                    }
+                    .Ok(())
+                } },
+                { _tid, _tag => .Ok(()) }
+            )
+            let batch = tbl.take_accepted(srv_id)
+            accepted.reserve(batch.len())
+            for i in 0..batch.len() {
+                accepted.push(batch[i])
+            }
+            if tbl.status(cli_id) == .Some(.Open) && accepted.len() >= 1 {
+                break
+            }
+        }
+
+        // Listener MUST stay .Listen (never closed on incoming connection!).
+        assert tbl.status(srv_id) == .Some(.Listen)
+        assert tbl.status(cli_id) == .Some(.Open)
+        if started_connecting {
+            assert got_cli_open_sentinel
+        }
+        assert accepted.len() == 1
+        let acc_id = accepted[0]
+        assert tbl.status(acc_id) == .Some(.Open)
+
+        // 3. Exchange data over the accepted async pair via Net.send_from (MSG_NOSIGNAL).
+        tbl.process_send_string(cli_id, b"async-net-ok")?
+        let dl_rx = std.perf.now_ns() + 2_000_000_000u64
+        while tbl.output_len(acc_id) < 12u64 && std.perf.now_ns() < dl_rx {
+            let _ = tbl.accept_process_output(.Some(acc_id), .Some(100_000_000u64))
+        }
+        assert bytes_eq(tbl.take_output(acc_id).view_of(), b"async-net-ok")
+
+        // 4. Send EOF on cli_id -> subsequent process_send_string MUST fail BrokenPipe.
+        tbl.process_send_eof(cli_id)?
+        assert (try tbl.process_send_string(cli_id, b"after-eof")) is .Err(_)
+
+        // 5. Delete cli_id -> exit_status == 0; remote peer acc_id closes with exit_status == 256!
+        tbl.delete_process(cli_id)
+        assert tbl.exit_status(cli_id) == 0
+
+        let dl_close = std.perf.now_ns() + 2_000_000_000u64
+        while tbl.is_live(acc_id) && std.perf.now_ns() < dl_close {
+            let _ = tbl.accept_process_output(.Some(acc_id), .Some(100_000_000u64))
+        }
+        assert tbl.status(acc_id) == .Some(.Closed)
+        assert tbl.exit_status(acc_id) == 256
+        assert tbl.last_event(acc_id) == "connection broken by remote peer\n"
+
+        tbl.close()
+        let fds_after = os_layer.process.count_open_fds_self()?
+        assert fds_after == fds_before
+    }
+}

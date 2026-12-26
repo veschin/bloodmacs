@@ -143,3 +143,16 @@ Every rule below was live-verified against `artifacts/oracle/install/bin/emacs` 
 - **`rx` (`rx.el:1533`):** Both `rx-define` and `rx-let` reject redefining built-in names in `rx--builtin-names` (including `num`); `(or "bar" "foo")` of multi-char strings emits `\(?:bar\|foo\)` (`prec = 'atom`), whereas single-char strings collapse to `[ab]`.
 - **`cl-type-of` (`data.c:205`):** Returns `'null` (for `nil`), `'boolean` (for `t`), `'symbol`, `'fixnum`, `'bignum`, `'float`, `'string`, `'cons`, `'vector`, `'hash-table`, `'char-table`, record slot 0 (for records), `'subr`, `'compiled-function`, or `'interpreted-function`.
 - **`range-compress-list` (`range.el`):** Compresses adjacent integers into `(START . END)` conses and leaves isolated integers as bare fixnums (e.g. `(1 2 3 5 6 8)` -> `((1 . 3) (5 . 6) 8)`).
+
+## 15. Native Formats (`json`/`xml`/`zlib`/`sqlite`) & Dynamic Modules (`emacs-module.h`) (Tasks 24–25)
+- **JSON (`json.c`):** Reject `±Infinity`/`NaN`, bare `:` plist keys, and non-whitespace trailing tokens (`is_json_token_char`); deduplicate plist keys by symbol identity.
+- **SQLite (`sqlite.c`):** Guard `i64::MIN / -1` (`SIGFPE`) and integer overflow promotion to float; check `?NNN` parameter index overflow; enforce statement-atomic `INSERT`/`UPDATE` constraints and `CREATE UNIQUE INDEX`; use `OpenHow.CreateNew` + `Fs.sync(.Stable)` for atomic DB durability.
+- **zlib (`decompress.c`):** Verify partial RFC 1950 zlib header checks; zero-copy `BufferTable.insert_owned_raw(move vec)` gives `<= 0.91x` vs C `libz` on 10 MiB gzip.
+- **Dynamic Modules (`emacs-module.c`):**
+  - `copy_string_contents` rejects unibyte strings containing any raw byte `>= 0x80` with `(wrong-type-argument unicode-string-p str)` even if those bytes look like valid UTF-8.
+  - Returning `NULL` (`EMACS_VALUE_NULL`) from a module function without setting `non_local_exit` is an error (signals `error`), NEVER `.Ok(nil)`.
+  - `make_global_ref` is a no-op returning `NULL` when `pending_exit != Return`; invalid handle when `pending_exit == Return` sets `Signal`.
+  - ELF64 pre-flight MUST inspect ONLY `SHT_DYNSYM` (11, never `SHT_SYMTAB`) and verify `STV_DEFAULT` (0) or `STV_PROTECTED` (3) visibility (`(st_other & 3)`).
+  - Never root module tables or NLE slots on public interned obarray symbols — use private uninterned symbols (`runtime.obarray.make_symbol`) and private uninterned slot-2 sentinels on `user-ptr`/`module-function` records so Elisp cannot forge or clobber them.
+  - Blood `c_sources` in `package.blood` MUST pass `c_flags: ["-O3"]` for hot C bridges; inline x86-64 fiber switches MUST protect the 128-byte System V red zone (`subq $128, %rsp` / `addq $128, %rsp`) and avoid `call`/`ret` RSB desync (`leaq 1f(%rip), %rax; ... jmp *%rax`).
+  - `std.text.from_utf8(vec)` takes `Vec<u8>` by `view` (NOT `[u8]`, NOT `move`).
