@@ -2,7 +2,7 @@
 id: "22"
 title: "Полные кодировки, Unicode (`bidi`/normalization/categories), CCL и локали"
 priority: "P1"
-status: pending
+status: done
 depends_on: ["G20"]
 gate_out: "G22"
 tz: ["FR-03", "FR-05", "NFR-01", "NFR-03", "NFR-04", "NFR-09", "NFR-10"]
@@ -37,4 +37,12 @@ G22: `coding`/`charset`/`bidi` ERT зелёные, `bench-gate` < 1,0x vs C, RET
 
 ## Verification evidence
 
-- pending
+
+- Independent read-only audit (`3d833c92`): `VERDICT: ACCEPT` (0 Critical, 0 Major, 0 Minor; all 22 pre-audit defects fixed, full `.rodata` JISX0208/GBK/UnicodeData tables, live differential parity verified against GNU Emacs 32.0.50 oracle).
+- Tests & lint: `blood check`, `0 lint findings` (`text`, `tests/text-coding`), `blood test tests/text-coding` (`6/6` passed) + full workspace `blood test` (`285/285` passed), 2 consecutive clean passes.
+- NFR-03 `bench_gate` (66/66 workloads PASS, `--planted-slow` exit 2, `leaked_tmp=0`):
+  - `coding_50mb_utf8`: `20,277 us` vs GNU Emacs 32 `258,817 us` (`7%`, **12.8× faster than C**).
+  - `coding_bidi_pass`: `1,763 us` vs GNU Emacs 32 `1,837 us` (`95%`, **1.04× faster than C**, doing full UAX #9 + L2 + L4 visual reorder & mirroring).
+- RETRO-10 (pair 21–22): `blood profile bench_gate.main --prove` (`721 proved`, `86.5%`) + `--alloc --runs 1 --warmup 0` (`IPC 4.40`, `COMPUTE_BOUND`, `copy=0` on all 15 static alloc sites); `.agents/skills/emacs-parity/SKILL.md` §16 updated.
+- blood check && blood lint && blood test && bench_gate | 285/285 tests, 0 lint, 66/66 bench PASS (coding 7%, bidi 95%), RETRO-10 IPC 4.40 | Linux x86-64 single-thread nice -n 19
+
