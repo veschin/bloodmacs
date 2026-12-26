@@ -23,6 +23,28 @@ priv fn slow_scan_sim(vm: runtime.gc.Vm, i: u64) -> u64 {
 }
 
 @inline(never)
+priv fn bench_t25_abi_ffi(
+    mut reg: abi.module.ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    fn_val: u64,
+    iters: i64,
+    planted_slow: bool,
+    seed: u64
+) -> i64 needs { std.sys.Fs, abi.bridge.AbiBridge } {
+    if planted_slow {
+        let _ = slow_os_burn(120000000, seed)
+    }
+    let acc: i64 = 0
+    for i in 0..iters {
+        let args2: [u64; 2] = [runtime.value.mk_fix(i), runtime.value.mk_fix(7)]
+        if reg.call_c_module_fn(mut vm, fn_val, args2) is .Ok(rv) {
+            acc += runtime.value.as_fix(rv)
+        }
+    }
+    acc.black_box()
+}
+
+@inline(never)
 @overflow(wrap)
 priv fn run_blood_1m(mut vm: runtime.gc.Vm, n: u64, planted_slow: bool) -> Result<(u64, u64, u64, u64, u64, u64), runtime.pool.HeapError> {
     vm.root_clear(.Globals)
@@ -744,7 +766,7 @@ priv fn cleanup_bench16(p: Bench16Paths) needs { std.sys.Fs } {
     let _ = os_layer.fileio.delete_file(p.f50_out)
     let _ = os_layer.fileio.delete_file(p.f50_em)
     let _ = os_layer.fileio.delete_file(p.f10m)
-    let extra_files: [str; 13] = [
+    let extra_files: [str; 15] = [
         "${p.base}/t09_bench.el",
         "${p.base}/t09_bench.elc",
         "${p.base}/t10_bench_5k.el",
@@ -758,6 +780,8 @@ priv fn cleanup_bench16(p: Bench16Paths) needs { std.sys.Fs } {
         "${p.base}/t24_10mb.json",
         "${p.base}/t24_10mb.xml",
         "${p.base}/t24_10mb.gz",
+        "${p.base}/t25_bench_mod.c",
+        "${p.base}/t25_bench_mod.so",
     ]
     for ef in extra_files {
         let _ = os_layer.fileio.delete_file(ef)
@@ -2392,6 +2416,87 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         && gz_bm_chk == gz_expected_len && gz_bm_chk == em_t24_gz_chk
         && sql_bm_chk > 0 && sql_bm_chk == em_t24_sql_chk
 
+    // Task 25 Dynamic C Modules ABI (100k `emacs-module.h` FFI calls vs real gcc-built `.so` in GNU Emacs 32!)
+    let t25_c_path = "${b16_base}/t25_bench_mod.c"
+    let t25_so_path = "${b16_base}/t25_bench_mod.so"
+    let t25_c_src: [u8] = r##"#include <stddef.h>
+#include <stdint.h>
+#include <emacs-module.h>
+int plugin_is_GPL_compatible;
+static emacs_value t25_add(emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data) {
+    (void)nargs; (void)data;
+    intmax_t a = env->extract_integer(env, args[0]);
+    intmax_t b = env->extract_integer(env, args[1]);
+    return env->make_integer(env, a + b);
+}
+int emacs_module_init(struct emacs_runtime *ert) {
+    emacs_env *env = ert->get_environment(ert);
+    emacs_value fn = env->make_function(env, 2, 2, t25_add, NULL, NULL);
+    emacs_value sym = env->intern(env, "t25-mod-add");
+    emacs_value fargs[2] = { sym, fn };
+    env->funcall(env, env->intern(env, "fset"), 2, fargs);
+    return 0;
+}
+"##
+    if os_layer.fileio.write_file_direct(t25_c_path, t25_c_src) is .Err(_) {
+        std.sys.Stdio.eprintln("ERR: t25 write c")
+        return 2
+    }
+    let cc_cmd = std.sys.command("cc")
+    cc_cmd.args.push("-O2")
+    cc_cmd.args.push("-shared")
+    cc_cmd.args.push("-fPIC")
+    cc_cmd.args.push("-Iartifacts/oracle/install/include")
+    cc_cmd.args.push(t25_c_path.clone())
+    cc_cmd.args.push("-o")
+    cc_cmd.args.push(t25_so_path.clone())
+    let cc_out = std.sys.Process.run(cc_cmd)?
+    if cc_out.status != .Code(0) {
+        std.sys.Stdio.eprintln("ERR: t25 cc failed: ${cc_out.stderr}")
+        return 2
+    }
+
+    let m_vm = runtime.gc.Vm.new(32768)
+    let m_reg = abi.module.ModuleRegistry.new(mut m_vm)
+    let t25_elf_ok = false
+    let t25_ts: [u64; 5] = [0; 5]
+    let t25_bm_chk: i64 = 0
+    let t25_noleak = false
+    provide { abi.bridge.AbiBridge } {
+        // Genuinely dlopen + dlsym + run C emacs_module_init on the EXACT gcc-built t25_bench_mod.so!
+        if m_reg.load_so(mut m_vm, t25_so_path) is .Ok(_) {
+            t25_elf_ok = m_reg.env.abi_raw.all_vtable_populated()
+            let fn_sym_v = match runtime.obarray.intern_str(mut m_vm, "t25-mod-add") { .Ok(v) => v, .Err(_) => 0 }
+            let fn_sid = runtime.symbol.sym_id_of(fn_sym_v) ?? 0
+            let m_fn_v = m_vm.syms[fn_sid.to_u64()].func
+            if m_reg.module_function_p(m_vm, m_fn_v) {
+                let _ = bench_t25_abi_ffi(mut m_reg, mut m_vm, m_fn_v, 10000i64, false, 0)
+                for k in 0..5 {
+                    let t0 = std.perf.now_ns()
+                    let acc = bench_t25_abi_ffi(mut m_reg, mut m_vm, m_fn_v, 100000i64, planted_slow, k + 137)
+                    t25_ts[k] = std.perf.now_ns() - t0
+                    t25_bm_chk = acc.black_box()
+                }
+            }
+            t25_noleak = m_reg.env.refs.local_count() == 0
+            let _ = m_reg.close_all_native(mut m_vm)
+        }
+    }
+    let blood_t25_ns = median5(t25_ts[0], t25_ts[1], t25_ts[2], t25_ts[3], t25_ts[4])
+
+    let elisp_t25 = "(progn (require 'bytecomp) (module-load \"${t25_so_path}\") (let ((lexical-binding t) (byte-compile-warnings nil)) (let ((drv (byte-compile (lambda () (dotimes (i 10000) (t25-mod-add i 7)) (let ((ts nil) (chk 0)) (dotimes (_ 5) (let ((acc 0) (t0 (float-time))) (dotimes (i 100000) (setq acc (+ acc (t25-mod-add i 7)))) (let ((dt (truncate (* 1e9 (- (float-time) t0))))) (setq chk acc) (push dt ts)))) (list (nth 2 (sort ts #'<)) chk)))))) (let ((r (funcall drv))) (princ (format \"emacs_t25_ns=%d\\nemacs_t25_chk=%d\\n\" (nth 0 r) (nth 1 r)))))))"
+    let cmd_t25 = std.sys.command("artifacts/oracle/install/bin/emacs")
+    cmd_t25.args.push("-Q")
+    cmd_t25.args.push("--batch")
+    cmd_t25.args.push("--eval")
+    cmd_t25.args.push(elisp_t25)
+    let out_t25 = std.sys.Process.run(cmd_t25)?
+    let _ = os_layer.fileio.delete_file(t25_c_path)
+    let _ = os_layer.fileio.delete_file(t25_so_path)
+    let em_t25_ns = parse_u64_line(out_t25.stdout, "emacs_t25_ns=")
+    let em_t25_chk = parse_u64_line(out_t25.stdout, "emacs_t25_chk=").to_i64()
+    let t25_chk_ok = t25_elf_ok && t25_noleak && t25_bm_chk > 0 && t25_bm_chk == em_t25_chk
+
     let alloc_x10 = (blood_alloc_ns * 10) / n
     let walk_x10 = (blood_walk_ns * 10) / n
     let fl_x10 = (blood_fl_ns * 10) / half
@@ -2423,6 +2528,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         && blood_t24_xml_ns > 0 && em_t24_xml_ns > 0
         && blood_t24_gz_ns > 0 && em_t24_gz_ns > 0
         && blood_t24_sql_ns > 0 && em_t24_sql_ns > 0 && t24_chk_ok
+        && blood_t25_ns > 0 && em_t25_ns > 0 && t25_chk_ok
         && em_rss_kib > 0 && blood_rss_kib > 0 && blood_eval_rss_kib > 0
     pass = pass && blood_alloc_ns < em_alloc_ns
         && blood_walk_ns < em_walk_ns
@@ -2484,6 +2590,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         && blood_t24_xml_ns < em_t24_xml_ns
         && blood_t24_gz_ns < em_t24_gz_ns
         && blood_t24_sql_ns < em_t24_sql_ns
+        && blood_t25_ns < em_t25_ns
         && blood_cold_ns < em_cold_ns
         && blood_cold_ns < 5000000
         && blood_ert_ns < em_ert_ns
@@ -2497,7 +2604,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         && blood_alloc_ns < (15 * n)
         && blood_walk_ns < (2 * n)
 
-    let report = "=== Tasks 02..24 P0+P1 bench-gate (60 workloads vs BYTE-COMPILED GNU Emacs 32.0.50, median 5) ===\n"
+    let report = "=== Tasks 02..25 P0+P1 bench-gate (61 workloads vs BYTE-COMPILED GNU Emacs 32.0.50, median 5) ===\n"
     report.push("cons_alloc_1M:        blood=${blood_alloc_ns / 1000} us (${alloc_x10 / 10}.${alloc_x10 % 10} ns/op) vs emacs=${em_alloc_ns / 1000} us (${em_alloc_x10 / 10}.${em_alloc_x10 % 10} ns/op)  ratio=${(blood_alloc_ns * 100) / (if em_alloc_ns > 0 { em_alloc_ns } else { 1 })}%\n")
     report.push("cons_walk_1M:         blood=${blood_walk_ns / 1000} us (${walk_x10 / 10}.${walk_x10 % 10} ns/op) vs emacs=${em_walk_ns / 1000} us (${em_walk_x10 / 10}.${em_walk_x10 % 10} ns/op)  ratio=${(blood_walk_ns * 100) / (if em_walk_ns > 0 { em_walk_ns } else { 1 })}%\n")
     report.push("gc_sweep_1M_dead:     blood=${blood_gc_ns / 1000} us vs emacs=${em_gc_ns / 1000} us  ratio=${(blood_gc_ns * 100) / (if em_gc_ns > 0 { em_gc_ns } else { 1 })}%\n")
@@ -2558,10 +2665,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
     report.push("xml_parse_10mb:       blood=${blood_t24_xml_ns / 1000} us vs emacs=${em_t24_xml_ns / 1000} us  ratio=${(blood_t24_xml_ns * 100) / (if em_t24_xml_ns > 0 { em_t24_xml_ns } else { 1 })}%\n")
     report.push("zlib_decomp_10mb:     blood=${blood_t24_gz_ns / 1000} us vs emacs=${em_t24_gz_ns / 1000} us  ratio=${(blood_t24_gz_ns * 100) / (if em_t24_gz_ns > 0 { em_t24_gz_ns } else { 1 })}%\n")
     report.push("sqlite_select_100k:   blood=${blood_t24_sql_ns / 1000} us vs emacs=${em_t24_sql_ns / 1000} us  ratio=${(blood_t24_sql_ns * 100) / (if em_t24_sql_ns > 0 { em_t24_sql_ns } else { 1 })}%\n")
+    report.push("abi_ffi_100k:         blood=${blood_t25_ns / 1000} us vs emacs=${em_t25_ns / 1000} us  ratio=${(blood_t25_ns * 100) / (if em_t25_ns > 0 { em_t25_ns } else { 1 })}%\n")
     report.push("eval_rss_kib:         blood=${blood_eval_rss_kib} KiB (budget < 16384 KiB)\n")
     report.push("post_gc_rss_kib:      blood=${blood_rss_kib} KiB vs emacs=${em_rss_kib} KiB\n")
     if pass {
-        report.push("GATE: PASS (all 60 workloads + RSS strictly < 1.0x vs byte-compiled Emacs C)\n")
+        report.push("GATE: PASS (all 61 workloads + RSS strictly < 1.0x vs byte-compiled Emacs C)\n")
         std.sys.Stdio.write_out(report)?
         return 0
     }
