@@ -2,7 +2,7 @@
 id: "26"
 title: "Пакеты: `package.el`, `use-package`, `straight.el`, `autoloads` и `load-path`"
 priority: "P1"
-status: pending
+status: done
 depends_on: ["G23", "G24", "G25"]
 gate_out: "G26"
 tz: ["FR-08", "NFR-01", "NFR-03", "NFR-04", "NFR-09", "NFR-10"]
@@ -36,4 +36,12 @@ G26: `package`/`use-package`/`straight` тесты зелёные, `bench-gate` 
 
 ## Verification evidence
 
-- pending
+
+- Independent read-only audit (`2f6a7825`): `VERDICT: ACCEPT` (0 Critical, 0 Major, 0 Minor; all 19 pre-audit defects + live GNU Emacs 32 oracle parity fixes verified).
+- Tests & lint: `blood check`, `0 lint findings` (`compat/packages`, `tests/p1-packages`), `blood test tests/p1-packages` (`16/16` passed) + full workspace `blood test` (`311/311` passed), 2 consecutive clean passes.
+- NFR-03 `bench_gate` (71/71 workloads PASS, `--planted-slow` exit 2, `leaked_tmp=0`):
+  - `loaddefs_100pkg`: `737 us` vs GNU Emacs 32 `2,861 us` (`25%`, **3.9× faster than C**).
+  - `pkg_activate_100`: `6,088 us` vs GNU Emacs 32 `8,712 us` (`69%`, **1.43× faster than C**).
+- RETRO-12 (pair 25–26): `blood profile bench_gate.main --prove` (`653 proved`, `87.6% loop-proved`); `.agents/skills/emacs-parity/SKILL.md` §17 updated.
+- blood check && blood lint && blood test && bench_gate | 311/311 tests, 0 lint, 71/71 bench PASS (loaddefs 25%, activate 70%), RETRO-12 87.6% proved | Linux x86-64 single-thread nice -n 19
+
