@@ -78,7 +78,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `sqlite.c` | 100% | 67% |
 | `emacs-module.c` | 90% | 40% |
 | `pdumper.c` | 100% | 85% |
-| `loadup.el` (108 files) | 100% | 95% |
+| `loadup.el` | 100% | 95% |
 | **Core Checkpoint** | **97%** | **58%** |
 
 ### TUI Checkpoint
@@ -90,7 +90,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `minibuf.c` | 100% | 55% |
 | `window.c` | 95% | 40% |
 | `xdisp.c` | 85% | 10% |
-| `term.c` (`-nw` TTY) | 95% | 15% |
+| `term.c` | 95% | 15% |
 | `bidi.c` | 80% | 15% |
 | `startup.el` | 100% | 80% |
 | `package.el` / `use-package.el` | 95% | 25% |
@@ -100,10 +100,10 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 
 | Name | Min, % | Parity, % |
 |---|---:|---:|
-| `pgtk` (Wayland/X11) | 95% | 0% |
+| `pgtk` | 95% | 0% |
 | `xfaces.c` / `font.c` | 90% | 10% |
 | `image.c` | 85% | 0% |
-| `comp.c` (native-comp) | 90% | 0% |
+| `comp.c` | 90% | 0% |
 | `treesit.c` | 95% | 0% |
 | **UI Checkpoint** | **91%** | **2%** |
 
