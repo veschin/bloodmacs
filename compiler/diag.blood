@@ -180,19 +180,20 @@ pub fn format_codegen_error(err: compiler.codegen.CodegenError) -> str {
 }
 
 /// Renders a list of `DiagRecord`s into GNU Emacs 32 multi-line stderr format,
-/// emitting `In <fn-name>:` headers whenever the enclosing function changes.
+/// emitting `In <fn-name>:` or `In toplevel form:` headers consistently whenever the enclosing context changes (M9).
 pub fn format_diag_report(diags: [DiagRecord]) -> str {
     let n = diags.len()
     if n == 0 {
         return ""
     }
     let out = std.bytes.Bytes.with_capacity(n * 80)
+    // section: 0 = none yet, 1 = toplevel, 2 = named function
+    let section: u8 = 0
     let cur_fn = ""
-    let has_fn_header = false
     for i in 0..n {
         let fn_n = diags[i].fn_name.clone()
         if fn_n.len() > 0 {
-            if !has_fn_header || cur_fn != fn_n {
+            if section != 2 || cur_fn != fn_n {
                 if out.len() > 0 {
                     out.push_byte('\n')
                 }
@@ -200,12 +201,15 @@ pub fn format_diag_report(diags: [DiagRecord]) -> str {
                 out.push_str(fn_n)
                 out.push_str(":\n")
                 cur_fn = fn_n
-                has_fn_header = true
+                section = 2
             }
-        } else if has_fn_header {
-            out.push_str("\nIn toplevel form:\n")
+        } else if section != 1 {
+            if out.len() > 0 {
+                out.push_byte('\n')
+            }
+            out.push_str("In toplevel form:\n")
             cur_fn = ""
-            has_fn_header = false
+            section = 1
         }
         let line = format_diag_line(
             diags[i].file,
@@ -255,8 +259,12 @@ pub fn set_error_on_warn_flag(mut vm: runtime.gc.Vm, enabled: bool) {
     }
 }
 
-/// Computes GNU Emacs `byte-compile-dest-file` output path (`foo.el` -> `foo.elc`, else `path.elc`).
+/// Computes GNU Emacs `byte-compile-dest-file` output path (`foo.el` / `foo.el.gz` -> `foo.elc`, else `path.elc`).
 pub fn elc_path_for(el_path: str) -> str {
+    if el_path.ends_with(".el.gz") {
+        let stem: view str = el_path[0..el_path.len() - 3]
+        return "${stem}c"
+    }
     if el_path.ends_with(".el") {
         return "${el_path}c"
     }
@@ -400,7 +408,13 @@ pub fn compile_file_with_diag(
     }
     let data = match try std.sys.Fs.read(src_path) {
         .Ok(bs) => bs,
-        .Err(_) => {
+        .Err(ioe) => {
+            let reason = match ioe.kind {
+                .NotFound => "No such file or directory",
+                .Denied => "Permission denied",
+                .IsDir => "Is a directory",
+                _ => "I/O error",
+            }
             let diags: Vec<DiagRecord> = Vec.with_capacity(1)
             diags.push(DiagRecord {
                 file: src_path.clone(),
@@ -408,7 +422,7 @@ pub fn compile_file_with_diag(
                 col: 1,
                 level: .Error,
                 fn_name: "",
-                message: "Opening input file: No such file or directory, ${src_path}",
+                message: "Opening input file: ${reason}, ${src_path}",
                 warning: .None,
             })
             return CompileFileResult {
@@ -430,22 +444,73 @@ pub fn compile_file_with_diag(
     compile_source_with_diag(mut vm, src_path, data.view_of(), dest, src_opts)
 }
 
+priv fn stat_is_dir_follow(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind is .Symlink {
+            let resolved = std.sys.Fs.resolve(path)?
+            let st2 = std.sys.Fs.stat(resolved)?
+            return st2.kind is .Dir
+        }
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_diag_stderr(report: str) needs { std.sys.Stdio } {
+    if report.len() == 0 { return }
+    // `format_diag_report` already ends with `\n`; strip trailing `\n` before `eprintln` to avoid double blank lines.
+    if report.ends_with("\n") {
+        let trimmed: view str = report[0..report.len() - 1]
+        std.sys.Stdio.eprintln(trimmed.to_owned())
+    } else {
+        std.sys.Stdio.eprintln(report)
+    }
+}
+
 /// GNU Emacs 32 `batch-byte-compile` driver suitable for `cli/main.blood` (`-f batch-byte-compile`).
-/// Compiles each source file in `paths`, writes GNU Emacs 32 formatted diagnostics to stderr,
-/// and returns exit status `0` iff all files compiled cleanly (`1` if any failed or tripped
-/// `byte-compile-error-on-warn`).
+/// Compiles each source file (or all `.el` files inside any directory argument, matching `bytecomp.el:5760`),
+/// writes GNU Emacs 32 formatted diagnostics to stderr, and returns exit status `0` iff all files compiled
+/// cleanly (`1` if any failed or tripped `byte-compile-error-on-warn`).
 pub fn batch_byte_compile(
     mut vm: runtime.gc.Vm,
     paths: [str],
     optimize: bool
 ) -> BatchCompileResult needs { std.sys.Fs, std.sys.Stdio } {
     let eow = read_error_on_warn_flag(vm)
-    let n = paths.len()
+    let work: Vec<str> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        let p = paths[i].clone()
+        if stat_is_dir_follow(p) {
+            match try std.sys.Fs.list(p) {
+                .Ok(entries) => {
+                    let el_files: Vec<str> = Vec.with_capacity(entries.len())
+                    for entry in entries {
+                        let ename = entry.name
+                        if !ename.starts_with(".") && ename.ends_with(".el") {
+                            let sep = if p.ends_with("/") { "" } else { "/" }
+                            el_files.push("${p}${sep}${ename}")
+                        }
+                    }
+                    el_files.sort()
+                    work.reserve(el_files.len())
+                    for ef in el_files {
+                        work.push(ef.clone())
+                    }
+                },
+                .Err(_) => {},
+            }
+        } else {
+            work.push(p)
+        }
+    }
+    let n = work.len()
     let results: Vec<CompileFileResult> = Vec.with_capacity(n)
     let ok_cnt: u64 = 0
     let fail_cnt: u64 = 0
     for i in 0..n {
-        let p = paths[i].clone()
+        let p = work[i].clone()
         let opts = CompileFileOptions {
             dest_path: .None,
             optimize: optimize,
@@ -453,10 +518,7 @@ pub fn batch_byte_compile(
         }
         let res = compile_file_with_diag(mut vm, p, opts)
         if !res.diagnostics.is_empty() {
-            let report = format_diag_report(res.diagnostics.view_of())
-            if report.len() > 0 {
-                std.sys.Stdio.eprintln(report)
-            }
+            write_diag_stderr(format_diag_report(res.diagnostics.view_of()))
         }
         if res.ok {
             ok_cnt += 1
