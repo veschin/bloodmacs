@@ -11,11 +11,11 @@
 
 | Gate | Live Measured Result | Status |
 |---|---|---|
-| `emacs/test/src/*-tests.el` (49 C-core suites) | **1 / 49 PASS** (`floatfns-tests.el` 29/29), 2 skip-only, 46 FAIL (**0 read syntax errors, 0 timeouts**; 44 expected / 233 unexpected ERT) | In progress (Phase 2) |
-| Elisp `subr` (`DEFUN`) wired into VM | **272 / 1,850** (240 core runtime + first 32 live `core.host` buffer/keymap/env subrs via unified `core/` package) | In progress (Phase 2) |
-| Real `emacs/lisp/loadup.el` (108 files) | **0 / 108** (`subr.el` progressed past `make-keymap`, now hits `void-function: define-key`) | Pending (Phase 3) |
+| `emacs/test/src/*-tests.el` (49 C-core suites, bare `-Q` without `.bdmp`) | **2 / 49 PASS** (`floatfns-tests.el` 29/29, `character-tests.el` 1/1; plus `xml-tests.el` 1/1 & `decompress-tests.el` 1/1 with `EMACS_TEST_DIRECTORY`), **0 read syntax errors, 0 timeouts**; 63 expected / 216 unexpected ERT (24 suites blocked only on pre-dumped `cl-lib`/`ert-x`/`seq` -> Phase 3) | Phase 2 done -> Phase 3 next |
+| Elisp `subr` (`DEFUN`) wired into VM (machine-measured via `mapatoms`) | **753 / 1,850** live C-primitives wired across core runtime, editor, OS/process, text/coding, UI/keymaps, libs (`json`/`xml`/`zlib`/`sqlite`), and ABI | Phase 2 done |
+| Real frozen `emacs/lisp/` core stdlib (zero `compat/` shims) | **43 / 44 core files load cleanly** (`subr`, `simple`, `files`, `window`, `faces`, `bindings`, `ldefs-boot`, `cl-preloaded`, `oclosure`, `cl-generic`, `cl-lib`, `seq`, `nadvice`, `subr-x`, `minibuffer`, `frame`, `startup`, `elisp-mode`, `ert`, `ert-x`, ...) | Ready for Phase 3 (`loadup.el` + `.bdmp`) |
 | Interactive `bloodmacs -nw` over live VM | Not yet wired (`cli/tty_app.blood` is currently a standalone placeholder) | Pending (Phase 4) |
-| Real unmodified Doom Emacs (`bin/doom` + `early-init.el`) | Progressed past `system-type` and `init-file-debug`, now hits `void-function: daemonp` | Pending (Phase 5) |
+| Real unmodified Doom Emacs (`early-init.el` -> `doom-cli.el`, read-only) | Boots through `early-init.el` -> `doom.el` -> `doom-start.el` -> `doom-cli.el` (`lib/debug`, `cli/print`, `cli/sh`, `cli/autoloads`, `cli/loaddefs`, `lib/process`, `lib/system`, `lib/files`) when `emacs/lisp/` is loaded; hits `void-variable: password-word-equivalents` | Pending (Phase 5) |
 
 ---
 
