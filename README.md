@@ -63,6 +63,8 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `regex-emacs.c` | 100% |
 | `syntax.c` | 100% |
 | `fileio.c` | 100% |
+| `inotify.c` | 100% |
+| `jka-compr.el` | 100% |
 | `filelock.c` | 100% |
 | `coding.c` | 100% |
 | `bidi.c` | 100% |
@@ -97,7 +99,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **82%** |
+| **Summary readiness** | **84%** |
 
 ---
 
@@ -169,6 +171,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `timer.el` | `run-at-time` + `cancel-timer` | 1k timers | 235,749,000 | **48,000** | **4,911×** |
 | `coding.c` | `decode` + `encode` UTF-8 CRLF | 50 MiB | 258,817,000 | **20,277,000** | **12.8×** |
 | `bidi.c` | UAX #9 bidi pass + mirroring | 4k mixed lines | 1,837,000 | **1,763,000** | **1.04×** |
+| `fileio.c` | `find-file-name-handler` miss | 100k local paths | 27,815,000 | **631,000** | **44.1×** |
+| `jka-compr.el` | transparent `.gz` write + read | 4 MiB file | 25,217,000 | **3,523,000** | **7.2×** |
+| `inotify.c` | `file-notify` add + rm watch | 200 dirs | 4,985,000 | **4,012,000** | **1.24×** |
 
 ### Memory (post-GC RSS)
 
