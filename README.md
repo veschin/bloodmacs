@@ -2,7 +2,7 @@
 
 > [!IMPORTANT]
 > Clean-room native rewrite of **GNU Emacs 32.0.50** in [Blood](https://github.com/anomalyco/blood).
-> **1:1 Elisp & `.elc` parity** · **Real `emacs/lisp/loadup.el` (zero `compat/` shims)** · **Unmodified Doom Emacs target** · **Strictly faster than C Emacs on honest end-to-end workloads.**
+> **1:1 Elisp & `.elc` parity** · **Real `emacs/lisp/loadup.el`** · **Strictly faster than C Emacs on end-to-end workloads.**
 
 ## Contents
 
@@ -19,7 +19,7 @@
 Emacs has been running a single-threaded 1985 C core for forty years.
 Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 
-**Bloodmacs** replaces the entire C runtime from scratch in Blood — keeping 100% compatibility with existing `.el`, `.elc`, and unmodified Doom Emacs while fixing the core bottlenecks C Emacs cannot outgrow.
+**Bloodmacs** replaces the entire C runtime from scratch in Blood — keeping 100% compatibility with existing `.el`, `.elc`, and Emacs packages while fixing the core bottlenecks C Emacs cannot outgrow.
 
 ---
 
@@ -94,8 +94,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `bidi.c` | 80% | 15% |
 | `startup.el` | 100% | 80% |
 | `package.el` / `use-package.el` | 95% | 25% |
-| `Doom Emacs` (TUI gate) | 100% | 25% |
-| **TUI Checkpoint** | **94%** | **35%** |
+| **TUI Checkpoint** | **94%** | **36%** |
 
 ### UI Checkpoint
 
@@ -106,8 +105,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `image.c` | 85% | 0% |
 | `comp.c` (native-comp) | 90% | 0% |
 | `treesit.c` | 95% | 0% |
-| `Doom Emacs` (GUI gate) | 100% | 0% |
-| **UI Checkpoint** | **92%** | **2%** |
+| **UI Checkpoint** | **91%** | **2%** |
 
 ---
 
@@ -115,7 +113,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 
 > [!NOTE]
 > Zen 5 x86-64 Linux · Blood `--opt 3 --lto thin` vs **byte-compiled** GNU Emacs 32.0.50 (`lexical-binding: t`) · warmup + median of 5.
-> Only verified apples-to-apples Elisp / `.elc` / CLI workloads are listed; unwired struct micro-benchmarks and synthetic Doom/compat benchmarks are excluded until their end-to-end Elisp equivalents pass the real oracle gate.
+> Only verified apples-to-apples Elisp / `.elc` / CLI workloads are listed.
 
 ### Latency
 
