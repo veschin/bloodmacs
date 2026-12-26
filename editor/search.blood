@@ -1,0 +1,812 @@
+namespace editor.search
+
+// Fast literal search (Boyer-Moore-Horspool + SIMD 1-byte scan) and Emacs `skip-chars-*`.
+// Pure `[u8]` slice APIs compose zero-copy over both halves of `GapBuf` and Lisp strings.
+
+/// Boyer-Moore-Horspool bad-character shift table (`Vec<u64>` of 256 entries).
+pub struct BmhTable {
+    pub skip: Vec<u64>
+    pub needle_len: u64
+    pub case_fold: bool
+}
+
+priv fn all_ascii(bs: [u8]) -> bool {
+    for i in 0..bs.len() {
+        if bs[i] >= 128 { return false }
+    }
+    true
+}
+
+/// Builds a forward Boyer-Moore-Horspool bad-character table for `needle`.
+pub fn BmhTable.build_forward(needle: [u8], case_fold: bool) -> BmhTable {
+    let m = needle.len()
+    let skip: Vec<u64> = Vec.filled(256, m)
+    if m > 1 {
+        let last = m - 1
+        for i in 0..last {
+            let shift = last - i
+            let b = needle[i]
+            if case_fold && b < 128 {
+                let lo = editor.casefiddle.fold_ascii_byte(b)
+                skip[lo.to_u64()] = shift
+                if lo >= 'a' && lo <= 'z' {
+                    skip[(lo - 32).to_u64()] = shift
+                }
+            } else {
+                skip[b.to_u64()] = shift
+            }
+        }
+    }
+    BmhTable { skip: skip, needle_len: m, case_fold: case_fold }
+}
+
+/// Builds a reverse Boyer-Moore-Horspool bad-character table for backward search.
+pub fn BmhTable.build_backward(needle: [u8], case_fold: bool) -> BmhTable {
+    let m = needle.len()
+    let skip: Vec<u64> = Vec.filled(256, m)
+    if m > 1 {
+        let i = m - 1
+        while i > 0 {
+            let b = needle[i]
+            if case_fold && b < 128 {
+                let lo = editor.casefiddle.fold_ascii_byte(b)
+                skip[lo.to_u64()] = i
+                if lo >= 'a' && lo <= 'z' {
+                    skip[(lo - 32).to_u64()] = i
+                }
+            } else {
+                skip[b.to_u64()] = i
+            }
+            i -= 1
+        }
+    }
+    BmhTable { skip: skip, needle_len: m, case_fold: case_fold }
+}
+
+/// Case-folded UTF-8 prefix match of `needle` at `haystack[pos..]`.
+/// Returns `.Some(end_pos)` if matched, `.None` otherwise.
+priv fn match_utf8_fold_at(haystack: [u8], pos: u64, bound: u64, needle: [u8]) -> Option<u64> {
+    let hp = pos
+    let np: u64 = 0
+    while np < needle.len() {
+        if hp >= bound { return .None }
+        let hb = haystack[hp]
+        let nb = needle[np]
+        if hb < 128 && nb < 128 {
+            if editor.casefiddle.fold_ascii_byte(hb) != editor.casefiddle.fold_ascii_byte(nb) {
+                return .None
+            }
+            hp += 1
+            np += 1
+        } else {
+            let hd = editor.casefiddle.decode_utf8(haystack, hp)
+            let nd = editor.casefiddle.decode_utf8(needle, np)
+            if hd.1 == 0 || nd.1 == 0 { return .None }
+            if hp + hd.1 > bound { return .None }
+            if editor.casefiddle.case_fold_char(hd.0) != editor.casefiddle.case_fold_char(nd.0) {
+                return .None
+            }
+            hp += hd.1
+            np += nd.1
+        }
+    }
+    .Some(hp)
+}
+
+/// Searches `haystack[start..bound]` forward for `needle`.
+/// Returns the byte offset of the start of the first match, or `.None`.
+/// Uses AVX2 `std.simd.u8x32` two-byte SIMD probing (zero heap allocations, 32 bytes/iter)
+/// for both exact and ASCII case-folded multi-byte needles, and `std.bytes.find_byte` for 1-byte needles.
+@overflow(wrap)
+pub fn search_forward_bytes(haystack: [u8], needle: [u8], start: u64, bound: u64, case_fold: bool) -> Option<u64> {
+    let hlen = haystack.len()
+    let s = if start > hlen { hlen } else { start }
+    let hi = if bound > hlen { hlen } else { bound }
+    let m = needle.len()
+    if s > hi { return .None }
+    if m == 0 { return .Some(s) }
+    if !case_fold {
+        if m > hi - s { return .None }
+        if m == 1 {
+            let p = std.bytes.find_byte(haystack, s, hi, needle[0])
+            return if p < hi { .Some(p) } else { .None }
+        }
+        let first_b = needle[0]
+        let last = m - 1
+        let last_b = needle[last]
+        let lim = hi - m
+        let pos = s
+        // AVX2 `u8x32` two-byte SIMD fast path (first + last needle byte in parallel, 0 allocs!)
+        if pos <= lim && (lim - pos) >= 31 {
+            let v_first = std.simd.u8x32.splat(first_b)
+            let v_last = std.simd.u8x32.splat(last_b)
+            let simd_lim = lim - 31
+            while pos <= simd_lim {
+                let b0 = std.simd.u8x32.load_slice(haystack, pos)
+                let b1 = std.simd.u8x32.load_slice(haystack, pos + last)
+                let hits = std.simd.boolx32.bitmask(b0 == v_first) & std.simd.boolx32.bitmask(b1 == v_last)
+                while hits != 0u32 {
+                    let tz = std.u32.trailing_zeros(hits).to_u64()
+                    let cand = pos + tz
+                    let j: u64 = 1
+                    while j < last && haystack[cand + j] == needle[j] {
+                        j += 1
+                    }
+                    if j == last { return .Some(cand) }
+                    hits = hits & (hits - 1u32)
+                }
+                pos += 32
+            }
+        }
+        // Scalar tail for final < 32 positions
+        while pos <= lim {
+            if haystack[pos] == first_b && haystack[pos + last] == last_b {
+                let j: u64 = 1
+                while j < last && haystack[pos + j] == needle[j] {
+                    j += 1
+                }
+                if j == last { return .Some(pos) }
+            }
+            pos += 1
+        }
+        return .None
+    }
+    // Case-folded ASCII SIMD fast path
+    if all_ascii(needle) {
+        if m > hi - s { return .None }
+        if m == 1 {
+            let lo = editor.casefiddle.fold_ascii_byte(needle[0])
+            if lo < 'a' || lo > 'z' {
+                let p = std.bytes.find_byte(haystack, s, hi, lo)
+                return if p < hi { .Some(p) } else { .None }
+            }
+            let up = lo - 32
+            let p = s
+            while p < hi {
+                let b = haystack[p]
+                if b == lo || b == up { return .Some(p) }
+                p += 1
+            }
+            return .None
+        }
+        let first_lo = editor.casefiddle.fold_ascii_byte(needle[0])
+        let last = m - 1
+        let last_lo = editor.casefiddle.fold_ascii_byte(needle[last])
+        let lim = hi - m
+        let pos = s
+        if pos <= lim && (lim - pos) >= 31 {
+            let v_first = std.simd.u8x32.splat(first_lo)
+            let v_last = std.simd.u8x32.splat(last_lo)
+            let simd_lim = lim - 31
+            while pos <= simd_lim {
+                let b0 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(haystack, pos))
+                let b1 = std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(haystack, pos + last))
+                let hits = std.simd.boolx32.bitmask(b0 == v_first) & std.simd.boolx32.bitmask(b1 == v_last)
+                while hits != 0u32 {
+                    let tz = std.u32.trailing_zeros(hits).to_u64()
+                    let cand = pos + tz
+                    let j: u64 = 1
+                    while j < last
+                        && editor.casefiddle.fold_ascii_byte(haystack[cand + j])
+                            == editor.casefiddle.fold_ascii_byte(needle[j])
+                    {
+                        j += 1
+                    }
+                    if j == last { return .Some(cand) }
+                    hits = hits & (hits - 1u32)
+                }
+                pos += 32
+            }
+        }
+        while pos <= lim {
+            if editor.casefiddle.fold_ascii_byte(haystack[pos]) == first_lo
+                && editor.casefiddle.fold_ascii_byte(haystack[pos + last]) == last_lo
+            {
+                let j: u64 = 1
+                while j < last
+                    && editor.casefiddle.fold_ascii_byte(haystack[pos + j])
+                        == editor.casefiddle.fold_ascii_byte(needle[j])
+                {
+                    j += 1
+                }
+                if j == last { return .Some(pos) }
+            }
+            pos += 1
+        }
+        return .None
+    }
+    // Case-folded multibyte Unicode path
+    let pos = s
+    while pos < hi {
+        if match_utf8_fold_at(haystack, pos, hi, needle) is .Some(_) {
+            return .Some(pos)
+        }
+        let step = editor.casefiddle.decode_utf8(haystack, pos).1
+        pos += if step > 0 { step } else { 1 }
+    }
+    .None
+}
+
+/// Searches `haystack[bound..start]` backward for `needle`.
+/// Returns the byte offset of the start of the rightmost match whose end is `<= start` and start is `>= bound`.
+pub fn search_backward_bytes(haystack: [u8], needle: [u8], start: u64, bound: u64, case_fold: bool) -> Option<u64> {
+    let hlen = haystack.len()
+    let hi = if start > hlen { hlen } else { start }
+    let lo = if bound > hlen { hlen } else { bound }
+    let m = needle.len()
+    if lo > hi { return .None }
+    if m == 0 { return .Some(hi) }
+    if !case_fold {
+        if m > hi - lo { return .None }
+        if m == 1 {
+            let target = needle[0]
+            let p = hi
+            while p > lo {
+                p -= 1
+                if haystack[p] == target { return .Some(p) }
+            }
+            return .None
+        }
+        let tbl = BmhTable.build_backward(needle, false)
+        let first_b = needle[0]
+        let pos = hi - m
+        while true {
+            let hb = haystack[pos]
+            if hb == first_b {
+                let j: u64 = 1
+                while j < m && haystack[pos + j] == needle[j] {
+                    j += 1
+                }
+                if j == m { return .Some(pos) }
+            }
+            let step = tbl.skip[hb.to_u64()]
+            if pos < lo + step { break }
+            pos -= step
+        }
+        return .None
+    }
+    // Case-folded ASCII fast path
+    if all_ascii(needle) {
+        if m > hi - lo { return .None }
+        if m == 1 {
+            let lo_b = editor.casefiddle.fold_ascii_byte(needle[0])
+            let up_b = if lo_b >= 'a' && lo_b <= 'z' { lo_b - 32 } else { lo_b }
+            let p = hi
+            while p > lo {
+                p -= 1
+                let b = haystack[p]
+                if b == lo_b || b == up_b { return .Some(p) }
+            }
+            return .None
+        }
+        let tbl = BmhTable.build_backward(needle, true)
+        let first_lo = editor.casefiddle.fold_ascii_byte(needle[0])
+        let pos = hi - m
+        while true {
+            let hb = haystack[pos]
+            if editor.casefiddle.fold_ascii_byte(hb) == first_lo {
+                let j: u64 = 1
+                while j < m
+                    && editor.casefiddle.fold_ascii_byte(haystack[pos + j])
+                        == editor.casefiddle.fold_ascii_byte(needle[j])
+                {
+                    j += 1
+                }
+                if j == m { return .Some(pos) }
+            }
+            let step = tbl.skip[hb.to_u64()]
+            if pos < lo + step { break }
+            pos -= step
+        }
+        return .None
+    }
+    // Case-folded multibyte Unicode backward scan
+    let pos = hi
+    while pos > lo {
+        pos = editor.casefiddle.prev_utf8_pos(haystack, pos)
+        if pos < lo { break }
+        if match_utf8_fold_at(haystack, pos, hi, needle) is .Some(_) {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+/// Helper reading byte `idx` across two contiguous logical slices `(left, right)` without copying.
+@inline(always)
+priv fn split_byte(left: [u8], right: [u8], idx: u64) -> u8 {
+    if idx < left.len() { left[idx] } else { right[idx - left.len()] }
+}
+
+/// Decodes one UTF-8 scalar across two contiguous logical slices `(left, right)` without copying.
+@overflow(wrap)
+priv fn decode_utf8_split(left: [u8], right: [u8], pos: u64, bound: u64) -> (u32, u64) {
+    if pos >= bound { return (0, 0) }
+    let b0 = split_byte(left, right, pos)
+    if b0 < 128 { return (b0.to_u32(), 1) }
+    let rem = bound - pos
+    if b0 >= 194 && b0 <= 223 && rem >= 2 {
+        let b1 = split_byte(left, right, pos + 1)
+        if (b1 & 192) == 128 {
+            let cp = ((b0 & 31).to_u32() << 6) | (b1 & 63).to_u32()
+            return (cp, 2)
+        }
+    }
+    if b0 >= 224 && b0 <= 239 && rem >= 3 {
+        let b1 = split_byte(left, right, pos + 1)
+        let b2 = split_byte(left, right, pos + 2)
+        if (b1 & 192) == 128 && (b2 & 192) == 128 {
+            let cp = ((b0 & 15).to_u32() << 12) | ((b1 & 63).to_u32() << 6) | (b2 & 63).to_u32()
+            if cp >= 2048 && !(cp >= 55296 && cp <= 57343) {
+                return (cp, 3)
+            }
+        }
+    }
+    if b0 >= 240 && b0 <= 244 && rem >= 4 {
+        let b1 = split_byte(left, right, pos + 1)
+        let b2 = split_byte(left, right, pos + 2)
+        let b3 = split_byte(left, right, pos + 3)
+        if (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128 {
+            let cp = ((b0 & 7).to_u32() << 18)
+                | ((b1 & 63).to_u32() << 12)
+                | ((b2 & 63).to_u32() << 6)
+                | (b3 & 63).to_u32()
+            if cp >= 65536 && cp <= 1114111 {
+                return (cp, 4)
+            }
+        }
+    }
+    (4194048u32 + b0.to_u32(), 1)
+}
+
+/// Case-folded UTF-8 prefix match of `needle` across two logical slices `(left, right)` at `pos`.
+priv fn match_utf8_fold_split_at(
+    left: [u8],
+    right: [u8],
+    pos: u64,
+    bound: u64,
+    needle: [u8],
+) -> Option<u64> {
+    let hp = pos
+    let np: u64 = 0
+    while np < needle.len() {
+        if hp >= bound { return .None }
+        let hb = split_byte(left, right, hp)
+        let nb = needle[np]
+        if hb < 128 && nb < 128 {
+            if editor.casefiddle.fold_ascii_byte(hb) != editor.casefiddle.fold_ascii_byte(nb) {
+                return .None
+            }
+            hp += 1
+            np += 1
+        } else {
+            let hd = decode_utf8_split(left, right, hp, bound)
+            let nd = editor.casefiddle.decode_utf8(needle, np)
+            if hd.1 == 0 || nd.1 == 0 { return .None }
+            if hp + hd.1 > bound { return .None }
+            if editor.casefiddle.case_fold_char(hd.0) != editor.casefiddle.case_fold_char(nd.0) {
+                return .None
+            }
+            hp += hd.1
+            np += nd.1
+        }
+    }
+    .Some(hp)
+}
+
+/// Zero-copy literal forward search across both halves `(left, right)` of a `GapBuf`.
+pub fn search_forward_split(
+    left: [u8],
+    right: [u8],
+    needle: [u8],
+    start: u64,
+    bound: u64,
+    case_fold: bool,
+) -> Option<u64> {
+    let total = left.len() + right.len()
+    let s = if start > total { total } else { start }
+    let hi = if bound > total { total } else { bound }
+    let m = needle.len()
+    if s > hi { return .None }
+    if m == 0 { return .Some(s) }
+    let multibyte_fold = case_fold && !all_ascii(needle)
+    if !multibyte_fold && m > hi - s { return .None }
+    let llen = left.len()
+    // 1. Wholly inside `left`
+    if s < llen {
+        let lhi = if hi < llen { hi } else { llen }
+        if search_forward_bytes(left, needle, s, lhi, case_fold) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    // 2. Straddling the gap boundary (`left` -> `right`)
+    if s < llen && hi > llen {
+        if multibyte_fold {
+            // A folded multibyte needle can expand up to 4 bytes per needle byte in haystack.
+            let max_span = m * 4
+            let min_start = if llen > max_span { llen - max_span } else { 0 }
+            let cross_start = if s > min_start { s } else { min_start }
+            let pos = cross_start
+            while pos < llen {
+                if match_utf8_fold_split_at(left, right, pos, hi, needle) is .Some(_) {
+                    return .Some(pos)
+                }
+                let step = editor.casefiddle.decode_utf8(left, pos).1
+                pos += if step > 0 { step } else { 1 }
+            }
+        } else if m > 1 {
+            let min_start = if llen + 1 > m { llen + 1 - m } else { 0 }
+            let cross_start = if s > min_start { s } else { min_start }
+            let cross_end = if hi - m + 1 < llen { hi - m + 1 } else { llen }
+            let pos = cross_start
+            while pos < cross_end {
+                let j: u64 = 0
+                while j < m {
+                    let hb = split_byte(left, right, pos + j)
+                    let nb = needle[j]
+                    let eq = if case_fold {
+                        editor.casefiddle.fold_ascii_byte(hb) == editor.casefiddle.fold_ascii_byte(nb)
+                    } else {
+                        hb == nb
+                    }
+                    if !eq { break }
+                    j += 1
+                }
+                if j == m { return .Some(pos) }
+                pos += 1
+            }
+        }
+    }
+    // 3. Wholly inside `right`
+    if hi > llen {
+        let rs = if s > llen { s - llen } else { 0 }
+        let rhi = hi - llen
+        if search_forward_bytes(right, needle, rs, rhi, case_fold) is .Some(p) {
+            return .Some(llen + p)
+        }
+    }
+    .None
+}
+
+/// Zero-copy literal backward search across both halves `(left, right)` of a `GapBuf`.
+pub fn search_backward_split(
+    left: [u8],
+    right: [u8],
+    needle: [u8],
+    start: u64,
+    bound: u64,
+    case_fold: bool,
+) -> Option<u64> {
+    let total = left.len() + right.len()
+    let hi = if start > total { total } else { start }
+    let lo = if bound > total { total } else { bound }
+    let m = needle.len()
+    if lo > hi { return .None }
+    if m == 0 { return .Some(hi) }
+    let multibyte_fold = case_fold && !all_ascii(needle)
+    if !multibyte_fold && m > hi - lo { return .None }
+    let llen = left.len()
+    // 1. Wholly inside `right`
+    if hi > llen {
+        let rlo = if lo > llen { lo - llen } else { 0 }
+        let rhi = hi - llen
+        if search_backward_bytes(right, needle, rhi, rlo, case_fold) is .Some(p) {
+            return .Some(llen + p)
+        }
+    }
+    // 2. Straddling the gap boundary (`left` -> `right`)
+    if lo < llen && hi > llen {
+        if multibyte_fold {
+            let max_span = m * 4
+            let min_start = if llen > max_span { llen - max_span } else { 0 }
+            let cross_lo = if lo > min_start { lo } else { min_start }
+            let pos = llen
+            while pos > cross_lo {
+                pos = editor.casefiddle.prev_utf8_pos(left, pos)
+                if pos < cross_lo { break }
+                if match_utf8_fold_split_at(left, right, pos, hi, needle) is .Some(_) {
+                    return .Some(pos)
+                }
+            }
+        } else if m > 1 {
+            let min_start = if llen + 1 > m { llen + 1 - m } else { 0 }
+            let cross_lo = if lo > min_start { lo } else { min_start }
+            let max_start = if hi >= m { hi - m } else { 0 }
+            let cross_hi = if max_start < llen { max_start } else { llen - 1 }
+            if cross_lo <= cross_hi {
+                let pos = cross_hi
+                while true {
+                    let j: u64 = 0
+                    while j < m {
+                        let hb = split_byte(left, right, pos + j)
+                        let nb = needle[j]
+                        let eq = if case_fold {
+                            editor.casefiddle.fold_ascii_byte(hb) == editor.casefiddle.fold_ascii_byte(nb)
+                        } else {
+                            hb == nb
+                        }
+                        if !eq { break }
+                        j += 1
+                    }
+                    if j == m { return .Some(pos) }
+                    if pos == cross_lo { break }
+                    pos -= 1
+                }
+            }
+        }
+    }
+    // 3. Wholly inside `left`
+    if lo < llen {
+        let lhi = if hi < llen { hi } else { llen }
+        if search_backward_bytes(left, needle, lhi, lo, case_fold) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+// =========================================================================
+// Emacs `skip-chars-forward` / `skip-chars-backward` (1:1 with syntax.c)
+// =========================================================================
+
+@derive(Copy)
+priv struct SkipRange {
+    pub lo: u32
+    pub hi: u32
+}
+
+priv const SKIP_POSIX_ALPHA: u32 = 1
+priv const SKIP_POSIX_DIGIT: u32 = 2
+priv const SKIP_POSIX_SPACE: u32 = 4
+priv const SKIP_POSIX_ALNUM: u32 = 8
+priv const SKIP_POSIX_WORD: u32 = 16
+priv const SKIP_POSIX_UPPER: u32 = 32
+priv const SKIP_POSIX_LOWER: u32 = 64
+priv const SKIP_POSIX_XDIGIT: u32 = 128
+priv const SKIP_POSIX_BLANK: u32 = 256
+priv const SKIP_POSIX_PUNCT: u32 = 512
+priv const SKIP_POSIX_CNTRL: u32 = 1024
+priv const SKIP_POSIX_GRAPH: u32 = 2048
+priv const SKIP_POSIX_PRINT: u32 = 4096
+priv const SKIP_POSIX_ASCII: u32 = 8192
+priv const SKIP_POSIX_NONASCII: u32 = 16384
+
+priv struct SkipSet {
+    pub ascii: Vec<u8>
+    pub ranges: Vec<SkipRange>
+    pub posix_mask: u32
+    pub negate: bool
+}
+
+priv fn match_posix_name(spec: [u8], pos: u64, name: [u8]) -> bool {
+    // Expects `[:<name>:]` at `pos`
+    let total = 2 + name.len() + 2
+    if pos + total > spec.len() { return false }
+    if spec[pos] != '[' || spec[pos + 1] != ':' { return false }
+    for i in 0..name.len() {
+        if spec[pos + 2 + i] != name[i] { return false }
+    }
+    spec[pos + 2 + name.len()] == ':' && spec[pos + 3 + name.len()] == ']'
+}
+
+priv fn apply_posix_class_skip(mut ascii: Vec<u8>, kind: u32) {
+    if kind == SKIP_POSIX_NONASCII { return }
+    for c in 0..128u64 {
+        let b = c.to_u8()
+        let hit = if kind == SKIP_POSIX_ALPHA {
+            (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        } else if kind == SKIP_POSIX_DIGIT {
+            b >= '0' && b <= '9'
+        } else if kind == SKIP_POSIX_SPACE {
+            b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8 || b == 11u8
+        } else if kind == SKIP_POSIX_ALNUM {
+            (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        } else if kind == SKIP_POSIX_WORD {
+            // GNU Emacs standard-syntax-table word constituents (a-z, A-Z, 0-9, $, %; NOT '_')
+            (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+                || b == '$' || b == '%'
+        } else if kind == SKIP_POSIX_UPPER {
+            b >= 'A' && b <= 'Z'
+        } else if kind == SKIP_POSIX_LOWER {
+            b >= 'a' && b <= 'z'
+        } else if kind == SKIP_POSIX_XDIGIT {
+            (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        } else if kind == SKIP_POSIX_BLANK {
+            b == ' ' || b == '\t'
+        } else if kind == SKIP_POSIX_PUNCT {
+            b >= 33 && b <= 126
+                && !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9'))
+        } else if kind == SKIP_POSIX_CNTRL {
+            b < 32 || b == 127
+        } else if kind == SKIP_POSIX_GRAPH {
+            b >= 33 && b <= 126
+        } else if kind == SKIP_POSIX_PRINT {
+            b >= 32 && b <= 126
+        } else if kind == SKIP_POSIX_ASCII {
+            true
+        } else {
+            false
+        }
+        if hit { ascii[c] = 1 }
+    }
+}
+
+priv fn skip_posix_matches_unicode(mask: u32, cp: u32) -> bool {
+    if mask == 0 { return false }
+    // Raw Emacs 8-bit bytes (0x3FFF80..0x3FFFFF) are not Unicode letters/word chars.
+    if cp >= 4194176 {
+        return (mask & SKIP_POSIX_NONASCII) != 0
+    }
+    if (mask & SKIP_POSIX_NONASCII) != 0 && cp >= 128 { return true }
+    if (mask & SKIP_POSIX_UPPER) != 0 && editor.casefiddle.is_upper_char(cp) { return true }
+    if (mask & SKIP_POSIX_LOWER) != 0 && editor.casefiddle.is_lower_char(cp) { return true }
+    if (mask & SKIP_POSIX_ALPHA) != 0
+        && (editor.casefiddle.is_upper_char(cp) || editor.casefiddle.is_lower_char(cp))
+    {
+        return true
+    }
+    if (mask & SKIP_POSIX_ALNUM) != 0 && editor.casefiddle.is_word_char(cp) { return true }
+    if (mask & SKIP_POSIX_WORD) != 0 && editor.casefiddle.is_word_char(cp) { return true }
+    if (mask & (SKIP_POSIX_SPACE | SKIP_POSIX_BLANK)) != 0
+        && (cp == 160 || (cp >= 8192 && cp <= 8202) || cp == 12288)
+    {
+        return true
+    }
+    if (mask & (SKIP_POSIX_GRAPH | SKIP_POSIX_PRINT)) != 0 && cp >= 128 { return true }
+    false
+}
+
+priv fn parse_skip_spec(spec: [u8]) -> SkipSet {
+    let ascii: Vec<u8> = Vec.filled(256, 0u8)
+    let ranges: Vec<SkipRange> = Vec.with_capacity(4)
+    let posix_mask: u32 = 0
+    let negate: bool = false
+    let i: u64 = 0
+    if i < spec.len() && spec[0] == '^' {
+        negate = true
+        i = 1
+    }
+    while i < spec.len() {
+        // Optional POSIX classes inside skip-chars spec (supported in GNU Emacs 24+)
+        if spec[i] == '[' && i + 1 < spec.len() && spec[i + 1] == ':' {
+            if match_posix_name(spec, i, b"alpha") { posix_mask = posix_mask | SKIP_POSIX_ALPHA; apply_posix_class_skip(mut ascii, SKIP_POSIX_ALPHA); i += 9; continue }
+            if match_posix_name(spec, i, b"digit") { posix_mask = posix_mask | SKIP_POSIX_DIGIT; apply_posix_class_skip(mut ascii, SKIP_POSIX_DIGIT); i += 9; continue }
+            if match_posix_name(spec, i, b"space") { posix_mask = posix_mask | SKIP_POSIX_SPACE; apply_posix_class_skip(mut ascii, SKIP_POSIX_SPACE); i += 9; continue }
+            if match_posix_name(spec, i, b"alnum") { posix_mask = posix_mask | SKIP_POSIX_ALNUM; apply_posix_class_skip(mut ascii, SKIP_POSIX_ALNUM); i += 9; continue }
+            if match_posix_name(spec, i, b"word")  { posix_mask = posix_mask | SKIP_POSIX_WORD; apply_posix_class_skip(mut ascii, SKIP_POSIX_WORD); i += 8; continue }
+            if match_posix_name(spec, i, b"upper") { posix_mask = posix_mask | SKIP_POSIX_UPPER; apply_posix_class_skip(mut ascii, SKIP_POSIX_UPPER); i += 9; continue }
+            if match_posix_name(spec, i, b"lower") { posix_mask = posix_mask | SKIP_POSIX_LOWER; apply_posix_class_skip(mut ascii, SKIP_POSIX_LOWER); i += 9; continue }
+            if match_posix_name(spec, i, b"xdigit") { posix_mask = posix_mask | SKIP_POSIX_XDIGIT; apply_posix_class_skip(mut ascii, SKIP_POSIX_XDIGIT); i += 10; continue }
+            if match_posix_name(spec, i, b"blank") { posix_mask = posix_mask | SKIP_POSIX_BLANK; apply_posix_class_skip(mut ascii, SKIP_POSIX_BLANK); i += 9; continue }
+            if match_posix_name(spec, i, b"punct") { posix_mask = posix_mask | SKIP_POSIX_PUNCT; apply_posix_class_skip(mut ascii, SKIP_POSIX_PUNCT); i += 9; continue }
+            if match_posix_name(spec, i, b"cntrl") { posix_mask = posix_mask | SKIP_POSIX_CNTRL; apply_posix_class_skip(mut ascii, SKIP_POSIX_CNTRL); i += 9; continue }
+            if match_posix_name(spec, i, b"graph") { posix_mask = posix_mask | SKIP_POSIX_GRAPH; apply_posix_class_skip(mut ascii, SKIP_POSIX_GRAPH); i += 9; continue }
+            if match_posix_name(spec, i, b"print") { posix_mask = posix_mask | SKIP_POSIX_PRINT; apply_posix_class_skip(mut ascii, SKIP_POSIX_PRINT); i += 9; continue }
+            if match_posix_name(spec, i, b"ascii") { posix_mask = posix_mask | SKIP_POSIX_ASCII; apply_posix_class_skip(mut ascii, SKIP_POSIX_ASCII); i += 9; continue }
+            if match_posix_name(spec, i, b"nonascii") { posix_mask = posix_mask | SKIP_POSIX_NONASCII; i += 12; continue }
+        }
+        let c1: u32 = 0
+        if spec[i] == '\\' {
+            i += 1
+            if i >= spec.len() { break }
+            let d = editor.casefiddle.decode_utf8(spec, i)
+            c1 = d.0
+            i += if d.1 > 0 { d.1 } else { 1 }
+        } else {
+            let d = editor.casefiddle.decode_utf8(spec, i)
+            c1 = d.0
+            i += if d.1 > 0 { d.1 } else { 1 }
+        }
+        if i + 1 < spec.len() && spec[i] == '-' {
+            i += 1
+            let c2: u32 = 0
+            if spec[i] == '\\' && i + 1 < spec.len() {
+                i += 1
+            }
+            let d2 = editor.casefiddle.decode_utf8(spec, i)
+            c2 = d2.0
+            i += if d2.1 > 0 { d2.1 } else { 1 }
+            if c1 <= c2 {
+                if c2 < 256 {
+                    let k = c1.to_u64()
+                    let end_k = c2.to_u64()
+                    while k <= end_k {
+                        ascii[k] = 1
+                        k += 1
+                    }
+                } else {
+                    if c1 < 256 {
+                        let k = c1.to_u64()
+                        while k < 256 {
+                            ascii[k] = 1
+                            k += 1
+                        }
+                    }
+                    ranges.push(SkipRange { lo: c1, hi: c2 })
+                }
+            }
+        } else {
+            if c1 < 256 {
+                ascii[c1.to_u64()] = 1
+            } else {
+                ranges.push(SkipRange { lo: c1, hi: c1 })
+            }
+        }
+    }
+    SkipSet { ascii: ascii, ranges: ranges, posix_mask: posix_mask, negate: negate }
+}
+
+priv fn skip_set_contains(set: SkipSet, cp: u32) -> bool {
+    let hit = if cp < 128 {
+        set.ascii[cp.to_u64()] != 0
+    } else if cp < 256 {
+        set.ascii[cp.to_u64()] != 0 || skip_posix_matches_unicode(set.posix_mask, cp)
+    } else if skip_posix_matches_unicode(set.posix_mask, cp) {
+        true
+    } else {
+        for i in 0..set.ranges.len() {
+            let r = set.ranges[i]
+            if cp >= r.lo && cp <= r.hi {
+                break true
+            }
+        } else {
+            false
+        }
+    }
+    if set.negate { !hit } else { hit }
+}
+
+/// Skips forward from `start` up to `bound` while characters match `spec` (supports leading `^`,
+/// `\\` escapes, `a-z` ranges, and POSIX classes `[:alpha:]` etc. 1:1 with Emacs 32).
+/// Returns the resulting byte position (`start <= pos <= bound`).
+pub fn skip_chars_forward(buf: [u8], start: u64, bound: u64, spec: [u8]) -> u64 {
+    let blen = buf.len()
+    let pos = if start > blen { blen } else { start }
+    let hi = if bound > blen { blen } else { bound }
+    if pos >= hi { return pos }
+    let set = parse_skip_spec(spec)
+    while pos < hi {
+        let b = buf[pos]
+        if b < 128 {
+            let hit = set.ascii[b.to_u64()] != 0
+            let ok = if set.negate { !hit } else { hit }
+            if !ok { break }
+            pos += 1
+        } else {
+            let dec = editor.casefiddle.decode_utf8(buf, pos)
+            let step = if dec.1 > 0 { dec.1 } else { 1 }
+            if pos + step > hi { break }
+            if !skip_set_contains(set, dec.0) { break }
+            pos += step
+        }
+    }
+    pos
+}
+
+/// Skips backward from `start` down to `bound` while characters match `spec` (supports leading `^`,
+/// `\\` escapes, `a-z` ranges, and POSIX classes 1:1 with Emacs 32).
+/// Returns the resulting byte position (`bound <= pos <= start`).
+pub fn skip_chars_backward(buf: [u8], start: u64, bound: u64, spec: [u8]) -> u64 {
+    let blen = buf.len()
+    let pos = if start > blen { blen } else { start }
+    let lo = if bound > blen { blen } else { bound }
+    if pos <= lo { return pos }
+    let set = parse_skip_spec(spec)
+    while pos > lo {
+        let prev = pos - 1
+        let b = buf[prev]
+        if b < 128 {
+            let hit = set.ascii[b.to_u64()] != 0
+            let ok = if set.negate { !hit } else { hit }
+            if !ok { break }
+            pos = prev
+        } else {
+            let cp_start = editor.casefiddle.prev_utf8_pos(buf, pos)
+            if cp_start < lo { break }
+            let dec = editor.casefiddle.decode_utf8(buf, cp_start)
+            if !skip_set_contains(set, dec.0) { break }
+            pos = cp_start
+        }
+    }
+    pos
+}

@@ -25,7 +25,7 @@
 
 - [x] 13 Буферный движок: gap-buffer, raw multibyte/unibyte байты и маркеры -- `tasks/13-buffer-gap-markers.md` -- G08 -> G13 -- `scenarios/13-buffer-gap-markers.feature`
 - [x] 14 Text properties (interval tree), overlays (`itree`), narrowing, locals и undo -- `tasks/14-textprops-overlays-undo.md` -- G13 -> G14 -- `scenarios/14-textprops-overlays-undo.feature`
-- [ ] 15 Поиск (SIMD `u8x32`), Emacs-регулярки, синтаксис и регистр -- `tasks/15-search-regex-syntax.md` -- G14 -> G15 -- `scenarios/15-search-regex-syntax.feature`
+- [x] 15 Поиск (SIMD `u8x32`), Emacs-регулярки, синтаксис и регистр -- `tasks/15-search-regex-syntax.md` -- G14 -> G15 -- `scenarios/15-search-regex-syntax.feature`
 - [x] 16 Файлы, базовые кодировки, атомарная запись (`fsync`+rename), lock/backup и ОС-слой -- `tasks/16-files-codings-os-core.md` -- G13 -> G16 -- `scenarios/16-files-codings-os-core.feature`
 - [ ] 17 Командный цикл, keymaps, `interactive`, минибуфер и completion -- `tasks/17-command-loop-keymaps-minibuffer.md` -- G15, G16 -> G17 -- `scenarios/17-command-loop-keymaps-minibuffer.feature`
 - [ ] 18 Терминальный бэкенд (`pkg/terminal`), окна/фреймы и 1-`write` дифф-redisplay -- `tasks/18-tty-terminal-redisplay.md` -- G17 -> G18 -- `scenarios/18-tty-terminal-redisplay.feature`

@@ -2,7 +2,7 @@
 id: "15"
 title: "Поиск (SIMD `u8x32`), Emacs-регулярки, синтаксис и регистр"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G14"]
 gate_out: "G15"
 tz: ["FR-04", "NFR-01", "NFR-03", "NFR-05", "NFR-10"]
@@ -36,4 +36,10 @@ G15: `search`/`regex-emacs`/`syntax`/`casefiddle` ERT зелёные, `bench-gat
 
 ## Verification evidence
 
-- pending
+
+- `blood check && blood lint editor && blood lint tests/editor-search && blood test` -> `ok: check`, `0 lint findings`, `137/137 PASS` (15 Task 15 tests incl. live GNU Emacs 32.0.50 differential oracle parity for literal search, gap-split Unicode case-fold, `skip-chars-*`, Emacs regex/fastmap/backrefs/`\c`/`(?N:)`/`replace-match`, C/Haskell/Elisp `parse-partial-sexp` all 10 fields, full 0..127 `emacs-lisp-mode-syntax-table`, `scan-lists`/`scan-sexps`, and Unicode `casefiddle`).
+- `./artifacts/tools/bench_gate` -> `GATE: PASS` (`41/41` workloads strictly `< 1.0x` vs byte-compiled GNU Emacs 32.0.50): `search_fwd_10mb = 143 us vs 2,192 us (6%, 15.3x, AVX2 u8x32)`, `re_search_10mb = 2,936 us vs 14,251 us (20%, 4.9x)`, `parse_ppss_10mb = 12,682 us vs 47,899 us (26%, 3.8x)`, `post_gc_rss = 45.9 vs 113.5 MiB`; `--planted-slow` exits `2`.
+- `RETRO-7`: `blood profile bench_gate.main --prove` -> `433 proved, 49 checked (100.0% loop-proved)`, `IPC = 4.84`, `fe = 12.6%`, `--alloc` `copy = 0` on all 15 static alloc relocs.
+- Independent adversarial RDD review (`8ddde355`): 3 Critical + 8 Major + 4 Minor defects fixed and re-audited -> `VERDICT: ACCEPT`; 2 consecutive clean passes verified; `.agents/skills/emacs-parity/SKILL.md` Section 7 updated.
+- blood check && blood lint editor && blood lint tests/editor-search && blood test && ./artifacts/tools/bench_gate | 137/137 PASS, 0 lint, 41/41 bench_gate PASS (search_fwd 6%, re_search 19%, parse_ppss 26%, RSS 46.9 vs 113.4 MiB), RETRO-7 100% loop-proved IPC 4.84 | P0.C search/regex/syntax/casefiddle complete
+

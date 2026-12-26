@@ -60,3 +60,19 @@ Every rule below was live-verified against `artifacts/oracle/install/bin/emacs` 
 - **`file-exists-p` vs `file-truename` on dangling symlinks:** `(file-exists-p dangling)` is `nil` (follows symlinks via `stat`); `(file-truename dangling)` succeeds and returns the resolved target path (matches `std.sys.Fs.resolve`).
 - **Atomic write + backup ordering:** Write & `fsync` the new sibling temp file (`OpenHow.CreateNew`) FIRST, ONLY THEN update backup `path~`, and finally `rename(tmp, path)` — so `ENOSPC`/`EIO` mid-write leaves BOTH original `path` AND prior backup `path~` 100% untouched.
 - **`.#lock` (`filelock.c:368-674`):** `unlock` verifies ownership (`I_OWN_IT`) before unlinking (never deletes a foreign live lock!); spoiled non-symlink `.#file` (e.g. a directory) or corrupt non-empty target fails `file-error` without deleting the spoiled entry; boot-time skew `> 1s` marks local locks stale even on recycled live PIDs.
+
+## 7. Search, Regex, Syntax & Casefiddle (Task 15)
+- **2-char comment style flags (`syntax.c:112-120`):** `'b'` applies ONLY to the **2nd char** of a 2-char comment starter (`COMSTART_SECOND`) and ONLY to the **1st char** of a 2-char comment ender (`COMEND_FIRST`); `'c'` is ORed across both chars (`bit 1`, style `2`, distinct from style `1` and `b+c = 3`, and distinct from generic `!`). Never OR `'b'` across both chars (breaks C/JS/Rust `/* \n */` vs `// \n`!).
+- **`emacs-lisp-mode-syntax-table` (`0..127`):** `.`, `@`, `{`, `}`, and control chars `0..8, 11, 13..31, 127` are `SYNTAX_SYMBOL` (3); `\f` (12) is `SYNTAX_WHITESPACE` (0); `#`, `'`, `,`, `` ` `` are plain `SYNTAX_QUOTE` (6) with NO `FLAG_PREFIX`.
+- **`scan-sexps` / `scan-lists`:** Does NOT reject mismatched paren pairs like `"(a]"` (`(scan-sexps 1 1) => 4`); going up `N` levels uses `count = -1, depth = N`. `SYNTAX_MATH` (`$`) does NOT open `in_string` in `parse-partial-sexp`.
+- **Emacs regex traps (`regex-emacs.c`):**
+  - `\{m,n\}?` is a greedy optional wrapper `(a\{m,n\})?` — NOT PCRE lazy interval (`(string-match "a\\{1,3\\}?" "baaaac") => (0 0)`, on `"aaa"` => `(0 3)`).
+  - `[[:word:]]` and `[[:space:]]` consult the runtime `SyntaxTable` even for ASCII (`_` is NOT word, `$` IS word in `standard-syntax-table`; `\n` is NOT space in `emacs-lisp-mode-syntax-table`).
+  - Fastmap for `[...]` MUST check Latin-1 `bits[2..4]` (`[é]`, `[ß]`) and disable fastmap for syntax-dependent `[:word:]`/`[:space:]`.
+  - `\ca` matches `32..=127` (graphic + space + DEL, NOT C0 controls like `\n`/`\0`). `\(?N:...\)` sets explicit group number `N` and advances counter to `max(cur, N)`. Support `> 9` capture groups dynamically.
+  - `replace-match` with `literal == nil` signals error on any unknown `\X` outside `\&`, `\\`, `\1..\9`.
+- **Unicode casefiddle & raw bytes:**
+  - `decode_utf8` maps raw invalid bytes `0x80..0xFF` to Emacs raw codepoints `0x3FFF80..0x3FFFFF` (never `128..255`, preventing Latin-1 collision).
+  - `(upcase ?\u0131) => 305` (`ı` unchanged by `upcase`), while `(capitalize "\u0131") => "I"`.
+  - Ligatures `ﬅ`/`ﬆ` (`U+FB05`/`U+FB06`) expand to `"ST"` / `"St"`; titlecase digraphs `ǅ`/`ǈ`/`ǋ`/`ǲ` preserve titlecase.
+  - Greek contextual final sigma (`Σ -> ς`) skips `Case_Ignorable` combining marks (`(downcase "Α\u0301Σ") => "α\u0301ς"`).

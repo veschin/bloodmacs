@@ -731,12 +731,14 @@ priv struct Bench16Paths {
     f50: str
     f50_out: str
     f50_em: str
+    f10m: str
 }
 
 priv fn cleanup_bench16(p: Bench16Paths) needs { std.sys.Fs } {
     let _ = os_layer.fileio.delete_file(p.f50)
     let _ = os_layer.fileio.delete_file(p.f50_out)
     let _ = os_layer.fileio.delete_file(p.f50_em)
+    let _ = os_layer.fileio.delete_file(p.f10m)
     match os_layer.fileio.directory_files(p.dir10k, os_layer.fileio.DirListOpts { full: true, nosort: true }) {
         .Ok(entries) => {
             for e in entries {
@@ -838,6 +840,83 @@ priv fn run_blood_os_files(
     }
 
     .Ok((io_ns, dir_ns, exp_ns))
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn run_blood_search_regex_syntax(
+    corpus: [u8],
+    planted_slow: bool
+) -> Result<(u64, u64, u64), runtime.pool.HeapError> {
+    let clen = corpus.len()
+    let el_tbl = editor.syntax.emacs_lisp_syntax_table()
+
+    // 1. 10 MiB literal SIMD search-forward (1,024 exact hits!)
+    let needle = b"target-fn-xyz"
+    let s_cnt: u64 = 0
+    let s_pos: u64 = 0
+    let t0 = std.perf.now_ns()
+    if planted_slow {
+        let _ = slow_os_burn(15000000, 11)
+    }
+    while s_pos < clen {
+        match editor.search.search_forward_bytes(corpus, needle, s_pos, clen, false) {
+            .Some(hit_s) => {
+                s_cnt += 1
+                s_pos = hit_s + needle.len()
+            },
+            .None => break,
+        }
+    }
+    let sf_ns = std.perf.now_ns() - t0
+    let _ = s_cnt.black_box()
+    if s_cnt != 1024 {
+        return .Err(.InvalidArgument { what: "search-10mb-count" })
+    }
+
+    // 2. 10 MiB Emacs regex re-search-forward via 32-slot LRU RegexCache (1,024 exact hits!)
+    let rcache = editor.regex.RegexCache.new()
+    let pat = b"^(defun target-fn-\\([0-9]+\\)"
+    let r_cnt: u64 = 0
+    let r_pos: u64 = 0
+    let t1 = std.perf.now_ns()
+    if planted_slow {
+        let _ = slow_os_burn(15000000, 12)
+    }
+    while r_pos < clen {
+        match rcache.search_forward(pat, corpus, r_pos, clen, false, el_tbl) {
+            .Ok(.Some(md)) => {
+                r_cnt += 1
+                r_pos = match md.end(0) {
+                    .Some(e) => if e > r_pos { e } else { r_pos + 1 },
+                    .None => r_pos + 1,
+                }
+            },
+            .Ok(.None) => break,
+            .Err(_) => return .Err(.InvalidArgument { what: "regex-10mb-err" }),
+        }
+    }
+    let re_ns = std.perf.now_ns() - t1
+    let _ = r_cnt.black_box()
+    if r_cnt != 1024 {
+        return .Err(.InvalidArgument { what: "regex-10mb-count" })
+    }
+
+    // 3. 10 MiB parse-partial-sexp over real nested Elisp (strings, escapes, comments, parens)
+    let t2 = std.perf.now_ns()
+    if planted_slow {
+        let _ = slow_os_burn(25000000, 13)
+    }
+    let st0 = editor.syntax.ParsePartialSexpState.new()
+    let pps = editor.syntax.parse_partial_sexp(corpus, 0, clen, el_tbl, move st0)
+    let pps_ns = std.perf.now_ns() - t2
+    let pps_chk = pps.depth.to_u64() ^ pps.min_depth.to_u64()
+    let _ = pps_chk.black_box()
+    if pps.depth != 0 || !(pps.in_string is .None) || pps.in_comment != 0 {
+        return .Err(.InvalidArgument { what: "ppss-10mb-state" })
+    }
+
+    .Ok((sf_ns, re_ns, pps_ns))
 }
 
 priv fn median5(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
@@ -1072,12 +1151,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
     let b16_f50 = "${b16_base}/data50m.bin"
     let b16_f50_out = "${b16_base}/out50m.bin"
     let b16_f50_em = "${b16_base}/out50m_em.bin"
+    let b16_f10m = "${b16_base}/corpus10m.el"
     let b16_paths = Bench16Paths {
         base: b16_base.clone(),
         dir10k: b16_dir10k.clone(),
         f50: b16_f50.clone(),
         f50_out: b16_f50_out.clone(),
         f50_em: b16_f50_em.clone(),
+        f10m: b16_f10m.clone(),
     }
     defer cleanup_bench16(b16_paths)
     if os_layer.fileio.make_dir_all(b16_dir10k) is .Err(_) {
@@ -1123,6 +1204,43 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
     let blood_io50_ns = median5(bio50[0], bio50[1], bio50[2], bio50[3], bio50[4])
     let blood_dir10k_ns = median5(bd10k[0], bd10k[1], bd10k[2], bd10k[3], bd10k[4])
     let blood_exp_ns = median5(bexp[0], bexp[1], bexp[2], bexp[3], bexp[4])
+
+    // Prepare Task 15 10 MiB Elisp corpus once on /tmp (shared 1:1 with Emacs oracle!)
+    let buf10m = std.bytes.Bytes.with_capacity(10600000)
+    let line_norm = b"(defun helper-fn (a b) \"str \\\"ok\\\"\" (+ a (* b 2))) ; comment   \n"
+    let line_hit = b"(defun target-fn-42 (x) \"match\" (+ x 1)) ; hit target-fn-xyz   \n"
+    for i in 0..163840u64 {
+        if (i % 160) == 0 {
+            buf10m.push_bytes(line_hit)
+        } else {
+            buf10m.push_bytes(line_norm)
+        }
+    }
+    if os_layer.fileio.write_file_direct(b16_f10m, buf10m.view_of()) is .Err(_) {
+        std.sys.Stdio.eprintln("ERR: write 10mb corpus")
+        return 2
+    }
+    match run_blood_search_regex_syntax(buf10m.view_of(), false) {
+        .Ok(_) => (),
+        .Err(_) => { std.sys.Stdio.eprintln("ERR: search15 warmup"); return 2 },
+    }
+    let bsf: [u64; 5] = [0; 5]
+    let bre: [u64; 5] = [0; 5]
+    let bpps: [u64; 5] = [0; 5]
+    for k in 0..5 {
+        match run_blood_search_regex_syntax(buf10m.view_of(), planted_slow) {
+            .Ok(sr15) => {
+                bsf[k] = sr15.0
+                bre[k] = sr15.1
+                bpps[k] = sr15.2
+            },
+            .Err(_) => { std.sys.Stdio.eprintln("ERR: search15 loop"); return 2 },
+        }
+    }
+    buf10m.clear()
+    let blood_sf_ns = median5(bsf[0], bsf[1], bsf[2], bsf[3], bsf[4])
+    let blood_re_ns = median5(bre[0], bre[1], bre[2], bre[3], bre[4])
+    let blood_pps_ns = median5(bpps[0], bpps[1], bpps[2], bpps[3], bpps[4])
 
     let blood_alloc_ns = median5(ba[0], ba[1], ba[2], ba[3], ba[4])
     let blood_walk_ns = median5(bw[0], bw[1], bw[2], bw[3], bw[4])
@@ -1217,6 +1335,18 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
     let em_dir10k_ns = parse_u64_line(out_os.stdout, "emacs_dir10k_ns=")
     let em_exp_ns = parse_u64_line(out_os.stdout, "emacs_exp_ns=")
 
+    // Task 15 10 MiB search/regex/parse-partial-sexp GNU Emacs 32.0.50 byte-compiled oracle on EXACT same corpus10m.el!
+    let elisp_t15 = "(let ((lexical-binding t)) (require 'bytecomp) (let ((fn (byte-compile (lambda (f10) (with-temp-buffer (set-syntax-table emacs-lisp-mode-syntax-table) (insert-file-contents-literally f10) (let ((case-fold-search nil) (sf nil) (re nil) (pp nil)) (dotimes (_ 5) (let ((c 0) (t0 (float-time))) (goto-char (point-min)) (while (search-forward \"target-fn-xyz\" nil t) (setq c (1+ c))) (unless (= c 1024) (error \"bad sf count\")) (push (truncate (* 1e9 (- (float-time) t0))) sf)) (let ((c 0) (t1 (float-time))) (goto-char (point-min)) (while (re-search-forward \"^(defun target-fn-\\\\([0-9]+\\\\)\" nil t) (setq c (1+ c))) (unless (= c 1024) (error \"bad re count\")) (push (truncate (* 1e9 (- (float-time) t1))) re)) (let ((t2 (float-time))) (let ((st (parse-partial-sexp (point-min) (point-max)))) (unless (and (= (nth 0 st) 0) (null (nth 3 st)) (null (nth 4 st))) (error \"bad pps\"))) (push (truncate (* 1e9 (- (float-time) t2))) pp))) (list (nth 2 (sort sf #'<)) (nth 2 (sort re #'<)) (nth 2 (sort pp #'<))))))))) (funcall fn \"${b16_f10m}\") (let ((r (funcall fn \"${b16_f10m}\"))) (princ (format \"emacs_sf_ns=%d\\nemacs_re_ns=%d\\nemacs_pps_ns=%d\\n\" (nth 0 r) (nth 1 r) (nth 2 r))))))"
+    let cmd_t15 = std.sys.command("artifacts/oracle/install/bin/emacs")
+    cmd_t15.args.push("-Q")
+    cmd_t15.args.push("--batch")
+    cmd_t15.args.push("--eval")
+    cmd_t15.args.push(elisp_t15)
+    let out_t15 = std.sys.Process.run(cmd_t15)?
+    let em_sf_ns = parse_u64_line(out_t15.stdout, "emacs_sf_ns=")
+    let em_re_ns = parse_u64_line(out_t15.stdout, "emacs_re_ns=")
+    let em_pps_ns = parse_u64_line(out_t15.stdout, "emacs_pps_ns=")
+
     // Task 08 MVP-1 subprocess benchmarks: cold start (< 5 ms!) & real frozen floatfns-tests.el (29 ERT tests)
     let cold_args: [str; 4] = ["-Q", "--batch", "--eval", "(princ (+ 1 2))"]
     let blood_cold_ns = bench_subproc_median5("artifacts/tools/bloodmacs", cold_args, "3", "")?
@@ -1244,6 +1374,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         && em_bid_ns > 0 && em_bfl_ns > 0 && em_bse_ns > 0
         && em_tp_ns > 0 && em_ov_ns > 0 && em_un_ns > 0
         && em_io50_ns > 0 && em_dir10k_ns > 0 && em_exp_ns > 0
+        && em_sf_ns > 0 && em_re_ns > 0 && em_pps_ns > 0
         && blood_cold_ns > 0 && em_cold_ns > 0 && blood_ert_ns > 0 && em_ert_ns > 0
         && em_rss_kib > 0 && blood_rss_kib > 0 && blood_eval_rss_kib > 0
         && blood_alloc_ns < em_alloc_ns
@@ -1282,6 +1413,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         && blood_io50_ns < em_io50_ns
         && blood_dir10k_ns < em_dir10k_ns
         && blood_exp_ns < em_exp_ns
+        && blood_sf_ns < em_sf_ns
+        && blood_re_ns < em_re_ns
+        && blood_pps_ns < em_pps_ns
         && blood_cold_ns < em_cold_ns
         && blood_cold_ns < 5000000
         && blood_ert_ns < em_ert_ns
@@ -1295,7 +1429,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         && blood_alloc_ns < (15 * n)
         && blood_walk_ns < (2 * n)
 
-    let report = "=== Tasks 02..08 + 13..14 + 16 bench-gate (38 workloads vs BYTE-COMPILED GNU Emacs 32.0.50, median 5) ===\n"
+    let report = "=== Tasks 02..08 + 13..16 bench-gate (41 workloads vs BYTE-COMPILED GNU Emacs 32.0.50, median 5) ===\n"
     report.push("cons_alloc_1M:        blood=${blood_alloc_ns / 1000} us (${alloc_x10 / 10}.${alloc_x10 % 10} ns/op) vs emacs=${em_alloc_ns / 1000} us (${em_alloc_x10 / 10}.${em_alloc_x10 % 10} ns/op)  ratio=${(blood_alloc_ns * 100) / (if em_alloc_ns > 0 { em_alloc_ns } else { 1 })}%\n")
     report.push("cons_walk_1M:         blood=${blood_walk_ns / 1000} us (${walk_x10 / 10}.${walk_x10 % 10} ns/op) vs emacs=${em_walk_ns / 1000} us (${em_walk_x10 / 10}.${em_walk_x10 % 10} ns/op)  ratio=${(blood_walk_ns * 100) / (if em_walk_ns > 0 { em_walk_ns } else { 1 })}%\n")
     report.push("gc_sweep_1M_dead:     blood=${blood_gc_ns / 1000} us vs emacs=${em_gc_ns / 1000} us  ratio=${(blood_gc_ns * 100) / (if em_gc_ns > 0 { em_gc_ns } else { 1 })}%\n")
@@ -1334,10 +1468,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
     report.push("file_io_50mb:         blood=${blood_io50_ns / 1000} us vs emacs=${em_io50_ns / 1000} us  ratio=${(blood_io50_ns * 100) / (if em_io50_ns > 0 { em_io50_ns } else { 1 })}%\n")
     report.push("dir_files_10k:        blood=${blood_dir10k_ns / 1000} us vs emacs=${em_dir10k_ns / 1000} us  ratio=${(blood_dir10k_ns * 100) / (if em_dir10k_ns > 0 { em_dir10k_ns } else { 1 })}%\n")
     report.push("expand_fname_100k:    blood=${blood_exp_ns / 1000} us vs emacs=${em_exp_ns / 1000} us  ratio=${(blood_exp_ns * 100) / (if em_exp_ns > 0 { em_exp_ns } else { 1 })}%\n")
+    report.push("search_fwd_10mb:      blood=${blood_sf_ns / 1000} us vs emacs=${em_sf_ns / 1000} us  ratio=${(blood_sf_ns * 100) / (if em_sf_ns > 0 { em_sf_ns } else { 1 })}%\n")
+    report.push("re_search_10mb:       blood=${blood_re_ns / 1000} us vs emacs=${em_re_ns / 1000} us  ratio=${(blood_re_ns * 100) / (if em_re_ns > 0 { em_re_ns } else { 1 })}%\n")
+    report.push("parse_ppss_10mb:      blood=${blood_pps_ns / 1000} us vs emacs=${em_pps_ns / 1000} us  ratio=${(blood_pps_ns * 100) / (if em_pps_ns > 0 { em_pps_ns } else { 1 })}%\n")
     report.push("eval_rss_kib:         blood=${blood_eval_rss_kib} KiB (budget < 16384 KiB)\n")
     report.push("post_gc_rss_kib:      blood=${blood_rss_kib} KiB vs emacs=${em_rss_kib} KiB\n")
     if pass {
-        report.push("GATE: PASS (all 38 workloads + RSS strictly < 1.0x vs byte-compiled Emacs C)\n")
+        report.push("GATE: PASS (all 41 workloads + RSS strictly < 1.0x vs byte-compiled Emacs C)\n")
         std.sys.Stdio.write_out(report)?
         return 0
     }
