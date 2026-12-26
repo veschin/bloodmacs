@@ -2,7 +2,7 @@
 id: "17"
 title: "Командный цикл, keymaps, `interactive`, минибуфер и completion"
 priority: "P0"
-status: done
+status: unreviewed
 depends_on: ["G15", "G16"]
 gate_out: "G17"
 tz: ["FR-06", "NFR-01", "NFR-03", "NFR-04", "NFR-10"]

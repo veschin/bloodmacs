@@ -2,7 +2,7 @@
 id: "20"
 title: "Расширенные библиотеки Elisp (`cl-lib`, `seq`, `gv`, `pcase`, `eieio`, `nadvice`, `rx`)"
 priority: "P1"
-status: done
+status: unreviewed
 depends_on: ["G19"]
 gate_out: "G20"
 tz: ["FR-01", "NFR-01", "NFR-03", "NFR-09", "NFR-10"]

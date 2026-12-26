@@ -2,7 +2,7 @@
 id: "19"
 title: "Bootstrap (`loadup.el`), быстрый дамп `.bdmp`, буферные `bytecomp-tests` и выход P0 (MVP-3)"
 priority: "P0"
-status: done
+status: unreviewed
 depends_on: ["G12", "G18"]
 gate_out: "G19"
 tz: ["FR-01", "FR-02", "FR-03", "FR-04", "FR-05", "FR-06", "FR-07", "NFR-01", "NFR-03", "NFR-06", "NFR-07", "NFR-08", "NFR-10"]

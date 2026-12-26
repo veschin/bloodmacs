@@ -2,7 +2,7 @@
 id: "14"
 title: "Text properties (interval tree), overlays (`itree`), narrowing, locals и undo"
 priority: "P0"
-status: done
+status: unreviewed
 depends_on: ["G13"]
 gate_out: "G14"
 tz: ["FR-03", "NFR-01", "NFR-03", "NFR-04", "NFR-05", "NFR-09", "NFR-10"]

@@ -2,7 +2,7 @@
 id: "24"
 title: "Нативные форматы на Blood `std`/`pkg`: JSON, XML, zlib/gzip, SQLite под Elisp API"
 priority: "P1"
-status: done
+status: unreviewed
 depends_on: ["G20"]
 gate_out: "G24"
 tz: ["FR-05", "FR-11", "NFR-01", "NFR-02", "NFR-03", "NFR-09", "NFR-10"]

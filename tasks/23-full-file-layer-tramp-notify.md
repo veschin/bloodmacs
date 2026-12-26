@@ -2,7 +2,7 @@
 id: "23"
 title: "Полный файловый слой: `file-name-handlers`, TRAMP-примитивы, `file-notify` и архивы"
 priority: "P1"
-status: done
+status: unreviewed
 depends_on: ["G21", "G22"]
 gate_out: "G23"
 tz: ["FR-05", "NFR-01", "NFR-03", "NFR-04", "NFR-10"]

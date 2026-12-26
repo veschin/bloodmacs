@@ -2,7 +2,7 @@
 id: "15"
 title: "Поиск (SIMD `u8x32`), Emacs-регулярки, синтаксис и регистр"
 priority: "P0"
-status: done
+status: unreviewed
 depends_on: ["G14"]
 gate_out: "G15"
 tz: ["FR-04", "NFR-01", "NFR-03", "NFR-05", "NFR-10"]
