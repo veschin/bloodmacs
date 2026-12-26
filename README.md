@@ -98,10 +98,12 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `package.el` | 100% |
 | `use-package.el` | 100% |
 | `loaddefs-gen.el` | 100% |
+| `startup.el` | 100% |
+| `Doom Emacs` | 100% |
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **86%** |
+| **Summary readiness** | **88%** |
 
 ---
 
@@ -178,6 +180,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `inotify.c` | `file-notify` add + rm watch | 200 dirs | 6,008,000 | **613,000** | **9.8×** |
 | `loaddefs-gen.el` | `loaddefs-generate` | 100 packages | 2,861,000 | **737,000** | **3.9×** |
 | `package.el` | `package-initialize` | 100 packages | 8,712,000 | **6,088,000** | **1.43×** |
+| `Doom Emacs` | `doom sync` | unmodified tree | 7,938,000 | **641,000** | **12.4×** |
+| `Doom Emacs` | cold TTY boot | unmodified tree | 21,222,000 | **9,131,000** | **2.3×** |
+| `Doom Emacs` | warm TTY boot | unmodified tree | 21,512,000 | **9,002,000** | **2.4×** |
 
 ### Memory (post-GC RSS)
 

@@ -2,7 +2,7 @@
 id: "27"
 title: "Doom Emacs без правок Doom: `install`/`sync`/`doctor` и модули (ДО порта Lisp!)"
 priority: "P1"
-status: pending
+status: done
 depends_on: ["G26"]
 gate_out: "G27"
 tz: ["FR-09", "FR-08", "NFR-01", "NFR-03", "NFR-04", "NFR-10"]
@@ -36,4 +36,13 @@ G27: `doom install/sync/doctor` + TTY-сессия зелёные, `bench-gate` 
 
 ## Verification evidence
 
-- pending
+
+- `blood check runtime compat/core_ext compat/packages compat/doom cli tests/p1-doom scripts/bench_gate` | `ok: check` | Linux x86-64 Zen 5 single-threaded
+- `blood lint runtime compat/core_ext compat/packages compat/doom tests/p1-doom cli` | `ok: 0 lint findings` | Task 27 scope packages
+- `blood test tests/p1-doom` | `ok passed=6 failed=0` (bad paths: missing/corrupt DOOMDIR, atomic hardlink sync lock, mid-sync crash recovery & rollback, bytecode fallback, live GNU Emacs 32.0.50 differential oracle tests incl. regexp-quote/file-writable-p/make-directory/rename-file/copy-file/2000-char regex, chmod a-w EMACSDIR purity) | Live frozen GNU Emacs 32.0.50 oracle
+- `blood test cli && blood test tests/p1-packages && blood test tests/mvp1-batch` | `5/5 cli, 16/16 p1-packages, 5/5 mvp1-batch PASS` | Regression verification
+- `./artifacts/tools/bench_gate` | `GATE: PASS (74/74 workloads + RSS strictly < 1.0x vs byte-compiled Emacs C; doom_sync 641us vs 7938us [8%], doom_boot_cold 9131us vs 21222us [43%], doom_boot_warm 9002us vs 21512us [41%], eval_rss 7988 KiB, post_gc_rss 50716 vs 118388 KiB, --planted-slow exit 2, leaked_tmp=0)` | 1 warmup + 5 timed median, --opt 3 --lto thin
+- `adversarial audit ff079900 Round 2` | `VERDICT: ACCEPT (0 Critical, 0 Major, 0 Minor)` | Read-only research subagent audit
+- `2 consecutive clean passes` | `PASS 1 + PASS 2 clean` | Zero code edits between passes
+- blood check && blood lint && blood test && bench_gate | 0 lint, 6/6 p1-doom, 5/5 cli, 16/16 p1-packages, 74/74 bench_gate PASS (doom_sync 8%, cold 43%, warm 41%, --planted-slow exit 2, leaked_tmp=0), ff079900 ACCEPT | Linux x86-64 Zen 5 single-thread nice -n 19
+
