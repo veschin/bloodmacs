@@ -11,6 +11,7 @@
 - [Modules](#modules)
 - [Bench Highlights](#bench-highlights)
 - [Quick Start](#quick-start)
+- [NixOS and Nix flakes](#nixos-and-nix-flakes)
 
 ---
 
@@ -199,3 +200,65 @@ blood build cli.main --opt 3 --lto thin -o artifacts/tools/bloodmacs
 blood build bench_gate.main --opt 3 --lto thin -o artifacts/tools/bench_gate
 ./artifacts/tools/bench_gate
 ```
+
+---
+
+## NixOS and Nix flakes
+
+The included flake builds Bloodmacs from source inside the Nix sandbox and produces a native executable. At runtime it does not require the Blood compiler, `nix-ld`, or `bubblewrap`. Supported platforms are `x86_64-linux` and `aarch64-linux`.
+
+Try it without installing (Nix with flakes enabled):
+
+```sh
+nix run github:veschin/bloodmacs -- -nw
+```
+
+Or install it into your Nix profile:
+
+```sh
+nix profile install github:veschin/bloodmacs
+```
+
+### Declarative NixOS configuration (flakes)
+
+Add the flake input and import the NixOS module:
+
+```nix
+# flake.nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    bloodmacs.url = "github:veschin/bloodmacs";
+    bloodmacs.inputs.nixpkgs.follows = "nixpkgs";
+  };
+
+  outputs = { self, nixpkgs, bloodmacs }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        bloodmacs.nixosModules.default
+        { programs.bloodmacs.enable = true; }
+      ];
+    };
+  };
+}
+```
+
+Then rebuild your system as usual (`sudo nixos-rebuild switch --flake .#my-host`).
+
+Options provided by the module:
+
+- `programs.bloodmacs.enable` — install Bloodmacs into `environment.systemPackages`.
+- `programs.bloodmacs.package` — override the package (defaults to `bloodmacs.packages.${system}.default`).
+
+Without the module you can either add the package directly:
+
+```nix
+environment.systemPackages = [ inputs.bloodmacs.packages.${pkgs.system}.default ];
+```
+
+or apply `inputs.bloodmacs.overlays.default` and use `pkgs.bloodmacs`.
+
+### Development shell on NixOS
+
+`nix develop` provides `blood` 0.0.22, `clang`, `lld`, and `gnutls` with `BLOOD_TOOLCHAIN=local`. The upstream Blood ELF is intentionally unpatched (it hashes its own bytes against `std-store`). Running it directly from an interactive devShell on NixOS needs an ELF loader in the standard FHS location (`/lib64/ld-linux-x86-64.so.2` on x86_64), so make sure `programs.nix-ld.enable = true;` is set on your NixOS configuration. Building through `nix build` does not need `nix-ld`.
