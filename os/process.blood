@@ -1,0 +1,2328 @@
+namespace os_layer.process
+
+/// POSIX `waitpid` flags (Linux x86-64 verified).
+priv const WUNTRACED: i32 = 2
+priv const WCONTINUED: i32 = 8
+
+/// POSIX `SIGKILL` (`9`).
+pub const SIGKILL: i32 = std.sys.SIGKILL
+
+/// POSIX `shutdown` `SHUT_WR` (`1`).
+priv const SHUT_WR: i32 = std.os.SHUT_WR
+
+/// Read chunk size for fast pipe/PTY/socket draining (64 KiB).
+pub const IO_CHUNK_BYTES: u64 = 65536u64
+
+// Poll token encoding: `(slot << 2) | role`
+priv const ROLE_STDOUT: u64 = 0u64
+priv const ROLE_STDERR: u64 = 1u64
+priv const ROLE_STDIN: u64 = 2u64
+
+/// Process lifecycle status (1:1 with GNU Emacs 32 `process-status`).
+@derive(Copy, Eq, Show)
+pub enum ProcStatus {
+    Run
+    Stop { sig: i32 }
+    Exit { code: i32 }
+    Signal { sig: i32 }
+    Open
+    Closed
+    Listen
+    Connect
+    Failed { code: i32 }
+}
+
+/// Returns `true` when the process/connection is still active.
+pub fn ProcStatus.is_live(s: ProcStatus) -> bool {
+    match s {
+        .Run | .Stop { .. } | .Open | .Listen | .Connect => true,
+        _ => false,
+    }
+}
+
+/// Returns the GNU Emacs symbol name for `s` (`process-status`).
+pub fn ProcStatus.emacs_name(s: ProcStatus) -> str {
+    match s {
+        .Run => "run",
+        .Stop { .. } => "stop",
+        .Exit { .. } => "exit",
+        .Signal { .. } => "signal",
+        .Open => "open",
+        .Closed => "closed",
+        .Listen => "listen",
+        .Connect => "connect",
+        .Failed { .. } => "failed",
+    }
+}
+
+/// Returns the numeric exit status or terminating/stopping signal number (1:1 with `process-exit-status`).
+pub fn ProcStatus.exit_code(s: ProcStatus) -> i32 {
+    match s {
+        .Exit { code } => code,
+        .Signal { sig } => sig,
+        .Stop { sig } => sig,
+        .Failed { code } => code,
+        _ => 0,
+    }
+}
+
+/// Subprocess/socket transport type (`:connection-type`).
+@derive(Copy, Eq, Show)
+pub enum ConnectionType {
+    Pipe
+    Pty
+    Network
+}
+
+/// High-level process kind (`process-type`: `'real` vs `'network`).
+@derive(Copy, Eq, Show)
+pub enum ProcKind {
+    Real
+    Network
+}
+
+/// Decoded POSIX `waitpid` status word.
+@derive(Copy, Eq, Show)
+pub enum WaitEvent {
+    Exited { code: i32, coredump: bool }
+    Signaled { sig: i32, coredump: bool }
+    Stopped { sig: i32 }
+    Continued
+}
+
+/// Result of synchronous `call_process` (1:1 with GNU Emacs `callproc.c`).
+pub struct CallProcessResult {
+    pub exit: std.sys.Exit
+    pub exit_code: i32
+    pub signal_name: Option<str>
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+}
+
+/// Configuration for `make_process` (1:1 with GNU Emacs `make-process` keyword arguments).
+pub struct MakeProcessOpts {
+    pub name: str
+    pub program: str
+    pub args: Vec<str> = []
+    pub cwd: str = ""
+    pub env: Option<Vec<str>> = .None
+    pub connection_type: ConnectionType = ConnectionType.Pipe
+    pub pty_size: os_layer.pty.WinSize = os_layer.pty.WinSize {
+        rows: 24u16,
+        cols: 80u16,
+        xpixel: 0u16,
+        ypixel: 0u16,
+    }
+    pub coding_read: str = "utf-8"
+    pub coding_write: str = "utf-8"
+    pub query_on_exit: bool = true
+    pub separate_stderr: bool = false
+    pub filter_id: u64 = 0u64
+    pub sentinel_id: u64 = 0u64
+    pub buffer_id: u64 = 0u64
+}
+
+/// Process table entry (1:1 with GNU Emacs `struct Lisp_Process`).
+/// Stored in dense `ProcessTable.procs` slab — always access fields via `tbl.procs[slot].field`
+/// to avoid cloning inner `Vec`/`Bytes`.
+pub struct ProcessObj {
+    pub id: u64
+    pub name: str
+    pub command: Vec<str>
+    pub kind: ProcKind
+    pub connection_type: ConnectionType
+    pub pid: i32
+    pub status: ProcStatus
+    pub exit_status: i32
+    pub stdin_fd: i32
+    pub stdout_fd: i32
+    pub stderr_fd: i32
+    pub slave_path: str
+    pub filter_id: u64
+    pub sentinel_id: u64
+    pub buffer_id: u64
+    pub output_buf: std.bytes.Bytes
+    pub stderr_buf: std.bytes.Bytes
+    pub write_queue: std.bytes.Bytes
+    pub write_off: u64
+    pub eof_pending: bool
+    pub eof_sent: bool
+    pub coding_read: str
+    pub coding_write: str
+    pub query_on_exit: bool
+    pub sentinel_fired: bool
+    pub coredump: bool
+    pub alive: bool
+    pub deleted: bool
+    pub peer_reset: bool
+    pub is_unix: bool
+    pub accepted_ids: Vec<u64>
+    pub last_event: str
+    priv in_freelist: bool
+}
+
+/// Isolated error raised inside a process filter or sentinel callback.
+@derive(Eq, Show)
+pub struct CallbackError {
+    pub proc_id: u64
+    pub is_sentinel: bool
+    pub message: str
+}
+
+/// Recorded sentinel delivery `(proc_id, event_string)`.
+@derive(Eq, Show)
+pub struct SentinelEvent {
+    pub proc_id: u64
+    pub event: str
+}
+
+/// Unified asynchronous process, PTY, and network socket multiplexer backed by `std.sys.Poll`.
+pub struct ProcessTable {
+    pub procs: Vec<ProcessObj>
+    free_slots: Vec<u64>
+    id_to_slot: Map<u64, u64>
+    name_to_id: Map<str, u64>
+    poller: std.sys.Poller
+    poller_open: bool
+    poll_events: Vec<std.sys.PollEvent>
+    read_scratch: std.bytes.Bytes
+    next_id: u64
+    callback_errors: Vec<CallbackError>
+    sentinel_log: Vec<SentinelEvent>
+}
+
+// ============================================================================
+// Signal Names, Wait Decoding, Sentinel Formatting (1:1 emacs/src/process.c)
+// ============================================================================
+
+/// Maps a POSIX signal number to its GNU Emacs lowercase description string
+/// (matching `emacs/src/process.c:830-852` & `callproc.c`).
+pub fn signal_description(sig: i32) -> str {
+    match sig {
+        1 => "hangup",
+        2 => "interrupt",
+        3 => "quit",
+        4 => "illegal instruction",
+        5 => "trace/breakpoint trap",
+        6 => "aborted",
+        7 => "bus error",
+        8 => "floating point exception",
+        9 => "killed",
+        10 => "user defined signal 1",
+        11 => "segmentation fault",
+        12 => "user defined signal 2",
+        13 => "broken pipe",
+        14 => "alarm clock",
+        15 => "terminated",
+        17 => "child exited",
+        18 => "continued",
+        19 => "stopped (signal)",
+        20 => "stopped",
+        21 => "stopped (tty input)",
+        22 => "stopped (tty output)",
+        _ => "signal ${sig}",
+    }
+}
+
+/// Decodes a raw Linux POSIX `waitpid` status integer into a `WaitEvent`.
+pub fn decode_wait_status(bits: i32) -> WaitEvent {
+    if bits == 0xffff {
+        return .Continued
+    }
+    let low = bits & 0x7f
+    if (bits & 0xff) == 0x7f {
+        return .Stopped { sig: (bits >> 8) & 0xff }
+    }
+    let coredump = (bits & 0x80) != 0
+    if low == 0 {
+        return .Exited { code: (bits >> 8) & 0xff, coredump: coredump }
+    }
+    .Signaled { sig: low, coredump: coredump }
+}
+
+/// Formats the exact GNU Emacs 32 sentinel event string (`emacs/src/process.c:845-876`).
+priv fn sentinel_event_string(
+    kind: ProcKind,
+    status: ProcStatus,
+    coredump: bool,
+    deleted: bool
+) -> str {
+    let suffix = if coredump { " (core dumped)\n" } else { "\n" }
+    match status {
+        .Exit { code } => {
+            if kind is .Network {
+                if code == 0 || deleted {
+                    "deleted\n"
+                } else {
+                    "connection broken by remote peer\n"
+                }
+            } else if code == 0 {
+                "finished\n"
+            } else {
+                "exited abnormally with code ${code}${suffix}"
+            }
+        },
+        .Signal { sig } => {
+            let desc = signal_description(sig)
+            "${desc}${suffix}"
+        },
+        .Closed => {
+            if kind is .Network {
+                if deleted {
+                    "deleted\n"
+                } else {
+                    "connection broken by remote peer\n"
+                }
+            } else {
+                "deleted\n"
+            }
+        },
+        .Failed { code } => "failed with code ${code}\n",
+        .Stop { sig } => {
+            let desc = signal_description(sig)
+            "${desc}\n"
+        },
+        .Open => "open\n",
+        .Run => "run\n",
+        .Listen => "listen\n",
+        .Connect => "connect\n",
+    }
+}
+
+// ============================================================================
+// Low-Level FD & Environment Helpers
+// ============================================================================
+
+priv fn close_raw_fd(raw: i32) needs { std.os.Libc } {
+    if raw >= 0 {
+        let f = std.os.from_raw(raw)
+        let _ = try { std.os.close(move f)?; true } catch { std.os.Errno { .. } => false }
+    }
+}
+
+priv fn ignore_sigpipe() needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+}
+
+priv fn make_sigpipe_sigset() -> std.sys.SigSet {
+    let set = std.sys.SigSet { words: [0u64; 16] }
+    let bit = (std.os.SIGPIPE - 1).to_u64()
+    set.words[0] = 1u64 << bit
+    set
+}
+
+priv fn collect_envp(env_override: Option<Vec<str>>) -> Vec<str> needs { std.sys.ProcSys } {
+    if env_override is .Some(custom) {
+        return custom.clone()
+    }
+    std.sys.inherited_env()
+}
+
+priv fn make_pipe_cloexec() -> std.sys.PipePair needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    let pp = std.sys.PipePair { read: -1, write: -1 }
+    try {
+        let _ = std.sys.ProcSys.pipe2(mut pp, std.os.O_CLOEXEC)?
+    } catch {
+        err => fail std.sys.io_of(err.code, "pipe2"),
+    }
+    pp
+}
+
+priv fn set_fd_nonblock(fd: i32) needs { std.os.Libc } fails { std.sys.IoError } {
+    try {
+        std.os.fcntl_nonblocking(fd, true)?
+    } catch {
+        err => fail std.sys.io_of(err.code, "fcntl O_NONBLOCK"),
+    }
+}
+
+priv fn poll_watch(
+    mut poller: std.sys.Poller,
+    fd: i32,
+    token_raw: u64,
+    interest: std.sys.Interest
+) needs { std.sys.Poll } {
+    if fd < 0 {
+        return
+    }
+    let tok = std.sys.Token { raw: token_raw }
+    let mod_res = try std.sys.Poll.modify(mut poller, fd, tok, interest)
+    if mod_res is .Err(_) {
+        let _ = try { std.sys.Poll.register(mut poller, fd, tok, interest)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn poll_drop(mut poller: std.sys.Poller, fd: i32) needs { std.sys.Poll } {
+    if fd >= 0 {
+        let _ = try { std.sys.Poll.deregister(mut poller, fd)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn reap_pid_blocking(pid: i32) -> WaitEvent needs { std.sys.ProcSys } {
+    if pid <= 0 {
+        return .Exited { code: 0, coredump: false }
+    }
+    let st = std.sys.SpawnStatus { value: 0 }
+    loop {
+        match try std.sys.ProcSys.wait(pid, mut st, 0) {
+            .Ok(wp) => {
+                if wp == pid {
+                    break decode_wait_status(st.value)
+                }
+                continue
+            },
+            .Err(err) => {
+                if err.code == std.os.EINTR {
+                    continue
+                }
+                break .Exited { code: 0, coredump: false }
+            },
+        }
+    }
+}
+
+// ============================================================================
+// Synchronous `call_process` (1:1 GNU Emacs `callproc.c`, zero zombies/FD leaks)
+// ============================================================================
+
+priv fn tbl_poll_watch(
+    mut tbl: ProcessTable,
+    fd: i32,
+    token_raw: u64,
+    interest: std.sys.Interest
+) needs { std.sys.Poll } {
+    if !tbl.poller_open || fd < 0 {
+        return
+    }
+    poll_watch(mut tbl.poller, fd, token_raw, interest)
+}
+
+priv fn tbl_poll_drop(mut tbl: ProcessTable, fd: i32) needs { std.sys.Poll } {
+    if !tbl.poller_open || fd < 0 {
+        return
+    }
+    poll_drop(mut tbl.poller, fd)
+}
+
+priv fn alloc_proc_slot(mut tbl: ProcessTable, move obj: ProcessObj) -> u64 {
+    if tbl.free_slots.len() > 0 {
+        if (try tbl.free_slots.pop()) is .Ok(slot) {
+            let old_id = tbl.procs[slot].id
+            if old_id != 0u64 {
+                if tbl.id_to_slot.lookup(old_id) == .Some(slot) {
+                    let _ = tbl.id_to_slot.remove(old_id)
+                }
+            }
+            let _ = try { let _ = std.Vec.replace(mut tbl.procs, slot, move obj)?; true } catch { std.NotFound { .. } => false }
+            return slot
+        }
+    }
+    let slot = tbl.procs.len()
+    tbl.procs.push(move obj)
+    slot
+}
+
+priv fn release_proc_slot(mut tbl: ProcessTable, slot: u64) {
+    if tbl.procs[slot].in_freelist {
+        return
+    }
+    tbl.procs[slot].in_freelist = true
+    tbl.procs[slot].command.clear()
+    tbl.procs[slot].output_buf.clear()
+    tbl.procs[slot].stderr_buf.clear()
+    tbl.procs[slot].write_queue.clear()
+    tbl.procs[slot].write_off = 0u64
+    tbl.procs[slot].accepted_ids.clear()
+    tbl.free_slots.push(slot)
+}
+
+/// Executes `program` synchronously with `args`, optional `stdin_data`, and optional `cwd`.
+/// Ignores `SIGPIPE` in parent while resetting `SIGPIPE` to `SIG_DFL` in the child via
+/// `SPAWN_SETSIGDEF`. Uses a direct blocking single-fd read fast path when `!has_stdin && merge_stderr`,
+/// and multiplexes stdin + stdout/stderr via `std.sys.Poll` otherwise (0 zombies, 0 FD leaks).
+pub fn call_process(
+    program: str,
+    args: [str],
+    stdin_data: [u8],
+    cwd: str,
+    merge_stderr: bool
+) -> CallProcessResult needs { std.sys.ProcSys, std.os.Libc, std.sys.Poll } fails { std.sys.IoError } {
+    ignore_sigpipe()
+
+    let has_stdin = stdin_data.len() > 0
+    let fast_single_fd = !has_stdin && merge_stderr
+    let in_r: i32 = -1
+    let in_w: i32 = -1
+    let out_r: i32 = -1
+    let out_w: i32 = -1
+    let err_r: i32 = -1
+    let err_w: i32 = -1
+
+    defer {
+        close_raw_fd(in_r)
+        close_raw_fd(in_w)
+        close_raw_fd(out_r)
+        close_raw_fd(out_w)
+        close_raw_fd(err_r)
+        close_raw_fd(err_w)
+    }
+
+    if has_stdin {
+        let p_in = make_pipe_cloexec()?
+        in_r = p_in.read
+        in_w = p_in.write
+        set_fd_nonblock(in_w)?
+    }
+
+    let p_out = make_pipe_cloexec()?
+    out_r = p_out.read
+    out_w = p_out.write
+    if !fast_single_fd {
+        set_fd_nonblock(out_r)?
+    }
+
+    if !merge_stderr {
+        let p_err = make_pipe_cloexec()?
+        err_r = p_err.read
+        err_w = p_err.write
+        set_fd_nonblock(err_r)?
+    }
+
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    let rc_ai = std.sys.ProcSys.actions_init(mut actions)
+    if rc_ai != 0 {
+        fail std.sys.io_of(rc_ai, "posix_spawn_file_actions_init")
+    }
+    defer {
+        let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    }
+
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let rc_at = std.sys.ProcSys.attrs_init(mut attrs)
+    if rc_at != 0 {
+        fail std.sys.io_of(rc_at, "posix_spawnattr_init")
+    }
+    defer {
+        let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    }
+    let rc_fl = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGDEF)
+    if rc_fl != 0 {
+        fail std.sys.io_of(rc_fl, "posix_spawnattr_setflags")
+    }
+    let sigdef = make_sigpipe_sigset()
+    let rc_sd = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut sigdef)
+    if rc_sd != 0 {
+        fail std.sys.io_of(rc_sd, "posix_spawnattr_setsigdefault")
+    }
+
+    if has_stdin {
+        let rc = std.sys.ProcSys.actions_dup(mut actions, in_r, 0)
+        if rc != 0 {
+            fail std.sys.io_of(rc, "dup2 stdin")
+        }
+    } else {
+        let rc = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0u16)
+        if rc != 0 {
+            fail std.sys.io_of(rc, "open /dev/null")
+        }
+    }
+
+    let rc_o = std.sys.ProcSys.actions_dup(mut actions, out_w, 1)
+    if rc_o != 0 {
+        fail std.sys.io_of(rc_o, "dup2 stdout")
+    }
+    if merge_stderr {
+        let rc_e = std.sys.ProcSys.actions_dup(mut actions, out_w, 2)
+        if rc_e != 0 {
+            fail std.sys.io_of(rc_e, "dup2 stderr->stdout")
+        }
+    } else {
+        let rc_e = std.sys.ProcSys.actions_dup(mut actions, err_w, 2)
+        if rc_e != 0 {
+            fail std.sys.io_of(rc_e, "dup2 stderr")
+        }
+    }
+
+    if !cwd.is_empty() {
+        let rc_cd = std.sys.actions_dir(mut actions, cwd)
+        if rc_cd != 0 {
+            fail std.sys.io_of(rc_cd, cwd)
+        }
+    }
+
+    let argv: Vec<str> = Vec.with_capacity(args.len() + 1)
+    argv.push(program.clone())
+    for i in 0..args.len() {
+        argv.push(args[i].clone())
+    }
+    let envp = collect_envp(.None)
+
+    let pid_out = std.sys.SpawnPid { value: 0 }
+    let sp_rc = try {
+        std.sys.ProcSys.spawn_attrs(mut pid_out, program, .Some(actions), .Some(attrs), argv, envp)?
+    } catch {
+        err => fail std.sys.io_of(err.code, program),
+    }
+    if sp_rc != 0 {
+        fail std.sys.io_of(sp_rc, program)
+    }
+    let pid = pid_out.value
+
+    // Close child-side pipe ends immediately in parent so EOF fires cleanly on child exit.
+    close_raw_fd(in_r)
+    in_r = -1
+    close_raw_fd(out_w)
+    out_w = -1
+    close_raw_fd(err_w)
+    err_w = -1
+
+    let stdout_b = std.bytes.Bytes.with_capacity(4096)
+    let stderr_b = std.bytes.Bytes.with_capacity(if merge_stderr { 0u64 } else { 1024u64 })
+    let in_off: u64 = 0
+
+    if fast_single_fd {
+        // Fast path: direct blocking single-fd read (skips epoll_create1/epoll_ctl/close!).
+        loop {
+            let f = std.os.from_raw(out_r)
+            let rd = try stdout_b.read_from_fd_upto(f, IO_CHUNK_BYTES)
+            let _ = std.os.into_raw(move f)
+            match rd {
+                .Ok(n) => {
+                    if n == 0 {
+                        break
+                    }
+                },
+                .Err(err) => {
+                    if err.code == std.os.EINTR {
+                        continue
+                    }
+                    break
+                },
+            }
+        }
+        close_raw_fd(out_r)
+        out_r = -1
+    } else {
+        let poller = match try std.sys.Poll.open() {
+            .Ok(p) => p,
+            .Err(e) => {
+                // Close parent pipes BEFORE killing & reaping child so zero zombies/FD leaks occur.
+                close_raw_fd(in_w)
+                in_w = -1
+                close_raw_fd(out_r)
+                out_r = -1
+                close_raw_fd(err_r)
+                err_r = -1
+                let _ = std.sys.ProcSys.kill(pid, SIGKILL)
+                let _ = reap_pid_blocking(pid)
+                fail e
+            },
+        }
+        defer {
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+
+        poll_watch(mut poller, out_r, 1u64, std.sys.Interest.of(.Readable))
+        if err_r >= 0 {
+            poll_watch(mut poller, err_r, 2u64, std.sys.Interest.of(.Readable))
+        }
+        if in_w >= 0 {
+            poll_watch(mut poller, in_w, 3u64, std.sys.Interest.of(.Writable))
+        }
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        while out_r >= 0 || err_r >= 0 || in_w >= 0 {
+            events.clear()
+            let wait_res = try std.sys.Poll.wait(mut poller, mut events, .None)
+            if wait_res is .Err(e) {
+                if e.is_interrupted() {
+                    continue
+                }
+                break
+            }
+            for i in 0..events.len() {
+                let ev = events[i]
+                if ev.token.raw == 1u64 && out_r >= 0 {
+                    loop {
+                        let f = std.os.from_raw(out_r)
+                        let rd = try stdout_b.read_from_fd_upto(f, IO_CHUNK_BYTES)
+                        let _ = std.os.into_raw(move f)
+                        match rd {
+                            .Ok(n) => {
+                                if n == 0 {
+                                    poll_drop(mut poller, out_r)
+                                    close_raw_fd(out_r)
+                                    out_r = -1
+                                    break
+                                }
+                            },
+                            .Err(err) => {
+                                if err.code == std.os.EAGAIN || err.code == std.os.EINTR {
+                                    break
+                                }
+                                poll_drop(mut poller, out_r)
+                                close_raw_fd(out_r)
+                                out_r = -1
+                                break
+                            },
+                        }
+                    }
+                } else if ev.token.raw == 2u64 && err_r >= 0 {
+                    loop {
+                        let f = std.os.from_raw(err_r)
+                        let rd = try stderr_b.read_from_fd_upto(f, IO_CHUNK_BYTES)
+                        let _ = std.os.into_raw(move f)
+                        match rd {
+                            .Ok(n) => {
+                                if n == 0 {
+                                    poll_drop(mut poller, err_r)
+                                    close_raw_fd(err_r)
+                                    err_r = -1
+                                    break
+                                }
+                            },
+                            .Err(err) => {
+                                if err.code == std.os.EAGAIN || err.code == std.os.EINTR {
+                                    break
+                                }
+                                poll_drop(mut poller, err_r)
+                                close_raw_fd(err_r)
+                                err_r = -1
+                                break
+                            },
+                        }
+                    }
+                } else if ev.token.raw == 3u64 && in_w >= 0 {
+                    while in_off < stdin_data.len() {
+                        match try std.os.Libc.write(in_w, stdin_data[in_off..stdin_data.len()]) {
+                            .Ok(n) => {
+                                if n <= 0 {
+                                    break
+                                }
+                                in_off += n.to_u64()
+                            },
+                            .Err(err) => {
+                                if err.code == std.os.EAGAIN || err.code == std.os.EINTR {
+                                    break
+                                }
+                                // EPIPE: child closed stdin early; close write end and finish draining stdout.
+                                poll_drop(mut poller, in_w)
+                                close_raw_fd(in_w)
+                                in_w = -1
+                                break
+                            },
+                        }
+                    }
+                    if in_w >= 0 && in_off >= stdin_data.len() {
+                        poll_drop(mut poller, in_w)
+                        close_raw_fd(in_w)
+                        in_w = -1
+                    }
+                }
+            }
+        }
+    }
+
+    // Ensure ALL parent pipe ends are closed BEFORE blocking waitpid so child can never deadlock.
+    if in_w >= 0 {
+        close_raw_fd(in_w)
+        in_w = -1
+    }
+    if out_r >= 0 {
+        close_raw_fd(out_r)
+        out_r = -1
+    }
+    if err_r >= 0 {
+        close_raw_fd(err_r)
+        err_r = -1
+    }
+
+    // Reap child synchronously (guaranteed 0 zombies).
+    let wev = reap_pid_blocking(pid)
+    let exit_val: std.sys.Exit = match wev {
+        .Exited { code, .. } => .Code { code: (code & 0xff).to_u8() },
+        .Signaled { sig, .. } => .Signal { number: (sig & 0x7f).to_u8() },
+        _ => .Unknown,
+    }
+    let exit_code: i32 = match wev {
+        .Exited { code, .. } => code,
+        .Signaled { sig, .. } => -sig,
+        _ => -1,
+    }
+    let sig_name: Option<str> = match wev {
+        .Signaled { sig, .. } => .Some(signal_description(sig)),
+        _ => .None,
+    }
+
+    CallProcessResult {
+        exit: exit_val,
+        exit_code: exit_code,
+        signal_name: move sig_name,
+        stdout: std.bytes.Bytes.into_vec(move stdout_b),
+        stderr: std.bytes.Bytes.into_vec(move stderr_b),
+    }
+}
+
+// ============================================================================
+// ProcessTable Lifecycle & Async Process / PTY / Socket Management
+// ============================================================================
+
+/// Creates a new `ProcessTable` owning a `std.sys.Poller` (`epoll`) and installs `SIG_IGN`
+/// on `SIGPIPE` so broken pipes / RST sockets never terminate the process.
+pub fn ProcessTable.new() -> ProcessTable needs { std.sys.Poll, std.sys.ProcSys } fails { std.sys.IoError } {
+    ignore_sigpipe()
+    let poller = std.sys.Poll.open()?
+    ProcessTable {
+        procs: Vec.with_capacity(16),
+        free_slots: Vec.with_capacity(16),
+        id_to_slot: Map.new(),
+        name_to_id: Map.new(),
+        poller: move poller,
+        poller_open: true,
+        poll_events: Vec.with_capacity(std.sys.POLL_BATCH),
+        read_scratch: std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES),
+        next_id: 1u64,
+        callback_errors: Vec.new(),
+        sentinel_log: Vec.new(),
+    }
+}
+
+/// Generates a unique process name matching GNU Emacs `make-process` (`"foo"`, `"foo<1>"`, ...).
+pub fn ProcessTable.make_unique_name(tbl: ProcessTable, base: str) -> str {
+    if !tbl.name_to_id.contains(base) {
+        return base.clone()
+    }
+    let n: u64 = 1
+    loop {
+        let candidate = "${base}<${n}>"
+        if !tbl.name_to_id.contains(candidate) {
+            break candidate
+        }
+        n += 1
+    }
+}
+
+/// Spawns an asynchronous subprocess (pipe or PTY) and registers its FDs in `tbl.poller`.
+/// Guarantees 0 FD leaks and 0 zombies on any spawn failure.
+pub fn ProcessTable.make_process(
+    mut tbl: ProcessTable,
+    opts: MakeProcessOpts
+) -> u64 needs { os_layer.pty.PtySys, std.sys.ProcSys, std.os.Libc, std.sys.Poll } fails { std.sys.IoError } {
+    if !tbl.poller_open {
+        fail std.sys.io(.Invalid, "make_process: closed ProcessTable")
+    }
+    let unique_name = tbl.make_unique_name(opts.name)
+    let id = tbl.next_id
+    tbl.next_id += 1
+
+    let cmd: Vec<str> = Vec.with_capacity(opts.args.len() + 1)
+    cmd.push(opts.program.clone())
+    for i in 0..opts.args.len() {
+        cmd.push(opts.args[i].clone())
+    }
+
+    let pid: i32 = -1
+    let stdin_fd: i32 = -1
+    let stdout_fd: i32 = -1
+    let stderr_fd: i32 = -1
+    let slave_path: str = ""
+
+    if opts.connection_type is .Pty {
+        let child = os_layer.pty.spawn_pty(
+            opts.program,
+            opts.args.view_of(),
+            opts.cwd,
+            opts.env,
+            opts.pty_size
+        )?
+        pid = child.pid
+        stdout_fd = child.master_fd
+        // For PTY, stdin writes go to the same master_fd (kept in stdout_fd; stdin_fd stays -1
+        // so close never double-closes the master fd!).
+        slave_path = child.slave_path.clone()
+    } else {
+        let p_in = make_pipe_cloexec()?
+        let in_r = p_in.read
+        let in_w = p_in.write
+        let out_r: i32 = -1
+        let out_w: i32 = -1
+        let err_r: i32 = -1
+        let err_w: i32 = -1
+
+        errdefer {
+            close_raw_fd(in_r)
+            close_raw_fd(in_w)
+            close_raw_fd(out_r)
+            close_raw_fd(out_w)
+            close_raw_fd(err_r)
+            close_raw_fd(err_w)
+        }
+
+        let p_out = make_pipe_cloexec()?
+        out_r = p_out.read
+        out_w = p_out.write
+
+        if opts.separate_stderr {
+            let p_err = make_pipe_cloexec()?
+            err_r = p_err.read
+            err_w = p_err.write
+        }
+
+        set_fd_nonblock(in_w)?
+        set_fd_nonblock(out_r)?
+        if err_r >= 0 {
+            set_fd_nonblock(err_r)?
+        }
+
+        let actions = std.sys.SpawnActions { words: [0u64; 12] }
+        let rc_ai = std.sys.ProcSys.actions_init(mut actions)
+        if rc_ai != 0 {
+            fail std.sys.io_of(rc_ai, "posix_spawn_file_actions_init")
+        }
+        defer {
+            let _ = std.sys.ProcSys.actions_destroy(mut actions)
+        }
+
+        let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+        let rc_at = std.sys.ProcSys.attrs_init(mut attrs)
+        if rc_at != 0 {
+            fail std.sys.io_of(rc_at, "posix_spawnattr_init")
+        }
+        defer {
+            let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+        }
+
+        // Put child in its own process group (pgid == pid) and reset SIGPIPE to SIG_DFL.
+        let rc_fl = std.sys.ProcSys.attrs_flags(
+            mut attrs,
+            std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF
+        )
+        if rc_fl != 0 {
+            fail std.sys.io_of(rc_fl, "posix_spawnattr_setflags")
+        }
+        let rc_pg = std.sys.ProcSys.attrs_pgroup(mut attrs, 0)
+        if rc_pg != 0 {
+            fail std.sys.io_of(rc_pg, "posix_spawnattr_setpgroup")
+        }
+        let sigdef = make_sigpipe_sigset()
+        let rc_sd = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut sigdef)
+        if rc_sd != 0 {
+            fail std.sys.io_of(rc_sd, "posix_spawnattr_setsigdefault")
+        }
+
+        let rc_0 = std.sys.ProcSys.actions_dup(mut actions, in_r, 0)
+        if rc_0 != 0 {
+            fail std.sys.io_of(rc_0, "dup2 stdin")
+        }
+        let rc_1 = std.sys.ProcSys.actions_dup(mut actions, out_w, 1)
+        if rc_1 != 0 {
+            fail std.sys.io_of(rc_1, "dup2 stdout")
+        }
+        let err_target = if opts.separate_stderr { err_w } else { out_w }
+        let rc_2 = std.sys.ProcSys.actions_dup(mut actions, err_target, 2)
+        if rc_2 != 0 {
+            fail std.sys.io_of(rc_2, "dup2 stderr")
+        }
+        if !opts.cwd.is_empty() {
+            let rc_cd = std.sys.actions_dir(mut actions, opts.cwd)
+            if rc_cd != 0 {
+                fail std.sys.io_of(rc_cd, opts.cwd)
+            }
+        }
+
+        let envp = collect_envp(opts.env)
+        let pid_out = std.sys.SpawnPid { value: 0 }
+        let sp_rc = try {
+            std.sys.ProcSys.spawn_attrs(
+                mut pid_out,
+                opts.program,
+                .Some(actions),
+                .Some(attrs),
+                cmd.clone(),
+                envp
+            )?
+        } catch {
+            err => fail std.sys.io_of(err.code, opts.program),
+        }
+        if sp_rc != 0 {
+            fail std.sys.io_of(sp_rc, opts.program)
+        }
+
+        // Close child-side ends in parent immediately.
+        close_raw_fd(in_r)
+        close_raw_fd(out_w)
+        close_raw_fd(err_w)
+
+        pid = pid_out.value
+        stdin_fd = in_w
+        stdout_fd = out_r
+        stderr_fd = err_r
+    }
+
+    let obj = ProcessObj {
+        id: id,
+        name: unique_name.clone(),
+        command: move cmd,
+        kind: .Real,
+        connection_type: opts.connection_type,
+        pid: pid,
+        status: .Run,
+        exit_status: 0,
+        stdin_fd: stdin_fd,
+        stdout_fd: stdout_fd,
+        stderr_fd: stderr_fd,
+        slave_path: move slave_path,
+        filter_id: opts.filter_id,
+        sentinel_id: opts.sentinel_id,
+        buffer_id: opts.buffer_id,
+        output_buf: std.bytes.Bytes.with_capacity(4096),
+        stderr_buf: std.bytes.Bytes.new(),
+        write_queue: std.bytes.Bytes.new(),
+        write_off: 0u64,
+        eof_pending: false,
+        eof_sent: false,
+        coding_read: opts.coding_read.clone(),
+        coding_write: opts.coding_write.clone(),
+        query_on_exit: opts.query_on_exit,
+        sentinel_fired: false,
+        coredump: false,
+        alive: true,
+        deleted: false,
+        peer_reset: false,
+        is_unix: false,
+        accepted_ids: Vec.new(),
+        last_event: "",
+        in_freelist: false,
+    }
+    let slot = alloc_proc_slot(mut tbl, move obj)
+    tbl.id_to_slot.insert(id, slot)
+    tbl.name_to_id.insert(move unique_name, id)
+
+    if stdout_fd >= 0 {
+        tbl_poll_watch(mut tbl, stdout_fd, (slot << 2) | ROLE_STDOUT, std.sys.Interest.of(.Readable))
+    }
+    if stderr_fd >= 0 {
+        tbl_poll_watch(mut tbl, stderr_fd, (slot << 2) | ROLE_STDERR, std.sys.Interest.of(.Readable))
+    }
+
+    id
+}
+
+/// Convenience wrapper for `start-process` (pipe-backed async subprocess).
+pub fn ProcessTable.start_process(
+    mut tbl: ProcessTable,
+    name: str,
+    program: str,
+    args: [str]
+) -> u64 needs { os_layer.pty.PtySys, std.sys.ProcSys, std.os.Libc, std.sys.Poll } fails { std.sys.IoError } {
+    let arg_vec: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        arg_vec.push(args[i].clone())
+    }
+    let opts = MakeProcessOpts {
+        name: name.clone(),
+        program: program.clone(),
+        args: move arg_vec,
+        connection_type: .Pipe,
+    }
+    tbl.make_process(opts)?
+}
+
+/// Registers an existing `os_layer.net.NetSocket` (TCP/UDP/Unix) into `tbl` so it shares the
+/// exact same `Poll` event loop, filters, sentinels, `process_send_string`, and `delete_process`
+/// lifecycle as subprocesses (1:1 with GNU Emacs `make-network-process`).
+/// Takes ownership of `sock.fd` (sets `sock.fd = -1`).
+pub fn ProcessTable.register_network_socket(
+    mut tbl: ProcessTable,
+    name: str,
+    mut sock: os_layer.net.NetSocket,
+    filter_id: u64,
+    sentinel_id: u64
+) -> u64 needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let fd = sock.fd
+    sock.fd = -1
+    if fd < 0 {
+        fail std.sys.io(.Invalid, "register_network_socket: closed fd")
+    }
+    if !tbl.poller_open {
+        let f = std.os.from_raw(fd)
+        std.sys.Net.close_quiet(move f)
+        fail std.sys.io(.Invalid, "register_network_socket: closed ProcessTable")
+    }
+    let is_unix = (sock.kind is .UnixServer) || (sock.kind is .UnixClient)
+    let status: ProcStatus = match sock.status {
+        .Connect => .Connect,
+        .Listen => .Listen,
+        .Open => .Open,
+        .Failed => .Failed { code: 1 },
+        .Closed => .Closed,
+    }
+    let is_live_st = status.is_live()
+    let unique_name = tbl.make_unique_name(name)
+    let id = tbl.next_id
+    tbl.next_id += 1
+
+    let obj = ProcessObj {
+        id: id,
+        name: unique_name.clone(),
+        command: Vec.new(),
+        kind: .Network,
+        connection_type: .Network,
+        pid: -1,
+        status: status,
+        exit_status: status.exit_code(),
+        stdin_fd: -1,
+        stdout_fd: fd,
+        stderr_fd: -1,
+        slave_path: "",
+        filter_id: filter_id,
+        sentinel_id: sentinel_id,
+        buffer_id: 0u64,
+        output_buf: std.bytes.Bytes.with_capacity(4096),
+        stderr_buf: std.bytes.Bytes.new(),
+        write_queue: std.bytes.Bytes.new(),
+        write_off: 0u64,
+        eof_pending: false,
+        eof_sent: false,
+        coding_read: "binary",
+        coding_write: "binary",
+        query_on_exit: false,
+        sentinel_fired: !is_live_st,
+        coredump: false,
+        alive: is_live_st,
+        deleted: false,
+        peer_reset: false,
+        is_unix: is_unix,
+        accepted_ids: Vec.new(),
+        last_event: "",
+        in_freelist: false,
+    }
+    let slot = alloc_proc_slot(mut tbl, move obj)
+    tbl.id_to_slot.insert(id, slot)
+    if is_live_st {
+        tbl.name_to_id.insert(move unique_name, id)
+        let interest = if status is .Connect {
+            std.sys.Interest.of(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        tbl_poll_watch(mut tbl, fd, (slot << 2) | ROLE_STDOUT, interest)
+    }
+    id
+}
+
+/// Looks up a process's current `ProcStatus`.
+pub fn ProcessTable.status(tbl: ProcessTable, id: u64) -> Option<ProcStatus> {
+    if tbl.id_to_slot.lookup(id) is .Some(slot) {
+        .Some(tbl.procs[slot].status)
+    } else {
+        .None
+    }
+}
+
+/// Returns the numeric exit status (1:1 with GNU Emacs `process-exit-status`):
+/// exit code, signal number, stop signal, `256` on remote network disconnect, or `0` on `delete_process`.
+pub fn ProcessTable.exit_status(tbl: ProcessTable, id: u64) -> i32 {
+    if tbl.id_to_slot.lookup(id) is .Some(slot) {
+        tbl.procs[slot].exit_status
+    } else {
+        0
+    }
+}
+
+/// Returns a process's OS PID (`-1` for network processes or already-reaped children).
+pub fn ProcessTable.pid(tbl: ProcessTable, id: u64) -> i32 {
+    if tbl.id_to_slot.lookup(id) is .Some(slot) {
+        tbl.procs[slot].pid
+    } else {
+        -1
+    }
+}
+
+/// Returns `true` if process `id` exists and is live (`.Run`/`.Stop`/`.Open`/`.Listen`/`.Connect`).
+pub fn ProcessTable.is_live(tbl: ProcessTable, id: u64) -> bool {
+    if tbl.id_to_slot.lookup(id) is .Some(slot) {
+        tbl.procs[slot].alive && tbl.procs[slot].status.is_live()
+    } else {
+        false
+    }
+}
+
+/// Drains and returns all accumulated default-filter output bytes for process `id`.
+pub fn ProcessTable.take_output(mut tbl: ProcessTable, id: u64) -> Vec<u8> {
+    let .Some(slot) = tbl.id_to_slot.lookup(id) else {
+        return Vec.new()
+    }
+    let taken = std.mem.take(mut tbl.procs[slot].output_buf)
+    std.bytes.Bytes.into_vec(move taken)
+}
+
+/// Drains and returns all accumulated separate-stderr bytes for process `id`
+/// (when spawned with `separate_stderr: true`).
+pub fn ProcessTable.take_stderr(mut tbl: ProcessTable, id: u64) -> Vec<u8> {
+    let .Some(slot) = tbl.id_to_slot.lookup(id) else {
+        return Vec.new()
+    }
+    let taken = std.mem.take(mut tbl.procs[slot].stderr_buf)
+    std.bytes.Bytes.into_vec(move taken)
+}
+
+/// Drains and returns newly accepted client process IDs for a `.Listen` network server `server_id`.
+pub fn ProcessTable.take_accepted(mut tbl: ProcessTable, server_id: u64) -> Vec<u64> {
+    let .Some(slot) = tbl.id_to_slot.lookup(server_id) else {
+        return Vec.new()
+    }
+    std.mem.take(mut tbl.procs[slot].accepted_ids)
+}
+
+/// Returns the number of buffered output bytes currently stored for process `id`.
+pub fn ProcessTable.output_len(tbl: ProcessTable, id: u64) -> u64 {
+    if tbl.id_to_slot.lookup(id) is .Some(slot) {
+        tbl.procs[slot].output_buf.len()
+    } else {
+        0u64
+    }
+}
+
+/// Drains and returns all isolated filter/sentinel callback errors.
+pub fn ProcessTable.drain_callback_errors(mut tbl: ProcessTable) -> Vec<CallbackError> {
+    std.mem.take(mut tbl.callback_errors)
+}
+
+/// Drains and returns all delivered sentinel events.
+pub fn ProcessTable.drain_sentinel_log(mut tbl: ProcessTable) -> Vec<SentinelEvent> {
+    std.mem.take(mut tbl.sentinel_log)
+}
+
+/// Returns the last sentinel event string delivered for process `id` (or `""`).
+pub fn ProcessTable.last_event(tbl: ProcessTable, id: u64) -> str {
+    if tbl.id_to_slot.lookup(id) is .Some(slot) {
+        tbl.procs[slot].last_event.clone()
+    } else {
+        ""
+    }
+}
+
+/// Updates the `filter_id` for process `id` (1:1 with `set-process-filter`).
+pub fn ProcessTable.set_filter(mut tbl: ProcessTable, id: u64, filter_id: u64) {
+    if tbl.id_to_slot.lookup(id) is .Some(slot) {
+        tbl.procs[slot].filter_id = filter_id
+    }
+}
+
+/// Updates the `sentinel_id` for process `id` (1:1 with `set-process-sentinel`).
+pub fn ProcessTable.set_sentinel(mut tbl: ProcessTable, id: u64, sentinel_id: u64) {
+    if tbl.id_to_slot.lookup(id) is .Some(slot) {
+        tbl.procs[slot].sentinel_id = sentinel_id
+    }
+}
+
+/// Resizes a PTY-backed process (`TIOCSWINSZ` + `SIGWINCH`), 1:1 with `set-process-window-size`.
+pub fn ProcessTable.resize_pty(
+    tbl: ProcessTable,
+    id: u64,
+    size: os_layer.pty.WinSize
+) needs { os_layer.pty.PtySys, std.sys.ProcSys } fails { std.sys.IoError } {
+    let .Some(slot) = tbl.id_to_slot.lookup(id) else {
+        fail std.sys.io(.NotFound, "resize_pty: unknown process")
+    }
+    if !(tbl.procs[slot].connection_type is .Pty) {
+        fail std.sys.io(.Invalid, "resize_pty: not a pty process")
+    }
+    let fd = tbl.procs[slot].stdout_fd
+    os_layer.pty.set_winsize_raw(fd, size)?
+    let p = tbl.procs[slot].pid
+    if p > 0 {
+        let _ = std.sys.ProcSys.kill(-p, std.os.SIGWINCH)
+    }
+}
+
+/// Returns the write fd for process `slot`: `stdin_fd` for Pipe, `stdout_fd` for PTY/Network.
+priv fn write_fd_for_slot(tbl: ProcessTable, slot: u64) -> i32 {
+    if tbl.procs[slot].connection_type is .Pipe {
+        tbl.procs[slot].stdin_fd
+    } else {
+        tbl.procs[slot].stdout_fd
+    }
+}
+
+/// Flushes queued outbound bytes for `slot` non-blockingly and updates `Poll` writable interest.
+/// Uses `std.sys.Net.send_from` (`MSG_NOSIGNAL`) for `.Network` sockets.
+/// Returns `true` if a fatal write error (e.g. `EPIPE` / `ECONNRESET`) occurred.
+priv fn flush_write_queue(
+    mut tbl: ProcessTable,
+    slot: u64
+) -> bool needs { std.os.Libc, std.sys.Poll, std.sys.Net } {
+    let wfd = write_fd_for_slot(tbl, slot)
+    if wfd < 0 {
+        tbl.procs[slot].write_queue.clear()
+        tbl.procs[slot].write_off = 0u64
+        return true
+    }
+    let is_net = tbl.procs[slot].connection_type is .Network
+    let total = tbl.procs[slot].write_queue.len()
+    let off = tbl.procs[slot].write_off
+    let broken = false
+
+    while off < total {
+        if is_net {
+            let f = std.os.from_raw(wfd)
+            let res = try std.sys.Net.send_from(f, tbl.procs[slot].write_queue, off)
+            let _ = std.os.into_raw(move f)
+            match res {
+                .Ok(n) => {
+                    if n == 0 {
+                        break
+                    }
+                    off += n
+                },
+                .Err(err) => {
+                    if err.kind is .WouldBlock || err.is_interrupted() {
+                        break
+                    }
+                    tbl.procs[slot].peer_reset = true
+                    broken = true
+                    break
+                },
+            }
+        } else {
+            let chunk = tbl.procs[slot].write_queue.view_range(off, total)
+            match try std.os.Libc.write(wfd, chunk) {
+                .Ok(n) => {
+                    if n <= 0 {
+                        break
+                    }
+                    off += n.to_u64()
+                },
+                .Err(err) => {
+                    if err.code == std.os.EAGAIN || err.code == std.os.EINTR {
+                        break
+                    }
+                    broken = true
+                    break
+                },
+            }
+        }
+    }
+
+    if broken || off >= total {
+        tbl.procs[slot].write_queue.clear()
+        tbl.procs[slot].write_off = 0u64
+        if tbl.procs[slot].connection_type is .Pipe {
+            tbl_poll_drop(mut tbl, wfd)
+            if tbl.procs[slot].eof_pending || broken {
+                close_raw_fd(wfd)
+                tbl.procs[slot].stdin_fd = -1
+                if tbl.procs[slot].eof_pending {
+                    tbl.procs[slot].eof_pending = false
+                    tbl.procs[slot].eof_sent = true
+                }
+            }
+        } else {
+            // PTY / Network share stdout_fd for both read & write: drop Writable, keep Readable.
+            if tbl.procs[slot].stdout_fd >= 0 {
+                tbl_poll_watch(
+                    mut tbl,
+                    tbl.procs[slot].stdout_fd,
+                    (slot << 2) | ROLE_STDOUT,
+                    std.sys.Interest.of(.Readable)
+                )
+            }
+            if tbl.procs[slot].eof_pending {
+                tbl.procs[slot].eof_pending = false
+                tbl.procs[slot].eof_sent = true
+                if !broken && is_net && wfd >= 0 {
+                    let _ = try { let _ = std.os.Libc.shutdown(wfd, SHUT_WR)?; true } catch { std.os.Errno { .. } => false }
+                }
+            }
+        }
+    } else {
+        tbl.procs[slot].write_off = off
+        if off > 65536u64 {
+            tbl.procs[slot].write_queue.consume(off)
+            tbl.procs[slot].write_off = 0u64
+        }
+        if tbl.procs[slot].connection_type is .Pipe {
+            tbl_poll_watch(mut tbl, wfd, (slot << 2) | ROLE_STDIN, std.sys.Interest.of(.Writable))
+        } else {
+            let both = std.sys.Interest.of(.Readable).with(.Writable)
+            tbl_poll_watch(mut tbl, wfd, (slot << 2) | ROLE_STDOUT, both)
+        }
+    }
+    broken
+}
+
+/// Sends `data` to process `id` non-blockingly (`process-send-string`).
+/// Uses `std.sys.Net.send_from` (`MSG_NOSIGNAL`) for `.Network` sockets.
+/// Rejects sends after `process_send_eof` (`eof_pending`/`eof_sent`) and fails consistently on `EPIPE`.
+/// Any bytes that would block (`EAGAIN`) are buffered in `write_queue` and drained automatically
+/// by `accept_process_output` via `Poll` writability events.
+pub fn ProcessTable.process_send_string(
+    mut tbl: ProcessTable,
+    id: u64,
+    data: [u8]
+) needs { std.os.Libc, std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let .Some(slot) = tbl.id_to_slot.lookup(id) else {
+        fail std.sys.io(.NotFound, "process-send-string: unknown process")
+    }
+    if tbl.procs[slot].eof_pending || tbl.procs[slot].eof_sent {
+        fail std.sys.io(.BrokenPipe, "process-send-string: eof already sent")
+    }
+    if !tbl.procs[slot].status.is_live() || (tbl.procs[slot].status is .Listen) {
+        fail std.sys.io(.BrokenPipe, "process-send-string: not open")
+    }
+    if data.len() == 0 {
+        return
+    }
+    let wfd = write_fd_for_slot(tbl, slot)
+    if wfd < 0 {
+        fail std.sys.io(.BrokenPipe, "process-send-string: closed")
+    }
+    if tbl.procs[slot].connection_type is .Network {
+        // Always route network sends through write_queue + std.sys.Net.send_from (MSG_NOSIGNAL).
+        if tbl.procs[slot].write_queue.len() == tbl.procs[slot].write_off {
+            tbl.procs[slot].write_queue.clear()
+            tbl.procs[slot].write_off = 0u64
+        }
+        tbl.procs[slot].write_queue.push_bytes(data)
+        if tbl.procs[slot].status is .Connect {
+            // Connection handshake still in flight: keep Writable interest until connect_finish.
+            return
+        }
+        let broken = flush_write_queue(mut tbl, slot)
+        if broken {
+            fail std.sys.io(.BrokenPipe, "process-send-string")
+        }
+        return
+    }
+    if tbl.procs[slot].write_queue.len() == tbl.procs[slot].write_off {
+        // Fast direct write for Pipe/PTY when no backlog is queued.
+        let sent: u64 = 0
+        while sent < data.len() {
+            match try std.os.Libc.write(wfd, data[sent..data.len()]) {
+                .Ok(n) => {
+                    if n <= 0 {
+                        break
+                    }
+                    sent += n.to_u64()
+                },
+                .Err(err) => {
+                    if err.code == std.os.EAGAIN || err.code == std.os.EINTR {
+                        break
+                    }
+                    if tbl.procs[slot].connection_type is .Pipe {
+                        tbl_poll_drop(mut tbl, wfd)
+                        close_raw_fd(wfd)
+                        tbl.procs[slot].stdin_fd = -1
+                    }
+                    fail std.sys.io_of(err.code, "process-send-string")
+                },
+            }
+        }
+        if sent < data.len() {
+            tbl.procs[slot].write_queue.clear()
+            tbl.procs[slot].write_off = 0u64
+            tbl.procs[slot].write_queue.push_bytes(data[sent..data.len()])
+            if tbl.procs[slot].connection_type is .Pipe {
+                tbl_poll_watch(mut tbl, wfd, (slot << 2) | ROLE_STDIN, std.sys.Interest.of(.Writable))
+            } else {
+                let both = std.sys.Interest.of(.Readable).with(.Writable)
+                tbl_poll_watch(mut tbl, wfd, (slot << 2) | ROLE_STDOUT, both)
+            }
+        }
+    } else {
+        tbl.procs[slot].write_queue.push_bytes(data)
+        let broken = flush_write_queue(mut tbl, slot)
+        if broken {
+            fail std.sys.io(.BrokenPipe, "process-send-string")
+        }
+    }
+}
+
+/// Sends EOF to process `id` (`process-send-eof`):
+/// - Pipe: closes `stdin_fd` once `write_queue` drains.
+/// - PTY: writes Ctrl-D (`0x04`).
+/// - Network: calls `shutdown(fd, SHUT_WR)` once `write_queue` drains.
+pub fn ProcessTable.process_send_eof(
+    mut tbl: ProcessTable,
+    id: u64
+) needs { std.os.Libc, std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let .Some(slot) = tbl.id_to_slot.lookup(id) else {
+        fail std.sys.io(.NotFound, "process-send-eof: unknown process")
+    }
+    let has_backlog = tbl.procs[slot].write_off < tbl.procs[slot].write_queue.len()
+    match tbl.procs[slot].connection_type {
+        .Pipe => {
+            if has_backlog {
+                tbl.procs[slot].eof_pending = true
+            } else {
+                if tbl.procs[slot].stdin_fd >= 0 {
+                    let fd = tbl.procs[slot].stdin_fd
+                    tbl_poll_drop(mut tbl, fd)
+                    close_raw_fd(fd)
+                    tbl.procs[slot].stdin_fd = -1
+                }
+                tbl.procs[slot].eof_sent = true
+            }
+        },
+        .Pty => {
+            let eot: [u8] = b"\x04"
+            tbl.process_send_string(id, eot)?
+        },
+        .Network => {
+            if has_backlog || (tbl.procs[slot].status is .Connect) {
+                tbl.procs[slot].eof_pending = true
+            } else {
+                if tbl.procs[slot].stdout_fd >= 0 {
+                    let _ = try { let _ = std.os.Libc.shutdown(tbl.procs[slot].stdout_fd, SHUT_WR)?; true } catch { std.os.Errno { .. } => false }
+                }
+                tbl.procs[slot].eof_sent = true
+            }
+        },
+    }
+}
+
+/// Sends POSIX signal `sig` to process `id` (or its process group `-pid` when `current_group` is `true`).
+pub fn ProcessTable.signal_process(
+    tbl: ProcessTable,
+    id: u64,
+    sig: i32,
+    current_group: bool
+) needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    let .Some(slot) = tbl.id_to_slot.lookup(id) else {
+        fail std.sys.io(.NotFound, "signal-process: unknown process")
+    }
+    let p = tbl.procs[slot].pid
+    if p <= 0 {
+        return
+    }
+    let target = if current_group { -p } else { p }
+    try {
+        let _ = std.sys.ProcSys.send_signal(target, sig)?
+    } catch {
+        err => {
+            if err.code != std.os.ESRCH {
+                fail std.sys.io_of(err.code, "signal-process")
+            }
+        },
+    }
+}
+
+pub fn ProcessTable.interrupt_process(tbl: ProcessTable, id: u64) needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    tbl.signal_process(id, std.os.SIGINT, true)?
+}
+
+pub fn ProcessTable.quit_process(tbl: ProcessTable, id: u64) needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    tbl.signal_process(id, std.os.SIGQUIT, true)?
+}
+
+pub fn ProcessTable.stop_process(tbl: ProcessTable, id: u64) needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    tbl.signal_process(id, std.os.SIGSTOP, true)?
+}
+
+pub fn ProcessTable.continue_process(tbl: ProcessTable, id: u64) needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    tbl.signal_process(id, std.os.SIGCONT, true)?
+}
+
+pub fn ProcessTable.kill_process(tbl: ProcessTable, id: u64) needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    tbl.signal_process(id, SIGKILL, true)?
+}
+
+/// Closes all open FDs on `slot` and deregisters them from `tbl.poller` (idempotent, 0 FD leaks).
+priv fn close_slot_fds(mut tbl: ProcessTable, slot: u64) needs { std.sys.Poll, std.os.Libc } {
+    let in_fd = tbl.procs[slot].stdin_fd
+    if in_fd >= 0 {
+        tbl_poll_drop(mut tbl, in_fd)
+        close_raw_fd(in_fd)
+        tbl.procs[slot].stdin_fd = -1
+    }
+    let out_fd = tbl.procs[slot].stdout_fd
+    if out_fd >= 0 {
+        tbl_poll_drop(mut tbl, out_fd)
+        close_raw_fd(out_fd)
+        tbl.procs[slot].stdout_fd = -1
+    }
+    let err_fd = tbl.procs[slot].stderr_fd
+    if err_fd >= 0 {
+        tbl_poll_drop(mut tbl, err_fd)
+        close_raw_fd(err_fd)
+        tbl.procs[slot].stderr_fd = -1
+    }
+}
+
+/// Delivers sentinel event for `slot` at most once per terminal transition, isolating any
+/// callback error so it never crashes or stalls the event loop.
+priv fn deliver_sentinel(
+    mut tbl: ProcessTable,
+    slot: u64,
+    on_sentinel: (u64, str) -> Result<(), str>
+) {
+    let proc_id = tbl.procs[slot].id
+    let kind = tbl.procs[slot].kind
+    let st = tbl.procs[slot].status
+    let cd = tbl.procs[slot].coredump
+    let del = tbl.procs[slot].deleted
+    let ev_str = sentinel_event_string(kind, st, cd, del)
+    tbl.procs[slot].last_event = ev_str.clone()
+    tbl.sentinel_log.push(SentinelEvent { proc_id: proc_id, event: ev_str.clone() })
+    if !st.is_live() {
+        tbl.procs[slot].sentinel_fired = true
+        tbl.procs[slot].alive = false
+        let name = tbl.procs[slot].name.clone()
+        let _ = tbl.name_to_id.remove(name)
+    }
+    if tbl.procs[slot].sentinel_id != 0u64 {
+        if on_sentinel(proc_id, ev_str) is .Err(msg) {
+            tbl.callback_errors.push(CallbackError {
+                proc_id: proc_id,
+                is_sentinel: true,
+                message: move msg,
+            })
+        }
+    }
+}
+
+/// Applies a decoded `WaitEvent` to `slot` and fires the sentinel if status changed.
+priv fn apply_wait_event(
+    mut tbl: ProcessTable,
+    slot: u64,
+    wev: WaitEvent,
+    on_sentinel: (u64, str) -> Result<(), str>
+) needs { std.sys.Poll, std.os.Libc } {
+    match wev {
+        .Exited { code, coredump } => {
+            tbl.procs[slot].pid = -1
+            tbl.procs[slot].coredump = coredump
+            tbl.procs[slot].status = .Exit { code: code }
+            tbl.procs[slot].exit_status = code
+            close_slot_fds(mut tbl, slot)
+            if !tbl.procs[slot].sentinel_fired {
+                deliver_sentinel(mut tbl, slot, on_sentinel)
+            }
+        },
+        .Signaled { sig, coredump } => {
+            tbl.procs[slot].pid = -1
+            tbl.procs[slot].coredump = coredump
+            tbl.procs[slot].status = .Signal { sig: sig }
+            tbl.procs[slot].exit_status = sig
+            close_slot_fds(mut tbl, slot)
+            if !tbl.procs[slot].sentinel_fired {
+                deliver_sentinel(mut tbl, slot, on_sentinel)
+            }
+        },
+        .Stopped { sig } => {
+            if !(tbl.procs[slot].status is .Stop { .. }) {
+                tbl.procs[slot].status = .Stop { sig: sig }
+                tbl.procs[slot].exit_status = sig
+                deliver_sentinel(mut tbl, slot, on_sentinel)
+            }
+        },
+        .Continued => {
+            if tbl.procs[slot].status is .Stop { .. } {
+                tbl.procs[slot].status = .Run
+                tbl.procs[slot].exit_status = 0
+                deliver_sentinel(mut tbl, slot, on_sentinel)
+            }
+        },
+    }
+}
+
+/// Drains all immediately available bytes from `slot`'s `stdout_fd` (and `stderr_fd` if open)
+/// without blocking, routing chunks to `on_filter` (exception-isolated) or `output_buf`.
+/// Returns `(got_any_output, hit_eof_or_reset)`.
+priv fn drain_slot_readable(
+    mut tbl: ProcessTable,
+    slot: u64,
+    is_stderr: bool,
+    on_filter: (u64, [u8]) -> Result<(), str>
+) -> (bool, bool) needs { std.os.Libc, std.sys.Poll } {
+    let fd = if is_stderr { tbl.procs[slot].stderr_fd } else { tbl.procs[slot].stdout_fd }
+    if fd < 0 {
+        return (false, true)
+    }
+    let proc_id = tbl.procs[slot].id
+    let is_pty = tbl.procs[slot].connection_type is .Pty
+    let is_net = tbl.procs[slot].connection_type is .Network
+    let got_any = false
+    let ended = false
+
+    let scratch = std.mem.take(mut tbl.read_scratch)
+    defer {
+        tbl.read_scratch = move scratch
+    }
+
+    tbl.callback_errors.reserve(4)
+    loop {
+        scratch.clear()
+        let f = std.os.from_raw(fd)
+        let rd = try scratch.read_from_fd_upto(f, IO_CHUNK_BYTES)
+        let _ = std.os.into_raw(move f)
+        match rd {
+            .Ok(n) => {
+                if n == 0 {
+                    ended = true
+                    break
+                }
+                got_any = true
+                if is_stderr {
+                    tbl.procs[slot].stderr_buf.push_bytes(scratch.view_of())
+                } else if tbl.procs[slot].filter_id != 0u64 {
+                    let filter_res = on_filter(proc_id, scratch.view_of())
+                    if filter_res is .Err(msg) {
+                        tbl.callback_errors.push(CallbackError {
+                            proc_id: proc_id,
+                            is_sentinel: false,
+                            message: move msg,
+                        })
+                    }
+                } else {
+                    tbl.procs[slot].output_buf.push_bytes(scratch.view_of())
+                }
+            },
+            .Err(err) => {
+                if err.code == std.os.EAGAIN || err.code == std.os.EINTR {
+                    break
+                }
+                if is_pty && err.code == std.os.EIO {
+                    ended = true
+                    break
+                }
+                if is_net
+                    && (err.code == std.os.ECONNRESET
+                        || err.code == std.os.EPIPE
+                        || err.code == std.os.ECONNABORTED)
+                {
+                    tbl.procs[slot].peer_reset = true
+                    ended = true
+                    break
+                }
+                ended = true
+                break
+            },
+        }
+    }
+
+    if ended {
+        tbl_poll_drop(mut tbl, fd)
+        close_raw_fd(fd)
+        if is_stderr {
+            tbl.procs[slot].stderr_fd = -1
+        } else {
+            tbl.procs[slot].stdout_fd = -1
+        }
+    }
+
+    (got_any, ended)
+}
+
+/// Non-blocking reap sweep over all live subprocesses (`waitpid(pid, WNOHANG | WUNTRACED | WCONTINUED)`).
+/// Always drains remaining readable pipe/PTY bytes BEFORE transitioning to `.Exit`/`.Signal`.
+pub fn ProcessTable.reap_children_with(
+    mut tbl: ProcessTable,
+    on_filter: (u64, [u8]) -> Result<(), str>,
+    on_sentinel: (u64, str) -> Result<(), str>
+) -> u64 needs { std.sys.ProcSys, std.sys.Poll, std.os.Libc } {
+    let reaped_count: u64 = 0
+    let n_procs = tbl.procs.len()
+    for slot in 0..n_procs {
+        let p = tbl.procs[slot].pid
+        if p <= 0 || !(tbl.procs[slot].kind is .Real) {
+            continue
+        }
+        let st = std.sys.SpawnStatus { value: 0 }
+        let flags = std.sys.WNOHANG | WUNTRACED | WCONTINUED
+        match try std.sys.ProcSys.wait(p, mut st, flags) {
+            .Ok(wp) => {
+                if wp == p {
+                    let wev = decode_wait_status(st.value)
+                    if wev is .Exited { .. } || wev is .Signaled { .. } {
+                        // Drain any remaining unread bytes in pipe/PTY before closing FDs!
+                        if tbl.procs[slot].stdout_fd >= 0 {
+                            let _ = drain_slot_readable(mut tbl, slot, false, on_filter)
+                        }
+                        if tbl.procs[slot].stderr_fd >= 0 {
+                            let _ = drain_slot_readable(mut tbl, slot, true, on_filter)
+                        }
+                        reaped_count += 1
+                    }
+                    apply_wait_event(mut tbl, slot, wev, on_sentinel)
+                }
+            },
+            .Err(err) => {
+                if err.code == std.os.ECHILD {
+                    tbl.procs[slot].pid = -1
+                    tbl.procs[slot].status = .Exit { code: 0 }
+                    tbl.procs[slot].exit_status = 0
+                    close_slot_fds(mut tbl, slot)
+                    if !tbl.procs[slot].sentinel_fired {
+                        deliver_sentinel(mut tbl, slot, on_sentinel)
+                    }
+                    reaped_count += 1
+                }
+            },
+        }
+    }
+    reaped_count
+}
+
+/// Deletes process `id` (`delete-process`), invoking `on_sentinel` (exception-isolated).
+/// **Strict invariant:** closes ALL FDs, sends `SIGKILL` to live subprocesses, blocks in
+/// `waitpid` until reaped, and returns the slot to `free_slots` -> **0 zombies, 0 FD leaks**,
+/// bounded table memory, sentinel always delivered!
+pub fn ProcessTable.delete_process_with(
+    mut tbl: ProcessTable,
+    id: u64,
+    on_sentinel: (u64, str) -> Result<(), str>
+) needs { std.sys.Poll, std.sys.ProcSys, std.os.Libc } {
+    let .Some(slot) = tbl.id_to_slot.lookup(id) else {
+        return
+    }
+    if tbl.procs[slot].deleted && tbl.procs[slot].in_freelist {
+        return
+    }
+    tbl.procs[slot].deleted = true
+    close_slot_fds(mut tbl, slot)
+
+    if tbl.procs[slot].kind is .Real {
+        let p = tbl.procs[slot].pid
+        if p > 0 {
+            // First try non-blocking wait in case child already exited cleanly.
+            let st = std.sys.SpawnStatus { value: 0 }
+            let already_reaped = false
+            match try std.sys.ProcSys.wait(p, mut st, std.sys.WNOHANG) {
+                .Ok(wp) => {
+                    if wp == p {
+                        let wev = decode_wait_status(st.value)
+                        tbl.procs[slot].pid = -1
+                        match wev {
+                            .Exited { code, coredump } => {
+                                tbl.procs[slot].status = .Exit { code: code }
+                                tbl.procs[slot].exit_status = code
+                                tbl.procs[slot].coredump = coredump
+                            },
+                            .Signaled { sig, coredump } => {
+                                tbl.procs[slot].status = .Signal { sig: sig }
+                                tbl.procs[slot].exit_status = sig
+                                tbl.procs[slot].coredump = coredump
+                            },
+                            _ => {
+                                // Stopped child: kill and reap below.
+                                tbl.procs[slot].pid = p
+                            },
+                        }
+                        if tbl.procs[slot].pid < 0 {
+                            already_reaped = true
+                        }
+                    }
+                },
+                .Err(err) => {
+                    if err.code == std.os.ECHILD {
+                        tbl.procs[slot].pid = -1
+                        already_reaped = true
+                    }
+                },
+            }
+            if !already_reaped {
+                let _ = std.sys.ProcSys.kill(-p, SIGKILL)
+                let _ = std.sys.ProcSys.kill(p, SIGKILL)
+                let wev = reap_pid_blocking(p)
+                tbl.procs[slot].pid = -1
+                match wev {
+                    .Exited { code, coredump } => {
+                        tbl.procs[slot].status = .Exit { code: code }
+                        tbl.procs[slot].exit_status = code
+                        tbl.procs[slot].coredump = coredump
+                    },
+                    .Signaled { sig, coredump } => {
+                        tbl.procs[slot].status = .Signal { sig: sig }
+                        tbl.procs[slot].exit_status = sig
+                        tbl.procs[slot].coredump = coredump
+                    },
+                    _ => {
+                        tbl.procs[slot].status = .Signal { sig: SIGKILL }
+                        tbl.procs[slot].exit_status = SIGKILL
+                    },
+                }
+            }
+        } else if tbl.procs[slot].status.is_live() {
+            tbl.procs[slot].status = .Signal { sig: SIGKILL }
+            tbl.procs[slot].exit_status = SIGKILL
+        }
+    } else {
+        tbl.procs[slot].status = .Closed
+        tbl.procs[slot].exit_status = 0
+    }
+
+    if !tbl.procs[slot].sentinel_fired {
+        deliver_sentinel(mut tbl, slot, on_sentinel)
+    }
+    release_proc_slot(mut tbl, slot)
+}
+
+/// Deletes process `id` with no-op sentinel callback (sentinel event is still recorded in `sentinel_log`).
+pub fn ProcessTable.delete_process(
+    mut tbl: ProcessTable,
+    id: u64
+) needs { std.sys.Poll, std.sys.ProcSys, std.os.Libc } {
+    tbl.delete_process_with(id, { _pid, _ev => .Ok(()) })
+}
+
+priv fn accept_listen_clients(
+    mut tbl: ProcessTable,
+    slot: u64,
+    on_sentinel: (u64, str) -> Result<(), str>
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Unix } {
+    let listen_fd = tbl.procs[slot].stdout_fd
+    if listen_fd < 0 {
+        return false
+    }
+    let server_name = tbl.procs[slot].name.clone()
+    let server_filter = tbl.procs[slot].filter_id
+    let server_sentinel = tbl.procs[slot].sentinel_id
+    let server_is_unix = tbl.procs[slot].is_unix
+    let accepted_any = false
+
+    tbl.procs[slot].accepted_ids.reserve(4)
+    loop {
+        let l = std.os.from_raw(listen_fd)
+        let raw_client: i32 = -1
+        let acc_err: Option<std.sys.IoError> = try {
+            let client = if server_is_unix {
+                std.sys.Unix.accept(l)?
+            } else {
+                std.sys.Net.accept_nonblocking(l)?
+            }
+            let nb_err: Option<std.sys.IoError> = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            if nb_err is .Some(e) {
+                std.sys.Net.close_quiet(move client)
+                .Some(e)
+            } else {
+                raw_client = std.os.into_raw(move client)
+                .None
+            }
+        } catch {
+            err => .Some(err),
+        }
+        let _ = std.os.into_raw(move l)
+
+        if acc_err is .Some(err) {
+            if err.kind is .WouldBlock || err.is_interrupted() {
+                break
+            }
+            if err.kind is .Other { code } && code == std.os.ECONNABORTED {
+                continue
+            }
+            break
+        }
+
+        let client_name = tbl.make_unique_name(server_name)
+        let client_id = tbl.next_id
+        tbl.next_id += 1
+        let client_obj = ProcessObj {
+            id: client_id,
+            name: client_name.clone(),
+            command: Vec.new(),
+            kind: .Network,
+            connection_type: .Network,
+            pid: -1,
+            status: .Open,
+            exit_status: 0,
+            stdin_fd: -1,
+            stdout_fd: raw_client,
+            stderr_fd: -1,
+            slave_path: "",
+            filter_id: server_filter,
+            sentinel_id: server_sentinel,
+            buffer_id: 0u64,
+            output_buf: std.bytes.Bytes.with_capacity(4096),
+            stderr_buf: std.bytes.Bytes.new(),
+            write_queue: std.bytes.Bytes.new(),
+            write_off: 0u64,
+            eof_pending: false,
+            eof_sent: false,
+            coding_read: "binary",
+            coding_write: "binary",
+            query_on_exit: false,
+            sentinel_fired: false,
+            coredump: false,
+            alive: true,
+            deleted: false,
+            peer_reset: false,
+            is_unix: server_is_unix,
+            accepted_ids: Vec.new(),
+            last_event: "",
+            in_freelist: false,
+        }
+        let client_slot = alloc_proc_slot(mut tbl, move client_obj)
+        tbl.id_to_slot.insert(client_id, client_slot)
+        tbl.name_to_id.insert(move client_name, client_id)
+        tbl_poll_watch(mut tbl, raw_client, (client_slot << 2) | ROLE_STDOUT, std.sys.Interest.of(.Readable))
+        tbl.procs[slot].accepted_ids.push(client_id)
+        deliver_sentinel(mut tbl, client_slot, on_sentinel)
+        accepted_any = true
+    }
+    accepted_any
+}
+
+/// Unified `accept-process-output` event loop integrating `std.sys.Poll` + `TimerQueue` +
+/// process filters & sentinels with full exception isolation and zero busy-wait.
+///
+/// - Waits up to `timeout_ns` (`.None` waits until output/status change or next timer;
+///   `.Some(0)` always performs at least one non-blocking `Poll.wait(..., .Some(0))` pass).
+/// - Handles async `.Connect` completion (`Net.connect_finish`) and `.Listen` accepts cleanly.
+/// - Fires any due timers via `timers.dispatch_due` (isolated).
+/// - Drains readable FDs (routing through `on_filter` or `output_buf`, isolated) and flushes
+///   pending outbound `write_queue`s.
+/// - Reaps exited/signaled children and handles peer socket EOF/RST, firing `on_sentinel` (isolated).
+/// - Returns `true` if any output or status transition occurred for `target_id` (or any process
+///   when `target_id` is `.None`), `false` on timeout.
+pub fn ProcessTable.accept_process_output_with(
+    mut tbl: ProcessTable,
+    target_id: Option<u64>,
+    timeout_ns: Option<u64>,
+    mut timers: os_layer.timers.TimerQueue,
+    on_filter: (u64, [u8]) -> Result<(), str>,
+    on_sentinel: (u64, str) -> Result<(), str>,
+    on_timer: (u64, u64) -> Result<(), str>
+) -> bool needs { std.sys.Poll, std.sys.ProcSys, std.os.Libc, std.sys.Net, std.sys.Unix } {
+    let start = std.perf.now_ns()
+    let got_target_event = false
+    let polled_once = false
+
+    loop {
+        let now = std.perf.now_ns()
+        // 1. Fire any due timers (exception-isolated).
+        let _ = timers.dispatch_due(now, on_timer)
+
+        // 2. Sweep any already-exited children.
+        let reaped = tbl.reap_children_with(on_filter, on_sentinel)
+        if reaped > 0 {
+            if target_id is .Some(tid) {
+                if !tbl.is_live(tid) {
+                    return true
+                }
+            } else {
+                got_target_event = true
+            }
+        }
+        if got_target_event {
+            return true
+        }
+
+        if !tbl.poller_open {
+            return got_target_event
+        }
+
+        // 3. Compute exact Poll timeout = min(remaining user timeout, next timer deadline).
+        // When `timeout_ns == .Some(0)`, always execute at least one non-blocking Poll.wait(0) pass.
+        let user_rem: Option<u64> = match timeout_ns {
+            .None => .None,
+            .Some(lim) => {
+                let elapsed = if now >= start { now - start } else { 0u64 }
+                if lim == 0u64 {
+                    if polled_once {
+                        return got_target_event
+                    }
+                    .Some(0u64)
+                } else if elapsed >= lim {
+                    if !polled_once {
+                        .Some(0u64)
+                    } else {
+                        return got_target_event
+                    }
+                } else {
+                    .Some(lim - elapsed)
+                }
+            },
+        }
+        let timer_rem = timers.next_deadline_ns(now)
+        let wait_ns: Option<u64> = match user_rem {
+            .None => timer_rem,
+            .Some(ur) => match timer_rem {
+                .None => .Some(ur),
+                .Some(tr) => .Some(if tr < ur { tr } else { ur }),
+            },
+        }
+        // If a subprocess closed stdout/stderr before waitpid observed its exit, cap the
+        // wait to 2ms until it is reaped (zero busy-wait when all FDs are open).
+        let has_eof_unreaped = false
+        let n_check = tbl.procs.len()
+        for ci in 0..n_check {
+            if (tbl.procs[ci].kind is .Real)
+                && tbl.procs[ci].pid > 0
+                && tbl.procs[ci].stdout_fd < 0
+                && tbl.procs[ci].stderr_fd < 0
+            {
+                has_eof_unreaped = true
+                break
+            }
+        }
+        if has_eof_unreaped {
+            let cap_ns = 2_000_000u64
+            wait_ns = match wait_ns {
+                .None => .Some(cap_ns),
+                .Some(cur) => .Some(if cap_ns < cur { cap_ns } else { cur }),
+            }
+        }
+
+        // 4. Block in epoll/kqueue until an FD is ready or the exact next deadline expires.
+        tbl.poll_events.clear()
+        let n_ready = match try std.sys.Poll.wait(mut tbl.poller, mut tbl.poll_events, wait_ns) {
+            .Ok(n) => n,
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                return got_target_event
+            },
+        }
+        if n_ready == 0 && tbl.poller.was_interrupted() {
+            continue
+        }
+        polled_once = true
+
+        if n_ready == 0 {
+            // Wakeup was either timer expiry or user timeout; loop will fire timers & check timeout.
+            if timeout_ns is .Some(lim) {
+                let now2 = std.perf.now_ns()
+                let elapsed2 = if now2 >= start { now2 - start } else { 0u64 }
+                if elapsed2 >= lim {
+                    let _ = timers.dispatch_due(now2, on_timer)
+                    return got_target_event
+                }
+            }
+            continue
+        }
+
+        // 5. Process all ready FDs in this batch.
+        for i in 0..tbl.poll_events.len() {
+            let ev = tbl.poll_events[i]
+            let raw_tok = ev.token.raw
+            let slot = raw_tok >> 2
+            let role = raw_tok & 3u64
+            if slot >= tbl.procs.len() {
+                continue
+            }
+            if tbl.procs[slot].in_freelist {
+                continue
+            }
+            let proc_id = tbl.procs[slot].id
+            let matches_target = match target_id {
+                .None => true,
+                .Some(tid) => tid == proc_id,
+            }
+
+            if role == ROLE_STDIN {
+                let _ = flush_write_queue(mut tbl, slot)
+            } else if role == ROLE_STDERR {
+                let res = drain_slot_readable(mut tbl, slot, true, on_filter)
+                if res.0 && matches_target {
+                    got_target_event = true
+                }
+            } else if (tbl.procs[slot].kind is .Network) && (tbl.procs[slot].status is .Connect) {
+                // Async non-blocking TCP connect completion.
+                let cfd = tbl.procs[slot].stdout_fd
+                if cfd >= 0 {
+                    let f = std.os.from_raw(cfd)
+                    let cres = try std.sys.Net.connect_finish(f)
+                    let _ = std.os.into_raw(move f)
+                    match cres {
+                        .Ok(_) => {
+                            tbl.procs[slot].status = .Open
+                            let has_tx = tbl.procs[slot].write_off < tbl.procs[slot].write_queue.len()
+                            let interest = if has_tx {
+                                std.sys.Interest.of(.Readable).with(.Writable)
+                            } else {
+                                std.sys.Interest.of(.Readable)
+                            }
+                            tbl_poll_watch(mut tbl, cfd, (slot << 2) | ROLE_STDOUT, interest)
+                            deliver_sentinel(mut tbl, slot, on_sentinel)
+                            if has_tx {
+                                let _ = flush_write_queue(mut tbl, slot)
+                            } else if tbl.procs[slot].eof_pending {
+                                tbl.procs[slot].eof_pending = false
+                                tbl.procs[slot].eof_sent = true
+                                let _ = try { let _ = std.os.Libc.shutdown(cfd, SHUT_WR)?; true } catch { std.os.Errno { .. } => false }
+                            }
+                            if matches_target {
+                                got_target_event = true
+                            }
+                        },
+                        .Err(err) => {
+                            let still_pending = (err.kind is .WouldBlock)
+                                || (err.kind is .Other { code }
+                                    && (code == std.os.EINPROGRESS || code == std.os.EALREADY))
+                            if !still_pending {
+                                let err_code: i32 = match err.kind {
+                                    .Other { code } => code,
+                                    .TimedOut => std.os.ETIMEDOUT,
+                                    .BrokenPipe => std.os.EPIPE,
+                                    _ => std.os.ECONNREFUSED,
+                                }
+                                close_slot_fds(mut tbl, slot)
+                                tbl.procs[slot].status = .Failed { code: err_code }
+                                tbl.procs[slot].exit_status = err_code
+                                if !tbl.procs[slot].sentinel_fired {
+                                    deliver_sentinel(mut tbl, slot, on_sentinel)
+                                }
+                                if matches_target {
+                                    got_target_event = true
+                                }
+                            }
+                        },
+                    }
+                }
+            } else if (tbl.procs[slot].kind is .Network) && (tbl.procs[slot].status is .Listen) {
+                // Listening server socket: accept pending client connections without closing listener!
+                if ev.readable {
+                    let acc_any = accept_listen_clients(mut tbl, slot, on_sentinel)
+                    if acc_any && matches_target {
+                        got_target_event = true
+                    }
+                }
+            } else {
+                // ROLE_STDOUT (Pipe stdout, PTY master, or Open Network socket)
+                if ev.writable && tbl.procs[slot].write_off < tbl.procs[slot].write_queue.len() {
+                    let _ = flush_write_queue(mut tbl, slot)
+                }
+                if ev.readable || ev.hangup || ev.error {
+                    let res = drain_slot_readable(mut tbl, slot, false, on_filter)
+                    if res.0 && matches_target {
+                        got_target_event = true
+                    }
+                    let ended = res.1 || ev.error
+                    if ended {
+                        if tbl.procs[slot].kind is .Network {
+                            if ev.error {
+                                tbl.procs[slot].peer_reset = true
+                            }
+                            close_slot_fds(mut tbl, slot)
+                            tbl.procs[slot].status = .Closed
+                            tbl.procs[slot].exit_status = if tbl.procs[slot].deleted { 0 } else { 256 }
+                            if !tbl.procs[slot].sentinel_fired {
+                                deliver_sentinel(mut tbl, slot, on_sentinel)
+                            }
+                            if matches_target {
+                                got_target_event = true
+                            }
+                        } else {
+                            // Subprocess stdout/PTY hit EOF: drain separate stderr BEFORE reap/close!
+                            let p = tbl.procs[slot].pid
+                            if p > 0 {
+                                let st = std.sys.SpawnStatus { value: 0 }
+                                if (try std.sys.ProcSys.wait(p, mut st, std.sys.WNOHANG)) is .Ok(wp) {
+                                    if wp == p {
+                                        let wev = decode_wait_status(st.value)
+                                        if tbl.procs[slot].stderr_fd >= 0 {
+                                            let _ = drain_slot_readable(mut tbl, slot, true, on_filter)
+                                        }
+                                        apply_wait_event(mut tbl, slot, wev, on_sentinel)
+                                    }
+                                }
+                            } else if !tbl.procs[slot].sentinel_fired {
+                                if tbl.procs[slot].stderr_fd >= 0 {
+                                    let _ = drain_slot_readable(mut tbl, slot, true, on_filter)
+                                }
+                                close_slot_fds(mut tbl, slot)
+                                tbl.procs[slot].status = .Exit { code: 0 }
+                                tbl.procs[slot].exit_status = 0
+                                deliver_sentinel(mut tbl, slot, on_sentinel)
+                            }
+                            if matches_target {
+                                got_target_event = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fire any timers that became due while handling I/O.
+        let _ = timers.dispatch_due(std.perf.now_ns(), on_timer)
+
+        if got_target_event {
+            return true
+        }
+    }
+}
+
+/// Convenience `accept_process_output` without custom filter/sentinel/timer callbacks.
+pub fn ProcessTable.accept_process_output(
+    mut tbl: ProcessTable,
+    target_id: Option<u64>,
+    timeout_ns: Option<u64>
+) -> bool needs { std.sys.Poll, std.sys.ProcSys, std.os.Libc, std.sys.Net, std.sys.Unix } {
+    let empty_timers = os_layer.timers.TimerQueue.new()
+    tbl.accept_process_output_with(
+        target_id,
+        timeout_ns,
+        mut empty_timers,
+        { _id, _chunk => .Ok(()) },
+        { _id, _ev => .Ok(()) },
+        { _tid, _tag => .Ok(()) }
+    )
+}
+
+/// Tears down `tbl`: kills and reaps ALL remaining live subprocesses, closes ALL FDs, and closes
+/// the `Poller` (guaranteed 0 zombies and 0 FD leaks). Idempotent.
+pub fn ProcessTable.close(
+    mut tbl: ProcessTable
+) needs { std.sys.Poll, std.sys.ProcSys, std.os.Libc } {
+    let n_procs = tbl.procs.len()
+    for slot in 0..n_procs {
+        let id = tbl.procs[slot].id
+        if !tbl.procs[slot].in_freelist
+            && (tbl.procs[slot].alive
+                || tbl.procs[slot].pid > 0
+                || tbl.procs[slot].stdin_fd >= 0
+                || tbl.procs[slot].stdout_fd >= 0
+                || tbl.procs[slot].stderr_fd >= 0)
+        {
+            tbl.delete_process(id)
+        }
+    }
+    if tbl.poller_open {
+        let _ = try { std.sys.Poll.close(mut tbl.poller)?; true } catch { std.sys.IoError { .. } => false }
+        tbl.poller_open = false
+    }
+}
+
+// ============================================================================
+// Linux Diagnostics Helpers (FD-leak & Zombie Invariant Verification)
+// ============================================================================
+
+/// Counts currently open file descriptors in `/proc/self/fd` (Linux).
+pub fn count_open_fds_self() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list("/proc/self/fd")?
+    entries.len()
+}
+
+/// Checks `/proc/<pid>/stat` to determine whether `pid` is currently a zombie (`'Z'`).
+/// Returns `false` if the process no longer exists (reaped).
+pub fn is_pid_zombie(pid: i32) -> bool needs { std.sys.Fs } {
+    if pid <= 0 {
+        return false
+    }
+    let path = "/proc/${pid}/stat"
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = text_opt else { return false }
+    // Format: "<pid> (<comm>) <state> ..." — find the LAST ')' to handle spaces/parens in comm.
+    let raw: [u8] = text
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        if raw[i] == 41u8 {
+            // Next non-space byte after ')' is the process state char ('Z' = 90).
+            if i + 2 < raw.len() && raw[i + 2] == 90u8 {
+                return true
+            }
+            return false
+        }
+    }
+    false
+}

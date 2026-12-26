@@ -1,0 +1,665 @@
+namespace os_layer.timers
+
+/// Nanoseconds per second (monotonic clock scale).
+pub const NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// Timer scheduling class (1:1 with GNU Emacs 32 `timer.el`).
+@derive(Copy, Eq, Show)
+pub enum TimerKind {
+    Absolute
+    Idle
+}
+
+/// Snapshot of a due timer popped for execution.
+@derive(Copy, Eq, Show)
+pub struct FiredTimer {
+    pub id: u64
+    pub tag: u64
+    pub kind: TimerKind
+}
+
+/// Recorded error from an isolated timer callback failure
+/// (1:1 with `timer.el` `"Error running timer ..."` isolation).
+@derive(Eq, Show)
+pub struct TimerErrorRecord {
+    pub timer_id: u64
+    pub fn_name: str
+    pub message: str
+}
+
+/// Internal timer slot stored in `TimerQueue.entries`.
+pub struct TimerEntry {
+    pub id: u64
+    pub kind: TimerKind
+    /// For `.Absolute`: monotonic deadline in ns.
+    /// For `.Idle`: required continuous idle duration in ns.
+    pub due_ns: u64
+    /// For `.Absolute`: repeat interval in ns (`0` if one-shot).
+    /// For `.Idle`: unused (`repeat` flag controls re-arming across idle periods).
+    pub repeat_ns: u64
+    pub repeat: bool
+    /// Opaque callback/function identifier (e.g. Elisp symbol/closure handle) for `cancel-function-timers`.
+    pub tag: u64
+    /// Optional function name for Emacs-compatible error diagnostics.
+    pub fn_name: str
+    /// `true` once fired in the current idle period (prevents re-firing until activity resets idle).
+    pub triggered: bool
+    /// `true` once cancelled or finished one-shot.
+    pub cancelled: bool
+}
+
+/// Min-heap timer queue supporting normal (`run-at-time` / `run-with-timer`) and
+/// idle (`run-with-idle-timer`) timers with exact `Poll` deadline computation (zero busy-wait)
+/// and full callback exception isolation (1:1 with GNU Emacs 32 `timer.el`).
+pub struct TimerQueue {
+    entries: Vec<TimerEntry>
+    free_slots: Vec<u64>
+    id_to_slot: Map<u64, u64>
+    /// Binary min-heap of `(due_ns, timer_id)` pairs encoded as parallel `Vec`s so heap
+    /// comparisons never touch non-`Copy` `TimerEntry` structs.
+    heap_due: Vec<u64>
+    heap_id: Vec<u64>
+    /// Active idle timer IDs (typically small; scanned only when idle).
+    idle_ids: Vec<u64>
+    idle_since_ns: Option<u64>
+    last_errors: Vec<TimerErrorRecord>
+    next_id: u64
+    active_normal: u64
+    active_idle: u64
+}
+
+/// Returns the current monotonic timestamp in nanoseconds (`std.perf.now_ns`).
+pub fn now_ns() -> u64 {
+    std.perf.now_ns()
+}
+
+/// Safely converts floating-point seconds to monotonic nanoseconds (`<= 0` or NaN -> `0`,
+/// huge values saturate cleanly without trapping).
+pub fn secs_to_ns(secs: f64) -> u64 {
+    if std.f64.is_nan(secs) || secs <= 0.0 {
+        return 0u64
+    }
+    let scaled = secs * 1_000_000_000.0
+    if std.f64.is_infinite(scaled) || scaled >= 9_000_000_000_000_000_000.0 {
+        return 9_000_000_000_000_000_000u64
+    }
+    scaled.to_u64()
+}
+
+/// Saturating `u64` addition so far-future timer deadlines never trap on overflow.
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Ordering comparator for min-heap entries: earlier `due_ns` first, FIFO by `id` on tie.
+priv fn heap_less(due_a: u64, id_a: u64, due_b: u64, id_b: u64) -> bool {
+    if due_a != due_b {
+        due_a < due_b
+    } else {
+        id_a < id_b
+    }
+}
+
+priv fn heap_swap(mut q: TimerQueue, a: u64, b: u64) {
+    let td = q.heap_due[a]
+    let ti = q.heap_id[a]
+    q.heap_due[a] = q.heap_due[b]
+    q.heap_id[a] = q.heap_id[b]
+    q.heap_due[b] = td
+    q.heap_id[b] = ti
+}
+
+priv fn heap_push(mut q: TimerQueue, due_ns: u64, id: u64) {
+    q.heap_due.push(due_ns)
+    q.heap_id.push(id)
+    let idx = q.heap_due.len() - 1
+    while idx > 0 {
+        let parent = (idx - 1) / 2
+        if heap_less(q.heap_due[idx], q.heap_id[idx], q.heap_due[parent], q.heap_id[parent]) {
+            heap_swap(mut q, idx, parent)
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop_min(mut q: TimerQueue) -> Option<(u64, u64)> {
+    let n = q.heap_due.len()
+    if n == 0 {
+        return .None
+    }
+    let out_due = q.heap_due[0]
+    let out_id = q.heap_id[0]
+    let last = n - 1
+    if last == 0 {
+        q.heap_due.truncate(0)
+        q.heap_id.truncate(0)
+        return .Some((out_due, out_id))
+    }
+    q.heap_due[0] = q.heap_due[last]
+    q.heap_id[0] = q.heap_id[last]
+    q.heap_due.truncate(last)
+    q.heap_id.truncate(last)
+    let len = q.heap_due.len()
+    let idx: u64 = 0
+    while true {
+        let left = idx * 2 + 1
+        if left >= len {
+            break
+        }
+        let right = left + 1
+        let best = if right < len
+            && heap_less(q.heap_due[right], q.heap_id[right], q.heap_due[left], q.heap_id[left])
+        {
+            right
+        } else {
+            left
+        }
+        if heap_less(q.heap_due[best], q.heap_id[best], q.heap_due[idx], q.heap_id[idx]) {
+            heap_swap(mut q, idx, best)
+            idx = best
+        } else {
+            break
+        }
+    }
+    .Some((out_due, out_id))
+}
+
+/// Discards stale/cancelled entries at the top of the min-heap.
+priv fn heap_prune_top(mut q: TimerQueue) {
+    while q.heap_due.len() > 0 {
+        let top_due = q.heap_due[0]
+        let top_id = q.heap_id[0]
+        let live = if q.id_to_slot.lookup(top_id) is .Some(slot) {
+            !q.entries[slot].cancelled
+                && (q.entries[slot].kind is .Absolute)
+                && q.entries[slot].due_ns == top_due
+        } else {
+            false
+        }
+        if live {
+            break
+        }
+        let _ = heap_pop_min(mut q)
+    }
+}
+
+/// Creates an empty `TimerQueue`.
+pub fn TimerQueue.new() -> TimerQueue {
+    TimerQueue {
+        entries: Vec.with_capacity(16),
+        free_slots: Vec.with_capacity(16),
+        id_to_slot: Map.new(),
+        heap_due: Vec.with_capacity(16),
+        heap_id: Vec.with_capacity(16),
+        idle_ids: Vec.with_capacity(8),
+        idle_since_ns: .None,
+        last_errors: Vec.new(),
+        next_id: 1u64,
+        active_normal: 0u64,
+        active_idle: 0u64,
+    }
+}
+
+priv fn alloc_timer_slot(mut q: TimerQueue, move entry: TimerEntry) -> u64 {
+    if q.free_slots.len() > 0 {
+        if (try q.free_slots.pop()) is .Ok(slot) {
+            let _ = try { let _ = std.Vec.replace(mut q.entries, slot, move entry)?; true } catch { std.NotFound { .. } => false }
+            return slot
+        }
+    }
+    let slot = q.entries.len()
+    q.entries.push(move entry)
+    slot
+}
+
+priv fn reclaim_timer_slot(mut q: TimerQueue, slot: u64) {
+    let id = q.entries[slot].id
+    if id != 0u64 {
+        let _ = q.id_to_slot.remove(id)
+    }
+    q.entries[slot].id = 0u64
+    q.entries[slot].tag = 0u64
+    q.entries[slot].fn_name = ""
+    q.entries[slot].cancelled = true
+    q.entries[slot].triggered = false
+    q.free_slots.push(slot)
+}
+
+priv fn compact_idle_ids_if_bloated(mut q: TimerQueue) {
+    if q.idle_ids.len() <= q.active_idle * 2u64 + 16u64 {
+        return
+    }
+    let write_idx: u64 = 0
+    for i in 0..q.idle_ids.len() {
+        let id = q.idle_ids[i]
+        if q.id_to_slot.lookup(id) is .Some(slot) {
+            if !q.entries[slot].cancelled {
+                q.idle_ids[write_idx] = id
+                write_idx += 1
+            }
+        }
+    }
+    q.idle_ids.truncate(write_idx)
+}
+
+/// Number of allocated backing entry slots (bounded via freelist reuse).
+pub fn TimerQueue.slot_count(q: TimerQueue) -> u64 {
+    q.entries.len()
+}
+
+/// Schedules a normal timer firing at `now + delay_ns`, repeating every `repeat_ns` if `repeat_ns > 0`.
+pub fn TimerQueue.run_at_time_at(
+    mut q: TimerQueue,
+    now: u64,
+    delay_ns: u64,
+    repeat_ns: u64,
+    tag: u64,
+    fn_name: str
+) -> u64 {
+    let id = q.next_id
+    q.next_id += 1
+    let due = sat_add(now, delay_ns)
+    let entry = TimerEntry {
+        id: id,
+        kind: .Absolute,
+        due_ns: due,
+        repeat_ns: repeat_ns,
+        repeat: repeat_ns > 0,
+        tag: tag,
+        fn_name: fn_name.clone(),
+        triggered: false,
+        cancelled: false,
+    }
+    let slot = alloc_timer_slot(mut q, move entry)
+    q.id_to_slot.insert(id, slot)
+    q.active_normal += 1
+    heap_push(mut q, due, id)
+    id
+}
+
+/// Schedules a normal timer relative to `std.perf.now_ns()` (1:1 with `run-at-time`).
+pub fn TimerQueue.run_at_time(
+    mut q: TimerQueue,
+    delay_ns: u64,
+    repeat_ns: u64,
+    tag: u64,
+    fn_name: str
+) -> u64 {
+    q.run_at_time_at(now_ns(), delay_ns, repeat_ns, tag, fn_name)
+}
+
+/// Schedules a timer using floating-point seconds (1:1 with `run-with-timer`).
+/// Rejects non-positive or NaN `repeat_secs` (`<= 0.0`) with `IoKind.Invalid`
+/// matching GNU Emacs `timer.el` (`"Invalid repetition interval"`).
+pub fn TimerQueue.run_with_timer_at(
+    mut q: TimerQueue,
+    now: u64,
+    secs: f64,
+    repeat_secs: Option<f64>,
+    tag: u64,
+    fn_name: str
+) -> u64 fails { std.sys.IoError } {
+    let delay = secs_to_ns(secs)
+    let rep: u64 = match repeat_secs {
+        .None => 0u64,
+        .Some(r) => {
+            if std.f64.is_nan(r) || r <= 0.0 {
+                fail std.sys.io(.Invalid, "Invalid repetition interval")
+            }
+            let ns = secs_to_ns(r)
+            if ns == 0u64 { 1u64 } else { ns }
+        },
+    }
+    q.run_at_time_at(now, delay, rep, tag, fn_name)
+}
+
+/// Schedules a timer using floating-point seconds relative to `std.perf.now_ns()`.
+pub fn TimerQueue.run_with_timer(
+    mut q: TimerQueue,
+    secs: f64,
+    repeat_secs: Option<f64>,
+    tag: u64,
+    fn_name: str
+) -> u64 fails { std.sys.IoError } {
+    q.run_with_timer_at(now_ns(), secs, repeat_secs, tag, fn_name)?
+}
+
+/// Schedules an idle timer that fires after `idle_delay_ns` of continuous idle time
+/// (1:1 with GNU Emacs `run-with-idle-timer`).
+pub fn TimerQueue.run_with_idle_timer(
+    mut q: TimerQueue,
+    idle_delay_ns: u64,
+    repeat: bool,
+    tag: u64,
+    fn_name: str
+) -> u64 {
+    compact_idle_ids_if_bloated(mut q)
+    let id = q.next_id
+    q.next_id += 1
+    let entry = TimerEntry {
+        id: id,
+        kind: .Idle,
+        due_ns: idle_delay_ns,
+        repeat_ns: 0u64,
+        repeat: repeat,
+        tag: tag,
+        fn_name: fn_name.clone(),
+        triggered: false,
+        cancelled: false,
+    }
+    let slot = alloc_timer_slot(mut q, move entry)
+    q.id_to_slot.insert(id, slot)
+    q.idle_ids.push(id)
+    q.active_idle += 1
+    id
+}
+
+/// Schedules an idle timer using floating-point seconds (1:1 with `run-with-idle-timer`).
+pub fn TimerQueue.run_with_idle_timer_secs(
+    mut q: TimerQueue,
+    secs: f64,
+    repeat: bool,
+    tag: u64,
+    fn_name: str
+) -> u64 {
+    q.run_with_idle_timer(secs_to_ns(secs), repeat, tag, fn_name)
+}
+
+/// Cancels timer `id`. Returns `true` if the timer was active, `false` if already
+/// cancelled, expired, or unknown (idempotent, 1:1 with `cancel-timer`).
+pub fn TimerQueue.cancel_timer(mut q: TimerQueue, id: u64) -> bool {
+    let .Some(slot) = q.id_to_slot.lookup(id) else {
+        return false
+    }
+    if q.entries[slot].cancelled {
+        return false
+    }
+    if q.entries[slot].kind is .Absolute {
+        if q.active_normal > 0 {
+            q.active_normal -= 1
+        }
+    } else {
+        if q.active_idle > 0 {
+            q.active_idle -= 1
+        }
+    }
+    reclaim_timer_slot(mut q, slot)
+    compact_idle_ids_if_bloated(mut q)
+    true
+}
+
+/// Cancels all active normal and idle timers whose `tag` matches `tag`, returning how many
+/// were cancelled (1:1 with `cancel-function-timers`).
+pub fn TimerQueue.cancel_function_timers(mut q: TimerQueue, tag: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..q.entries.len() {
+        if !q.entries[i].cancelled && q.entries[i].tag == tag {
+            if q.entries[i].kind is .Absolute {
+                if q.active_normal > 0 {
+                    q.active_normal -= 1
+                }
+            } else {
+                if q.active_idle > 0 {
+                    q.active_idle -= 1
+                }
+            }
+            reclaim_timer_slot(mut q, i)
+            count += 1
+        }
+    }
+    compact_idle_ids_if_bloated(mut q)
+    count
+}
+
+/// Returns `true` if timer `id` is currently active.
+pub fn TimerQueue.is_active(q: TimerQueue, id: u64) -> bool {
+    if q.id_to_slot.lookup(id) is .Some(slot) {
+        !q.entries[slot].cancelled
+    } else {
+        false
+    }
+}
+
+/// Total number of active (non-cancelled) timers (normal + idle).
+pub fn TimerQueue.active_count(q: TimerQueue) -> u64 {
+    q.active_normal + q.active_idle
+}
+
+/// Marks the start of an idle period at monotonic timestamp `now` (idempotent if already idle).
+pub fn TimerQueue.enter_idle(mut q: TimerQueue, now: u64) {
+    if q.idle_since_ns is .None {
+        q.idle_since_ns = .Some(now)
+    }
+}
+
+/// Records user input / activity: leaves idle state and re-arms repeating idle timers for the
+/// next idle period (1:1 with GNU Emacs `timer.el` + `keyboard.c`).
+pub fn TimerQueue.note_user_activity(mut q: TimerQueue) {
+    q.idle_since_ns = .None
+    for i in 0..q.idle_ids.len() {
+        let id = q.idle_ids[i]
+        if q.id_to_slot.lookup(id) is .Some(slot) {
+            if !q.entries[slot].cancelled && q.entries[slot].repeat {
+                q.entries[slot].triggered = false
+            }
+        }
+    }
+}
+
+/// Computes the exact relative wait duration (in nanoseconds) until the next normal or idle
+/// timer becomes due at `now`.
+/// - Returns `.Some(0)` if any timer is already due.
+/// - Returns `.Some(delta_ns)` for the earliest future timer.
+/// - Returns `.None` if no timer can fire (so `std.sys.Poll.wait` sleeps with zero busy-wait!).
+pub fn TimerQueue.next_deadline_ns(mut q: TimerQueue, now: u64) -> Option<u64> {
+    heap_prune_top(mut q)
+    let best: Option<u64> = if q.heap_due.len() > 0 {
+        let due = q.heap_due[0]
+        if due <= now {
+            return .Some(0u64)
+        }
+        .Some(due - now)
+    } else {
+        .None
+    }
+
+    if q.idle_since_ns is .Some(idle_start) {
+        for i in 0..q.idle_ids.len() {
+            let id = q.idle_ids[i]
+            if q.id_to_slot.lookup(id) is .Some(slot) {
+                if !q.entries[slot].cancelled && !q.entries[slot].triggered {
+                    let target = sat_add(idle_start, q.entries[slot].due_ns)
+                    if target <= now {
+                        return .Some(0u64)
+                    }
+                    let delta = target - now
+                    best = match best {
+                        .None => .Some(delta),
+                        .Some(prev) => if delta < prev { .Some(delta) } else { .Some(prev) },
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn pop_due_timers_inner(
+    mut q: TimerQueue,
+    now: u64,
+    capture_names: bool,
+    mut out_names: Vec<str>
+) -> Vec<FiredTimer> {
+    let fired: Vec<FiredTimer> = Vec.with_capacity(8)
+    let to_repush_due: Vec<u64> = Vec.with_capacity(8)
+    let to_repush_id: Vec<u64> = Vec.with_capacity(8)
+
+    // 1. Drain all due normal timers from the min-heap.
+    heap_prune_top(mut q)
+    let heap_cap = q.heap_due.len()
+    to_repush_due.reserve(heap_cap)
+    to_repush_id.reserve(heap_cap)
+    fired.reserve(heap_cap)
+    if capture_names {
+        out_names.reserve(heap_cap)
+    }
+    while q.heap_due.len() > 0 && q.heap_due[0] <= now {
+        let .Some(pair) = heap_pop_min(mut q) else {
+            break
+        }
+        let due_at = pair.0
+        let id = pair.1
+        let .Some(slot) = q.id_to_slot.lookup(id) else {
+            continue
+        }
+        if q.entries[slot].cancelled
+            || !(q.entries[slot].kind is .Absolute)
+            || q.entries[slot].due_ns != due_at
+        {
+            continue
+        }
+        let tag = q.entries[slot].tag
+        let rep = q.entries[slot].repeat_ns
+        if capture_names {
+            out_names.push(q.entries[slot].fn_name.clone())
+        }
+        if q.entries[slot].repeat && rep > 0 {
+            // Re-arm for next tick; avoid infinite catch-up storm if clock jumped forward.
+            let next_due = sat_add(due_at, rep)
+            let clamped = if next_due <= now { sat_add(now, rep) } else { next_due }
+            q.entries[slot].due_ns = clamped
+            to_repush_due.push(clamped)
+            to_repush_id.push(id)
+        } else {
+            if q.active_normal > 0 {
+                q.active_normal -= 1
+            }
+            reclaim_timer_slot(mut q, slot)
+        }
+        fired.push(FiredTimer { id: id, tag: tag, kind: .Absolute })
+    }
+
+    for i in 0..to_repush_due.len() {
+        heap_push(mut q, to_repush_due[i], to_repush_id[i])
+    }
+
+    // 2. Collect due idle timers if currently idle.
+    if q.idle_since_ns is .Some(idle_start) {
+        let write_idx: u64 = 0
+        let n_idle = q.idle_ids.len()
+        fired.reserve(n_idle)
+        if capture_names {
+            out_names.reserve(n_idle)
+        }
+        for i in 0..n_idle {
+            let id = q.idle_ids[i]
+            let keep = if q.id_to_slot.lookup(id) is .Some(slot) {
+                if q.entries[slot].cancelled {
+                    false
+                } else {
+                    let survived = true
+                    if !q.entries[slot].triggered {
+                        let target = sat_add(idle_start, q.entries[slot].due_ns)
+                        if target <= now {
+                            let tag = q.entries[slot].tag
+                            if capture_names {
+                                out_names.push(q.entries[slot].fn_name.clone())
+                            }
+                            q.entries[slot].triggered = true
+                            if !q.entries[slot].repeat {
+                                if q.active_idle > 0 {
+                                    q.active_idle -= 1
+                                }
+                                reclaim_timer_slot(mut q, slot)
+                                survived = false
+                            }
+                            fired.push(FiredTimer { id: id, tag: tag, kind: .Idle })
+                        }
+                    }
+                    survived
+                }
+            } else {
+                false
+            }
+            if keep {
+                q.idle_ids[write_idx] = id
+                write_idx += 1
+            }
+        }
+        q.idle_ids.truncate(write_idx)
+    }
+
+    fired
+}
+
+/// Pops all normal and idle timers due at or before `now`, advancing repeating normal timers
+/// and marking triggered idle timers before returning. Use this when callbacks themselves need
+/// mutable access to `TimerQueue` (e.g. to cancel or schedule timers).
+pub fn TimerQueue.pop_due_timers(mut q: TimerQueue, now: u64) -> Vec<FiredTimer> {
+    let unused_names: Vec<str> = Vec.new()
+    pop_due_timers_inner(mut q, now, false, mut unused_names)
+}
+
+priv fn record_timer_error_with_name(mut q: TimerQueue, timer_id: u64, name: str, msg: str) {
+    let formatted = if name.is_empty() {
+        "Error running timer: ${msg}"
+    } else {
+        "Error running timer `${name}': ${msg}"
+    }
+    q.last_errors.push(TimerErrorRecord {
+        timer_id: timer_id,
+        fn_name: name.clone(),
+        message: move formatted,
+    })
+}
+
+/// Records an error produced by timer `timer_id` in Emacs-compatible format
+/// (`"Error running timer \`<name>': <msg>"`), isolating it from all other timers.
+pub fn TimerQueue.record_timer_error(mut q: TimerQueue, timer_id: u64, msg: str) {
+    let name: str = if q.id_to_slot.lookup(timer_id) is .Some(slot) {
+        q.entries[slot].fn_name.clone()
+    } else {
+        ""
+    }
+    record_timer_error_with_name(mut q, timer_id, name, msg)
+}
+
+/// Fires all timers due at or before `now` by invoking `callback(timer_id, tag)`.
+///
+/// **Exception isolation (1:1 `timer.el:335-343`):**
+/// If `callback` returns `.Err(err_msg)`, the error is recorded into `q.last_errors`,
+/// repeating timers stay scheduled, and ALL remaining due timers still execute.
+/// Returns the number of timers invoked (both successful and isolated-error).
+pub fn TimerQueue.dispatch_due(
+    mut q: TimerQueue,
+    now: u64,
+    callback: (u64, u64) -> Result<(), str>
+) -> u64 {
+    let names: Vec<str> = Vec.with_capacity(8)
+    let due = pop_due_timers_inner(mut q, now, true, mut names)
+    let count = due.len()
+    for i in 0..count {
+        let ev = due[i]
+        if callback(ev.id, ev.tag) is .Err(msg) {
+            let fn_name = if i < names.len() { names[i].clone() } else { "" }
+            record_timer_error_with_name(mut q, ev.id, fn_name, msg)
+        }
+    }
+    count
+}
+
+/// Drains and returns all recorded timer errors since the last drain.
+pub fn TimerQueue.drain_errors(mut q: TimerQueue) -> Vec<TimerErrorRecord> {
+    std.mem.take(mut q.last_errors)
+}
+
+/// Number of buffered isolated timer errors.
+pub fn TimerQueue.error_count(q: TimerQueue) -> u64 {
+    q.last_errors.len()
+}

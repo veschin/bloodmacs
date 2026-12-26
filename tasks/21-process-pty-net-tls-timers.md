@@ -2,7 +2,7 @@
 id: "21"
 title: "Процессы, PTY (`pkg/pty`), пайпы, сокеты (`Poll`/`Uring`), системный TLS и таймеры"
 priority: "P1"
-status: pending
+status: done
 depends_on: ["G19"]
 gate_out: "G21"
 tz: ["FR-05", "NFR-01", "NFR-03", "NFR-04", "NFR-05", "NFR-10"]
@@ -36,4 +36,9 @@ G21: `process`/`callproc`/`timer` ERT зелёные, 0 зомби/FD leaks, `be
 
 ## Verification evidence
 
-- pending
+
+- `os/process.blood`, `os/pty.blood`, `os/net.blood`, `os/timers.blood`, `os/package.blood`, `tests/os-process-net/os_process_net_tests.blood`: non-blocking `std.sys.Poll` subprocesses, POSIX PTY (`TIOCSWINSZ`/`TIOCGWINSZ`, `termios` ECHO, `SIGKILL`/`SIGHUP`), `SIGPIPE` parent ignore + child `SPAWN_SETSIGDEF` reset, TCP/UDP/Unix sockets (async `.Connect`/`.Listen`, TCP RST), audited system `libgnutls` FFI (`gnutls_certificate_verify_peers3`, RFC 6066 SNI, `gnutls_record_check_pending`), binary-heap `TimerQueue` with freelist reclamation and exception isolation.
+- Independent adversarial RDD audit (`8a2a6f90`): `VERDICT: ACCEPT` (all 7 Critical + 11 Major/Minor findings verified fixed).
+- 2 consecutive clean passes: `blood check` ok, `0 lint findings`, `279/279` tests passed (`14/14` in `tests/os-process-net/`), `64/64 bench_gate PASS` (`proc_pipe_100mb`: `10.2 ms` vs `212.9 ms` = `4%` / 20.9× faster; `proc_call_500`: `58.5 ms` vs `63.7 ms` = `91%`; `proc_timers_1k`: `44 us` vs `229.7 ms` = `0%`; RSS `50.8 MiB` vs `119.2 MiB`, `--planted-slow` exit `2`, `leaked_tmp=0`).
+- blood check && blood lint && blood test && bench_gate | 279/279 tests, 0 lint, 64/64 bench PASS (pipe=4%, call500=88%, timers=0%), VERDICT ACCEPT | none
+

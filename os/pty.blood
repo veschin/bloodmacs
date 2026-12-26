@@ -1,0 +1,615 @@
+namespace os_layer.pty
+
+/// Linux `O_NOCTTY` (`0400` octal = 256).
+pub const O_NOCTTY: i32 = 256
+
+/// Linux x86-64 `TIOCGWINSZ` ioctl request code.
+pub const TIOCGWINSZ: u64 = 0x5413u64
+
+/// Linux x86-64 `TIOCSWINSZ` ioctl request code.
+pub const TIOCSWINSZ: u64 = 0x5414u64
+
+/// POSIX `tcsetattr` immediate action (`TCSANOW`).
+pub const TCSANOW: i32 = 0
+
+/// Linux `termios.c_lflag` `ECHO` bit (`0x0008`).
+pub const TERMIOS_ECHO: u32 = 8u32
+
+/// Linux `termios.c_lflag` `ICANON` bit (`0x0002`).
+pub const TERMIOS_ICANON: u32 = 2u32
+
+/// POSIX `POSIX_SPAWN_SETSID` flag: child starts a new session so opening
+/// the PTY slave without `O_NOCTTY` makes it the controlling terminal.
+pub const POSIX_SPAWN_SETSID: i16 = std.sys.SPAWN_SETSID
+
+/// C ABI `struct winsize` (`sizeof == 8`, verified against Linux x86-64 headers).
+@repr(C) @derive(Copy, Eq, Show)
+pub struct WinSizeC {
+    pub ws_row: u16
+    pub ws_col: u16
+    pub ws_xpixel: u16
+    pub ws_ypixel: u16
+}
+
+/// C ABI `struct termios` (`sizeof == 60 <= 64`, verified against Linux x86-64 glibc).
+@repr(C) @derive(Copy)
+pub struct TermiosC {
+    pub c_iflag: u32
+    pub c_oflag: u32
+    pub c_cflag: u32
+    pub c_lflag: u32
+    pub c_line: u8
+    pub c_cc: [u8; 32]
+    pub c_ispeed: u32
+    pub c_ospeed: u32
+}
+
+/// Terminal window dimensions (rows x cols, optional pixel dimensions).
+@derive(Copy, Eq, Show)
+pub struct WinSize {
+    pub rows: u16
+    pub cols: u16
+    pub xpixel: u16 = 0u16
+    pub ypixel: u16 = 0u16
+}
+
+pub fn WinSize.new(rows: u16, cols: u16) -> WinSize {
+    WinSize { rows: rows, cols: cols, xpixel: 0u16, ypixel: 0u16 }
+}
+
+/// Foreign C service for POSIX PTY allocation, `TIOCSWINSZ`/`TIOCGWINSZ`, and `termios`.
+shareable extern service PtySys {
+    fn posix_openpt(flags: i32) -> i32 fails { std.os.Errno } = "posix_openpt"
+    fn grantpt(fd: i32) -> i32 fails { std.os.Errno } = "grantpt"
+    fn unlockpt(fd: i32) -> i32 fails { std.os.Errno } = "unlockpt"
+    fn ptsname_r(fd: i32, mut buf: [u8]) -> i32 = "ptsname_r"
+    fn ioctl_winsize(fd: i32, req: u64, ...mut ws: WinSizeC) -> i32 fails { std.os.Errno } = "ioctl"
+    fn tcgetattr(fd: i32, mut t: TermiosC) -> i32 fails { std.os.Errno } = "tcgetattr"
+    fn tcsetattr(fd: i32, actions: i32, t: TermiosC) -> i32 fails { std.os.Errno } = "tcsetattr"
+}
+
+/// Allocated POSIX PTY master descriptor and resolved slave device path (e.g. `"/dev/pts/4"`).
+pub struct PtyPair {
+    pub master_fd: i32
+    pub slave_path: str
+    pub closed: bool
+}
+
+/// Child process attached to a POSIX PTY master (`O_CLOEXEC | O_NONBLOCK`).
+pub struct PtyChild {
+    pub master_fd: i32
+    pub slave_path: str
+    pub pid: i32
+    pub reaped: bool
+    pub exit_status: Option<std.sys.Exit>
+    pub eof: bool
+}
+
+priv fn close_raw_quiet(raw: i32) needs { std.os.Libc } {
+    if raw >= 0 {
+        let fd = std.os.from_raw(raw)
+        let _ = try { std.os.close(move fd)?; true } catch { std.os.Errno { .. } => false }
+    }
+}
+
+priv fn zero_termios() -> TermiosC {
+    TermiosC {
+        c_iflag: 0u32,
+        c_oflag: 0u32,
+        c_cflag: 0u32,
+        c_lflag: 0u32,
+        c_line: 0u8,
+        c_cc: [0u8; 32],
+        c_ispeed: 0u32,
+        c_ospeed: 0u32,
+    }
+}
+
+/// Sets the window size (`TIOCSWINSZ`) on raw PTY `fd`.
+pub fn set_winsize_raw(fd: i32, size: WinSize) needs { PtySys } fails { std.sys.IoError } {
+    if fd < 0 {
+        fail std.sys.io(.Invalid, "pty: closed fd")
+    }
+    let ws = WinSizeC {
+        ws_row: size.rows,
+        ws_col: size.cols,
+        ws_xpixel: size.xpixel,
+        ws_ypixel: size.ypixel,
+    }
+    try {
+        let _ = PtySys.ioctl_winsize(fd, TIOCSWINSZ, mut ws)?
+    } catch {
+        err => fail std.sys.io_of(err.code, "TIOCSWINSZ"),
+    }
+}
+
+/// Reads the current window size (`TIOCGWINSZ`) from raw PTY `fd`.
+pub fn get_winsize_raw(fd: i32) -> WinSize needs { PtySys } fails { std.sys.IoError } {
+    if fd < 0 {
+        fail std.sys.io(.Invalid, "pty: closed fd")
+    }
+    let ws = WinSizeC { ws_row: 0u16, ws_col: 0u16, ws_xpixel: 0u16, ws_ypixel: 0u16 }
+    try {
+        let _ = PtySys.ioctl_winsize(fd, TIOCGWINSZ, mut ws)?
+    } catch {
+        err => fail std.sys.io_of(err.code, "TIOCGWINSZ"),
+    }
+    WinSize {
+        rows: ws.ws_row,
+        cols: ws.ws_col,
+        xpixel: ws.ws_xpixel,
+        ypixel: ws.ws_ypixel,
+    }
+}
+
+/// Enables or disables `ECHO` in `termios.c_lflag` on raw PTY `fd`.
+pub fn set_echo_raw(fd: i32, enabled: bool) needs { PtySys } fails { std.sys.IoError } {
+    if fd < 0 {
+        fail std.sys.io(.Invalid, "pty: closed fd")
+    }
+    let t = zero_termios()
+    try {
+        let _ = PtySys.tcgetattr(fd, mut t)?
+        if enabled {
+            t.c_lflag = t.c_lflag | TERMIOS_ECHO
+        } else {
+            t.c_lflag = t.c_lflag & (TERMIOS_ECHO ^ 0xFFFFFFFFu32)
+        }
+        let _ = PtySys.tcsetattr(fd, TCSANOW, t)?
+    } catch {
+        err => fail std.sys.io_of(err.code, "termios"),
+    }
+}
+
+/// Queries whether `ECHO` is enabled on raw PTY `fd`.
+pub fn is_echo_enabled_raw(fd: i32) -> bool needs { PtySys } fails { std.sys.IoError } {
+    if fd < 0 {
+        fail std.sys.io(.Invalid, "pty: closed fd")
+    }
+    let t = zero_termios()
+    try {
+        let _ = PtySys.tcgetattr(fd, mut t)?
+    } catch {
+        err => fail std.sys.io_of(err.code, "tcgetattr"),
+    }
+    (t.c_lflag & TERMIOS_ECHO) != 0u32
+}
+
+/// Allocates a new POSIX PTY master (`O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK`),
+/// runs `grantpt` + `unlockpt` + `ptsname_r`, and applies initial `size` via `TIOCSWINSZ`.
+/// Guarantees 0 FD leaks on any error via `errdefer`.
+pub fn open_pty(size: WinSize) -> PtyPair needs { PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let flags = std.os.O_RDWR | O_NOCTTY | std.os.O_CLOEXEC
+    let master = try {
+        PtySys.posix_openpt(flags)?
+    } catch {
+        err => fail std.sys.io_of(err.code, "posix_openpt"),
+    }
+    errdefer close_raw_quiet(master)
+
+    try {
+        let _ = PtySys.grantpt(master)?
+    } catch {
+        err => fail std.sys.io_of(err.code, "grantpt"),
+    }
+
+    try {
+        let _ = PtySys.unlockpt(master)?
+    } catch {
+        err => fail std.sys.io_of(err.code, "unlockpt"),
+    }
+
+    let name_buf = std.bytes.Bytes.zeroed(128)
+    let rc = {
+        let name_slice = name_buf.slice_mut(0, 128)
+        PtySys.ptsname_r(master, mut name_slice)
+    }
+    if rc != 0 {
+        fail std.sys.io_of(rc, "ptsname_r")
+    }
+    let raw_name = name_buf.view_of()
+    let nul_pos = std.bytes.find_byte(raw_name, 0, raw_name.len(), 0u8)
+    let slave_path = try {
+        name_buf.to_str_range(0, nul_pos)?
+    } catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, "ptsname_r: invalid utf8"),
+    }
+
+    set_winsize_raw(master, size)?
+
+    try {
+        std.os.fcntl_nonblocking(master, true)?
+    } catch {
+        err => fail std.sys.io_of(err.code, "pty: O_NONBLOCK"),
+    }
+
+    PtyPair {
+        master_fd: master,
+        slave_path: move slave_path,
+        closed: false,
+    }
+}
+
+/// Opens the slave device of `p` (`O_RDWR | O_NOCTTY | O_CLOEXEC`), returning its raw fd.
+/// Caller owns the returned fd and must close it with `close_slave_fd`.
+pub fn PtyPair.open_slave_fd(p: PtyPair) -> i32 needs { std.os.Libc } fails { std.sys.IoError } {
+    if p.closed || p.master_fd < 0 {
+        fail std.sys.io(.Invalid, "pty: closed master")
+    }
+    let flags = std.os.O_RDWR | O_NOCTTY | std.os.O_CLOEXEC
+    try {
+        std.os.Libc.open(p.slave_path, flags, 0u32)?
+    } catch {
+        err => fail std.sys.io_of(err.code, p.slave_path),
+    }
+}
+
+/// Closes a slave fd opened by `PtyPair.open_slave_fd`.
+pub fn close_slave_fd(fd: i32) needs { std.os.Libc } {
+    close_raw_quiet(fd)
+}
+
+/// Resizes `p` via `TIOCSWINSZ`.
+pub fn PtyPair.resize(p: PtyPair, size: WinSize) needs { PtySys } fails { std.sys.IoError } {
+    set_winsize_raw(p.master_fd, size)?
+}
+
+/// Reads current `TIOCGWINSZ` dimensions of `p`.
+pub fn PtyPair.get_size(p: PtyPair) -> WinSize needs { PtySys } fails { std.sys.IoError } {
+    get_winsize_raw(p.master_fd)?
+}
+
+/// Enables or disables `ECHO` on `p`.
+pub fn PtyPair.set_echo(p: PtyPair, enabled: bool) needs { PtySys } fails { std.sys.IoError } {
+    set_echo_raw(p.master_fd, enabled)?
+}
+
+/// Returns whether `ECHO` is enabled on `p`.
+pub fn PtyPair.is_echo_enabled(p: PtyPair) -> bool needs { PtySys } fails { std.sys.IoError } {
+    is_echo_enabled_raw(p.master_fd)?
+}
+
+/// Non-blocking read from raw PTY master `fd` directly into `into` (zero extra copies).
+/// - `.Some(n)` (`n > 0`): `n` bytes appended to `into`.
+/// - `.Some(0)`: clean EOF (note: Linux returns `EIO` when the slave closes; mapped to EOF `0`).
+/// - `.None`: `EAGAIN`/`EINTR` (no data ready right now).
+pub fn read_pty_nonblock_raw(
+    fd: i32,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64
+) -> Option<u64> needs { std.os.Libc } fails { std.sys.IoError } {
+    if fd < 0 {
+        return .Some(0u64)
+    }
+    let want = if max_bytes == 0 { 65536u64 } else { max_bytes }
+    let f = std.os.from_raw(fd)
+    let res = try into.read_from_fd_upto(f, want)
+    let _ = std.os.into_raw(move f)
+    match res {
+        .Ok(n) => .Some(n),
+        .Err(err) => {
+            if err.code == std.os.EAGAIN || err.code == std.os.EINTR {
+                .None
+            } else if err.code == std.os.EIO {
+                // On Linux, reading a PTY master after the slave closes yields EIO instead of 0.
+                .Some(0u64)
+            } else {
+                fail std.sys.io_of(err.code, "pty read")
+            }
+        },
+    }
+}
+
+/// Non-blocking write to raw PTY master `fd`.
+/// - `.Some(n)`: `n` bytes written.
+/// - `.None`: `EAGAIN`/`EINTR` (kernel PTY buffer currently full).
+pub fn write_pty_nonblock_raw(fd: i32, data: [u8]) -> Option<u64> needs { std.os.Libc } fails { std.sys.IoError } {
+    if fd < 0 {
+        fail std.sys.io(.BrokenPipe, "pty write: closed")
+    }
+    if data.len() == 0 {
+        return .Some(0u64)
+    }
+    match try std.os.Libc.write(fd, data) {
+        .Ok(n) => .Some(n.to_u64()),
+        .Err(err) => {
+            if err.code == std.os.EAGAIN || err.code == std.os.EINTR {
+                .None
+            } else {
+                fail std.sys.io_of(err.code, "pty write")
+            }
+        },
+    }
+}
+
+/// Non-blocking read from `p.master_fd` into `into`.
+pub fn PtyPair.read_nonblock(
+    p: PtyPair,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64
+) -> Option<u64> needs { std.os.Libc } fails { std.sys.IoError } {
+    read_pty_nonblock_raw(p.master_fd, mut into, max_bytes)?
+}
+
+/// Non-blocking write to `p.master_fd`.
+pub fn PtyPair.write_nonblock(p: PtyPair, data: [u8]) -> Option<u64> needs { std.os.Libc } fails { std.sys.IoError } {
+    write_pty_nonblock_raw(p.master_fd, data)?
+}
+
+/// Closes `p.master_fd` idempotently (0 FD leaks).
+pub fn PtyPair.close(mut p: PtyPair) needs { std.os.Libc } {
+    if !p.closed && p.master_fd >= 0 {
+        close_raw_quiet(p.master_fd)
+    }
+    p.master_fd = -1
+    p.closed = true
+}
+
+priv fn collect_envp(env_override: Option<Vec<str>>) -> Vec<str> needs { std.sys.ProcSys } {
+    if env_override is .Some(custom) {
+        return custom.clone()
+    }
+    std.sys.inherited_env()
+}
+
+priv fn make_sigpipe_sigset() -> std.sys.SigSet {
+    let set = std.sys.SigSet { words: [0u64; 16] }
+    let bit = (std.os.SIGPIPE - 1).to_u64()
+    set.words[0] = 1u64 << bit
+    set
+}
+
+/// Spawns `program` with `args` attached to a fresh POSIX PTY (`std.sys.SPAWN_SETSID` +
+/// `std.sys.SPAWN_SETSIGDEF` resetting `SIGPIPE` to `SIG_DFL` + slave opened as controlling TTY
+/// on fds 0/1/2). Guarantees 0 FD leaks and 0 zombies if spawn fails.
+pub fn spawn_pty(
+    program: str,
+    args: [str],
+    cwd: str,
+    env_override: Option<Vec<str>>,
+    size: WinSize
+) -> PtyChild needs { PtySys, std.sys.ProcSys, std.os.Libc } fails { std.sys.IoError } {
+    let pair = open_pty(size)?
+    let master_fd = pair.master_fd
+    let slave_path = pair.slave_path.clone()
+    errdefer close_raw_quiet(master_fd)
+
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    let rc_ai = std.sys.ProcSys.actions_init(mut actions)
+    if rc_ai != 0 {
+        fail std.sys.io_of(rc_ai, "posix_spawn_file_actions_init")
+    }
+    defer {
+        let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    }
+
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    let rc_at = std.sys.ProcSys.attrs_init(mut attrs)
+    if rc_at != 0 {
+        fail std.sys.io_of(rc_at, "posix_spawnattr_init")
+    }
+    defer {
+        let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    }
+
+    // Start child in its own session so opening slave_path without O_NOCTTY acquires CTTY,
+    // and reset SIGPIPE to SIG_DFL in the child (parent ignores SIGPIPE).
+    let rc_fl = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSID | std.sys.SPAWN_SETSIGDEF)
+    if rc_fl != 0 {
+        fail std.sys.io_of(rc_fl, "posix_spawnattr_setflags")
+    }
+    let sigdef = make_sigpipe_sigset()
+    let rc_sd = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut sigdef)
+    if rc_sd != 0 {
+        fail std.sys.io_of(rc_sd, "posix_spawnattr_setsigdefault")
+    }
+
+    // Open PTY slave on fd 0 and dup2 onto fds 1 and 2.
+    let rc_op = std.sys.ProcSys.actions_open(mut actions, 0, slave_path, std.os.O_RDWR, 0u16)
+    if rc_op != 0 {
+        fail std.sys.io_of(rc_op, "posix_spawn_file_actions_addopen")
+    }
+    let rc_d1 = std.sys.ProcSys.actions_dup(mut actions, 0, 1)
+    if rc_d1 != 0 {
+        fail std.sys.io_of(rc_d1, "posix_spawn_file_actions_adddup2(1)")
+    }
+    let rc_d2 = std.sys.ProcSys.actions_dup(mut actions, 0, 2)
+    if rc_d2 != 0 {
+        fail std.sys.io_of(rc_d2, "posix_spawn_file_actions_adddup2(2)")
+    }
+    if !cwd.is_empty() {
+        let rc_cd = std.sys.actions_dir(mut actions, cwd)
+        if rc_cd != 0 {
+            fail std.sys.io_of(rc_cd, cwd)
+        }
+    }
+
+    let argv: Vec<str> = Vec.with_capacity(args.len() + 1)
+    argv.push(program.clone())
+    for i in 0..args.len() {
+        argv.push(args[i].clone())
+    }
+    let envp = collect_envp(env_override)
+
+    let pid_out = std.sys.SpawnPid { value: 0 }
+    let spawn_rc = try {
+        std.sys.ProcSys.spawn_attrs(mut pid_out, program, .Some(actions), .Some(attrs), argv, envp)?
+    } catch {
+        err => fail std.sys.io_of(err.code, program),
+    }
+    if spawn_rc != 0 {
+        fail std.sys.io_of(spawn_rc, program)
+    }
+
+    PtyChild {
+        master_fd: master_fd,
+        slave_path: move slave_path,
+        pid: pid_out.value,
+        reaped: false,
+        exit_status: .None,
+        eof: false,
+    }
+}
+
+/// Returns the raw PTY master fd for `std.sys.Poll` registration (`-1` if closed).
+pub fn PtyChild.master_raw_fd(c: PtyChild) -> i32 {
+    c.master_fd
+}
+
+/// Resizes the PTY window (`TIOCSWINSZ`) and notifies the child process group with `SIGWINCH`.
+pub fn PtyChild.resize(c: PtyChild, size: WinSize) needs { PtySys, std.sys.ProcSys } fails { std.sys.IoError } {
+    set_winsize_raw(c.master_fd, size)?
+    if !c.reaped && c.pid > 0 {
+        let _ = std.sys.ProcSys.kill(-c.pid, std.os.SIGWINCH)
+    }
+}
+
+/// Queries the current PTY window size (`TIOCGWINSZ`).
+pub fn PtyChild.get_size(c: PtyChild) -> WinSize needs { PtySys } fails { std.sys.IoError } {
+    get_winsize_raw(c.master_fd)?
+}
+
+/// Non-blocking read from `c.master_fd` into `into`.
+pub fn PtyChild.read_nonblock(
+    mut c: PtyChild,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64
+) -> Option<u64> needs { std.os.Libc } fails { std.sys.IoError } {
+    let got = read_pty_nonblock_raw(c.master_fd, mut into, max_bytes)?
+    if got is .Some(n) && n == 0 {
+        c.eof = true
+    }
+    got
+}
+
+/// Non-blocking write to `c.master_fd`.
+pub fn PtyChild.write_nonblock(c: PtyChild, data: [u8]) -> Option<u64> needs { std.os.Libc } fails { std.sys.IoError } {
+    write_pty_nonblock_raw(c.master_fd, data)?
+}
+
+/// Sends EOF (`Ctrl-D` / `0x04`) to the PTY slave (1:1 with GNU Emacs `process-send-eof` on PTY).
+/// Retries via `poll(POLLOUT)` if the non-blocking PTY master momentarily returns `EAGAIN`.
+pub fn PtyChild.send_eof(c: PtyChild) needs { std.os.Libc } fails { std.sys.IoError } {
+    if c.master_fd < 0 {
+        fail std.sys.io(.BrokenPipe, "pty send_eof: closed")
+    }
+    let eot: [u8] = b"\x04"
+    let attempts: u64 = 0
+    loop {
+        if write_pty_nonblock_raw(c.master_fd, eot)? is .Some(n) {
+            if n > 0 {
+                return
+            }
+        }
+        attempts += 1
+        if attempts >= 20u64 {
+            fail std.sys.io(.WouldBlock, "pty send_eof: would block")
+        }
+        let batch = std.os.poll_batch(c.master_fd, std.os.POLLOUT)
+        let pr = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), 50)
+        if pr is .Err(err) {
+            if err.code == std.os.EINTR {
+                continue
+            }
+            fail std.sys.io_of(err.code, "pty send_eof poll")
+        }
+    }
+}
+
+/// Sends POSIX signal `sig` to the PTY child (or its process group when `group` is `true`).
+pub fn PtyChild.signal(c: PtyChild, sig: i32, group: bool) needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    if c.reaped || c.pid <= 0 {
+        return
+    }
+    let target = if group { -c.pid } else { c.pid }
+    try {
+        let _ = std.sys.ProcSys.send_signal(target, sig)?
+    } catch {
+        err => {
+            if err.code != std.os.ESRCH {
+                fail std.sys.io_of(err.code, "pty kill")
+            }
+        },
+    }
+}
+
+/// Non-blocking `waitpid(pid, WNOHANG)`. Reaps child if exited/signaled, returning its `Exit`.
+pub fn PtyChild.try_wait(mut c: PtyChild) -> Option<std.sys.Exit> needs { std.sys.ProcSys } {
+    if c.reaped {
+        return c.exit_status
+    }
+    if c.pid <= 0 {
+        c.reaped = true
+        return .Some(.Unknown)
+    }
+    let st = std.sys.SpawnStatus { value: 0 }
+    match try std.sys.ProcSys.wait(c.pid, mut st, std.sys.WNOHANG) {
+        .Ok(wp) => {
+            if wp == c.pid {
+                let ex = std.sys.wait_exit(st.value)
+                c.reaped = true
+                c.exit_status = .Some(ex)
+                c.pid = -1
+                .Some(ex)
+            } else {
+                .None
+            }
+        },
+        .Err(err) => {
+            if err.code == std.os.ECHILD {
+                c.reaped = true
+                c.pid = -1
+                .Some(.Unknown)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Closes `master_fd`, optionally sends `SIGKILL` to the child group & pid, and blocks in
+/// `waitpid` (retrying on `EINTR`) until the child is reaped.
+/// **Invariant:** 0 zombies and 0 FD leaks, idempotent if called multiple times.
+pub fn PtyChild.close_and_reap(
+    mut c: PtyChild,
+    force_kill: bool
+) -> std.sys.Exit needs { std.sys.ProcSys, std.os.Libc } {
+    if force_kill && !c.reaped && c.pid > 0 {
+        let _ = std.sys.ProcSys.kill(-c.pid, std.sys.SIGKILL)
+        let _ = std.sys.ProcSys.kill(c.pid, std.sys.SIGKILL)
+    }
+    if c.master_fd >= 0 {
+        close_raw_quiet(c.master_fd)
+        c.master_fd = -1
+    }
+    if c.reaped {
+        return c.exit_status ?? .Unknown
+    }
+    if c.pid <= 0 {
+        c.reaped = true
+        return .Unknown
+    }
+    let st = std.sys.SpawnStatus { value: 0 }
+    loop {
+        match try std.sys.ProcSys.wait(c.pid, mut st, 0) {
+            .Ok(wp) => {
+                if wp == c.pid {
+                    let ex = std.sys.wait_exit(st.value)
+                    c.reaped = true
+                    c.exit_status = .Some(ex)
+                    c.pid = -1
+                    break ex
+                }
+                continue
+            },
+            .Err(err) => {
+                if err.code == std.os.EINTR {
+                    continue
+                }
+                c.reaped = true
+                c.pid = -1
+                break .Unknown
+            },
+        }
+    }
+}
