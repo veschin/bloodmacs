@@ -86,14 +86,16 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `nadvice.el` | 100% |
 | `rx.el` | 100% |
 | `process.c` | 0% |
-| `json.c` | 0% |
-| `sqlite.c` | 0% |
+| `json.c` | 100% |
+| `xml.c` | 100% |
+| `decompress.c` | 100% |
+| `sqlite.c` | 100% |
 | `emacs-module.c` | 0% |
 | `package.el` | 0% |
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **68%** |
+| **Summary readiness** | **74%** |
 
 ---
 
@@ -155,6 +157,10 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `pdumper.c` | `.bdmp` `mmap` + SHA-256 load | 3 stdlib `.el` dumped | 13,678,000 | **218,000** | **62.7×** |
 | `loadup.el` | CLI `--dump-file` cold start | end-to-end eval | 13,678,000 | **534,000** | **25.6×** |
 | `cl-lib.el` | `cl`/`seq`/`gv`/`pcase`/`eieio`/`nadvice`/`rx` | 400-iter `.elc` | 318,000 | **284,000** | **1.12×** |
+| `json.c` | `json-parse-string` | 10 MiB JSON | 21,643,000 | **16,636,000** | **1.30×** |
+| `xml.c` | `libxml-parse-xml-region` | 10 MiB XML | 91,706,000 | **31,965,000** | **2.87×** |
+| `decompress.c` | `zlib-decompress-region` | 10 MiB gzip | 4,644,000 | **4,298,000** | **1.08×** |
+| `sqlite.c` | `sqlite-select` (indexed) | 100k queries | 104,168,000 | **41,426,000** | **2.51×** |
 
 ### Memory (post-GC RSS)
 

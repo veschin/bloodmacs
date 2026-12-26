@@ -1,0 +1,1126 @@
+namespace libs.zlib_bridge
+
+// Pure Blood RFC 1950 (zlib) + RFC 1951 (DEFLATE: stored, fixed Huffman, dynamic Huffman)
+// + RFC 1952 (gzip with CRC-32 / ISIZE / Adler-32 checksum verification) decompressor and
+// compressor matching GNU Emacs 32.0.50 `emacs/src/decompress.c`.
+//
+// Invariants:
+// - 10-bit fast L1 Huffman table + canonical 11..15-bit fallback (zero per-symbol allocations).
+// - Full RFC 1951 Huffman tree validation (oversubscribed, incomplete, reserved codes 286/287/30/31,
+//   out-of-window back-references, truncated bitstreams).
+// - Strict zip-bomb output-size guard (`DEFAULT_MAX_OUTPUT = 256 MiB`, overridable via `*_limit`).
+// - `zlib_decompress_region` enforces unibyte buffer precondition and leaves buffer 100% intact
+//   on error when `allow_partial == false` (1:1 `emacs/src/decompress.c`).
+// - Zero panics, zero non-Copy clones, zero `[T; N]` inside `Vec`.
+
+pub const DEFAULT_MAX_OUTPUT: u64 = 268435456 // 256 MiB zip-bomb guard
+
+@derive(Eq, Show)
+pub enum ZlibError {
+    MultibyteBuffer
+    InvalidHeader { detail: str }
+    CorruptStream { detail: str }
+    UnexpectedEof
+    ChecksumMismatch { expected: u32, actual: u32 }
+    SizeMismatch { expected: u32, actual: u32 }
+    OutputLimitExceeded { limit: u64 }
+    Buffer(editor.buffer.BufferError)
+}
+
+pub fn ZlibError.condition(e: ZlibError) -> str {
+    match e {
+        .MultibyteBuffer => "error",
+        .InvalidHeader { .. } => "error",
+        .CorruptStream { .. } => "error",
+        .UnexpectedEof => "error",
+        .ChecksumMismatch { .. } => "error",
+        .SizeMismatch { .. } => "error",
+        .OutputLimitExceeded { .. } => "error",
+        .Buffer(be) => be.condition(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DecompressRegionResult {
+    Ok
+    Failed
+    Partial { remaining_bytes: u64 }
+}
+
+/// Returns `true` (native pure-Blood zlib/gzip engine is always available).
+pub fn zlib_available_p() -> bool { true }
+
+// =========================================================================
+// Fast Table-Driven CRC-32 (IEEE 802.3) & Batched Adler-32 (RFC 1950)
+// =========================================================================
+
+@overflow(wrap)
+priv fn build_crc32_slice8() -> Vec<u32> {
+    let tbl: Vec<u32> = Vec.filled(2048, 0u32)
+    for n in 0..256u32 {
+        let c = n
+        for _ in 0..8 {
+            if (c & 1u32) != 0u32 {
+                c = 0xEDB88320u32 ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+        }
+        tbl[n.to_u64()] = c
+    }
+    for k in 1..8u64 {
+        let prev = (k - 1) * 256
+        let cur = k * 256
+        for n in 0..256u64 {
+            let c = tbl[prev + n]
+            tbl[cur + n] = (c >> 8) ^ tbl[(c & 0xFFu32).to_u64()]
+        }
+    }
+    tbl
+}
+
+@overflow(wrap)
+pub fn crc32_update(init: u32, data: [u8]) -> u32 {
+    let tbl = build_crc32_slice8()
+    let t = tbl.view_of()
+    let c = init ^ 0xFFFFFFFFu32
+    let n = data.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let lo = c ^ (data[i].to_u32()
+            | (data[i + 1].to_u32() << 8)
+            | (data[i + 2].to_u32() << 16)
+            | (data[i + 3].to_u32() << 24))
+        let hi = data[i + 4].to_u32()
+            | (data[i + 5].to_u32() << 8)
+            | (data[i + 6].to_u32() << 16)
+            | (data[i + 7].to_u32() << 24)
+        c = t[1792 + (lo & 255u32).to_u64()]
+            ^ t[1536 + ((lo >> 8) & 255u32).to_u64()]
+            ^ t[1280 + ((lo >> 16) & 255u32).to_u64()]
+            ^ t[1024 + ((lo >> 24) & 255u32).to_u64()]
+            ^ t[768 + (hi & 255u32).to_u64()]
+            ^ t[512 + ((hi >> 8) & 255u32).to_u64()]
+            ^ t[256 + ((hi >> 16) & 255u32).to_u64()]
+            ^ t[((hi >> 24) & 255u32).to_u64()]
+        i += 8
+    }
+    while i < n {
+        let idx = ((c ^ data[i].to_u32()) & 0xFFu32).to_u64()
+        c = t[idx] ^ (c >> 8)
+        i += 1
+    }
+    c ^ 0xFFFFFFFFu32
+}
+
+pub fn crc32(data: [u8]) -> u32 {
+    crc32_update(0u32, data)
+}
+
+@overflow(wrap)
+pub fn adler32(data: [u8]) -> u32 {
+    let s1: u32 = 1
+    let s2: u32 = 0
+    let n = data.len()
+    let i: u64 = 0
+    // Batch up to 5552 bytes before modulo 65521 to avoid u32 overflow while maximizing throughput
+    while i < n {
+        let end = if i + 5552 < n { i + 5552 } else { n }
+        while i < end {
+            s1 += data[i].to_u32()
+            s2 += s1
+            i += 1
+        }
+        s1 = s1 % 65521u32
+        s2 = s2 % 65521u32
+    }
+    (s2 << 16) | s1
+}
+
+// =========================================================================
+// RFC 1951 Bit Reader & 10-Bit Fast-Table Canonical Huffman Decoder
+// =========================================================================
+
+priv const FAST_BITS: u32 = 10
+priv const FAST_SIZE: u64 = 1024
+priv const FAST_MASK: u64 = 1023
+
+@derive(Copy)
+priv struct BitReader {
+    pos: u64
+    len: u64
+    bitbuf: u64
+    bitcnt: u32
+}
+
+priv fn br_new(start: u64, len: u64) -> BitReader {
+    BitReader { pos: start, len: len, bitbuf: 0, bitcnt: 0 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn br_fill(mut br: BitReader, src: [u8], need: u32) {
+    if br.bitcnt < need {
+        if br.bitcnt <= 32 && br.pos + 4 <= br.len {
+            let p = br.pos
+            let w: u64 = src[p].to_u64()
+                | (src[p + 1].to_u64() << 8)
+                | (src[p + 2].to_u64() << 16)
+                | (src[p + 3].to_u64() << 24)
+            br.bitbuf = br.bitbuf | (w << br.bitcnt.to_u64())
+            br.pos = p + 4
+            br.bitcnt += 32
+        } else {
+            while br.bitcnt < need && br.pos < br.len {
+                br.bitbuf = br.bitbuf | (src[br.pos].to_u64() << br.bitcnt.to_u64())
+                br.pos += 1
+                br.bitcnt += 8
+            }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn br_read_bits(mut br: BitReader, src: [u8], n: u32) -> Result<u32, ZlibError> {
+    if n == 0 { return .Ok(0u32) }
+    br_fill(mut br, src, n)
+    if br.bitcnt < n {
+        return .Err(.UnexpectedEof)
+    }
+    let mask = (1u64 << n.to_u64()) - 1
+    let val = (br.bitbuf & mask).to_u32()
+    br.bitbuf = br.bitbuf >> n.to_u64()
+    br.bitcnt -= n
+    .Ok(val)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn br_align_byte(mut br: BitReader) {
+    let drop = br.bitcnt & 7u32
+    if drop > 0 {
+        br.bitbuf = br.bitbuf >> drop.to_u64()
+        br.bitcnt -= drop
+    }
+}
+
+/// Exact byte offset in `src` corresponding to the current byte-aligned position.
+@inline(always)
+priv fn br_byte_pos(br: BitReader) -> u64 {
+    br.pos - (br.bitcnt >> 3).to_u64()
+}
+
+priv fn br_read_u16_le(mut br: BitReader, src: [u8]) -> Result<u16, ZlibError> {
+    let lo = br_read_bits(mut br, src, 8)?
+    let hi = br_read_bits(mut br, src, 8)?
+    .Ok((lo | (hi << 8)).to_u16())
+}
+
+@overflow(wrap)
+priv fn bit_reverse(code: u32, len: u32) -> u32 {
+    let rev: u32 = 0
+    let c = code
+    for _ in 0..len {
+        rev = (rev << 1) | (c & 1u32)
+        c = c >> 1
+    }
+    rev
+}
+
+priv struct HuffTable {
+    fast: Vec<u32>
+    counts: Vec<u32>
+    first_code: Vec<u32>
+    first_sym: Vec<u32>
+    symbols: Vec<u16>
+    max_bits: u32
+}
+
+@overflow(wrap)
+priv fn build_huff(lengths: [u8], allow_empty: bool) -> Result<HuffTable, ZlibError> {
+    let counts: Vec<u32> = Vec.filled(16, 0u32)
+    let total: u32 = 0
+    let max_b: u32 = 0
+    for i in 0..lengths.len() {
+        let l = lengths[i].to_u32()
+        if l > 15 {
+            return .Err(.CorruptStream { detail: "Huffman code length > 15" })
+        }
+        if l > 0 {
+            counts[l.to_u64()] += 1
+            total += 1
+            if l > max_b { max_b = l }
+        }
+    }
+
+    let fast: Vec<u32> = Vec.filled(FAST_SIZE, 0u32)
+    let first_code: Vec<u32> = Vec.filled(16, 0u32)
+    let first_sym: Vec<u32> = Vec.filled(16, 0u32)
+
+    if total == 0 {
+        if allow_empty {
+            return .Ok(HuffTable {
+                fast: fast,
+                counts: counts,
+                first_code: first_code,
+                first_sym: first_sym,
+                symbols: Vec.new(),
+                max_bits: 0,
+            })
+        }
+        return .Err(.CorruptStream { detail: "empty Huffman table" })
+    }
+
+    // Validate Kraft inequality (oversubscription & completeness)
+    let left: i32 = 1
+    for bits in 1..=15u64 {
+        left = (left << 1) - counts[bits].to_i32()
+        if left < 0 {
+            return .Err(.CorruptStream { detail: "oversubscribed Huffman table" })
+        }
+    }
+    // Single-symbol tree (max_b == 1 && total == 1) is legal in RFC 1951; multi-symbol incomplete tree is corrupt!
+    if left > 0 && !(total == 1 && max_b == 1) {
+        return .Err(.CorruptStream { detail: "incomplete Huffman table" })
+    }
+
+    let offsets: Vec<u32> = Vec.filled(16, 0u32)
+    let code: u32 = 0
+    let sym_off: u32 = 0
+    for bits in 1..=15u64 {
+        first_code[bits] = code
+        first_sym[bits] = sym_off
+        offsets[bits] = sym_off
+        code = (code + counts[bits]) << 1
+        sym_off += counts[bits]
+    }
+
+    let symbols: Vec<u16> = Vec.filled(total.to_u64(), 0u16)
+    let next_code: Vec<u32> = Vec.filled(16, 0u32)
+    for bits in 1..=15u64 {
+        next_code[bits] = first_code[bits]
+    }
+
+    for sym in 0..lengths.len() {
+        let l = lengths[sym].to_u32()
+        if l == 0 { continue }
+        let lu = l.to_u64()
+        let idx = offsets[lu].to_u64()
+        symbols[idx] = sym.to_u16()
+        offsets[lu] += 1
+
+        let c = next_code[lu]
+        next_code[lu] += 1
+        if l <= FAST_BITS {
+            let rev = bit_reverse(c, l).to_u64()
+            let entry = (sym.to_u32() << 8) | l
+            let step = 1u64 << l.to_u64()
+            let slot = rev
+            while slot < FAST_SIZE {
+                fast[slot] = entry
+                slot += step
+            }
+        }
+    }
+
+    .Ok(HuffTable {
+        fast: fast,
+        counts: counts,
+        first_code: first_code,
+        first_sym: first_sym,
+        symbols: symbols,
+        max_bits: max_b,
+    })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn decode_huff(mut br: BitReader, src: [u8], h: HuffTable) -> Result<u16, ZlibError> {
+    if h.max_bits == 0 {
+        return .Err(.CorruptStream { detail: "decode on empty Huffman table" })
+    }
+    br_fill(mut br, src, 15)
+    if br.bitcnt == 0 {
+        return .Err(.UnexpectedEof)
+    }
+    // 10-bit L1 fast lookup
+    let entry = h.fast[br.bitbuf & FAST_MASK]
+    if entry != 0u32 {
+        let blen = entry & 0xFFu32
+        if blen <= br.bitcnt {
+            br.bitbuf = br.bitbuf >> blen.to_u64()
+            br.bitcnt -= blen
+            return .Ok((entry >> 8).to_u16())
+        }
+        return .Err(.UnexpectedEof)
+    }
+
+    // Slow path for 11..=15 bit canonical codes
+    let code: u32 = 0
+    for bits in 1..=h.max_bits {
+        if br.bitcnt == 0 {
+            return .Err(.UnexpectedEof)
+        }
+        code = (code << 1) | (br.bitbuf & 1u64).to_u32()
+        br.bitbuf = br.bitbuf >> 1
+        br.bitcnt -= 1
+        let bu = bits.to_u64()
+        let fc = h.first_code[bu]
+        let cnt = h.counts[bu]
+        if cnt > 0 && code >= fc && (code - fc) < cnt {
+            let sidx = (h.first_sym[bu] + (code - fc)).to_u64()
+            return .Ok(h.symbols[sidx])
+        }
+    }
+    .Err(.CorruptStream { detail: "invalid Huffman symbol" })
+}
+
+priv fn build_fixed_litlen() -> Result<HuffTable, ZlibError> {
+    let lens: Vec<u8> = Vec.with_capacity(288)
+    for i in 0..288u64 {
+        if i <= 143 { lens.push(8u8) }
+        else if i <= 255 { lens.push(9u8) }
+        else if i <= 279 { lens.push(7u8) }
+        else { lens.push(8u8) }
+    }
+    build_huff(lens.view_of(), false)
+}
+
+priv fn build_fixed_dist() -> Result<HuffTable, ZlibError> {
+    let lens: Vec<u8> = Vec.filled(32, 5u8)
+    build_huff(lens.view_of(), false)
+}
+
+priv const LEN_BASE_TBL: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+]
+priv const LEN_EXTRA_TBL: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+]
+priv const DIST_BASE_TBL: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+]
+priv const DIST_EXTRA_TBL: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn len_base_and_extra(code: u16) -> (u64, u32) {
+    let i = (code - 257).to_u64()
+    (LEN_BASE_TBL[i].to_u64(), LEN_EXTRA_TBL[i].to_u32())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dist_base_and_extra(code: u16) -> (u64, u32) {
+    let i = code.to_u64()
+    (DIST_BASE_TBL[i].to_u64(), DIST_EXTRA_TBL[i].to_u32())
+}
+
+priv fn code_len_order(idx: u64) -> u64 {
+    if idx == 0 { return 16 }
+    if idx == 1 { return 17 }
+    if idx == 2 { return 18 }
+    if idx == 3 { return 0 }
+    if idx == 4 { return 8 }
+    if idx == 5 { return 7 }
+    if idx == 6 { return 9 }
+    if idx == 7 { return 6 }
+    if idx == 8 { return 10 }
+    if idx == 9 { return 5 }
+    if idx == 10 { return 11 }
+    if idx == 11 { return 4 }
+    if idx == 12 { return 12 }
+    if idx == 13 { return 3 }
+    if idx == 14 { return 13 }
+    if idx == 15 { return 2 }
+    if idx == 16 { return 14 }
+    if idx == 17 { return 1 }
+    15
+}
+
+@overflow(wrap)
+priv fn inflate_huffman_block(
+    mut br: BitReader,
+    src: [u8],
+    litlen: HuffTable,
+    dist_tbl: HuffTable,
+    mut out: std.bytes.Bytes,
+    max_output: u64,
+) -> Result<(), ZlibError> {
+    if litlen.max_bits == 0 {
+        return .Err(.CorruptStream { detail: "decode on empty Huffman table" })
+    }
+    let lfast = litlen.fast.view_of()
+    let dfast = dist_tbl.fast.view_of()
+    let dmax = dist_tbl.max_bits
+    let tmp: [u8; 258] = [0u8; 258]
+
+    while true {
+        br_fill(mut br, src, 15)
+        let sym: u16 = 0
+        let lentry = lfast[br.bitbuf & FAST_MASK]
+        if lentry != 0u32 {
+            let blen = lentry & 0xFFu32
+            if blen <= br.bitcnt {
+                br.bitbuf = br.bitbuf >> blen.to_u64()
+                br.bitcnt -= blen
+                sym = (lentry >> 8).to_u16()
+            } else {
+                return .Err(.UnexpectedEof)
+            }
+        } else {
+            sym = decode_huff(mut br, src, litlen)?
+        }
+
+        if sym < 256 {
+            if out.len() >= max_output {
+                return .Err(.OutputLimitExceeded { limit: max_output })
+            }
+            out.push_byte(sym.to_u8())
+            continue
+        }
+        if sym == 256 {
+            return .Ok(())
+        }
+        if sym > 285 {
+            return .Err(.CorruptStream { detail: "reserved litlen symbol > 285" })
+        }
+        let li = (sym - 257).to_u64()
+        let lextra = LEN_EXTRA_TBL[li].to_u32()
+        let match_len = LEN_BASE_TBL[li].to_u64()
+        if lextra > 0 {
+            br_fill(mut br, src, lextra)
+            if br.bitcnt < lextra { return .Err(.UnexpectedEof) }
+            match_len += br.bitbuf & ((1u64 << lextra.to_u64()) - 1)
+            br.bitbuf = br.bitbuf >> lextra.to_u64()
+            br.bitcnt -= lextra
+        }
+
+        if dmax == 0 {
+            return .Err(.CorruptStream { detail: "decode on empty Huffman table" })
+        }
+        br_fill(mut br, src, 15)
+        let dsym: u16 = 0
+        let dentry = dfast[br.bitbuf & FAST_MASK]
+        if dentry != 0u32 {
+            let dblen = dentry & 0xFFu32
+            if dblen <= br.bitcnt {
+                br.bitbuf = br.bitbuf >> dblen.to_u64()
+                br.bitcnt -= dblen
+                dsym = (dentry >> 8).to_u16()
+            } else {
+                return .Err(.UnexpectedEof)
+            }
+        } else {
+            dsym = decode_huff(mut br, src, dist_tbl)?
+        }
+        if dsym > 29 {
+            return .Err(.CorruptStream { detail: "reserved distance symbol > 29" })
+        }
+        let di = dsym.to_u64()
+        let dextra = DIST_EXTRA_TBL[di].to_u32()
+        let dist = DIST_BASE_TBL[di].to_u64()
+        if dextra > 0 {
+            br_fill(mut br, src, dextra)
+            if br.bitcnt < dextra { return .Err(.UnexpectedEof) }
+            dist += br.bitbuf & ((1u64 << dextra.to_u64()) - 1)
+            br.bitbuf = br.bitbuf >> dextra.to_u64()
+            br.bitcnt -= dextra
+        }
+
+        let cur_len = out.len()
+        if dist == 0 || dist > cur_len {
+            return .Err(.CorruptStream { detail: "LZ77 distance exceeds output window" })
+        }
+        if match_len > max_output || cur_len > max_output - match_len {
+            return .Err(.OutputLimitExceeded { limit: max_output })
+        }
+        let copy_src = cur_len - dist
+        if dist >= match_len {
+            let ov = out.view_of()
+            for k in 0..match_len {
+                tmp[k] = ov[copy_src + k]
+            }
+            out.push_bytes(tmp[0..match_len])
+        } else if dist == 1 {
+            let b = out.view_of()[copy_src]
+            for k in 0..match_len {
+                tmp[k] = b
+            }
+            out.push_bytes(tmp[0..match_len])
+        } else {
+            let ov = out.view_of()
+            for k in 0..dist {
+                tmp[k] = ov[copy_src + k]
+            }
+            let filled = dist
+            while filled < match_len {
+                let rem = match_len - filled
+                let chunk = if filled < rem { filled } else { rem }
+                for k in 0..chunk {
+                    tmp[filled + k] = tmp[k]
+                }
+                filled += chunk
+            }
+            out.push_bytes(tmp[0..match_len])
+        }
+    }
+    .Ok(())
+}
+
+/// Core RFC 1951 DEFLATE decompressor starting at `start_pos`, appending into `out`.
+/// Returns exact byte offset immediately after the DEFLATE stream (aligned to byte boundary).
+priv fn inflate_raw_into(src: [u8], start_pos: u64, mut out: std.bytes.Bytes, max_output: u64) -> Result<u64, ZlibError> {
+    let br = br_new(start_pos, src.len())
+    let is_final = false
+    while !is_final {
+        let bf = br_read_bits(mut br, src, 1)?
+        is_final = bf != 0u32
+        let btype = br_read_bits(mut br, src, 2)?
+
+        if btype == 0u32 {
+            // Stored (uncompressed) block
+            br_align_byte(mut br)
+            let len_u16 = br_read_u16_le(mut br, src)?
+            let nlen_u16 = br_read_u16_le(mut br, src)?
+            if (len_u16 ^ 0xFFFFu16) != nlen_u16 {
+                return .Err(.CorruptStream { detail: "stored block LEN/NLEN mismatch" })
+            }
+            let blen = len_u16.to_u64()
+            let cur_pos = br_byte_pos(br)
+            if cur_pos + blen > src.len() {
+                return .Err(.UnexpectedEof)
+            }
+            if blen > max_output || out.len() > max_output - blen {
+                return .Err(.OutputLimitExceeded { limit: max_output })
+            }
+            out.push_bytes(src[cur_pos..(cur_pos + blen)])
+            br = br_new(cur_pos + blen, src.len())
+        } else if btype == 1u32 {
+            // Fixed Huffman block
+            let litlen = build_fixed_litlen()?
+            let dist_tbl = build_fixed_dist()?
+            inflate_huffman_block(mut br, src, litlen, dist_tbl, mut out, max_output)?
+        } else if btype == 2u32 {
+            // Dynamic Huffman block
+            let hlit = br_read_bits(mut br, src, 5)?.to_u64() + 257
+            let hdist = br_read_bits(mut br, src, 5)?.to_u64() + 1
+            let hclen = br_read_bits(mut br, src, 4)?.to_u64() + 4
+            if hlit > 286 || hdist > 30 {
+                return .Err(.CorruptStream { detail: "invalid HLIT/HDIST in dynamic block" })
+            }
+            let cl_lens: Vec<u8> = Vec.filled(19, 0u8)
+            for i in 0..hclen {
+                let v = br_read_bits(mut br, src, 3)?.to_u8()
+                cl_lens[code_len_order(i)] = v
+            }
+            let cl_huff = build_huff(cl_lens.view_of(), false)?
+            let total_codes = hlit + hdist
+            let all_lens: Vec<u8> = Vec.with_capacity(total_codes)
+            all_lens.reserve(total_codes)
+            while all_lens.len() < total_codes {
+                let sym = decode_huff(mut br, src, cl_huff)?
+                if sym < 16 {
+                    all_lens.push(sym.to_u8())
+                } else if sym == 16 {
+                    if all_lens.is_empty() {
+                        return .Err(.CorruptStream { detail: "repeat code 16 with no previous length" })
+                    }
+                    let prev = all_lens[all_lens.len() - 1]
+                    let rep = br_read_bits(mut br, src, 2)?.to_u64() + 3
+                    if all_lens.len() + rep > total_codes {
+                        return .Err(.CorruptStream { detail: "code length repeat overflows table" })
+                    }
+                    for _ in 0..rep { all_lens.push(prev) }
+                } else if sym == 17 {
+                    let rep = br_read_bits(mut br, src, 3)?.to_u64() + 3
+                    if all_lens.len() + rep > total_codes {
+                        return .Err(.CorruptStream { detail: "zero repeat 17 overflows table" })
+                    }
+                    for _ in 0..rep { all_lens.push(0u8) }
+                } else if sym == 18 {
+                    let rep = br_read_bits(mut br, src, 7)?.to_u64() + 11
+                    if all_lens.len() + rep > total_codes {
+                        return .Err(.CorruptStream { detail: "zero repeat 18 overflows table" })
+                    }
+                    for _ in 0..rep { all_lens.push(0u8) }
+                } else {
+                    return .Err(.CorruptStream { detail: "invalid code-length symbol" })
+                }
+            }
+            if all_lens[256] == 0u8 {
+                return .Err(.CorruptStream { detail: "missing EOB symbol 256 in dynamic Huffman tree" })
+            }
+            let ll_slice = all_lens.view_of()[0..hlit]
+            let dist_slice = all_lens.view_of()[hlit..total_codes]
+            let litlen = build_huff(ll_slice, false)?
+            let dist_tbl = build_huff(dist_slice, true)?
+            inflate_huffman_block(mut br, src, litlen, dist_tbl, mut out, max_output)?
+        } else {
+            return .Err(.CorruptStream { detail: "reserved DEFLATE block type 3" })
+        }
+    }
+    br_align_byte(mut br)
+    .Ok(br_byte_pos(br))
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream with explicit output size cap.
+pub fn deflate_decompress_limit(data: [u8], max_output: u64) -> Result<Vec<u8>, ZlibError> {
+    let out = std.bytes.Bytes.with_capacity(if data.len() < 65536 { data.len() * 2 } else { 65536 })
+    let _ = inflate_raw_into(data, 0, mut out, max_output)?
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream (default 256 MiB zip-bomb cap).
+pub fn deflate_decompress(data: [u8]) -> Result<Vec<u8>, ZlibError> {
+    deflate_decompress_limit(data, DEFAULT_MAX_OUTPUT)
+}
+
+// =========================================================================
+// RFC 1950 (zlib) & RFC 1952 (gzip) Decompressors + Auto-Detect
+// =========================================================================
+
+@overflow(wrap)
+priv fn read_u32_be(bs: [u8], pos: u64) -> u32 {
+    (bs[pos].to_u32() << 24)
+        | (bs[pos + 1].to_u32() << 16)
+        | (bs[pos + 2].to_u32() << 8)
+        | bs[pos + 3].to_u32()
+}
+
+@overflow(wrap)
+priv fn read_u32_le(bs: [u8], pos: u64) -> u32 {
+    bs[pos].to_u32()
+        | (bs[pos + 1].to_u32() << 8)
+        | (bs[pos + 2].to_u32() << 16)
+        | (bs[pos + 3].to_u32() << 24)
+}
+
+/// Decompresses an RFC 1950 zlib stream, verifying CMF/FLG/FCHECK and Adler-32 trailer.
+pub fn zlib_decompress_limit(data: [u8], max_output: u64) -> Result<Vec<u8>, ZlibError> {
+    if data.len() < 6 {
+        return .Err(.UnexpectedEof)
+    }
+    let cmf = data[0]
+    let flg = data[1]
+    if (cmf & 0x0Fu8) != 8u8 {
+        return .Err(.InvalidHeader { detail: "unsupported zlib compression method" })
+    }
+    if (cmf >> 4) > 7u8 {
+        return .Err(.InvalidHeader { detail: "invalid zlib window size CINFO > 7" })
+    }
+    let check = (cmf.to_u32() << 8) | flg.to_u32()
+    if (check % 31u32) != 0u32 {
+        return .Err(.InvalidHeader { detail: "invalid zlib FCHECK checksum" })
+    }
+    if (flg & 0x20u8) != 0u8 {
+        return .Err(.InvalidHeader { detail: "preset zlib dictionary FDICT unsupported" })
+    }
+    let out = std.bytes.Bytes.with_capacity(if data.len() < 65536 { data.len() * 2 } else { 65536 })
+    let end_pos = inflate_raw_into(data, 2, mut out, max_output)?
+    if end_pos + 4 > data.len() {
+        return .Err(.UnexpectedEof)
+    }
+    let expected_adler = read_u32_be(data, end_pos)
+    let actual_adler = adler32(out.view_of())
+    if expected_adler != actual_adler {
+        return .Err(.ChecksumMismatch { expected: expected_adler, actual: actual_adler })
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Decompresses an RFC 1952 gzip stream (including concatenated members), verifying CRC-32 and ISIZE.
+@overflow(wrap)
+pub fn gzip_decompress_limit(data: [u8], max_output: u64) -> Result<Vec<u8>, ZlibError> {
+    if data.len() < 18 {
+        return .Err(.UnexpectedEof)
+    }
+    let n = data.len()
+    let hint = read_u32_le(data, n - 4).to_u64()
+    let cap_lim = if max_output < 33554432 { max_output } else { 33554432 }
+    let init_cap = if hint > 0 && hint <= cap_lim { hint } else if n * 2 < cap_lim { n * 2 } else { cap_lim }
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+    let pos: u64 = 0
+
+    while pos < n {
+        let member_start = pos
+        if pos + 10 > n {
+            return .Err(.UnexpectedEof)
+        }
+        if data[pos] != 0x1Fu8 || data[pos + 1] != 0x8Bu8 {
+            return .Err(.InvalidHeader { detail: "bad gzip magic bytes" })
+        }
+        if data[pos + 2] != 8u8 {
+            return .Err(.InvalidHeader { detail: "unsupported gzip compression method" })
+        }
+        let flg = data[pos + 3]
+        if (flg & 0xE0u8) != 0u8 {
+            return .Err(.InvalidHeader { detail: "reserved gzip header flag bits set" })
+        }
+        pos += 10
+        // FEXTRA
+        if (flg & 0x04u8) != 0u8 {
+            if pos + 2 > n { return .Err(.UnexpectedEof) }
+            let xlen = data[pos].to_u64() | (data[pos + 1].to_u64() << 8)
+            pos += 2
+            if pos + xlen > n { return .Err(.UnexpectedEof) }
+            pos += xlen
+        }
+        // FNAME (NUL-terminated)
+        if (flg & 0x08u8) != 0u8 {
+            while pos < n && data[pos] != 0u8 { pos += 1 }
+            if pos >= n { return .Err(.UnexpectedEof) }
+            pos += 1
+        }
+        // FCOMMENT (NUL-terminated)
+        if (flg & 0x10u8) != 0u8 {
+            while pos < n && data[pos] != 0u8 { pos += 1 }
+            if pos >= n { return .Err(.UnexpectedEof) }
+            pos += 1
+        }
+        // FHCRC (lower 16 bits of CRC-32 of header up to this point)
+        if (flg & 0x02u8) != 0u8 {
+            if pos + 2 > n { return .Err(.UnexpectedEof) }
+            let expected_hcrc = data[pos].to_u32() | (data[pos + 1].to_u32() << 8)
+            let actual_hcrc = crc32(data[member_start..pos]) & 0xFFFFu32
+            if expected_hcrc != actual_hcrc {
+                return .Err(.ChecksumMismatch { expected: expected_hcrc, actual: actual_hcrc })
+            }
+            pos += 2
+        }
+
+        let out_before = out.len()
+        let end_deflate = inflate_raw_into(data, pos, mut out, max_output)?
+        if end_deflate + 8 > n {
+            return .Err(.UnexpectedEof)
+        }
+        let expected_crc = read_u32_le(data, end_deflate)
+        let expected_isize = read_u32_le(data, end_deflate + 4)
+        let member_slice = out.view_of()[out_before..out.len()]
+        let actual_crc = crc32(member_slice)
+        if expected_crc != actual_crc {
+            return .Err(.ChecksumMismatch { expected: expected_crc, actual: actual_crc })
+        }
+        let actual_isize = (member_slice.len() & 0xFFFFFFFFu64).to_u32()
+        if expected_isize != actual_isize {
+            return .Err(.SizeMismatch { expected: expected_isize, actual: actual_isize })
+        }
+        pos = end_deflate + 8
+        // Check for concatenated gzip member; stop on trailing non-gzip padding
+        if pos + 2 <= n && data[pos] == 0x1Fu8 && data[pos + 1] == 0x8Bu8 {
+            continue
+        }
+        break
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Auto-detects gzip (RFC 1952) vs zlib (RFC 1950) and decompresses with explicit `max_output` cap.
+pub fn zlib_decompress_bytes_limit(data: [u8], max_output: u64) -> Result<Vec<u8>, ZlibError> {
+    if data.len() < 2 {
+        return .Err(.UnexpectedEof)
+    }
+    if data[0] == 0x1Fu8 && data[1] == 0x8Bu8 {
+        return gzip_decompress_limit(data, max_output)
+    }
+    zlib_decompress_limit(data, max_output)
+}
+
+/// Auto-detects gzip vs zlib and decompresses with default 256 MiB zip-bomb cap.
+pub fn zlib_decompress_bytes(data: [u8]) -> Result<Vec<u8>, ZlibError> {
+    zlib_decompress_bytes_limit(data, DEFAULT_MAX_OUTPUT)
+}
+
+priv struct PartialResult {
+    data: Vec<u8>
+    remaining: u64
+}
+
+/// Partial decompression helper used when `allow_partial == true` in `zlib-decompress-region`:
+/// returns decompressed prefix and unconsumed input bytes.
+priv fn decompress_partial_auto(data: [u8], max_output: u64) -> PartialResult {
+    let out = std.bytes.Bytes.with_capacity(256)
+    if data.len() < 2 {
+        return PartialResult { data: std.bytes.Bytes.into_vec(move out), remaining: data.len() }
+    }
+    let start: u64 = if data[0] == 0x1Fu8 && data[1] == 0x8Bu8 {
+        if data.len() < 10 { return PartialResult { data: std.bytes.Bytes.into_vec(move out), remaining: data.len() } }
+        let flg = data[3]
+        let p: u64 = 10
+        if (flg & 0x04u8) != 0u8 && p + 2 <= data.len() {
+            let xlen = data[p].to_u64() | (data[p + 1].to_u64() << 8)
+            p += 2 + xlen
+        }
+        if (flg & 0x08u8) != 0u8 {
+            while p < data.len() && data[p] != 0u8 { p += 1 }
+            if p < data.len() { p += 1 }
+        }
+        if (flg & 0x10u8) != 0u8 {
+            while p < data.len() && data[p] != 0u8 { p += 1 }
+            if p < data.len() { p += 1 }
+        }
+        if (flg & 0x02u8) != 0u8 { p += 2 }
+        if p > data.len() { return PartialResult { data: std.bytes.Bytes.into_vec(move out), remaining: data.len() } }
+        p
+    } else {
+        // Validate RFC 1950 zlib header CMF/FLG/FCHECK before inflating
+        let cmf = data[0]
+        let flg = data[1]
+        let chk = (cmf.to_u32() << 8) | flg.to_u32()
+        if (cmf & 0x0Fu8) != 8u8 || (cmf >> 4) > 7u8 || (chk % 31u32) != 0u32 || (flg & 0x20u8) != 0u8 {
+            return PartialResult { data: std.bytes.Bytes.into_vec(move out), remaining: data.len() }
+        }
+        2
+    }
+    match inflate_raw_into(data, start, mut out, max_output) {
+        .Ok(end_p) => PartialResult { data: std.bytes.Bytes.into_vec(move out), remaining: if data.len() >= end_p { data.len() - end_p } else { 0 } },
+        .Err(_) => PartialResult { data: std.bytes.Bytes.into_vec(move out), remaining: if data.len() > start { data.len() - start } else { data.len() } },
+    }
+}
+
+/// 1:1 with GNU Emacs 32 `(zlib-decompress-region START END &optional ALLOW-PARTIAL)`:
+/// - Rejects multibyte buffers (`ZlibError.MultibyteBuffer`).
+/// - On success: replaces `[start, end]` with decompressed bytes and returns `.Ok`.
+/// - On failure with `allow_partial == false`: leaves buffer 100% intact and returns `.Failed`.
+/// - On failure with `allow_partial == true`: replaces `[start, end]` with whatever prefix
+///   decompressed and returns `.Partial { remaining_bytes }`.
+pub fn zlib_decompress_region(
+    mut table: editor.buffer.BufferTable,
+    start: u64,
+    end: u64,
+    allow_partial: bool,
+) -> Result<DecompressRegionResult, ZlibError> {
+    let cur = table.current_buffer()
+    if cur == editor.buffer.BUF_NONE || !table.is_alive(cur) {
+        return .Err(.Buffer(.NoBuffer))
+    }
+    let ci = cur.to_u64()
+    if table.bufs[ci].gap.multibyte {
+        return .Err(.MultibyteBuffer)
+    }
+    let a = if start <= end { start } else { end }
+    let b = if start <= end { end } else { start }
+    let raw = match table.buffer_substring_vec(a, b) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Buffer(e)),
+    }
+    match zlib_decompress_bytes(raw.view_of()) {
+        .Ok(decomp) => {
+            let old_pt = table.point()
+            let _ = match table.delete_region(a, b) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(.Buffer(e)),
+            }
+            let _ = table.goto_char(a)
+            let _ = match table.insert_owned_raw(move decomp) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(.Buffer(e)),
+            }
+            let max_p = table.point_max()
+            let _ = table.goto_char(if old_pt <= max_p { old_pt } else { max_p })
+            .Ok(.Ok)
+        },
+        .Err(_) => {
+            if !allow_partial {
+                return .Ok(.Failed)
+            }
+            let part = decompress_partial_auto(raw.view_of(), DEFAULT_MAX_OUTPUT)
+            let rem = part.remaining
+            let old_pt = table.point()
+            let _ = match table.delete_region(a, b) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(.Buffer(e)),
+            }
+            let _ = table.goto_char(a)
+            let _ = match table.insert_owned_raw(move part.data) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(.Buffer(e)),
+            }
+            let max_p = table.point_max()
+            let _ = table.goto_char(if old_pt <= max_p { old_pt } else { max_p })
+            .Ok(.Partial { remaining_bytes: rem })
+        },
+    }
+}
+
+// =========================================================================
+// Fast Pure-Blood DEFLATE / zlib / gzip Compressor (LZ77 + Fixed Huffman)
+// =========================================================================
+
+@derive(Copy)
+priv struct BitState {
+    bitbuf: u64
+    bitcnt: u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bw_write_bits(mut bs: BitState, mut out: std.bytes.Bytes, val: u32, nbits: u32) {
+    if nbits == 0 { return }
+    bs.bitbuf = bs.bitbuf | (val.to_u64() << bs.bitcnt.to_u64())
+    bs.bitcnt += nbits
+    while bs.bitcnt >= 8 {
+        out.push_byte((bs.bitbuf & 0xFFu64).to_u8())
+        bs.bitbuf = bs.bitbuf >> 8
+        bs.bitcnt -= 8
+    }
+}
+
+@overflow(wrap)
+priv fn bw_write_fixed_litlen(mut bs: BitState, mut out: std.bytes.Bytes, sym: u32) {
+    if sym <= 143 {
+        let code = 48u32 + sym
+        bw_write_bits(mut bs, mut out, bit_reverse(code, 8), 8)
+    } else if sym <= 255 {
+        let code = 400u32 + (sym - 144)
+        bw_write_bits(mut bs, mut out, bit_reverse(code, 9), 9)
+    } else if sym <= 279 {
+        let code = sym - 256
+        bw_write_bits(mut bs, mut out, bit_reverse(code, 7), 7)
+    } else {
+        let code = 192u32 + (sym - 280)
+        bw_write_bits(mut bs, mut out, bit_reverse(code, 8), 8)
+    }
+}
+
+@overflow(wrap)
+priv fn bw_write_fixed_dist(mut bs: BitState, mut out: std.bytes.Bytes, dcode: u32) {
+    bw_write_bits(mut bs, mut out, bit_reverse(dcode, 5), 5)
+}
+
+@overflow(wrap)
+priv fn encode_match_len(mut bs: BitState, mut out: std.bytes.Bytes, mlen: u64) {
+    // Map match length 3..=258 to RFC 1951 litlen symbol 257..=285 + extra bits
+    for sym in 257..=285u16 {
+        let info = len_base_and_extra(sym)
+        let base = info.0
+        let extra = info.1
+        let max_v = if sym == 285 { 258 } else { base + (1u64 << extra.to_u64()) - 1 }
+        if mlen >= base && mlen <= max_v {
+            bw_write_fixed_litlen(mut bs, mut out, sym.to_u32())
+            if extra > 0 {
+                bw_write_bits(mut bs, mut out, (mlen - base).to_u32(), extra)
+            }
+            return
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn encode_match_dist(mut bs: BitState, mut out: std.bytes.Bytes, dist: u64) {
+    for dcode in 0..=29u16 {
+        let info = dist_base_and_extra(dcode)
+        let base = info.0
+        let extra = info.1
+        let max_v = base + (1u64 << extra.to_u64()) - 1
+        if dist >= base && dist <= max_v {
+            bw_write_fixed_dist(mut bs, mut out, dcode.to_u32())
+            if extra > 0 {
+                bw_write_bits(mut bs, mut out, (dist - base).to_u32(), extra)
+            }
+            return
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lz_hash3(data: [u8], pos: u64) -> u64 {
+    let v = (data[pos].to_u64() << 16) | (data[pos + 1].to_u64() << 8) | data[pos + 2].to_u64()
+    ((v * 2654435761u64) >> 20) & 4095u64
+}
+
+/// Compresses `data` as raw RFC 1951 DEFLATE (LZ77 hash-match + Fixed Huffman).
+@overflow(wrap)
+pub fn deflate_compress(data: [u8]) -> Vec<u8> {
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n / 2 + 16)
+    let bs = BitState { bitbuf: 0, bitcnt: 0 }
+    // BFINAL = 1, BTYPE = 01 (Fixed Huffman)
+    bw_write_bits(mut bs, mut out, 1u32, 1)
+    bw_write_bits(mut bs, mut out, 1u32, 2)
+
+    if n > 0 {
+        let head: Vec<u32> = Vec.filled(4096, 0xFFFFFFFFu32)
+        let i: u64 = 0
+        while i < n {
+            if i + 3 <= n {
+                let h = lz_hash3(data, i)
+                let prev = head[h]
+                head[h] = i.to_u32()
+                if prev != 0xFFFFFFFFu32 {
+                    let p = prev.to_u64()
+                    let dist = i - p
+                    if dist >= 1 && dist <= 32768 && data[p] == data[i] && data[p + 1] == data[i + 1] && data[p + 2] == data[i + 2] {
+                        let mlen: u64 = 3
+                        let max_m = if n - i < 258 { n - i } else { 258 }
+                        while mlen < max_m && data[p + mlen] == data[i + mlen] {
+                            mlen += 1
+                        }
+                        encode_match_len(mut bs, mut out, mlen)
+                        encode_match_dist(mut bs, mut out, dist)
+                        // Update hash table for skipped positions (up to 4 steps to stay fast)
+                        let step_lim = if mlen < 4 { mlen } else { 4 }
+                        for s in 1..step_lim {
+                            if i + s + 3 <= n {
+                                let sh = lz_hash3(data, i + s)
+                                head[sh] = (i + s).to_u32()
+                            }
+                        }
+                        i += mlen
+                        continue
+                    }
+                }
+            }
+            bw_write_fixed_litlen(mut bs, mut out, data[i].to_u32())
+            i += 1
+        }
+    }
+
+    // EOB symbol 256
+    bw_write_fixed_litlen(mut bs, mut out, 256u32)
+    if bs.bitcnt > 0 {
+        out.push_byte((bs.bitbuf & 0xFFu64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Compresses `data` as an RFC 1950 zlib stream (standard `0x78 0x9C` header + DEFLATE + Adler-32).
+@overflow(wrap)
+pub fn zlib_compress(data: [u8]) -> Vec<u8> {
+    let body = deflate_compress(data)
+    let adl = adler32(data)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 6)
+    out.push_byte(0x78u8)
+    out.push_byte(0x9Cu8)
+    out.push_bytes(body.view_of())
+    out.push_u32_be(adl)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Compresses `data` as an RFC 1952 gzip stream (10-byte header + DEFLATE + CRC-32 + ISIZE).
+@overflow(wrap)
+pub fn gzip_compress(data: [u8]) -> Vec<u8> {
+    let body = deflate_compress(data)
+    let crc = crc32(data)
+    let isize = (data.len() & 0xFFFFFFFFu64).to_u32()
+    let out = std.bytes.Bytes.with_capacity(body.len() + 18)
+    out.push_byte(0x1Fu8)
+    out.push_byte(0x8Bu8)
+    out.push_byte(0x08u8) // DEFLATE
+    out.push_byte(0x00u8) // FLG
+    out.push_u32_le(0u32) // MTIME
+    out.push_byte(0x00u8) // XFL
+    out.push_byte(0xFFu8) // OS unknown
+    out.push_bytes(body.view_of())
+    out.push_u32_le(crc)
+    out.push_u32_le(isize)
+    std.bytes.Bytes.into_vec(move out)
+}

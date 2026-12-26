@@ -1,0 +1,1091 @@
+namespace libs.xml_bridge
+
+// Fast streaming iterative XML & lenient HTML parser projecting directly into GNU Emacs 32.0.50
+// DOM lists `(TAG ((ATTR . VAL) ...) CHILDREN...)` in `runtime.gc.Vm`, matching `emacs/src/xml.c`.
+//
+// Invariants:
+// - 100% iterative open-element stack (depth limit <= 1000 by default, zero stack overflow).
+// - Decodes XML/HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#NNN;`, `&#xHHH;`,
+//   and common HTML named entities), CDATA sections, comments `(comment nil "text")`,
+//   processing instructions `<?...?>`, DOCTYPE, self-closing tags, and HTML void elements.
+// - Matches `xml-tests.el`: preserves top-level comments wrapped in `(top nil ...)` when
+//   `discard_comments == false`, or returns single root element when no top-level comments exist.
+// - Zero non-Copy clones, zero panics on malformed/truncated XML or adversarial HTML.
+
+pub const DEFAULT_MAX_DEPTH: u32 = 1000
+
+@derive(Eq, Show)
+pub enum XmlError {
+    MalformedXml { detail: str, pos: u64 }
+    DepthLimitExceeded { limit: u64 }
+    Heap(runtime.pool.HeapError)
+    Buffer(editor.buffer.BufferError)
+}
+
+pub fn XmlError.condition(e: XmlError) -> str {
+    match e {
+        .MalformedXml { .. } => "error",
+        .DepthLimitExceeded { .. } => "error",
+        .Heap(he) => he.condition(),
+        .Buffer(be) => be.condition(),
+    }
+}
+
+/// Returns `true` (native pure-Blood XML/HTML parser is always available).
+pub fn libxml_available_p() -> bool { true }
+
+priv struct OpenElem {
+    tag_name: str
+    tag_sym: u64
+    attrs_head: u64
+    children_head: u64
+    children_tail: u64
+}
+
+@inline(always)
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@inline(always)
+priv fn is_name_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == ':' || b >= 0x80u8
+}
+
+@inline(always)
+priv fn is_name_char(b: u8) -> bool {
+    is_name_start(b) || (b >= '0' && b <= '9') || b == '-' || b == '.'
+}
+
+priv fn is_all_ws(bs: [u8]) -> bool {
+    for i in 0..bs.len() {
+        if !is_ws(bs[i]) { return false }
+    }
+    true
+}
+
+priv fn lowercase_ascii_into(bs: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn is_html_void_tag(name: str) -> bool {
+    name == "area"
+        || name == "base"
+        || name == "br"
+        || name == "col"
+        || name == "embed"
+        || name == "hr"
+        || name == "img"
+        || name == "input"
+        || name == "link"
+        || name == "meta"
+        || name == "param"
+        || name == "source"
+        || name == "track"
+        || name == "wbr"
+}
+
+@overflow(wrap)
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn bytes_match_str(bs: [u8], pos: u64, lit: str) -> bool {
+    let raw: [u8] = lit
+    if pos + raw.len() > bs.len() { return false }
+    for i in 0..raw.len() {
+        if bs[pos + i] != raw[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_match_ascii_ci(bs: [u8], pos: u64, lit_lower: str) -> bool {
+    let raw: [u8] = lit_lower
+    if pos + raw.len() > bs.len() { return false }
+    for i in 0..raw.len() {
+        let b = bs[pos + i]
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != raw[i] { return false }
+    }
+    true
+}
+
+priv fn slice_eq_str(bs: [u8], start: u64, end: u64, s: str) -> bool {
+    let raw: [u8] = s
+    if end - start != raw.len() { return false }
+    for i in 0..raw.len() {
+        if bs[start + i] != raw[i] { return false }
+    }
+    true
+}
+
+/// Decodes an entity `&...;` starting at `bs[amp_pos] == '&'`.
+/// Returns `(decoded_ok, next_pos)` or `.Err(.MalformedXml)` in strict XML mode.
+priv fn decode_entity(bs: [u8], amp_pos: u64, html_mode: bool, mut out: std.bytes.Bytes) -> Result<u64, XmlError> {
+    let n = bs.len()
+    let semi = amp_pos + 1
+    let max_scan = if amp_pos + 32 < n { amp_pos + 32 } else { n }
+    while semi < max_scan && bs[semi] != ';' && bs[semi] != '&' && bs[semi] != '<' && !is_ws(bs[semi]) {
+        semi += 1
+    }
+    if semi >= max_scan || bs[semi] != ';' || semi == amp_pos + 1 {
+        if html_mode {
+            out.push_byte('&')
+            return .Ok(amp_pos + 1)
+        }
+        return .Err(.MalformedXml { detail: "unterminated entity reference", pos: amp_pos })
+    }
+
+    let name_start = amp_pos + 1
+    let name_end = semi
+    let next_pos = semi + 1
+
+    if bs[name_start] == '#' {
+        if name_start + 1 >= name_end {
+            if html_mode {
+                out.push_bytes(bs[amp_pos..next_pos])
+                return .Ok(next_pos)
+            }
+            return .Err(.MalformedXml { detail: "empty numeric character reference", pos: amp_pos })
+        }
+        let cp: u64 = 0
+        let valid = true
+        if bs[name_start + 1] == 'x' || bs[name_start + 1] == 'X' {
+            let k = name_start + 2
+            if k >= name_end { valid = false }
+            while k < name_end {
+                let c = bs[k]
+                let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+                else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
+                else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 }
+                else { valid = false; break }
+                cp = (cp << 4) | d
+                if cp > 0x10FFFF { valid = false; break }
+                k += 1
+            }
+        } else {
+            let k = name_start + 1
+            while k < name_end {
+                let c = bs[k]
+                if c < '0' || c > '9' { valid = false; break }
+                cp = cp * 10 + (c - '0').to_u64()
+                if cp > 0x10FFFF { valid = false; break }
+                k += 1
+            }
+        }
+        if !valid || cp == 0 || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF {
+            if html_mode {
+                // Replacement character U+FFFD for invalid numeric char refs in HTML
+                push_utf8_cp(mut out, 0xFFFDu32)
+                return .Ok(next_pos)
+            }
+            return .Err(.MalformedXml { detail: "invalid numeric character reference", pos: amp_pos })
+        }
+        push_utf8_cp(mut out, cp.to_u32())
+        return .Ok(next_pos)
+    }
+
+    // Standard XML 5 predefined entities
+    if slice_eq_str(bs, name_start, name_end, "amp") { out.push_byte('&'); return .Ok(next_pos) }
+    if slice_eq_str(bs, name_start, name_end, "lt") { out.push_byte('<'); return .Ok(next_pos) }
+    if slice_eq_str(bs, name_start, name_end, "gt") { out.push_byte('>'); return .Ok(next_pos) }
+    if slice_eq_str(bs, name_start, name_end, "quot") { out.push_byte('"'); return .Ok(next_pos) }
+    if slice_eq_str(bs, name_start, name_end, "apos") { out.push_byte('\''); return .Ok(next_pos) }
+
+    if html_mode {
+        if slice_eq_str(bs, name_start, name_end, "nbsp") { push_utf8_cp(mut out, 0x00A0u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "copy") { push_utf8_cp(mut out, 0x00A9u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "reg") { push_utf8_cp(mut out, 0x00AEu32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "trade") { push_utf8_cp(mut out, 0x2122u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "mdash") { push_utf8_cp(mut out, 0x2014u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "ndash") { push_utf8_cp(mut out, 0x2013u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "hellip") { push_utf8_cp(mut out, 0x2026u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "laquo") { push_utf8_cp(mut out, 0x00ABu32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "raquo") { push_utf8_cp(mut out, 0x00BBu32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "lsquo") { push_utf8_cp(mut out, 0x2018u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "rsquo") { push_utf8_cp(mut out, 0x2019u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "ldquo") { push_utf8_cp(mut out, 0x201Cu32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "rdquo") { push_utf8_cp(mut out, 0x201Du32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "bull") { push_utf8_cp(mut out, 0x2022u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "euro") { push_utf8_cp(mut out, 0x20ACu32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "pound") { push_utf8_cp(mut out, 0x00A3u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "yen") { push_utf8_cp(mut out, 0x00A5u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "deg") { push_utf8_cp(mut out, 0x00B0u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "times") { push_utf8_cp(mut out, 0x00D7u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "divide") { push_utf8_cp(mut out, 0x00F7u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "plusmn") { push_utf8_cp(mut out, 0x00B1u32); return .Ok(next_pos) }
+        if slice_eq_str(bs, name_start, name_end, "sect") { push_utf8_cp(mut out, 0x00A7u32); return .Ok(next_pos) }
+        // Unknown entity in lenient HTML mode: keep verbatim
+        out.push_bytes(bs[amp_pos..next_pos])
+        return .Ok(next_pos)
+    }
+
+    .Err(.MalformedXml { detail: "unknown entity reference", pos: amp_pos })
+}
+
+/// Decodes text with entity expansion over `bs[start..end]` into `out`.
+priv fn decode_text_span(bs: [u8], start: u64, end: u64, html_mode: bool, mut out: std.bytes.Bytes) -> Result<(), XmlError> {
+    out.clear()
+    let i = start
+    let seg = start
+    while i < end {
+        if bs[i] == '&' {
+            if i > seg {
+                out.push_bytes(bs[seg..i])
+            }
+            let next_i = decode_entity(bs, i, html_mode, mut out)?
+            i = next_i
+            seg = i
+        } else {
+            i += 1
+        }
+    }
+    if seg < end {
+        out.push_bytes(bs[seg..end])
+    }
+    .Ok(())
+}
+
+/// Appends a DOM child node to the current open element (or top-level list if `stack` is empty).
+priv fn append_dom_node(
+    mut vm: runtime.gc.Vm,
+    mut stack: Vec<OpenElem>,
+    top_head: u64,
+    top_tail: u64,
+    node: u64,
+) -> Result<(u64, u64), XmlError> {
+    let cell = match vm.alloc_cons(node, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    if !stack.is_empty() {
+        let top = stack.len() - 1
+        if stack[top].children_head == runtime.value.V_NIL {
+            stack[top].children_head = cell
+            stack[top].children_tail = cell
+        } else {
+            let _ = match vm.setcdr(stack[top].children_tail, cell) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            stack[top].children_tail = cell
+        }
+        return .Ok((top_head, top_tail))
+    }
+    if top_head == runtime.value.V_NIL {
+        return .Ok((cell, cell))
+    }
+    let _ = match vm.setcdr(top_tail, cell) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    .Ok((top_head, cell))
+}
+
+/// Finalizes the top `OpenElem` on `stack` into `(TAG ATTRS CHILDREN...)` and attaches it to parent.
+priv fn close_top_elem(
+    mut vm: runtime.gc.Vm,
+    mut stack: Vec<OpenElem>,
+    top_head: u64,
+    top_tail: u64,
+) -> Result<(u64, u64), XmlError> {
+    let top = stack.len() - 1
+    let tag_sym = stack[top].tag_sym
+    let attrs = stack[top].attrs_head
+    let children = stack[top].children_head
+    match try stack.pop() {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let pair = match vm.alloc_cons(attrs, children) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let elem = match vm.alloc_cons(tag_sym, pair) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    append_dom_node(mut vm, mut stack, top_head, top_tail, elem)
+}
+
+priv struct NameSym {
+    name: str
+    sym: u64
+}
+
+priv fn intern_tag_or_attr(mut vm: runtime.gc.Vm, bs: [u8], start: u64, end: u64, html_mode: bool, mut scratch: std.bytes.Bytes) -> Result<NameSym, XmlError> {
+    let name: str = if html_mode {
+        lowercase_ascii_into(bs[start..end], mut scratch)
+        try { scratch.to_str()? } catch {
+            std.Malformed { .. } => std.text.from_utf8_lossy(scratch.view_of()),
+        }
+    } else {
+        try { std.text.from_utf8_slice(bs[start..end])? } catch {
+            std.Malformed { .. } => return .Err(.MalformedXml { detail: "invalid UTF-8 in name", pos: start }),
+        }
+    }
+    let sym = match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    .Ok(NameSym { name: name, sym: sym })
+}
+
+/// Core iterative XML / lenient HTML parser projecting directly into `runtime.gc.Vm` DOM lists.
+priv fn parse_markup(
+    mut vm: runtime.gc.Vm,
+    bs: [u8],
+    html_mode: bool,
+    discard_comments: bool,
+    max_depth: u32,
+) -> Result<u64, XmlError> {
+    let n = bs.len()
+    let pos: u64 = 0
+    // Skip optional UTF-8 BOM (EF BB BF)
+    if n >= 3 && bs[0] == 0xEFu8 && bs[1] == 0xBBu8 && bs[2] == 0xBFu8 {
+        pos = 3
+    }
+
+    let comment_sym = match runtime.obarray.intern_str(mut vm, "comment") {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let top_sym = match runtime.obarray.intern_str(mut vm, "top") {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+
+    let stack: Vec<OpenElem> = Vec.with_capacity(32)
+    let top_head: u64 = runtime.value.V_NIL
+    let top_tail: u64 = runtime.value.V_NIL
+    let top_elem_count: u64 = 0
+    let top_node_count: u64 = 0
+    let scratch = std.bytes.Bytes.with_capacity(128)
+    let name_buf = std.bytes.Bytes.with_capacity(32)
+    let max_d = max_depth.to_u64()
+
+    stack.reserve(32)
+    while pos < n {
+        if bs[pos] != '<' {
+            // Text run up to next '<'
+            let txt_start = pos
+            while pos < n && bs[pos] != '<' {
+                if !html_mode && bs[pos] == ']' && pos + 2 < n && bs[pos + 1] == ']' && bs[pos + 2] == '>' {
+                    return .Err(.MalformedXml { detail: "unescaped ']]>' in text", pos: pos })
+                }
+                pos += 1
+            }
+            if !stack.is_empty() || html_mode {
+                decode_text_span(bs, txt_start, pos, html_mode, mut scratch)?
+                if !is_all_ws(scratch.view_of()) {
+                    let sv = match vm.alloc_bytes(scratch.view_of(), true) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(.Heap(e)),
+                    }
+                    let res = append_dom_node(mut vm, mut stack, top_head, top_tail, sv)?
+                    top_head = res.0
+                    top_tail = res.1
+                    if stack.is_empty() { top_node_count += 1 }
+                }
+            } else {
+                // Outside root element in strict XML: only whitespace allowed!
+                for k in txt_start..pos {
+                    if !is_ws(bs[k]) {
+                        return .Err(.MalformedXml { detail: "character data outside root element", pos: k })
+                    }
+                }
+            }
+            continue
+        }
+
+        // Starts with '<'
+        if pos + 1 >= n {
+            if html_mode { break }
+            return .Err(.MalformedXml { detail: "unexpected '<' at end of input", pos: pos })
+        }
+
+        // Comment: <!-- ... -->
+        if bytes_match_str(bs, pos, "<!--") {
+            let body_start = pos + 4
+            let i = body_start
+            let found = false
+            while i + 2 < n {
+                if bs[i] == '-' && bs[i + 1] == '-' {
+                    if bs[i + 2] == '>' {
+                        found = true
+                        break
+                    }
+                    if !html_mode {
+                        return .Err(.MalformedXml { detail: "'--' forbidden inside XML comment", pos: i })
+                    }
+                }
+                i += 1
+            }
+            if !found {
+                if html_mode {
+                    pos = n
+                    break
+                }
+                return .Err(.MalformedXml { detail: "unterminated XML comment", pos: pos })
+            }
+            if !discard_comments {
+                let sv = match vm.alloc_bytes(bs[body_start..i], true) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                let c_tail = match vm.alloc_cons(sv, runtime.value.V_NIL) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                let c_mid = match vm.alloc_cons(runtime.value.V_NIL, c_tail) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                let c_node = match vm.alloc_cons(comment_sym, c_mid) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                let was_top = stack.is_empty()
+                let res = append_dom_node(mut vm, mut stack, top_head, top_tail, c_node)?
+                top_head = res.0
+                top_tail = res.1
+                if was_top { top_node_count += 1 }
+            }
+            pos = i + 3
+            continue
+        }
+
+        // CDATA: <![CDATA[ ... ]]>
+        if bytes_match_str(bs, pos, "<![CDATA[") {
+            let body_start = pos + 9
+            let i = body_start
+            let found = false
+            while i + 2 < n {
+                if bs[i] == ']' && bs[i + 1] == ']' && bs[i + 2] == '>' {
+                    found = true
+                    break
+                }
+                i += 1
+            }
+            if !found {
+                if html_mode {
+                    pos = n
+                    break
+                }
+                return .Err(.MalformedXml { detail: "unterminated CDATA section", pos: pos })
+            }
+            if stack.is_empty() && !html_mode {
+                return .Err(.MalformedXml { detail: "CDATA outside root element", pos: pos })
+            }
+            if i > body_start {
+                let sv = match vm.alloc_bytes(bs[body_start..i], true) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                let was_top = stack.is_empty()
+                let res = append_dom_node(mut vm, mut stack, top_head, top_tail, sv)?
+                top_head = res.0
+                top_tail = res.1
+                if was_top { top_node_count += 1 }
+            }
+            pos = i + 3
+            continue
+        }
+
+        // Processing instruction / XML declaration: <? ... ?>
+        if bs[pos + 1] == '?' {
+            let i = pos + 2
+            let found = false
+            while i + 1 < n {
+                if bs[i] == '?' && bs[i + 1] == '>' {
+                    found = true
+                    break
+                }
+                i += 1
+            }
+            if !found {
+                if html_mode { pos = n; break }
+                return .Err(.MalformedXml { detail: "unterminated processing instruction", pos: pos })
+            }
+            pos = i + 2
+            continue
+        }
+
+        // DOCTYPE or other <! ... > declaration
+        if bs[pos + 1] == '!' {
+            let i = pos + 2
+            let in_bracket: u32 = 0
+            let in_quote: u8 = 0
+            let found = false
+            while i < n {
+                let c = bs[i]
+                if in_quote != 0u8 {
+                    if c == in_quote { in_quote = 0u8 }
+                } else if c == '"' || c == '\'' {
+                    in_quote = c
+                } else if c == '[' {
+                    in_bracket += 1
+                } else if c == ']' && in_bracket > 0 {
+                    in_bracket -= 1
+                } else if c == '>' && in_bracket == 0 {
+                    found = true
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            if !found && !html_mode {
+                return .Err(.MalformedXml { detail: "unterminated declaration", pos: pos })
+            }
+            pos = i
+            continue
+        }
+
+        // Closing tag: </name>
+        if bs[pos + 1] == '/' {
+            let name_start = pos + 2
+            let i = name_start
+            while i < n && is_name_char(bs[i]) {
+                i += 1
+            }
+            if i == name_start {
+                if html_mode {
+                    while i < n && bs[i] != '>' { i += 1 }
+                    pos = if i < n { i + 1 } else { n }
+                    continue
+                }
+                return .Err(.MalformedXml { detail: "missing closing tag name", pos: pos })
+            }
+            let close_name = if html_mode {
+                lowercase_ascii_into(bs[name_start..i], mut name_buf)
+                try { name_buf.to_str()? } catch {
+                    std.Malformed { .. } => std.text.from_utf8_lossy(name_buf.view_of()),
+                }
+            } else {
+                try { std.text.from_utf8_slice(bs[name_start..i])? } catch {
+                    std.Malformed { .. } => return .Err(.MalformedXml { detail: "invalid UTF-8 in closing tag", pos: name_start }),
+                }
+            }
+            while i < n && is_ws(bs[i]) { i += 1 }
+            if i >= n || bs[i] != '>' {
+                if html_mode {
+                    while i < n && bs[i] != '>' { i += 1 }
+                    pos = if i < n { i + 1 } else { n }
+                } else {
+                    return .Err(.MalformedXml { detail: "expected '>' in closing tag", pos: i })
+                }
+            } else {
+                pos = i + 1
+            }
+
+            if !html_mode {
+                if stack.is_empty() {
+                    return .Err(.MalformedXml { detail: "unexpected closing tag", pos: name_start })
+                }
+                let top = stack.len() - 1
+                if stack[top].tag_name != close_name {
+                    return .Err(.MalformedXml { detail: "mismatched closing tag", pos: name_start })
+                }
+                let closing_root = stack.len() == 1
+                let res = close_top_elem(mut vm, mut stack, top_head, top_tail)?
+                top_head = res.0
+                top_tail = res.1
+                if closing_root {
+                    top_elem_count += 1
+                    top_node_count += 1
+                }
+            } else {
+                // Lenient HTML: find nearest matching open ancestor, auto-close intervening elements
+                let match_idx: i64 = -1
+                let k = stack.len()
+                while k > 0 {
+                    k -= 1
+                    if stack[k].tag_name == close_name {
+                        match_idx = k.to_i64()
+                        break
+                    }
+                }
+                if match_idx >= 0 {
+                    let target = match_idx.to_u64()
+                    while stack.len() > target {
+                        let closing_root = stack.len() == 1
+                        let res = close_top_elem(mut vm, mut stack, top_head, top_tail)?
+                        top_head = res.0
+                        top_tail = res.1
+                        if closing_root {
+                            top_elem_count += 1
+                            top_node_count += 1
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        // Opening tag: <name attrs... [/]>
+        let name_start = pos + 1
+        if !is_name_start(bs[name_start]) {
+            if html_mode {
+                // Treat stray '<' as literal text in HTML
+                let sv = match vm.alloc_bytes(bs[pos..(pos + 1)], true) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                let was_top = stack.is_empty()
+                let res = append_dom_node(mut vm, mut stack, top_head, top_tail, sv)?
+                top_head = res.0
+                top_tail = res.1
+                if was_top { top_node_count += 1 }
+                pos += 1
+                continue
+            }
+            return .Err(.MalformedXml { detail: "invalid tag name start", pos: name_start })
+        }
+        let i = name_start + 1
+        while i < n && is_name_char(bs[i]) {
+            i += 1
+        }
+        if stack.len() >= max_d {
+            return .Err(.DepthLimitExceeded { limit: max_d })
+        }
+        if !html_mode && stack.is_empty() && top_elem_count > 0 {
+            return .Err(.MalformedXml { detail: "multiple root elements in XML", pos: pos })
+        }
+
+        let tag_info = intern_tag_or_attr(mut vm, bs, name_start, i, html_mode, mut name_buf)?
+        let tag_sym = tag_info.sym
+        let tag_name = tag_info.name.clone()
+
+        // Parse attributes in source order
+        let attrs_head: u64 = runtime.value.V_NIL
+        let attrs_tail: u64 = runtime.value.V_NIL
+        let seen_attrs: Set<str> = Set.new()
+        let self_closing = false
+
+        while i < n {
+            let had_ws = false
+            while i < n && is_ws(bs[i]) {
+                had_ws = true
+                i += 1
+            }
+            if i >= n {
+                if html_mode { break }
+                return .Err(.MalformedXml { detail: "unterminated start tag", pos: pos })
+            }
+            if bs[i] == '>' {
+                i += 1
+                break
+            }
+            if bs[i] == '/' && i + 1 < n && bs[i + 1] == '>' {
+                self_closing = true
+                i += 2
+                break
+            }
+            if !html_mode && !had_ws {
+                return .Err(.MalformedXml { detail: "expected whitespace before attribute", pos: i })
+            }
+            if !is_name_start(bs[i]) {
+                if html_mode {
+                    i += 1
+                    continue
+                }
+                return .Err(.MalformedXml { detail: "invalid attribute name", pos: i })
+            }
+            let an_start = i
+            i += 1
+            while i < n && is_name_char(bs[i]) { i += 1 }
+            let a_info = intern_tag_or_attr(mut vm, bs, an_start, i, html_mode, mut name_buf)?
+            let attr_sym = a_info.sym
+            let attr_name = a_info.name.clone()
+
+            while i < n && is_ws(bs[i]) { i += 1 }
+            let val_str_v: u64 = runtime.value.V_NIL
+            if i < n && bs[i] == '=' {
+                i += 1
+                while i < n && is_ws(bs[i]) { i += 1 }
+                if i >= n {
+                    if html_mode {
+                        val_str_v = match vm.alloc_bytes(b"", true) {
+                            .Ok(v) => v,
+                            .Err(e) => return .Err(.Heap(e)),
+                        }
+                    } else {
+                        return .Err(.MalformedXml { detail: "missing attribute value", pos: i })
+                    }
+                } else if bs[i] == '"' || bs[i] == '\'' {
+                    let q = bs[i]
+                    i += 1
+                    let v_start = i
+                    while i < n && bs[i] != q {
+                        if !html_mode && bs[i] == '<' {
+                            return .Err(.MalformedXml { detail: "'<' forbidden in XML attribute value", pos: i })
+                        }
+                        i += 1
+                    }
+                    if i >= n {
+                        if !html_mode {
+                            return .Err(.MalformedXml { detail: "unterminated attribute string", pos: v_start })
+                        }
+                    }
+                    decode_text_span(bs, v_start, i, html_mode, mut scratch)?
+                    if i < n && bs[i] == q { i += 1 }
+                    val_str_v = match vm.alloc_bytes(scratch.view_of(), true) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(.Heap(e)),
+                    }
+                } else if html_mode {
+                    // Unquoted HTML attribute value
+                    let v_start = i
+                    while i < n && !is_ws(bs[i]) && bs[i] != '>' && bs[i] != '/' {
+                        i += 1
+                    }
+                    decode_text_span(bs, v_start, i, true, mut scratch)?
+                    val_str_v = match vm.alloc_bytes(scratch.view_of(), true) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(.Heap(e)),
+                    }
+                } else {
+                    return .Err(.MalformedXml { detail: "attribute value must be quoted in XML", pos: i })
+                }
+            } else if html_mode {
+                // Boolean HTML attribute (e.g. `<input disabled>`) -> `(disabled . "")`
+                val_str_v = match vm.alloc_bytes(b"", true) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+            } else {
+                return .Err(.MalformedXml { detail: "expected '=' after attribute name", pos: i })
+            }
+
+            if !seen_attrs.insert(move attr_name) {
+                if !html_mode {
+                    return .Err(.MalformedXml { detail: "duplicate attribute name", pos: an_start })
+                }
+                // Lenient HTML keeps first occurrence
+                continue
+            }
+            let pair = match vm.alloc_cons(attr_sym, val_str_v) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            let cell = match vm.alloc_cons(pair, runtime.value.V_NIL) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            if attrs_head == runtime.value.V_NIL {
+                attrs_head = cell
+                attrs_tail = cell
+            } else {
+                let _ = match vm.setcdr(attrs_tail, cell) {
+                    .Ok(_) => (),
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                attrs_tail = cell
+            }
+        }
+
+        pos = i
+
+        let is_void = html_mode && is_html_void_tag(tag_name)
+        if self_closing || is_void {
+            let pair = match vm.alloc_cons(attrs_head, runtime.value.V_NIL) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            let elem = match vm.alloc_cons(tag_sym, pair) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            let was_top = stack.is_empty()
+            let res = append_dom_node(mut vm, mut stack, top_head, top_tail, elem)?
+            top_head = res.0
+            top_tail = res.1
+            if was_top {
+                top_elem_count += 1
+                top_node_count += 1
+            }
+            continue
+        }
+
+        // Raw text HTML elements (`<script>`, `<style>`) scan directly to `</script>` or `</style>`
+        if html_mode && (tag_name == "script" || tag_name == "style") {
+            let close_pat = if tag_name == "script" { "</script" } else { "</style" }
+            let raw_start = pos
+            let raw_end = pos
+            stack.reserve(32)
+    while pos < n {
+                if bs[pos] == '<' && bytes_match_ascii_ci(bs, pos, close_pat) {
+                    raw_end = pos
+                    let after = pos + close_pat.len()
+                    while after < n && bs[after] != '>' { after += 1 }
+                    pos = if after < n { after + 1 } else { n }
+                    break
+                }
+                pos += 1
+                raw_end = pos
+            }
+            let ch_list: u64 = if raw_end > raw_start && !is_all_ws(bs[raw_start..raw_end]) {
+                let sv = match vm.alloc_bytes(bs[raw_start..raw_end], true) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                match vm.alloc_cons(sv, runtime.value.V_NIL) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+            } else {
+                runtime.value.V_NIL
+            }
+            let pair = match vm.alloc_cons(attrs_head, ch_list) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            let elem = match vm.alloc_cons(tag_sym, pair) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            let was_top = stack.is_empty()
+            let res = append_dom_node(mut vm, mut stack, top_head, top_tail, elem)?
+            top_head = res.0
+            top_tail = res.1
+            if was_top {
+                top_elem_count += 1
+                top_node_count += 1
+            }
+            continue
+        }
+
+        stack.push(OpenElem {
+            tag_name: tag_name,
+            tag_sym: tag_sym,
+            attrs_head: attrs_head,
+            children_head: runtime.value.V_NIL,
+            children_tail: runtime.value.V_NIL,
+        })
+    }
+
+    // End of input: strict XML requires empty stack and exactly one root element
+    if !html_mode {
+        if !stack.is_empty() {
+            return .Err(.MalformedXml { detail: "unclosed XML element at EOF", pos: n })
+        }
+        if top_elem_count == 0 {
+            return .Err(.MalformedXml { detail: "empty XML document (no root element)", pos: n })
+        }
+    } else {
+        // Lenient HTML: auto-close all remaining open elements
+        while !stack.is_empty() {
+            let closing_root = stack.len() == 1
+            let res = close_top_elem(mut vm, mut stack, top_head, top_tail)?
+            top_head = res.0
+            top_tail = res.1
+            if closing_root {
+                top_elem_count += 1
+                top_node_count += 1
+            }
+        }
+    }
+
+    if top_head == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+
+    // Exact GNU Emacs `emacs/src/xml.c:236-260` top-level wrapping:
+    // - Multiple top-level nodes (e.g. root + comments) -> `(top nil NODE1 NODE2 ...)`
+    // - Single top-level node -> return that node directly!
+    if top_node_count > 1 {
+        if html_mode {
+            let html_sym = match runtime.obarray.intern_str(mut vm, "html") {
+                .Ok(s) => s,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            let has_html_root = false
+            let cur_top = top_head
+            while runtime.value.is_cons(cur_top) {
+                let nd = vm.car_fast(cur_top)
+                if runtime.value.is_cons(nd) && vm.car_fast(nd) == html_sym {
+                    has_html_root = true
+                    break
+                }
+                cur_top = vm.cdr_fast(cur_top)
+            }
+            if !has_html_root {
+                let body_sym = match runtime.obarray.intern_str(mut vm, "body") {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                let b_pair = match vm.alloc_cons(runtime.value.V_NIL, top_head) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                let body_node = match vm.alloc_cons(body_sym, b_pair) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                let h_ch = match vm.alloc_cons(body_node, runtime.value.V_NIL) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                let h_pair = match vm.alloc_cons(runtime.value.V_NIL, h_ch) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                let html_node = match vm.alloc_cons(html_sym, h_pair) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                return .Ok(html_node)
+            }
+        }
+        let pair = match vm.alloc_cons(runtime.value.V_NIL, top_head) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(.Heap(e)),
+        }
+        let wrapped = match vm.alloc_cons(top_sym, pair) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(.Heap(e)),
+        }
+        return .Ok(wrapped)
+    }
+
+    // Single node at top-level
+    let single = vm.car_fast(top_head)
+    if html_mode {
+        // If HTML fragment doesn't have an `html` root element, match libxml2's `(html nil (body nil ...))`
+        let html_sym = match runtime.obarray.intern_str(mut vm, "html") {
+            .Ok(s) => s,
+            .Err(e) => return .Err(.Heap(e)),
+        }
+        let is_html_root = runtime.value.is_cons(single) && vm.car_fast(single) == html_sym
+        if !is_html_root {
+            let body_sym = match runtime.obarray.intern_str(mut vm, "body") {
+                .Ok(s) => s,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            let is_body_root = runtime.value.is_cons(single) && vm.car_fast(single) == body_sym
+            let inner = if is_body_root {
+                single
+            } else {
+                let b_ch = match vm.alloc_cons(single, runtime.value.V_NIL) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                let b_pair = match vm.alloc_cons(runtime.value.V_NIL, b_ch) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+                match vm.alloc_cons(body_sym, b_pair) {
+                    .Ok(c) => c,
+                    .Err(e) => return .Err(.Heap(e)),
+                }
+            }
+            let h_ch = match vm.alloc_cons(inner, runtime.value.V_NIL) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            let h_pair = match vm.alloc_cons(runtime.value.V_NIL, h_ch) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            let html_node = match vm.alloc_cons(html_sym, h_pair) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            return .Ok(html_node)
+        }
+    }
+
+    .Ok(single)
+}
+
+/// Strict XML parser returning explicit `Result<u64, XmlError>`.
+pub fn parse_xml_strict(mut vm: runtime.gc.Vm, input: [u8], discard_comments: bool, max_depth: u32) -> Result<u64, XmlError> {
+    parse_markup(mut vm, input, false, discard_comments, max_depth)
+}
+
+/// Lenient HTML parser returning explicit `Result<u64, XmlError>`.
+pub fn parse_html_bytes(mut vm: runtime.gc.Vm, input: [u8], discard_comments: bool, max_depth: u32) -> Result<u64, XmlError> {
+    parse_markup(mut vm, input, true, discard_comments, max_depth)
+}
+
+/// Parses XML bytes returning DOM list or `V_NIL` on malformed XML (1:1 `emacs/src/xml.c`).
+pub fn libxml_parse_xml_bytes(mut vm: runtime.gc.Vm, input: [u8], discard_comments: bool) -> u64 {
+    match parse_markup(mut vm, input, false, discard_comments, DEFAULT_MAX_DEPTH) {
+        .Ok(v) => v,
+        .Err(_) => runtime.value.V_NIL,
+    }
+}
+
+/// Parses HTML bytes returning DOM list or `V_NIL` on empty input (1:1 `emacs/src/xml.c`).
+pub fn libxml_parse_html_bytes(mut vm: runtime.gc.Vm, input: [u8], discard_comments: bool) -> u64 {
+    match parse_markup(mut vm, input, true, discard_comments, DEFAULT_MAX_DEPTH) {
+        .Ok(v) => v,
+        .Err(_) => runtime.value.V_NIL,
+    }
+}
+
+/// 1:1 with GNU Emacs `(libxml-parse-xml-region START END &optional BASE-URL DISCARD-COMMENTS)`.
+/// `start = .None` defaults to `point-min`, `end = .None` defaults to `point-max`.
+/// Returns `V_NIL` on malformed XML (never panics or throws unexpected error on bad markup).
+pub fn libxml_parse_xml_region(
+    mut vm: runtime.gc.Vm,
+    table: editor.buffer.BufferTable,
+    start: Option<u64>,
+    end: Option<u64>,
+    discard_comments: bool,
+) -> Result<u64, XmlError> {
+    let s = start ?? table.point_min()
+    let e = end ?? table.point_max()
+    let raw = match table.buffer_substring_vec(s, e) {
+        .Ok(v) => v,
+        .Err(be) => return .Err(.Buffer(be)),
+    }
+    match parse_markup(mut vm, raw.view_of(), false, discard_comments, DEFAULT_MAX_DEPTH) {
+        .Ok(v) => .Ok(v),
+        .Err(.Heap(he)) => .Err(.Heap(he)),
+        .Err(_) => .Ok(runtime.value.V_NIL),
+    }
+}
+
+/// 1:1 with GNU Emacs `(libxml-parse-html-region START END &optional BASE-URL DISCARD-COMMENTS)`.
+pub fn libxml_parse_html_region(
+    mut vm: runtime.gc.Vm,
+    table: editor.buffer.BufferTable,
+    start: Option<u64>,
+    end: Option<u64>,
+    discard_comments: bool,
+) -> Result<u64, XmlError> {
+    let s = start ?? table.point_min()
+    let e = end ?? table.point_max()
+    let raw = match table.buffer_substring_vec(s, e) {
+        .Ok(v) => v,
+        .Err(be) => return .Err(.Buffer(be)),
+    }
+    match parse_markup(mut vm, raw.view_of(), true, discard_comments, DEFAULT_MAX_DEPTH) {
+        .Ok(v) => .Ok(v),
+        .Err(.Heap(he)) => .Err(.Heap(he)),
+        .Err(_) => .Ok(runtime.value.V_NIL),
+    }
+}

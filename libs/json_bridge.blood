@@ -1,0 +1,1563 @@
+namespace libs.json_bridge
+
+// Ultra-fast zero-copy RFC 8259 JSON parser & serializer projecting directly into
+// `runtime.gc.Vm` 8-byte tagged `Value = u64`, matching GNU Emacs 32.0.50 `emacs/src/json.c`.
+//
+// Invariants:
+// - 100% iterative parser and serializer with explicit stacks (depth limit <= 1000 by default).
+// - Strict RFC 3629 UTF-8 validation on parse and serialize (rejects raw bytes, overlongs,
+//   UTF-8 encoded surrogates, and > U+10FFFF with `json-utf8-decode-error` / `wrong-type-argument`).
+// - Full Emacs 32 option matrix: `:object-type` (`hash-table` | `alist` | `plist`),
+//   `:array-type` (`array` | `list`), `:null-object`, `:false-object`.
+// - Zero hidden non-Copy clones, zero panics on any malformed or adversarial input.
+
+pub const DEFAULT_MAX_DEPTH: u32 = 1000
+
+@derive(Eq, Show)
+pub enum JsonError {
+    ParseError { detail: str, line: u64, col: u64, char_pos: u64 }
+    TrailingContent { line: u64, col: u64, char_pos: u64 }
+    EndOfFile { line: u64, col: u64, char_pos: u64 }
+    Utf8DecodeError { byte_pos: u64 }
+    WrongTypeArgument { expected: str, got: str }
+    CircularList
+    Heap(runtime.pool.HeapError)
+    Buffer(editor.buffer.BufferError)
+}
+
+pub fn JsonError.condition(e: JsonError) -> str {
+    match e {
+        .ParseError { .. } => "json-parse-error",
+        .TrailingContent { .. } => "json-trailing-content",
+        .EndOfFile { .. } => "json-end-of-file",
+        .Utf8DecodeError { .. } => "json-utf8-decode-error",
+        .WrongTypeArgument { .. } => "wrong-type-argument",
+        .CircularList => "circular-list",
+        .Heap(he) => he.condition(),
+        .Buffer(be) => be.condition(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum JsonObjectType {
+    HashTable
+    Alist
+    Plist
+}
+
+@derive(Copy, Eq, Show)
+pub enum JsonArrayType {
+    Array
+    List
+}
+
+@derive(Copy, Eq, Show)
+pub struct JsonParseOpts {
+    pub object_type: JsonObjectType
+    pub array_type: JsonArrayType
+    pub null_object: u64
+    pub false_object: u64
+    pub max_depth: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct JsonSerializeOpts {
+    pub null_object: u64
+    pub false_object: u64
+    pub max_depth: u32
+}
+
+pub fn JsonParseOpts.default(mut vm: runtime.gc.Vm) -> Result<JsonParseOpts, JsonError> {
+    let null_sym = match runtime.obarray.intern_str(mut vm, ":null") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let false_sym = match runtime.obarray.intern_str(mut vm, ":false") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    .Ok(JsonParseOpts {
+        object_type: .HashTable,
+        array_type: .Array,
+        null_object: null_sym,
+        false_object: false_sym,
+        max_depth: DEFAULT_MAX_DEPTH,
+    })
+}
+
+pub fn JsonSerializeOpts.default(mut vm: runtime.gc.Vm) -> Result<JsonSerializeOpts, JsonError> {
+    let null_sym = match runtime.obarray.intern_str(mut vm, ":null") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let false_sym = match runtime.obarray.intern_str(mut vm, ":false") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    .Ok(JsonSerializeOpts {
+        null_object: null_sym,
+        false_object: false_sym,
+        max_depth: DEFAULT_MAX_DEPTH,
+    })
+}
+
+/// Parses Elisp keyword arguments (`:object-type`, `:array-type`, `:null-object`, `:false-object`)
+/// matching `json_parse_args` in `emacs/src/json.c` (odd count -> `wrong-type-argument`,
+/// earlier keys take precedence over later duplicate keys).
+pub fn parse_opts_from_args(mut vm: runtime.gc.Vm, args: [u64]) -> Result<JsonParseOpts, JsonError> {
+    if (args.len() & 1) != 0 {
+        return .Err(.WrongTypeArgument { expected: "plistp", got: "odd-length-plist" })
+    }
+    let opts = JsonParseOpts.default(mut vm)?
+    let k_obj = match runtime.obarray.intern_str(mut vm, ":object-type") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let k_arr = match runtime.obarray.intern_str(mut vm, ":array-type") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let k_null = match runtime.obarray.intern_str(mut vm, ":null-object") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let k_false = match runtime.obarray.intern_str(mut vm, ":false-object") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let s_ht = match runtime.obarray.intern_str(mut vm, "hash-table") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let s_alist = match runtime.obarray.intern_str(mut vm, "alist") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let s_plist = match runtime.obarray.intern_str(mut vm, "plist") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let s_array = match runtime.obarray.intern_str(mut vm, "array") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let s_list = match runtime.obarray.intern_str(mut vm, "list") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+
+    // Iterate from back so earlier keyword arguments win (1:1 `emacs/src/json.c:60`).
+    let i = args.len()
+    while i >= 2 {
+        i -= 2
+        let key = args[i]
+        let val = args[i + 1]
+        if key == k_obj {
+            if val == s_ht {
+                opts.object_type = .HashTable
+            } else if val == s_alist {
+                opts.object_type = .Alist
+            } else if val == s_plist {
+                opts.object_type = .Plist
+            } else {
+                return .Err(.WrongTypeArgument { expected: "hash-table|alist|plist", got: "invalid-object-type" })
+            }
+        } else if key == k_arr {
+            if val == s_array {
+                opts.array_type = .Array
+            } else if val == s_list {
+                opts.array_type = .List
+            } else {
+                return .Err(.WrongTypeArgument { expected: "array|list", got: "invalid-array-type" })
+            }
+        } else if key == k_null {
+            opts.null_object = val
+        } else if key == k_false {
+            opts.false_object = val
+        } else {
+            return .Err(.WrongTypeArgument { expected: ":object-type|:array-type|:null-object|:false-object", got: "unknown-keyword" })
+        }
+    }
+    .Ok(opts)
+}
+
+/// Parses Elisp keyword arguments for `json-serialize` (`:null-object`, `:false-object` ONLY;
+/// rejects `:object-type` and `:array-type` with `wrong-type-argument`, 1:1 `json-tests.el`).
+pub fn serialize_opts_from_args(mut vm: runtime.gc.Vm, args: [u64]) -> Result<JsonSerializeOpts, JsonError> {
+    if (args.len() & 1) != 0 {
+        return .Err(.WrongTypeArgument { expected: "plistp", got: "odd-length-plist" })
+    }
+    let opts = JsonSerializeOpts.default(mut vm)?
+    let k_null = match runtime.obarray.intern_str(mut vm, ":null-object") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let k_false = match runtime.obarray.intern_str(mut vm, ":false-object") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let i = args.len()
+    while i >= 2 {
+        i -= 2
+        let key = args[i]
+        let val = args[i + 1]
+        if key == k_null {
+            opts.null_object = val
+        } else if key == k_false {
+            opts.false_object = val
+        } else {
+            return .Err(.WrongTypeArgument { expected: ":null-object|:false-object", got: "invalid-serialize-keyword" })
+        }
+    }
+    .Ok(opts)
+}
+
+// =========================================================================
+// Strict RFC 3629 UTF-8 validation & encoding helpers
+// =========================================================================
+
+/// Validates strict RFC 3629 UTF-8 over `bs[start..end]`, rejecting overlong encodings,
+/// UTF-16 surrogates (`U+D800..U+DFFF`), code points `> U+10FFFF`, and stray continuation bytes.
+/// Returns `.None` if valid, or `.Some(bad_byte_offset)`.
+priv fn validate_utf8_strict(bs: [u8], start: u64, end: u64) -> Option<u64> {
+    let i = start
+    while i < end {
+        let b0 = bs[i]
+        if b0 < 0x80u8 {
+            i += 1
+            continue
+        }
+        if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1 >= end { return .Some(i) }
+            let b1 = bs[i + 1]
+            if (b1 & 0xC0u8) != 0x80u8 { return .Some(i) }
+            i += 2
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2 >= end { return .Some(i) }
+            let b1 = bs[i + 1]
+            let b2 = bs[i + 2]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return .Some(i) }
+            // Reject overlong 3-byte (E0 80..9F) and UTF-16 surrogates (ED A0..BF)
+            if b0 == 0xE0u8 && b1 < 0xA0u8 { return .Some(i) }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 { return .Some(i) }
+            i += 3
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 3 >= end { return .Some(i) }
+            let b1 = bs[i + 1]
+            let b2 = bs[i + 2]
+            let b3 = bs[i + 3]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                return .Some(i)
+            }
+            // Reject overlong 4-byte (F0 80..8F) and > U+10FFFF (F4 90..BF)
+            if b0 == 0xF0u8 && b1 < 0x90u8 { return .Some(i) }
+            if b0 == 0xF4u8 && b1 >= 0x90u8 { return .Some(i) }
+            i += 4
+        } else {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10 }
+    -1
+}
+
+priv fn hex_upper_char(n: u8) -> u8 {
+    let lo = n & 15u8
+    if lo < 10u8 { '0' + lo } else { 'A' + (lo - 10u8) }
+}
+
+/// Computes `(line, col, char_pos)` (1-based) for error diagnostics at byte offset `pos`.
+priv fn error_location(bs: [u8], pos: u64, multibyte: bool) -> (u64, u64, u64) {
+    let lim = if pos < bs.len() { pos } else { bs.len() }
+    let line: u64 = 1
+    let col: u64 = 1
+    let cpos: u64 = 1
+    let i: u64 = 0
+    while i < lim {
+        let b = bs[i]
+        if b == '\n' {
+            line += 1
+            col = 1
+            cpos += 1
+            i += 1
+        } else if !multibyte || b < 0x80u8 {
+            col += 1
+            cpos += 1
+            i += 1
+        } else if b >= 0xC2u8 && b <= 0xDFu8 && i + 1 < lim {
+            col += 1
+            cpos += 1
+            i += 2
+        } else if b >= 0xE0u8 && b <= 0xEFu8 && i + 2 < lim {
+            col += 1
+            cpos += 1
+            i += 3
+        } else if b >= 0xF0u8 && b <= 0xF4u8 && i + 3 < lim {
+            col += 1
+            cpos += 1
+            i += 4
+        } else {
+            col += 1
+            cpos += 1
+            i += 1
+        }
+    }
+    (line, col, cpos)
+}
+
+priv fn mk_parse_err(bs: [u8], pos: u64, multibyte: bool, detail: str) -> JsonError {
+    let loc = error_location(bs, pos, multibyte)
+    .ParseError { detail: detail.clone(), line: loc.0, col: loc.1, char_pos: loc.2 }
+}
+
+priv fn mk_eof_err(bs: [u8], pos: u64, multibyte: bool) -> JsonError {
+    let loc = error_location(bs, pos, multibyte)
+    .EndOfFile { line: loc.0, col: loc.1, char_pos: loc.2 }
+}
+
+priv fn mk_trailing_err(bs: [u8], pos: u64, multibyte: bool) -> JsonError {
+    let loc = error_location(bs, pos, multibyte)
+    .TrailingContent { line: loc.0, col: loc.1, char_pos: loc.2 }
+}
+
+// =========================================================================
+// Iterative Zero-Copy RFC 8259 Parser -> Direct `runtime.gc.Vm` Projection
+// =========================================================================
+
+priv const FRAME_ARR_VEC: u8 = 0
+priv const FRAME_ARR_LIST: u8 = 1
+priv const FRAME_OBJ_HT: u8 = 2
+priv const FRAME_OBJ_ALIST: u8 = 3
+priv const FRAME_OBJ_PLIST: u8 = 4
+
+@derive(Copy)
+priv struct ParseFrame {
+    kind: u8
+    container: u64
+    tail: u64
+    pending_key: u64
+    vec_start: u64
+}
+
+@inline(always)
+priv fn skip_ws(bs: [u8], pos: u64) -> u64 {
+    let n = bs.len()
+    let i = pos
+    while i < n {
+        let b = bs[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Scans a JSON string starting at opening `"` at `bs[pos]`.
+/// Returns `(decoded_bytes, next_pos_after_closing_quote)` with strict RFC 8259 & UTF-8 validation.
+@overflow(wrap)
+priv fn scan_json_string(bs: [u8], pos: u64, multibyte: bool, mut scratch: std.bytes.Bytes) -> Result<(u64, u64, bool), JsonError> {
+    // Returns `(start_if_clean, end_or_next_pos, used_scratch)`!
+    // Fast path: if no `\` and valid UTF-8, returns `(content_start, closing_quote_pos, false)` with ZERO copy!
+    let n = bs.len()
+    let i = pos + 1
+    let start = i
+    let clean = true
+    while i < n {
+        let b = bs[i]
+        if b == '"' {
+            return .Ok((start, i, false))
+        }
+        if b == '\\' {
+            clean = false
+            break
+        }
+        if b < 0x20u8 {
+            return .Err(mk_parse_err(bs, i, multibyte, "unescaped control character in string"))
+        }
+        if b >= 0x80u8 {
+            // Inline strict UTF-8 step
+            if b >= 0xC2u8 && b <= 0xDFu8 {
+                if i + 1 >= n || (bs[i + 1] & 0xC0u8) != 0x80u8 {
+                    return .Err(.Utf8DecodeError { byte_pos: i })
+                }
+                i += 2
+            } else if b >= 0xE0u8 && b <= 0xEFu8 {
+                if i + 2 >= n { return .Err(.Utf8DecodeError { byte_pos: i }) }
+                let b1 = bs[i + 1]
+                let b2 = bs[i + 2]
+                if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+                    return .Err(.Utf8DecodeError { byte_pos: i })
+                }
+                if (b == 0xE0u8 && b1 < 0xA0u8) || (b == 0xEDu8 && b1 >= 0xA0u8) {
+                    return .Err(.Utf8DecodeError { byte_pos: i })
+                }
+                i += 3
+            } else if b >= 0xF0u8 && b <= 0xF4u8 {
+                if i + 3 >= n { return .Err(.Utf8DecodeError { byte_pos: i }) }
+                let b1 = bs[i + 1]
+                let b2 = bs[i + 2]
+                let b3 = bs[i + 3]
+                if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                    return .Err(.Utf8DecodeError { byte_pos: i })
+                }
+                if (b == 0xF0u8 && b1 < 0x90u8) || (b == 0xF4u8 && b1 >= 0x90u8) {
+                    return .Err(.Utf8DecodeError { byte_pos: i })
+                }
+                i += 4
+            } else {
+                return .Err(.Utf8DecodeError { byte_pos: i })
+            }
+        } else {
+            i += 1
+        }
+    }
+    if clean {
+        // Reached EOF without closing quote
+        return .Err(mk_eof_err(bs, n, multibyte))
+    }
+
+    // Slow path: string contains escape sequences. Copy clean prefix into `scratch`.
+    scratch.clear()
+    if i > start {
+        scratch.push_bytes(bs[start..i])
+    }
+    while i < n {
+        let b = bs[i]
+        if b == '"' {
+            return .Ok((0, i, true))
+        }
+        if b < 0x20u8 {
+            return .Err(mk_parse_err(bs, i, multibyte, "unescaped control character in string"))
+        }
+        if b == '\\' {
+            i += 1
+            if i >= n { return .Err(mk_eof_err(bs, n, multibyte)) }
+            let esc = bs[i]
+            i += 1
+            if esc == '"' { scratch.push_byte('"') }
+            else if esc == '\\' { scratch.push_byte('\\') }
+            else if esc == '/' { scratch.push_byte('/') }
+            else if esc == 'b' { scratch.push_byte(8u8) }
+            else if esc == 'f' { scratch.push_byte(12u8) }
+            else if esc == 'n' { scratch.push_byte('\n') }
+            else if esc == 'r' { scratch.push_byte('\r') }
+            else if esc == 't' { scratch.push_byte('\t') }
+            else if esc == 'u' {
+                if i + 4 > n { return .Err(mk_eof_err(bs, n, multibyte)) }
+                let h0 = hex_val(bs[i])
+                let h1 = hex_val(bs[i + 1])
+                let h2 = hex_val(bs[i + 2])
+                let h3 = hex_val(bs[i + 3])
+                if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
+                    return .Err(mk_parse_err(bs, i, multibyte, "invalid \\uXXXX hex escape"))
+                }
+                let code: u32 = ((h0 << 12) | (h1 << 8) | (h2 << 4) | h3).to_u32()
+                i += 4
+                if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                    // High surrogate: MUST be followed by \uDC00..\uDFFF
+                    if i + 6 > n || bs[i] != '\\' || bs[i + 1] != 'u' {
+                        return .Err(mk_parse_err(bs, i, multibyte, "unpaired high surrogate"))
+                    }
+                    let l0 = hex_val(bs[i + 2])
+                    let l1 = hex_val(bs[i + 3])
+                    let l2 = hex_val(bs[i + 4])
+                    let l3 = hex_val(bs[i + 5])
+                    if l0 < 0 || l1 < 0 || l2 < 0 || l3 < 0 {
+                        return .Err(mk_parse_err(bs, i + 2, multibyte, "invalid surrogate hex escape"))
+                    }
+                    let lo: u32 = ((l0 << 12) | (l1 << 8) | (l2 << 4) | l3).to_u32()
+                    if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                        return .Err(mk_parse_err(bs, i, multibyte, "invalid low surrogate"))
+                    }
+                    i += 6
+                    let cp: u32 = 0x10000u32 + ((code - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                    push_utf8_cp(mut scratch, cp)
+                } else if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+                    return .Err(mk_parse_err(bs, i - 4, multibyte, "unpaired low surrogate"))
+                } else {
+                    push_utf8_cp(mut scratch, code)
+                }
+            } else {
+                return .Err(mk_parse_err(bs, i - 1, multibyte, "invalid string escape"))
+            }
+        } else if b >= 0x80u8 {
+            let seq_len: u64 = if b >= 0xC2u8 && b <= 0xDFu8 {
+                if i + 1 >= n || (bs[i + 1] & 0xC0u8) != 0x80u8 {
+                    return .Err(.Utf8DecodeError { byte_pos: i })
+                }
+                2
+            } else if b >= 0xE0u8 && b <= 0xEFu8 {
+                if i + 2 >= n { return .Err(.Utf8DecodeError { byte_pos: i }) }
+                let b1 = bs[i + 1]
+                let b2 = bs[i + 2]
+                if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+                    return .Err(.Utf8DecodeError { byte_pos: i })
+                }
+                if (b == 0xE0u8 && b1 < 0xA0u8) || (b == 0xEDu8 && b1 >= 0xA0u8) {
+                    return .Err(.Utf8DecodeError { byte_pos: i })
+                }
+                3
+            } else if b >= 0xF0u8 && b <= 0xF4u8 {
+                if i + 3 >= n { return .Err(.Utf8DecodeError { byte_pos: i }) }
+                let b1 = bs[i + 1]
+                let b2 = bs[i + 2]
+                let b3 = bs[i + 3]
+                if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                    return .Err(.Utf8DecodeError { byte_pos: i })
+                }
+                if (b == 0xF0u8 && b1 < 0x90u8) || (b == 0xF4u8 && b1 >= 0x90u8) {
+                    return .Err(.Utf8DecodeError { byte_pos: i })
+                }
+                4
+            } else {
+                return .Err(.Utf8DecodeError { byte_pos: i })
+            }
+            scratch.push_bytes(bs[i..(i + seq_len)])
+            i += seq_len
+        } else {
+            scratch.push_byte(b)
+            i += 1
+        }
+    }
+    .Err(mk_eof_err(bs, n, multibyte))
+}
+
+/// Allocates a JSON string directly as a multibyte Lisp string in `vm`.
+priv fn alloc_json_str_val(mut vm: runtime.gc.Vm, bs: [u8], pos: u64, multibyte: bool, mut scratch: std.bytes.Bytes) -> Result<(u64, u64), JsonError> {
+    let res = scan_json_string(bs, pos, multibyte, mut scratch)?
+    let end_quote = res.1
+    let used_scratch = res.2
+    let v = if used_scratch {
+        match vm.alloc_bytes(scratch.view_of(), true) {
+            .Ok(sv) => sv,
+            .Err(e) => return .Err(.Heap(e)),
+        }
+    } else {
+        match vm.alloc_bytes(bs[res.0..end_quote], true) {
+            .Ok(sv) => sv,
+            .Err(e) => return .Err(.Heap(e)),
+        }
+    }
+    .Ok((v, end_quote + 1))
+}
+
+/// Allocates a JSON object key according to `object_type`:
+/// - `.HashTable`: multibyte Lisp string
+/// - `.Alist`: interned symbol with exact key name
+/// - `.Plist`: interned keyword symbol `":" + key_name`
+priv fn alloc_json_key_val(mut vm: runtime.gc.Vm, bs: [u8], pos: u64, multibyte: bool, obj_type: JsonObjectType, mut scratch: std.bytes.Bytes, mut key_buf: std.bytes.Bytes) -> Result<(u64, u64), JsonError> {
+    let res = scan_json_string(bs, pos, multibyte, mut scratch)?
+    let end_quote = res.1
+    let used_scratch = res.2
+    let raw: [u8] = if used_scratch { scratch.view_of() } else { bs[res.0..end_quote] }
+    let key_val = match obj_type {
+        .HashTable => {
+            match vm.alloc_bytes(raw, true) {
+                .Ok(sv) => sv,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+        },
+        .Alist => {
+            let name = try { std.text.from_utf8_slice(raw)? } catch {
+                std.Malformed { .. } => return .Err(.Utf8DecodeError { byte_pos: pos }),
+            }
+            match runtime.obarray.intern_str(mut vm, name) {
+                .Ok(sv) => sv,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+        },
+        .Plist => {
+            key_buf.clear()
+            key_buf.push_byte(':')
+            key_buf.push_bytes(raw)
+            let name = try { key_buf.to_str()? } catch {
+                std.Malformed { .. } => return .Err(.Utf8DecodeError { byte_pos: pos }),
+            }
+            match runtime.obarray.intern_str(mut vm, name) {
+                .Ok(sv) => sv,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+        },
+    }
+    .Ok((key_val, end_quote + 1))
+}
+
+/// Parses an RFC 8259 JSON number into a 62-bit fixnum, arbitrary-precision bignum, or IEEE-754 f64.
+@overflow(wrap)
+priv fn parse_json_number(mut vm: runtime.gc.Vm, bs: [u8], pos: u64, multibyte: bool) -> Result<(u64, u64), JsonError> {
+    let n = bs.len()
+    let i = pos
+    let neg = false
+    if i < n && bs[i] == '-' {
+        neg = true
+        i += 1
+    }
+    if i >= n {
+        return .Err(mk_parse_err(bs, pos, multibyte, "incomplete number"))
+    }
+    let int_start = i
+    if bs[i] == '0' {
+        i += 1
+        if i < n && bs[i] >= '0' && bs[i] <= '9' {
+            return .Err(mk_parse_err(bs, i, multibyte, "leading zero in number"))
+        }
+    } else if bs[i] >= '1' && bs[i] <= '9' {
+        i += 1
+        while i < n && bs[i] >= '0' && bs[i] <= '9' {
+            i += 1
+        }
+    } else {
+        return .Err(mk_parse_err(bs, i, multibyte, "invalid number"))
+    }
+    let int_end = i
+    let is_float = false
+    if i < n && bs[i] == '.' {
+        is_float = true
+        i += 1
+        let frac_start = i
+        while i < n && bs[i] >= '0' && bs[i] <= '9' {
+            i += 1
+        }
+        if i == frac_start {
+            return .Err(mk_parse_err(bs, i, multibyte, "expected digit after decimal point"))
+        }
+    }
+    if i < n && (bs[i] == 'e' || bs[i] == 'E') {
+        is_float = true
+        i += 1
+        if i < n && (bs[i] == '+' || bs[i] == '-') {
+            i += 1
+        }
+        let exp_start = i
+        while i < n && bs[i] >= '0' && bs[i] <= '9' {
+            i += 1
+        }
+        if i == exp_start {
+            return .Err(mk_parse_err(bs, i, multibyte, "expected digit in exponent"))
+        }
+    }
+
+    if !is_float {
+        let digits = int_end - int_start
+        // Fast path: <= 18 digits always fit safely in 62-bit fixnum (max 2305843009213693951 = 19 digits)
+        if digits <= 18 {
+            let acc: i64 = 0
+            for k in int_start..int_end {
+                acc = acc * 10 + (bs[k] - '0').to_i64()
+            }
+            let signed = if neg { -acc } else { acc }
+            return .Ok((runtime.value.mk_fix(signed), i))
+        }
+        // Arbitrary precision BigInt path (automatically narrows to fixnum if within [-2^61, 2^61-1])
+        let big = runtime.value.big_zero()
+        let ten = runtime.value.big_from_u64(10, false)
+        let chunk_mul = runtime.value.big_from_u64(1000000000, false)
+        let k = int_start
+        while k + 9 <= int_end {
+            let chunk: u64 = 0
+            for m in 0..9 {
+                chunk = chunk * 10 + (bs[k + m] - '0').to_u64()
+            }
+            big = runtime.value.big_add(runtime.value.big_mul(big, chunk_mul), runtime.value.big_from_u64(chunk, false))
+            k += 9
+        }
+        while k < int_end {
+            let d = (bs[k] - '0').to_u64()
+            big = runtime.value.big_add(runtime.value.big_mul(big, ten), runtime.value.big_from_u64(d, false))
+            k += 1
+        }
+        if neg {
+            big = runtime.value.big_neg(big)
+        }
+        let v = match vm.alloc_big(move big) {
+            .Ok(bv) => bv,
+            .Err(e) => return .Err(.Heap(e)),
+        }
+        return .Ok((v, i))
+    }
+
+    // Float path
+    let num_str = try { std.text.from_utf8_slice(bs[pos..i])? } catch {
+        std.Malformed { .. } => return .Err(mk_parse_err(bs, pos, multibyte, "invalid float")),
+    }
+    let f = try { std.num.parse_f64(num_str)? } catch {
+        std.Malformed { .. } => return .Err(mk_parse_err(bs, pos, multibyte, "invalid float")),
+    }
+    if std.f64.is_nan(f) || std.f64.is_infinite(f) {
+        return .Err(mk_parse_err(bs, pos, multibyte, "non-finite float"))
+    }
+    let fv = match vm.alloc_float(f) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    .Ok((fv, i))
+}
+
+/// Appends `val` to the top container frame in `frames`.
+priv fn attach_value_to_frame(mut vm: runtime.gc.Vm, mut frames: Vec<ParseFrame>, mut vec_elems: Vec<u64>, val: u64) -> Result<(), JsonError> {
+    let top = frames.len() - 1
+    let kind = frames[top].kind
+    if kind == FRAME_ARR_VEC {
+        vec_elems.push(val)
+        return .Ok(())
+    }
+    if kind == FRAME_ARR_LIST {
+        let cell = match vm.alloc_cons(val, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(.Heap(e)),
+        }
+        if frames[top].container == runtime.value.V_NIL {
+            frames[top].container = cell
+            frames[top].tail = cell
+        } else {
+            let _ = match vm.setcdr(frames[top].tail, cell) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            frames[top].tail = cell
+        }
+        return .Ok(())
+    }
+    let key = frames[top].pending_key
+    if kind == FRAME_OBJ_HT {
+        let _ = match runtime.tables.puthash(mut vm, frames[top].container, key, val) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(.Heap(e)),
+        }
+        return .Ok(())
+    }
+    if kind == FRAME_OBJ_ALIST {
+        let entry = match vm.alloc_cons(key, val) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(.Heap(e)),
+        }
+        let cell = match vm.alloc_cons(entry, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(.Heap(e)),
+        }
+        if frames[top].container == runtime.value.V_NIL {
+            frames[top].container = cell
+            frames[top].tail = cell
+        } else {
+            let _ = match vm.setcdr(frames[top].tail, cell) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            frames[top].tail = cell
+        }
+        return .Ok(())
+    }
+    // FRAME_OBJ_PLIST: append two cons cells (key . (val . nil))
+    let val_cell = match vm.alloc_cons(val, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    let key_cell = match vm.alloc_cons(key, val_cell) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(.Heap(e)),
+    }
+    if frames[top].container == runtime.value.V_NIL {
+        frames[top].container = key_cell
+        frames[top].tail = val_cell
+    } else {
+        let _ = match vm.setcdr(frames[top].tail, key_cell) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(.Heap(e)),
+        }
+        frames[top].tail = val_cell
+    }
+    .Ok(())
+}
+
+/// Core iterative JSON parser starting at `start_pos` in `bs`.
+/// 1:1 with `json_is_token_char` in `emacs/src/json.c:1554`: alphanumeric or `-`.
+@inline(always)
+priv fn is_json_token_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+}
+
+/// Returns `(parsed_lisp_value, byte_pos_immediately_after_value)`.
+/// Does NOT check trailing bytes (caller decides between `json-parse-string` and `json-parse-buffer`).
+priv fn parse_one_value(mut vm: runtime.gc.Vm, bs: [u8], start_pos: u64, multibyte: bool, opts: JsonParseOpts) -> Result<(u64, u64), JsonError> {
+    let n = bs.len()
+    let pos = skip_ws(bs, start_pos)
+    if pos >= n {
+        return .Err(mk_eof_err(bs, pos, multibyte))
+    }
+
+    let frames: Vec<ParseFrame> = Vec.with_capacity(32)
+    let vec_elems: Vec<u64> = Vec.with_capacity(64)
+    let scratch = std.bytes.Bytes.with_capacity(64)
+    let key_buf = std.bytes.Bytes.with_capacity(64)
+
+    // State machine:
+    // `expect_val == true`: parse next JSON value at `pos`
+    // `expect_val == false`: just completed `val`; attach to top container (or return if stack empty) and expect `,` or `]`/`}`
+    let expect_val = true
+    let cur_val: u64 = runtime.value.V_NIL
+    let max_d = opts.max_depth.to_u64()
+
+    frames.reserve(16)
+    vec_elems.reserve(16)
+    while true {
+        if expect_val {
+            pos = skip_ws(bs, pos)
+            if pos >= n {
+                return .Err(mk_eof_err(bs, pos, multibyte))
+            }
+            let b = bs[pos]
+            if b == '{' {
+                if frames.len() >= max_d {
+                    return .Err(mk_parse_err(bs, pos, multibyte, "maximum nesting depth exceeded"))
+                }
+                pos = skip_ws(bs, pos + 1)
+                if pos >= n {
+                    return .Err(mk_eof_err(bs, pos, multibyte))
+                }
+                let fkind = match opts.object_type {
+                    .HashTable => FRAME_OBJ_HT,
+                    .Alist => FRAME_OBJ_ALIST,
+                    .Plist => FRAME_OBJ_PLIST,
+                }
+                let container = if fkind == FRAME_OBJ_HT {
+                    match runtime.tables.make_hash_table(mut vm, .Equal, .None, 16) {
+                        .Ok(ht) => ht,
+                        .Err(e) => return .Err(.Heap(e)),
+                    }
+                } else {
+                    runtime.value.V_NIL
+                }
+                if bs[pos] == '}' {
+                    pos += 1
+                    cur_val = container
+                    expect_val = false
+                    continue
+                }
+                if bs[pos] != '"' {
+                    return .Err(mk_parse_err(bs, pos, multibyte, "expected string key in object"))
+                }
+                let kres = alloc_json_key_val(mut vm, bs, pos, multibyte, opts.object_type, mut scratch, mut key_buf)?
+                pos = skip_ws(bs, kres.1)
+                if pos >= n { return .Err(mk_eof_err(bs, pos, multibyte)) }
+                if bs[pos] != ':' {
+                    return .Err(mk_parse_err(bs, pos, multibyte, "expected ':' after object key"))
+                }
+                pos += 1
+                frames.push(ParseFrame {
+                    kind: fkind,
+                    container: container,
+                    tail: runtime.value.V_NIL,
+                    pending_key: kres.0,
+                    vec_start: 0,
+                })
+                continue
+            }
+            if b == '[' {
+                if frames.len() >= max_d {
+                    return .Err(mk_parse_err(bs, pos, multibyte, "maximum nesting depth exceeded"))
+                }
+                pos = skip_ws(bs, pos + 1)
+                if pos >= n {
+                    return .Err(mk_eof_err(bs, pos, multibyte))
+                }
+                let is_arr = opts.array_type == .Array
+                if bs[pos] == ']' {
+                    pos += 1
+                    cur_val = if is_arr {
+                        match vm.alloc_vector(move Vec.new()) {
+                            .Ok(v) => v,
+                            .Err(e) => return .Err(.Heap(e)),
+                        }
+                    } else {
+                        runtime.value.V_NIL
+                    }
+                    expect_val = false
+                    continue
+                }
+                frames.push(ParseFrame {
+                    kind: if is_arr { FRAME_ARR_VEC } else { FRAME_ARR_LIST },
+                    container: runtime.value.V_NIL,
+                    tail: runtime.value.V_NIL,
+                    pending_key: runtime.value.V_NIL,
+                    vec_start: vec_elems.len(),
+                })
+                continue
+            }
+            if b == '"' {
+                let sres = alloc_json_str_val(mut vm, bs, pos, multibyte, mut scratch)?
+                cur_val = sres.0
+                pos = sres.1
+                expect_val = false
+                continue
+            }
+            if b == 't' {
+                if pos + 4 <= n && bs[pos + 1] == 'r' && bs[pos + 2] == 'u' && bs[pos + 3] == 'e'
+                    && (pos + 4 == n || !is_json_token_char(bs[pos + 4]))
+                {
+                    cur_val = runtime.value.V_T
+                    pos += 4
+                    expect_val = false
+                    continue
+                }
+                return .Err(mk_parse_err(bs, pos, multibyte, "invalid token (expected 'true')"))
+            }
+            if b == 'f' {
+                if pos + 5 <= n && bs[pos + 1] == 'a' && bs[pos + 2] == 'l' && bs[pos + 3] == 's' && bs[pos + 4] == 'e'
+                    && (pos + 5 == n || !is_json_token_char(bs[pos + 5]))
+                {
+                    cur_val = opts.false_object
+                    pos += 5
+                    expect_val = false
+                    continue
+                }
+                return .Err(mk_parse_err(bs, pos, multibyte, "invalid token (expected 'false')"))
+            }
+            if b == 'n' {
+                if pos + 4 <= n && bs[pos + 1] == 'u' && bs[pos + 2] == 'l' && bs[pos + 3] == 'l'
+                    && (pos + 4 == n || !is_json_token_char(bs[pos + 4]))
+                {
+                    cur_val = opts.null_object
+                    pos += 4
+                    expect_val = false
+                    continue
+                }
+                return .Err(mk_parse_err(bs, pos, multibyte, "invalid token (expected 'null')"))
+            }
+            if b == '-' || (b >= '0' && b <= '9') {
+                let nres = parse_json_number(mut vm, bs, pos, multibyte)?
+                cur_val = nres.0
+                pos = nres.1
+                expect_val = false
+                continue
+            }
+            return .Err(mk_parse_err(bs, pos, multibyte, "unexpected byte while parsing JSON value"))
+        }
+
+        // Completed a value (`cur_val`). If no enclosing frame, we are done!
+        if frames.is_empty() {
+            return .Ok((cur_val, pos))
+        }
+
+        attach_value_to_frame(mut vm, mut frames, mut vec_elems, cur_val)?
+
+        pos = skip_ws(bs, pos)
+        if pos >= n {
+            return .Err(mk_eof_err(bs, pos, multibyte))
+        }
+        let top = frames.len() - 1
+        let fkind = frames[top].kind
+        let b = bs[pos]
+
+        if fkind == FRAME_ARR_VEC || fkind == FRAME_ARR_LIST {
+            if b == ',' {
+                pos += 1
+                expect_val = true
+                continue
+            }
+            if b == ']' {
+                pos += 1
+                if fkind == FRAME_ARR_VEC {
+                    let start_idx = frames[top].vec_start
+                    let count = vec_elems.len() - start_idx
+                    let elems: Vec<u64> = Vec.with_capacity(count)
+                    for k in start_idx..vec_elems.len() {
+                        elems.push(vec_elems[k])
+                    }
+                    vec_elems.truncate(start_idx)
+                    cur_val = match vm.alloc_vector(move elems) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(.Heap(e)),
+                    }
+                } else {
+                    cur_val = frames[top].container
+                }
+                match try frames.pop() {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                expect_val = false
+                continue
+            }
+            return .Err(mk_parse_err(bs, pos, multibyte, "expected ',' or ']' in array"))
+        } else {
+            // Object frame
+            if b == ',' {
+                pos = skip_ws(bs, pos + 1)
+                if pos >= n { return .Err(mk_eof_err(bs, pos, multibyte)) }
+                if bs[pos] != '"' {
+                    return .Err(mk_parse_err(bs, pos, multibyte, "expected string key after ',' in object"))
+                }
+                let kres = alloc_json_key_val(mut vm, bs, pos, multibyte, opts.object_type, mut scratch, mut key_buf)?
+                pos = skip_ws(bs, kres.1)
+                if pos >= n { return .Err(mk_eof_err(bs, pos, multibyte)) }
+                if bs[pos] != ':' {
+                    return .Err(mk_parse_err(bs, pos, multibyte, "expected ':' after object key"))
+                }
+                pos += 1
+                frames[top].pending_key = kres.0
+                expect_val = true
+                continue
+            }
+            if b == '}' {
+                pos += 1
+                cur_val = frames[top].container
+                match try frames.pop() {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                expect_val = false
+                continue
+            }
+            return .Err(mk_parse_err(bs, pos, multibyte, "expected ',' or '}' in object"))
+        }
+    }
+    .Err(mk_eof_err(bs, pos, multibyte))
+}
+
+/// Parses raw UTF-8 JSON bytes into a Lisp `Value = u64` (1:1 `json-parse-string`).
+/// Rejects trailing non-whitespace bytes with `JsonError.TrailingContent`.
+pub fn json_parse_bytes(mut vm: runtime.gc.Vm, bs: [u8], opts: JsonParseOpts) -> Result<u64, JsonError> {
+    let res = parse_one_value(mut vm, bs, 0, true, opts)?
+    let tail = skip_ws(bs, res.1)
+    if tail < bs.len() {
+        return .Err(mk_trailing_err(bs, tail, true))
+    }
+    .Ok(res.0)
+}
+
+/// Parses a Blood `str` as JSON into a Lisp `Value = u64`.
+pub fn json_parse_string(mut vm: runtime.gc.Vm, s: str, opts: JsonParseOpts) -> Result<u64, JsonError> {
+    let raw: [u8] = s
+    json_parse_bytes(mut vm, raw, opts)
+}
+
+/// Parses a Lisp string `Value` as JSON (validates `stringp`, checks multibyte vs unibyte positions).
+/// 1:1 with GNU Emacs 32 `(json-parse-string STRING &rest ARGS)`.
+pub fn json_parse_value(mut vm: runtime.gc.Vm, str_val: u64, opts: JsonParseOpts) -> Result<u64, JsonError> {
+    if !runtime.value.is_str(str_val) {
+        return .Err(.WrongTypeArgument { expected: "stringp", got: "non-string" })
+    }
+    let si = runtime.value.as_idx(str_val)
+    if si >= vm.strings.len() || !vm.strings[si].alive {
+        return .Err(.WrongTypeArgument { expected: "stringp", got: "dead-string" })
+    }
+    let multibyte = vm.strings[si].multibyte
+    // Copy raw bytes so `mut vm` can allocate freely without aliasing `vm.strings[si]`
+    let copy_buf = vm.strings[si].bytes.clone()
+    let raw = copy_buf.view_of()
+    let res = parse_one_value(mut vm, raw, 0, multibyte, opts)?
+    let tail = skip_ws(raw, res.1)
+    if tail < raw.len() {
+        return .Err(mk_trailing_err(raw, tail, multibyte))
+    }
+    .Ok(res.0)
+}
+
+/// Parses ONE JSON value from current buffer starting at `point`, within `[point-min, point-max]`.
+/// Advances `point` to immediately after the parsed value (allowing trailing content, 1:1 `json-parse-buffer`).
+/// Leaves `point` completely unchanged if parsing fails!
+pub fn json_parse_buffer(mut vm: runtime.gc.Vm, mut table: editor.buffer.BufferTable, opts: JsonParseOpts) -> Result<u64, JsonError> {
+    let cur_id = table.current_buffer()
+    if cur_id == editor.buffer.BUF_NONE || !table.is_alive(cur_id) {
+        return .Err(.Buffer(.NoBuffer))
+    }
+    let ci = cur_id.to_u64()
+    let multibyte = table.bufs[ci].gap.multibyte
+    let pt_char = table.point()
+    let zv_char = table.point_max()
+    let raw_vec = match table.buffer_substring_vec(pt_char, zv_char) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Buffer(e)),
+    }
+    let raw = raw_vec.view_of()
+    let res = parse_one_value(mut vm, raw, 0, multibyte, opts)?
+    let end_byte = res.1
+    // Compute character delta for advancing point cleanly
+    let delta_chars: u64 = if !multibyte {
+        end_byte
+    } else {
+        let count: u64 = 0
+        let i: u64 = 0
+        while i < end_byte {
+            let b = raw[i]
+            if b < 0x80u8 { i += 1 }
+            else if b >= 0xC2u8 && b <= 0xDFu8 { i += 2 }
+            else if b >= 0xE0u8 && b <= 0xEFu8 { i += 3 }
+            else if b >= 0xF0u8 && b <= 0xF4u8 { i += 4 }
+            else { i += 1 }
+            count += 1
+        }
+        count
+    }
+    let _ = table.goto_char(pt_char + delta_chars)
+    .Ok(res.0)
+}
+
+// =========================================================================
+// Iterative Zero-Copy RFC 8259 Serializer (1:1 GNU Emacs 32 `json-serialize`)
+// =========================================================================
+
+priv const SER_VAL: u8 = 0
+priv const SER_VEC_NEXT: u8 = 1
+priv const SER_OBJ_NEXT: u8 = 2
+priv const SER_CLOSE_ARR: u8 = 3
+priv const SER_CLOSE_OBJ: u8 = 4
+
+@derive(Copy)
+priv struct SerTask {
+    kind: u8
+    depth: u32
+    val: u64
+    idx: u64
+    end_idx: u64
+}
+
+priv fn write_json_escaped_bytes(raw: [u8], mut out: std.bytes.Bytes) -> Result<(), JsonError> {
+    // Validate strict UTF-8 first (rejects lone surrogates, overlongs, Emacs raw chars > U+10FFFF)
+    if validate_utf8_strict(raw, 0, raw.len()) is .Some(_) {
+        return .Err(.WrongTypeArgument { expected: "utf-8-string", got: "invalid-unicode-string" })
+    }
+    out.push_byte('"')
+    let n = raw.len()
+    let seg_start: u64 = 0
+    for i in 0..n {
+        let b = raw[i]
+        if b == '"' || b == '\\' || b < 0x20u8 {
+            if i > seg_start {
+                out.push_bytes(raw[seg_start..i])
+            }
+            if b == '"' { out.push_str("\\\"") }
+            else if b == '\\' { out.push_str("\\\\") }
+            else if b == 8u8 { out.push_str("\\b") }
+            else if b == 12u8 { out.push_str("\\f") }
+            else if b == '\n' { out.push_str("\\n") }
+            else if b == '\r' { out.push_str("\\r") }
+            else if b == '\t' { out.push_str("\\t") }
+            else {
+                out.push_str("\\u00")
+                out.push_byte(hex_upper_char(b >> 4))
+                out.push_byte(hex_upper_char(b & 15u8))
+            }
+            seg_start = i + 1
+        }
+    }
+    if seg_start < n {
+        out.push_bytes(raw[seg_start..n])
+    }
+    out.push_byte('"')
+    .Ok(())
+}
+
+priv fn write_json_float(f: f64, mut out: std.bytes.Bytes) -> Result<(), JsonError> {
+    if std.f64.is_nan(f) || std.f64.is_infinite(f) {
+        return .Err(.WrongTypeArgument { expected: "finite-float", got: "non-finite-float" })
+    }
+    let s = std.text.show(f)
+    out.push_str(s)
+    .Ok(())
+}
+
+priv fn ancestor_contains(ancestors: Vec<u64>, v: u64) -> bool {
+    for i in 0..ancestors.len() {
+        if ancestors[i] == v { return true }
+    }
+    false
+}
+
+/// Extracts `(key_bytes, value)` pairs for an alist or plist cons cell, verifying proper list
+/// structure, Floyd cycle detection (`circular-list`), key types, and first-key-wins deduplication.
+priv fn collect_cons_object_pairs(
+    vm: runtime.gc.Vm,
+    head: u64,
+    mut pair_keys: Vec<u64>,
+    mut pair_vals: Vec<u64>,
+    mut pair_strip_colon: Vec<u8>,
+) -> Result<(u64, u64), JsonError> {
+    let first_car = vm.car_fast(head)
+    let start_idx = pair_keys.len()
+    let seen: Set<str> = Set.new()
+
+    if runtime.value.is_cons(first_car) {
+        // Alist: ((sym . val) ...)
+        let slow = head
+        let fast = head
+        let step_slow = false
+        let cur = head
+        pair_keys.reserve(8)
+        pair_vals.reserve(8)
+        pair_strip_colon.reserve(8)
+        while runtime.value.is_cons(cur) {
+            let entry = vm.car_fast(cur)
+            if !runtime.value.is_cons(entry) {
+                return .Err(.WrongTypeArgument { expected: "consp", got: "non-cons-alist-entry" })
+            }
+            let k = vm.car_fast(entry)
+            let v = vm.cdr_fast(entry)
+            let .Some(sid) = runtime.symbol.sym_id_of(k) else {
+                return .Err(.WrongTypeArgument { expected: "symbolp", got: "non-symbol-alist-key" })
+            }
+            let si = sid.to_u64()
+            if si >= vm.syms.len() {
+                return .Err(.WrongTypeArgument { expected: "symbolp", got: "invalid-symbol" })
+            }
+            // First key wins (1:1 `json-serialize/object` duplicate keys test)
+            if seen.insert(vm.syms[si].name.clone()) {
+                pair_keys.push(k)
+                pair_vals.push(v)
+                pair_strip_colon.push(0u8)
+            }
+            cur = vm.cdr_fast(cur)
+            fast = cur
+            if step_slow {
+                slow = vm.cdr_fast(slow)
+            }
+            step_slow = !step_slow
+            if runtime.value.is_cons(fast) && fast == slow {
+                return .Err(.CircularList)
+            }
+        }
+        if cur != runtime.value.V_NIL {
+            return .Err(.WrongTypeArgument { expected: "listp", got: "improper-alist" })
+        }
+        return .Ok((start_idx, pair_keys.len()))
+    }
+
+    if runtime.symbol.sym_id_of(first_car) is .Some(_) {
+        // Plist: (:sym val sym2 val2 ...) — deduplicate by symbol identity (`eq`, emacs/src/json.c:448)
+        let seen_sids: Set<u32> = Set.new()
+        let slow = head
+        let cur = head
+        let step_slow = false
+        pair_keys.reserve(8)
+        pair_vals.reserve(8)
+        pair_strip_colon.reserve(8)
+        while runtime.value.is_cons(cur) {
+            let k = vm.car_fast(cur)
+            let .Some(sid) = runtime.symbol.sym_id_of(k) else {
+                return .Err(.WrongTypeArgument { expected: "symbolp", got: "non-symbol-plist-key" })
+            }
+            let si = sid.to_u64()
+            if si >= vm.syms.len() {
+                return .Err(.WrongTypeArgument { expected: "symbolp", got: "invalid-symbol" })
+            }
+            let rest = vm.cdr_fast(cur)
+            if !runtime.value.is_cons(rest) {
+                return .Err(.WrongTypeArgument { expected: "plistp", got: "odd-length-plist" })
+            }
+            let v = vm.car_fast(rest)
+            if seen_sids.insert(sid) {
+                pair_keys.push(k)
+                pair_vals.push(v)
+                pair_strip_colon.push(1u8)
+            }
+            cur = vm.cdr_fast(rest)
+            if step_slow {
+                slow = vm.cdr_fast(slow)
+                if runtime.value.is_cons(slow) {
+                    slow = vm.cdr_fast(slow)
+                }
+            }
+            step_slow = !step_slow
+            if runtime.value.is_cons(cur) && (cur == slow || rest == slow) {
+                return .Err(.CircularList)
+            }
+        }
+        if cur != runtime.value.V_NIL {
+            return .Err(.WrongTypeArgument { expected: "listp", got: "improper-plist" })
+        }
+        return .Ok((start_idx, pair_keys.len()))
+    }
+
+    .Err(.WrongTypeArgument { expected: "json-object", got: "non-object-cons" })
+}
+
+/// Serializes Lisp `Value = u64` into UTF-8 JSON bytes in `out` (1:1 `json-serialize`).
+pub fn json_serialize_into(vm: runtime.gc.Vm, root: u64, opts: JsonSerializeOpts, mut out: std.bytes.Bytes) -> Result<(), JsonError> {
+    let tasks: Vec<SerTask> = Vec.with_capacity(64)
+    let ancestors: Vec<u64> = Vec.with_capacity(32)
+    let pair_keys: Vec<u64> = Vec.with_capacity(64)
+    let pair_vals: Vec<u64> = Vec.with_capacity(64)
+    let pair_strip_colon: Vec<u8> = Vec.with_capacity(64)
+
+    tasks.push(SerTask { kind: SER_VAL, depth: 0, val: root, idx: 0, end_idx: 0 })
+
+    tasks.reserve(32)
+    ancestors.reserve(16)
+    while !tasks.is_empty() {
+        let t = tasks.pop() ?? break
+        if t.kind == SER_CLOSE_ARR {
+            out.push_byte(']')
+            let _ = ancestors.pop() ?? 0
+            continue
+        }
+        if t.kind == SER_CLOSE_OBJ {
+            out.push_byte('}')
+            let _ = ancestors.pop() ?? 0
+            pair_keys.truncate(t.idx)
+            pair_vals.truncate(t.idx)
+            pair_strip_colon.truncate(t.idx)
+            continue
+        }
+        if t.kind == SER_VEC_NEXT {
+            let vi = runtime.value.as_idx(t.val)
+            let elem_val: u64 = match vm.veclikes[vi] {
+                .Vector(elems) => elems[t.idx],
+                _ => runtime.value.V_NIL,
+            }
+            if t.idx > 0 {
+                out.push_byte(',')
+            }
+            if t.idx + 1 < t.end_idx {
+                tasks.push(SerTask { kind: SER_VEC_NEXT, depth: t.depth, val: t.val, idx: t.idx + 1, end_idx: t.end_idx })
+            }
+            tasks.push(SerTask { kind: SER_VAL, depth: t.depth, val: elem_val, idx: 0, end_idx: 0 })
+            continue
+        }
+        if t.kind == SER_OBJ_NEXT {
+            let k = pair_keys[t.idx]
+            let v = pair_vals[t.idx]
+            let strip = pair_strip_colon[t.idx]
+            if t.idx > t.val {
+                out.push_byte(',')
+            }
+            // Write key as JSON string
+            if runtime.value.is_str(k) {
+                let si = runtime.value.as_idx(k)
+                if si >= vm.strings.len() || !vm.strings[si].alive {
+                    return .Err(.WrongTypeArgument { expected: "stringp", got: "dead-string" })
+                }
+                if !vm.strings[si].multibyte {
+                    // Reject unibyte non-ASCII strings (1:1 `json-serialize/string`!)
+                    let bs = vm.strings[si].bytes.view_of()
+                    for bi in 0..bs.len() {
+                        if bs[bi] >= 128u8 {
+                            return .Err(.WrongTypeArgument { expected: "utf-8-string", got: "unibyte-non-ascii" })
+                        }
+                    }
+                }
+                write_json_escaped_bytes(vm.strings[si].bytes.view_of(), mut out)?
+            } else if runtime.symbol.sym_id_of(k) is .Some(sid) {
+                let raw: [u8] = vm.syms[sid.to_u64()].name
+                if strip != 0u8 && raw.len() > 1 && raw[0] == ':' {
+                    write_json_escaped_bytes(raw[1..raw.len()], mut out)?
+                } else {
+                    write_json_escaped_bytes(raw, mut out)?
+                }
+            } else {
+                return .Err(.WrongTypeArgument { expected: "stringp", got: "non-string-key" })
+            }
+            out.push_byte(':')
+            if t.idx + 1 < t.end_idx {
+                tasks.push(SerTask { kind: SER_OBJ_NEXT, depth: t.depth, val: t.val, idx: t.idx + 1, end_idx: t.end_idx })
+            }
+            tasks.push(SerTask { kind: SER_VAL, depth: t.depth, val: v, idx: 0, end_idx: 0 })
+            continue
+        }
+
+        // SER_VAL: exact Emacs 32 `json.c` dispatch order!
+        let v = t.val
+        if v == opts.null_object {
+            out.push_str("null")
+            continue
+        }
+        if v == opts.false_object {
+            out.push_str("false")
+            continue
+        }
+        if v == runtime.value.V_T {
+            out.push_str("true")
+            continue
+        }
+        if v == runtime.value.V_NIL {
+            out.push_str("{}")
+            continue
+        }
+        if runtime.value.is_fix(v) {
+            out.push_i64(runtime.value.as_fix(v))
+            continue
+        }
+        if runtime.value.is_float(v) {
+            let f = match vm.float_val(v) {
+                .Ok(fv) => fv,
+                .Err(e) => return .Err(.Heap(e)),
+            }
+            write_json_float(f, mut out)?
+            continue
+        }
+        if runtime.value.is_str(v) {
+            let si = runtime.value.as_idx(v)
+            if si >= vm.strings.len() || !vm.strings[si].alive {
+                return .Err(.WrongTypeArgument { expected: "stringp", got: "dead-string" })
+            }
+            if !vm.strings[si].multibyte {
+                let bs = vm.strings[si].bytes.view_of()
+                for bi in 0..bs.len() {
+                    if bs[bi] >= 128u8 {
+                        return .Err(.WrongTypeArgument { expected: "utf-8-string", got: "unibyte-non-ascii" })
+                    }
+                }
+            }
+            write_json_escaped_bytes(vm.strings[si].bytes.view_of(), mut out)?
+            continue
+        }
+        if runtime.value.is_veclike(v) {
+            let vi = runtime.value.as_idx(v)
+            if vi >= vm.veclikes.len() {
+                return .Err(.WrongTypeArgument { expected: "json-value", got: "dead-veclike" })
+            }
+            let vk = runtime.pool.veclike_kind(vm.veclikes[vi])
+            if vk == .Bignum {
+                match vm.veclikes[vi] {
+                    .Bignum(b) => out.push_str(runtime.value.big_to_str(b)),
+                    _ => (),
+                }
+                continue
+            }
+            if vk == .Vector {
+                if t.depth >= opts.max_depth {
+                    return .Err(.WrongTypeArgument { expected: "non-circular-json", got: "depth-limit-exceeded" })
+                }
+                if ancestor_contains(ancestors, v) {
+                    return .Err(.CircularList)
+                }
+                let vlen: u64 = match vm.veclikes[vi] {
+                    .Vector(elems) => elems.len(),
+                    _ => 0,
+                }
+                if vlen == 0 {
+                    out.push_str("[]")
+                    continue
+                }
+                out.push_byte('[')
+                ancestors.push(v)
+                tasks.push(SerTask { kind: SER_CLOSE_ARR, depth: t.depth, val: v, idx: 0, end_idx: 0 })
+                tasks.push(SerTask { kind: SER_VEC_NEXT, depth: t.depth + 1, val: v, idx: 0, end_idx: vlen })
+                continue
+            }
+            if vk == .HashTable {
+                if t.depth >= opts.max_depth {
+                    return .Err(.WrongTypeArgument { expected: "non-circular-json", got: "depth-limit-exceeded" })
+                }
+                if ancestor_contains(ancestors, v) {
+                    return .Err(.CircularList)
+                }
+                let hi: u64 = match vm.veclikes[vi] {
+                    .HashTable(hid) => hid.to_u64(),
+                    _ => 0,
+                }
+                let base_idx = pair_keys.len()
+                let nslots = vm.hash_tables[hi].ctrl.len()
+                let cnt = vm.hash_tables[hi].count
+                pair_keys.reserve(cnt)
+                pair_vals.reserve(cnt)
+                pair_strip_colon.reserve(cnt)
+                for s in 0..nslots {
+                    if vm.hash_tables[hi].ctrl[s] >= 2 {
+                        let k = vm.hash_tables[hi].keys[s]
+                        if !runtime.value.is_str(k) {
+                            return .Err(.WrongTypeArgument { expected: "stringp", got: "non-string-hash-key" })
+                        }
+                        pair_keys.push(k)
+                        pair_vals.push(vm.hash_tables[hi].vals[s])
+                        pair_strip_colon.push(0u8)
+                    }
+                }
+                let end_idx = pair_keys.len()
+                if end_idx == base_idx {
+                    out.push_str("{}")
+                    continue
+                }
+                out.push_byte('{')
+                ancestors.push(v)
+                tasks.push(SerTask { kind: SER_CLOSE_OBJ, depth: t.depth, val: v, idx: base_idx, end_idx: 0 })
+                tasks.push(SerTask { kind: SER_OBJ_NEXT, depth: t.depth + 1, val: base_idx, idx: base_idx, end_idx: end_idx })
+                continue
+            }
+            return .Err(.WrongTypeArgument { expected: "json-value", got: "unsupported-veclike" })
+        }
+        if runtime.value.is_cons(v) {
+            if t.depth >= opts.max_depth {
+                return .Err(.WrongTypeArgument { expected: "non-circular-json", got: "depth-limit-exceeded" })
+            }
+            if ancestor_contains(ancestors, v) {
+                return .Err(.CircularList)
+            }
+            let range = collect_cons_object_pairs(vm, v, mut pair_keys, mut pair_vals, mut pair_strip_colon)?
+            let base_idx = range.0
+            let end_idx = range.1
+            if end_idx == base_idx {
+                out.push_str("{}")
+                continue
+            }
+            out.push_byte('{')
+            ancestors.push(v)
+            tasks.push(SerTask { kind: SER_CLOSE_OBJ, depth: t.depth, val: v, idx: base_idx, end_idx: 0 })
+            tasks.push(SerTask { kind: SER_OBJ_NEXT, depth: t.depth + 1, val: base_idx, idx: base_idx, end_idx: end_idx })
+            continue
+        }
+        return .Err(.WrongTypeArgument { expected: "json-value", got: "unsupported-lisp-object" })
+    }
+    .Ok(())
+}
+
+/// Serializes Lisp `Value` to UTF-8 JSON bytes (`Vec<u8>`).
+pub fn json_serialize_bytes(vm: runtime.gc.Vm, v: u64, opts: JsonSerializeOpts) -> Result<Vec<u8>, JsonError> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    json_serialize_into(vm, v, opts, mut out)?
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Serializes Lisp `Value` to a Blood UTF-8 `str`.
+pub fn json_serialize(vm: runtime.gc.Vm, v: u64, opts: JsonSerializeOpts) -> Result<str, JsonError> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    json_serialize_into(vm, v, opts, mut out)?
+    let s = try { out.to_str()? } catch {
+        std.Malformed { .. } => return .Err(.WrongTypeArgument { expected: "utf-8-string", got: "invalid-utf8" }),
+    }
+    .Ok(s)
+}
+
+/// Serializes Lisp `Value` and allocates a unibyte UTF-8 Lisp string (1:1 GNU Emacs 32 `json-serialize`).
+pub fn json_serialize_value(mut vm: runtime.gc.Vm, v: u64, opts: JsonSerializeOpts) -> Result<u64, JsonError> {
+    let raw = json_serialize_bytes(vm, v, opts)?
+    match vm.alloc_vec_bytes(move raw, false) {
+        .Ok(sv) => .Ok(sv),
+        .Err(e) => .Err(.Heap(e)),
+    }
+}
+
+/// Serializes Lisp `Value` and inserts UTF-8 JSON directly into the current buffer at point (1:1 `json-insert`).
+pub fn json_insert(vm: runtime.gc.Vm, mut table: editor.buffer.BufferTable, v: u64, opts: JsonSerializeOpts) -> Result<(), JsonError> {
+    let raw = json_serialize_bytes(vm, v, opts)?
+    match table.insert(raw.view_of()) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(.Buffer(e)),
+    }
+}
