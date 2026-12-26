@@ -1,0 +1,1122 @@
+namespace os_files_tests
+
+// TDD Bad-Paths-First + Happy-Path + Differential Oracle Test Suite for Task 16
+// (`tasks/16-files-codings-os-core.md`, `scenarios/16-files-codings-os-core.feature`)
+
+priv const EM_BIN: str = "artifacts/oracle/install/bin/emacs"
+
+priv struct EmacsRes {
+    code: i32
+    stdout: str
+    stderr: str
+}
+
+priv fn run_emacs(expr: str) -> EmacsRes needs { std.sys.Process } {
+    let cmd = std.sys.command(EM_BIN)
+    cmd.args.push("-Q")
+    cmd.args.push("--batch")
+    cmd.args.push("--eval")
+    cmd.args.push(expr.clone())
+    try {
+        let out = std.sys.Process.run(cmd)?
+        EmacsRes { code: 0, stdout: out.stdout, stderr: out.stderr }
+    } catch {
+        std.sys.Nonzero { output } => {
+            let c: i32 = match output.status {
+                .Code { code } => code.to_i32(),
+                _ => -1,
+            }
+            EmacsRes { code: c, stdout: output.stdout, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => EmacsRes { code: -2, stdout: "<io-error>", stderr: "io-error" },
+    }
+}
+
+priv fn run_chmod(mode: str, path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("chmod")
+    cmd.args.push(mode.clone())
+    cmd.args.push(path.clone())
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.Nonzero { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn restore_chmod(mode: str, path: str) needs { std.sys.Process } {
+    let _ = run_chmod(mode, path)
+}
+
+priv fn count_open_fds() -> u64 needs { std.sys.Fs } {
+    match os_layer.fileio.directory_files("/proc/self/fd", os_layer.fileio.DirListOpts { full: false, nosort: true }) {
+        .Ok(entries) => entries.len(),
+        .Err(_) => 0,
+    }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks that no U+FFFD (`0xEF 0xBF 0xBD`) replacement sequence was silently injected.
+priv fn contains_fffd(bs: [u8]) -> bool {
+    if bs.len() < 3 {
+        return false
+    }
+    for i in 0..(bs.len() - 2) {
+        if bs[i] == 0xEF && bs[i + 1] == 0xBF && bs[i + 2] == 0xBD {
+            return true
+        }
+    }
+    false
+}
+
+/// Formats raw bytes as an Elisp integer list `"(97 10 98)"` for byte-exact oracle parity.
+priv fn bytes_to_lisp_list(bs: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bs.len() * 4 + 2)
+    out.push_byte('(')
+    for i in 0..bs.len() {
+        if i > 0 {
+            out.push_byte(' ')
+        }
+        out.push_u64(bs[i].to_u64())
+    }
+    out.push_byte(')')
+    std.bytes.Bytes.into_str(move out) ?? "()"
+}
+
+/// Formats a `Vec<str>` as an Elisp list of quoted strings `("a" "b")`.
+priv fn strs_to_lisp_list(xs: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(xs.len() * 16 + 2)
+    out.push_byte('(')
+    let first = true
+    for s in xs {
+        if !first {
+            out.push_byte(' ')
+        }
+        first = false
+        out.push_byte('"')
+        out.push_str(s)
+        out.push_byte('"')
+    }
+    out.push_byte(')')
+    std.bytes.Bytes.into_str(move out) ?? "()"
+}
+
+priv fn assert_read_eq(path: str, expected: [u8]) needs { std.sys.Fs } {
+    let got: Vec<u8> = match os_layer.fileio.read_file_raw(path) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new()
+        },
+    }
+    assert bytes_eq(got.view_of(), expected)
+}
+
+// =========================================================================
+// BAD PATH 1: Write failures (read-only dir, missing parent, dir target)
+// preserve original file & backup, leave 0 temp files, and leak 0 FDs
+// =========================================================================
+
+test "bad: write_file_atomic into read-only dir & missing parent preserves original & backup, leaves 0 temp files, and leaks 0 FDs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t16-bad1-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dpath = dir.path()
+
+        let ro_dir = "${dpath}/ro"
+        assert os_layer.fileio.make_dir_all(ro_dir) is .Ok(_)
+
+        let target = "${ro_dir}/important.txt"
+        let backup = "${target}~"
+        assert os_layer.fileio.write_file_atomic(target, b"original-v1\n", false) is .Ok(_)
+        assert os_layer.fileio.write_file_atomic(backup, b"backup-v0\n", false) is .Ok(_)
+
+        // Make directory read-only (0555) and guarantee permission restore before TempDir.close
+        assert run_chmod("0555", ro_dir)
+        defer restore_chmod("0755", ro_dir)
+
+        let fd_before = count_open_fds()
+        assert fd_before > 0
+
+        // 1. Repeated atomic writes into read-only dir (both with and without backup) MUST fail cleanly
+        for _ in 0..16u64 {
+            assert os_layer.fileio.write_file_atomic(target, b"corrupted-new-data", true) is .Err(_)
+            assert os_layer.fileio.write_file_atomic(target, b"corrupted-no-backup", false) is .Err(_)
+            assert os_layer.fileio.write_file_atomic("${ro_dir}/brand-new.txt", b"should-fail", false) is .Err(_)
+            // Non-existent parent directory MUST fail cleanly
+            assert os_layer.fileio.write_file_atomic("${dpath}/no-such-parent/nested/file.txt", b"missing-dir", true) is .Err(_)
+        }
+
+        // 2. Writing to an existing directory path MUST fail cleanly (cannot rename file over dir)
+        let sub_target = "${dpath}/target-is-dir"
+        assert os_layer.fileio.make_dir_all(sub_target) is .Ok(_)
+        assert os_layer.fileio.write_file_atomic(sub_target, b"overwrite-dir", false) is .Err(_)
+        assert !os_layer.fileio.file_exists("${dpath}/.target-is-dir.bloodmacs.tmp")
+
+        // 3. Zero FD leaks across all failing & succeeding file operations
+        let fd_after = count_open_fds()
+        assert fd_after == fd_before
+
+        // 4. Original file and backup are 100% intact and NO sibling temp files remain
+        assert_read_eq(target, b"original-v1\n")
+        assert_read_eq(backup, b"backup-v0\n")
+
+        let ro_entries: Vec<str> = match os_layer.fileio.directory_files(ro_dir, os_layer.fileio.DirListOpts { full: false, nosort: false }) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert ro_entries.len() == 2
+        assert strs_to_lisp_list(ro_entries) == "(\"important.txt\" \"important.txt~\")"
+
+        // 5. Oracle parity: GNU Emacs 32 also signals file-error (specifically permission-denied, a child of file-error)
+        //    on write-region into read-only dir and leaves the original file completely intact.
+        let em = run_emacs(
+            "(let ((err (condition-case e (progn (with-temp-buffer (insert \"em-new\") (write-region (point-min) (point-max) \"${ro_dir}/em-new.txt\")) 'ok) (file-error (car e))))) (princ (format \"%S\" (if (memq 'file-error (get err 'error-conditions)) 'file-error err))))",
+        )
+        assert em.code == 0
+        assert em.stdout == "file-error"
+        assert_read_eq(target, b"original-v1\n")
+    }
+}
+
+test "bad: SimFs deterministic ENOSPC and mid-write EIO preserve BOTH original AND backup with 0 temp leftovers" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        // Seed original file (11B) + prior backup (9B) = 20B total on simulated disk
+        assert os_layer.fileio.write_file_atomic("/doc.txt", b"v0-backup", false) is .Ok(_)
+        assert os_layer.fileio.write_file_atomic("/doc.txt", b"v1-original", true) is .Ok(_)
+        assert_read_eq("/doc.txt", b"v1-original")
+        assert_read_eq("/doc.txt~", b"v0-backup")
+
+        // Cap disk space to 24 bytes -> writing 38-byte payload triggers real ENOSPC mid-write_all!
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0,
+            space: 24,
+            eintr_mask: 0,
+            read_eio_at: 0,
+            meta_eio_at: 0,
+            short_write_at: 0,
+            drop_dirty_on_sync_eio: false,
+            ordered_volatile: false,
+            subsector_tear: false,
+        })
+        assert os_layer.fileio.write_file_atomic("/doc.txt", b"v2-way-too-big-payload-triggers-enospc", true) is .Err(_)
+
+        // Clear fault cap and verify BOTH original AND prior backup are 100% intact + 0 temp leftovers!
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0,
+            space: 0,
+            eintr_mask: 0,
+            read_eio_at: 0,
+            meta_eio_at: 0,
+            short_write_at: 0,
+            drop_dirty_on_sync_eio: false,
+            ordered_volatile: false,
+            subsector_tear: false,
+        })
+        assert_read_eq("/doc.txt", b"v1-original")
+        assert_read_eq("/doc.txt~", b"v0-backup")
+        let root_entries: Vec<str> = match os_layer.fileio.directory_files("/", os_layer.fileio.DirListOpts { full: false, nosort: false }) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert root_entries.len() == 2
+        assert strs_to_lisp_list(root_entries) == "(\"doc.txt\" \"doc.txt~\")"
+
+        // Also inject EIO on a fresh SimDisk mid-write_all (op #7) and mid-sync (op #8) -> BOTH original & backup stay intact!
+    }
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        assert os_layer.fileio.write_file_atomic("/doc.txt", b"v0-backup", false) is .Ok(_)
+        assert os_layer.fileio.write_file_atomic("/doc.txt", b"v1-original", true) is .Ok(_)
+        // Ops 1..6 were the 2 write+sync pairs for v0/v1+backup; op 7 is write_all of v3-eio's tmp!
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 7,
+            space: 0,
+            eintr_mask: 0,
+            read_eio_at: 0,
+            meta_eio_at: 0,
+            short_write_at: 0,
+            drop_dirty_on_sync_eio: false,
+            ordered_volatile: false,
+            subsector_tear: false,
+        })
+        assert os_layer.fileio.write_file_atomic("/doc.txt", b"v3-eio", true) is .Err(_)
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0,
+            space: 0,
+            eintr_mask: 0,
+            read_eio_at: 0,
+            meta_eio_at: 0,
+            short_write_at: 0,
+            drop_dirty_on_sync_eio: false,
+            ordered_volatile: false,
+            subsector_tear: false,
+        })
+        assert_read_eq("/doc.txt", b"v1-original")
+        assert_read_eq("/doc.txt~", b"v0-backup")
+        let eio_entries: Vec<str> = match os_layer.fileio.directory_files("/", os_layer.fileio.DirListOpts { full: false, nosort: false }) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert eio_entries.len() == 2
+    }
+}
+
+test "bad: MemFs write_file_atomic backup integrity, delete_file, and NotFound errors" {
+    provide { std.sys.MemFs } {
+        // Initial atomic write + backup update on MemFs
+        assert os_layer.fileio.write_file_atomic("/doc.txt", b"first-version", true) is .Ok(_)
+        assert !os_layer.fileio.file_exists("/doc.txt~")
+        assert !os_layer.fileio.file_exists("/.doc.txt.bloodmacs.tmp")
+        assert os_layer.fileio.write_file_atomic("/doc.txt", b"second-version", true) is .Ok(_)
+        assert_read_eq("/doc.txt", b"second-version")
+        assert_read_eq("/doc.txt~", b"first-version")
+        assert !os_layer.fileio.file_exists("/.doc.txt.bloodmacs.tmp")
+        assert !os_layer.fileio.file_exists("/.doc.txt~.bloodmacs.tmp")
+
+        // Reading or deleting non-existent file returns NotFound without disturbing existing files
+        assert match os_layer.fileio.read_file_raw("/does-not-exist.txt") {
+            .Err(e) => e.kind is .NotFound,
+            .Ok(_) => false,
+        }
+        assert match os_layer.fileio.delete_file("/does-not-exist.txt") {
+            .Err(e) => e.kind is .NotFound,
+            .Ok(_) => false,
+        }
+        assert_read_eq("/doc.txt", b"second-version")
+        assert_read_eq("/doc.txt~", b"first-version")
+
+        // Deleting existing file succeeds and leaves backup intact
+        assert os_layer.fileio.delete_file("/doc.txt") is .Ok(_)
+        assert !os_layer.fileio.file_exists("/doc.txt")
+        assert_read_eq("/doc.txt~", b"first-version")
+    }
+}
+
+// =========================================================================
+// BAD PATH 2: Symlink cycles, raw bytes 0x80..0xFF & invalid UTF-8 (0 U+FFFD),
+// and CRLF/LF/CR coding 1:1 with GNU Emacs 32.0.50
+// =========================================================================
+
+test "bad: symlink cycle a->b->a, self-loop, and dangling link fail cleanly in file_truename (1:1 with Emacs 32)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t16-bad2-sym-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dpath = dir.path()
+
+        let link_a = "${dpath}/a"
+        let link_b = "${dpath}/b"
+        let link_self = "${dpath}/self"
+        let link_dangling = "${dpath}/dangling"
+        let real_file = "${dpath}/real.txt"
+        let link_c2 = "${dpath}/c2"
+        let link_c1 = "${dpath}/c1"
+
+        std.sys.Fs.symlink("b", link_a)?
+        std.sys.Fs.symlink("a", link_b)?
+        std.sys.Fs.symlink("self", link_self)?
+        std.sys.Fs.symlink("nonexistent-target", link_dangling)?
+        assert os_layer.fileio.write_file_atomic(real_file, b"real-payload\n", false) is .Ok(_)
+        std.sys.Fs.symlink("real.txt", link_c2)?
+        std.sys.Fs.symlink("c2", link_c1)?
+
+        // 1. Symlink cycles MUST return Err (ELOOP) without hanging
+        assert match os_layer.fileio.file_truename(link_a) {
+            .Err(e) => !(e.kind is .NotFound),
+            .Ok(_) => false,
+        }
+        assert match os_layer.fileio.file_truename(link_self) {
+            .Err(e) => !(e.kind is .NotFound),
+            .Ok(_) => false,
+        }
+
+        // 2. Dangling symlink resolves target path 1:1 with GNU Emacs 32 `file-truename`,
+        //    while `file_stat` fails (NotFound) and `file_lstat` sees Symlink!
+        let tn_dang = match os_layer.fileio.file_truename(link_dangling) {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert false
+                "<err>"
+            },
+        }
+        let em_dang = run_emacs("(princ (file-truename \"${link_dangling}\"))")
+        assert em_dang.code == 0
+        assert tn_dang == em_dang.stdout
+        assert !os_layer.fileio.file_exists(link_dangling)
+        assert os_layer.fileio.file_stat(link_dangling) is .Err(_)
+        assert os_layer.fileio.file_stat(link_a) is .Err(_)
+        assert match os_layer.fileio.file_lstat(link_a) {
+            .Ok(st) => st.kind is .Symlink,
+            .Err(_) => false,
+        }
+
+        // 3. Valid multi-hop symlink resolves to exact real path matching GNU Emacs 32
+        let tn_c1 = match os_layer.fileio.file_truename(link_c1) {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert false
+                "<err>"
+            },
+        }
+        let tn_real = match os_layer.fileio.file_truename(real_file) {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert false
+                "<err>"
+            },
+        }
+        assert tn_c1 == tn_real
+
+        let em = run_emacs(
+            "(princ (format \"%S|%s\" (condition-case e (file-truename \"${link_a}\") (error (car e))) (file-truename \"${link_c1}\")))",
+        )
+        assert em.code == 0
+        assert em.stdout == "error|${tn_c1}"
+    }
+}
+
+test "bad: raw bytes 0x80..0xFF and invalid UTF-8 roundtrip through coding_core, editor BufferTable, and fileio with ZERO U+FFFD" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t16-bad2-raw-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dpath = dir.path()
+
+        // Build full 0x00..=0xFF byte table + malformed UTF-8 sequences + valid UTF-8
+        let payload: Vec<u8> = Vec.with_capacity(300)
+        for i in 0..256u64 {
+            payload.push(i.to_u8())
+        }
+        // Specific malformed UTF-8 traps: lone cont, overlong 2B, truncated 3B, UTF-16 surrogate, 0xFE/0xFF
+        let traps: [u8; 12] = [0x80u8, 0xC0u8, 0x80u8, 0xC1u8, 0xBFu8, 0xE4u8, 0xB8u8, 0xEDu8, 0xA0u8, 0x80u8, 0xFEu8, 0xFFu8]
+        for i in 0..traps.len() {
+            payload.push(traps[i])
+        }
+        let utf8_tail: [u8] = "Привет мир 🚀\n"
+        for i in 0..utf8_tail.len() {
+            payload.push(utf8_tail[i])
+        }
+
+        // Verify UTF-8 validity detector
+        assert !os_layer.coding_core.is_valid_utf8(payload.view_of())
+        assert os_layer.coding_core.is_valid_utf8(utf8_tail)
+        assert os_layer.coding_core.is_valid_utf8(b"")
+
+        // 1. NoConversion & Utf8Unix decode/encode preserve every raw byte with ZERO U+FFFD
+        let dec_nc = std.bytes.Bytes.new()
+        let r_nc = os_layer.coding_core.decode_bytes(payload.view_of(), .NoConversion, mut dec_nc)
+        assert !r_nc.0
+        assert r_nc.1 == .Lf
+        assert !contains_fffd(dec_nc.view_of())
+        assert bytes_eq(dec_nc.view_of(), payload.view_of())
+
+        let enc_nc = std.bytes.Bytes.new()
+        os_layer.coding_core.encode_bytes(dec_nc.view_of(), .NoConversion, mut enc_nc)
+        assert bytes_eq(enc_nc.view_of(), payload.view_of())
+
+        let dec_u = std.bytes.Bytes.new()
+        let r_u = os_layer.coding_core.decode_bytes(payload.view_of(), .Utf8Unix, mut dec_u)
+        assert !r_u.0
+        assert r_u.1 == .Lf
+        assert !contains_fffd(dec_u.view_of())
+        assert bytes_eq(dec_u.view_of(), payload.view_of())
+
+        // 2. RawText preserves invalid high bytes 0x80..0xFF while decoding CRLF -> LF (ZERO U+FFFD!)
+        let raw_crlf: [u8; 12] = [0x80u8, 0xFFu8, 0xC3u8, 0x0Du8, 0x0Au8, 0xFEu8, 0xEDu8, 0xA0u8, 0x80u8, 0x0Du8, 0x0Au8, 0x99u8]
+        let want_raw_lf: [u8; 10] = [0x80u8, 0xFFu8, 0xC3u8, 0x0Au8, 0xFEu8, 0xEDu8, 0xA0u8, 0x80u8, 0x0Au8, 0x99u8]
+        let dec_rt = std.bytes.Bytes.new()
+        let r_rt = os_layer.coding_core.decode_bytes(raw_crlf, .RawText, mut dec_rt)
+        assert !r_rt.0
+        assert r_rt.1 == .Crlf
+        assert !contains_fffd(dec_rt.view_of())
+        assert bytes_eq(dec_rt.view_of(), want_raw_lf)
+
+        // 3. Full fileio -> coding_core -> editor BufferTable -> coding_core -> fileio roundtrip!
+        let f_in = "${dpath}/raw-in.bin"
+        let f_out = "${dpath}/raw-out.bin"
+        assert os_layer.fileio.write_file_atomic(f_in, payload.view_of(), false) is .Ok(_)
+        let disk_in: Vec<u8> = match os_layer.fileio.read_file_raw(f_in) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert bytes_eq(disk_in.view_of(), payload.view_of())
+
+        // Insert into unibyte AND multibyte buffers and roundtrip back to disk
+        let tbl = editor.buffer.BufferTable.new()
+        let uni = tbl.get_buffer_create_with_multibyte("*raw-uni*", false)
+        assert tbl.set_buffer(uni) is .Ok(_)
+        let buf_dec = std.bytes.Bytes.new()
+        let _ = os_layer.coding_core.decode_bytes(disk_in.view_of(), .NoConversion, mut buf_dec)
+        assert tbl.insert(buf_dec.view_of()) is .Ok(_)
+        let sub_uni: Vec<u8> = match tbl.buffer_substring_vec(tbl.point_min(), tbl.point_max()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert !contains_fffd(sub_uni.view_of())
+        assert bytes_eq(sub_uni.view_of(), payload.view_of())
+
+        let buf_enc = std.bytes.Bytes.new()
+        os_layer.coding_core.encode_bytes(sub_uni.view_of(), .NoConversion, mut buf_enc)
+        assert os_layer.fileio.write_file_atomic(f_out, buf_enc.view_of(), false) is .Ok(_)
+        assert_read_eq(f_out, payload.view_of())
+
+        // Multibyte buffer also preserves raw bytes losslessly with zero U+FFFD
+        let mb = tbl.get_buffer_create_with_multibyte("*raw-mb*", true)
+        assert tbl.set_buffer(mb) is .Ok(_)
+        assert tbl.insert(raw_crlf) is .Ok(_)
+        let sub_mb: Vec<u8> = match tbl.buffer_substring_vec(tbl.point_min(), tbl.point_max()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert !contains_fffd(sub_mb.view_of())
+        assert bytes_eq(sub_mb.view_of(), raw_crlf)
+    }
+}
+
+test "bad: CRLF, LF, CR detection, lone CR preservation, and decode/encode roundtrip 1:1 with Emacs 32" {
+    provide { std.sys.Host } {
+        // 1. EOL detection matrix
+        assert os_layer.coding_core.detect_eol(b"") == .Lf
+        assert os_layer.coding_core.detect_eol(b"single line no eol") == .Lf
+        assert os_layer.coding_core.detect_eol(b"a\nb\n") == .Lf
+        assert os_layer.coding_core.detect_eol(b"a\r\nb\r\n") == .Crlf
+        assert os_layer.coding_core.detect_eol(b"a\rb\r") == .Cr
+        assert os_layer.coding_core.detect_eol(b"trailing-cr\r") == .Cr
+        // Mixed EOL rules matching GNU Emacs 32 `coding.c:6370-6465` (MAX_EOL_CHECK_COUNT = 3):
+        // any bare LF + CRLF/CR -> .Lf (preserves \r); lone CR + CRLF (no bare LF) -> .Crlf!
+        assert os_layer.coding_core.detect_eol(b"first-crlf\r\nthen-lf\n") == .Lf
+        assert os_layer.coding_core.detect_eol(b"first-lf\nthen-crlf\r\n") == .Lf
+        assert os_layer.coding_core.detect_eol(b"first-cr\rthen-crlf\r\n") == .Crlf
+        assert os_layer.coding_core.detect_eol(b"a\rb\n") == .Lf
+
+        // Differential oracle check on mixed EOL inputs under `raw-text`!
+        let m1_out = std.bytes.Bytes.new()
+        let _ = os_layer.coding_core.decode_bytes(b"first-crlf\r\nthen-lf\n", .RawText, mut m1_out)
+        let m2_out = std.bytes.Bytes.new()
+        let _ = os_layer.coding_core.decode_bytes(b"first-cr\rthen-crlf\r\n", .RawText, mut m2_out)
+        let m3_out = std.bytes.Bytes.new()
+        let _ = os_layer.coding_core.decode_bytes(b"a\rb\n", .RawText, mut m3_out)
+        let em_mix = run_emacs(
+            "(princ (format \"%S|%S|%S\" (string-to-list (decode-coding-string \"first-crlf\\r\\nthen-lf\\n\" (quote raw-text))) (string-to-list (decode-coding-string \"first-cr\\rthen-crlf\\r\\n\" (quote raw-text))) (string-to-list (decode-coding-string \"a\\rb\\n\" (quote raw-text)))))",
+        )
+        assert em_mix.code == 0
+        let bm_mix = "${bytes_to_lisp_list(m1_out.view_of())}|${bytes_to_lisp_list(m2_out.view_of())}|${bytes_to_lisp_list(m3_out.view_of())}"
+        assert bm_mix == em_mix.stdout
+
+        // 2. coding_eol & coding_for_eol mapping
+        assert os_layer.coding_core.coding_eol(.Utf8Unix) == .Lf
+        assert os_layer.coding_core.coding_eol(.Utf8Dos) == .Crlf
+        assert os_layer.coding_core.coding_eol(.Utf8Mac) == .Cr
+        assert os_layer.coding_core.coding_eol(.RawText) == .Lf
+        assert os_layer.coding_core.coding_eol(.NoConversion) == .Lf
+        assert os_layer.coding_core.coding_for_eol(.Lf) == .Utf8Unix
+        assert os_layer.coding_core.coding_for_eol(.Crlf) == .Utf8Dos
+        assert os_layer.coding_core.coding_for_eol(.Cr) == .Utf8Mac
+
+        // 3. Decode/encode with lone CR preservation in Utf8Dos, Mac CR, Unix LF, and fast paths
+        let dos_dec = std.bytes.Bytes.new()
+        let dos_meta = os_layer.coding_core.decode_bytes(b"a\rb\r\nc\r", .Utf8Dos, mut dos_dec)
+        assert dos_meta.0 && dos_meta.1 == .Crlf
+
+        let dos_enc = std.bytes.Bytes.new()
+        os_layer.coding_core.encode_bytes(b"a\nb\nc", .Utf8Dos, mut dos_enc)
+
+        let mac_dec = std.bytes.Bytes.new()
+        let mac_meta = os_layer.coding_core.decode_bytes(b"a\rb\rc", .Utf8Mac, mut mac_dec)
+        assert mac_meta.0 && mac_meta.1 == .Cr
+
+        let mac_enc = std.bytes.Bytes.new()
+        os_layer.coding_core.encode_bytes(b"a\nb\nc", .Utf8Mac, mut mac_enc)
+
+        // Fast paths (empty and no-CR / no-LF inputs)
+        let empty_out = std.bytes.Bytes.new()
+        let _ = os_layer.coding_core.decode_bytes(b"", .Utf8Dos, mut empty_out)
+        os_layer.coding_core.encode_bytes(b"", .Utf8Dos, mut empty_out)
+        assert empty_out.is_empty()
+
+        let plain_out = std.bytes.Bytes.new()
+        let _ = os_layer.coding_core.decode_bytes(b"plain ascii", .Utf8Dos, mut plain_out)
+        assert bytes_eq(plain_out.view_of(), b"plain ascii")
+
+        // 4. Differential oracle parity vs GNU Emacs 32 decode-coding-string / encode-coding-string
+        let em = run_emacs(
+            "(princ (format \"%S|%S|%S|%S\" (string-to-list (decode-coding-string \"a\\rb\\r\\nc\\r\" (quote utf-8-dos))) (string-to-list (encode-coding-string \"a\\nb\\nc\" (quote utf-8-dos))) (string-to-list (decode-coding-string \"a\\rb\\rc\" (quote utf-8-mac))) (string-to-list (encode-coding-string \"a\\nb\\nc\" (quote utf-8-mac)))))",
+        )
+        assert em.code == 0
+        let bm = "${bytes_to_lisp_list(dos_dec.view_of())}|${bytes_to_lisp_list(dos_enc.view_of())}|${bytes_to_lisp_list(mac_dec.view_of())}|${bytes_to_lisp_list(mac_enc.view_of())}"
+        assert bm == em.stdout
+
+        // 5. End-to-end CRLF file -> BufferTable -> edit -> encode CRLF -> atomic save roundtrip
+        let dir = std.r#test.TempDir.with_prefix("bm-t16-crlf-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let p = "${dir.path()}/win.txt"
+        assert os_layer.fileio.write_file_atomic(p, b"line1\r\nline2\r\n", false) is .Ok(_)
+
+        let raw: Vec<u8> = match os_layer.fileio.read_file_raw(p) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        let eol = os_layer.coding_core.detect_eol(raw.view_of())
+        assert eol == .Crlf
+        let coding = os_layer.coding_core.coding_for_eol(eol)
+        assert coding == .Utf8Dos
+
+        let decoded = std.bytes.Bytes.new()
+        let _ = os_layer.coding_core.decode_bytes(raw.view_of(), coding, mut decoded)
+        assert bytes_eq(decoded.view_of(), b"line1\nline2\n")
+
+        let tbl = editor.buffer.BufferTable.new()
+        assert tbl.insert(decoded.view_of()) is .Ok(_)
+        assert tbl.insert_str("line3\n") is .Ok(_)
+        let edited: Vec<u8> = match tbl.buffer_substring_vec(tbl.point_min(), tbl.point_max()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        let encoded = std.bytes.Bytes.new()
+        os_layer.coding_core.encode_bytes(edited.view_of(), coding, mut encoded)
+        assert os_layer.fileio.write_file_atomic(p, encoded.view_of(), true) is .Ok(_)
+        assert_read_eq(p, b"line1\r\nline2\r\nline3\r\n")
+        assert_read_eq("${p}~", b"line1\r\nline2\r\n")
+    }
+}
+
+// =========================================================================
+// BAD PATH 3: Filelock (`.#lock`) protocol — format, parser edge cases,
+// live foreign conflict, dead-PID stale lock, boot skew, and Emacs 32 interop
+// =========================================================================
+
+test "bad: filelock path, format, and parser edge cases (at-sign, CIFS U+F022, oversized, malformed)" {
+    // 1. lock_path_for
+    assert os_layer.filelock.lock_path_for("/tmp/foo.txt") == "/tmp/.#foo.txt"
+    assert os_layer.filelock.lock_path_for("foo.txt") == ".#foo.txt"
+    assert os_layer.filelock.lock_path_for("/a/b/c") == "/a/b/.#c"
+    assert os_layer.filelock.lock_path_for("/x") == "/.#x"
+
+    // 2. format_lock_target (with boot, without boot, '@' sanitization in host)
+    assert os_layer.filelock.format_lock_target("alice", "myhost", 1234, 1700000000) == "alice@myhost.1234:1700000000"
+    assert os_layer.filelock.format_lock_target("alice", "myhost", 1234, 0) == "alice@myhost.1234"
+    assert os_layer.filelock.format_lock_target("alice", "bad@host@1", 42, 0) == "alice@bad-host-1.42"
+
+    // 3. parse_lock_target valid cases
+    let p1 = os_layer.filelock.parse_lock_target("veschin@desktop.1318111:1798143715")
+    assert p1 == .Some(os_layer.filelock.LockInfo {
+        user: "veschin",
+        host: "desktop",
+        pid: 1318111,
+        boot_time: 1798143715,
+    })
+
+    // Dotted hostname + no boot_time (uses last '.')
+    let p2 = os_layer.filelock.parse_lock_target("bob@host.example.com.99")
+    assert p2 == .Some(os_layer.filelock.LockInfo {
+        user: "bob",
+        host: "host.example.com",
+        pid: 99,
+        boot_time: 0,
+    })
+
+    // Username containing '@' (uses last '@', matching Emacs filelock.c memrchr)
+    let p3 = os_layer.filelock.parse_lock_target("a@b@my.host.77:5")
+    assert p3 == .Some(os_layer.filelock.LockInfo {
+        user: "a@b",
+        host: "my.host",
+        pid: 77,
+        boot_time: 5,
+    })
+
+    // CIFS-transliterated colon U+F022 (`0xEF 0x80 0xA2`, Emacs Bug#24656)
+    let cifs_b = std.bytes.Bytes.with_capacity(32)
+    cifs_b.push_str("u@h.12")
+    cifs_b.push_byte(0xEFu8)
+    cifs_b.push_byte(0x80u8)
+    cifs_b.push_byte(0xA2u8)
+    cifs_b.push_str("345")
+    let cifs_s = std.bytes.Bytes.into_str(move cifs_b)?
+    assert os_layer.filelock.parse_lock_target(cifs_s) == .Some(os_layer.filelock.LockInfo {
+        user: "u",
+        host: "h",
+        pid: 12,
+        boot_time: 345,
+    })
+
+    // 4. Malformed & oversized lock targets MUST return .None
+    assert os_layer.filelock.parse_lock_target("") is .None
+    assert os_layer.filelock.parse_lock_target("no-at.123") is .None
+    assert os_layer.filelock.parse_lock_target("u@nodot") is .None
+    assert os_layer.filelock.parse_lock_target("u@h.") is .None
+    assert os_layer.filelock.parse_lock_target("u@h.abc") is .None
+    assert os_layer.filelock.parse_lock_target("u@h.12:") is .None
+    assert os_layer.filelock.parse_lock_target("u@h.12:xyz") is .None
+    assert os_layer.filelock.parse_lock_target("u@h.-1") is .None
+
+    let big = std.bytes.Bytes.with_capacity(os_layer.filelock.MAX_LOCK_INFO_BYTES + 16)
+    big.push_str("u@")
+    for _ in 0..os_layer.filelock.MAX_LOCK_INFO_BYTES {
+        big.push_byte('a')
+    }
+    big.push_str(".1")
+    let big_s = std.bytes.Bytes.into_str(move big)?
+    assert big_s.len() > os_layer.filelock.MAX_LOCK_INFO_BYTES
+    assert os_layer.filelock.parse_lock_target(big_s) is .None
+}
+
+test "bad: filelock conflict, stale dead-PID detection, boot-time skew, remote safety, force takeover, and unlock cleanup" {
+    // 1. Pure classification & staleness rules
+    assert os_layer.filelock.classify_lock(.None, "myhost", 100, { _ => true }) == .Unlocked
+    assert os_layer.filelock.classify_lock(.Some(""), "myhost", 100, { _ => true }) == .Unlocked
+    assert os_layer.filelock.classify_lock(.Some("malformed-junk"), "myhost", 100, { _ => true }) == .Invalid
+    // '@' in current_host matches '-' in sanitized lock host
+    assert os_layer.filelock.classify_lock(.Some("alice@my-host.100:500"), "my@host", 100, { _ => true }) == .LockedBySelf
+    // Boot-time skew detection via classify_lock_with_boot (recycled alive PID from old boot -> StaleLock!)
+    assert os_layer.filelock.classify_lock_with_boot(.Some("bob@myhost.200:1000"), "myhost", 100, 1005, { _ => true }) == .StaleLock(os_layer.filelock.LockInfo {
+        user: "bob",
+        host: "myhost",
+        pid: 200,
+        boot_time: 1000,
+    })
+
+    let foreign_info = os_layer.filelock.LockInfo {
+        user: "bob",
+        host: "myhost",
+        pid: 200,
+        boot_time: 1000,
+    }
+    assert os_layer.filelock.classify_lock(.Some("bob@myhost.200:1000"), "myhost", 100, { pid => pid == 200 }) == .LockedByOther(foreign_info.clone())
+    assert os_layer.filelock.classify_lock(.Some("bob@myhost.200:1000"), "myhost", 100, { _ => false }) == .StaleLock(foreign_info.clone())
+
+    // pid == 0 on local host is always stale
+    let zero_pid = os_layer.filelock.LockInfo { user: "bob", host: "myhost", pid: 0, boot_time: 0 }
+    assert os_layer.filelock.is_lock_stale(zero_pid, "myhost", { _ => true })
+
+    // Remote host lock is NEVER considered stale even if pid_alive_fn returns false
+    let remote_info = os_layer.filelock.LockInfo { user: "carol", host: "other.example", pid: 300, boot_time: 50 }
+    assert !os_layer.filelock.is_lock_stale(remote_info, "myhost", { _ => false })
+    assert !os_layer.filelock.is_lock_stale_with_boot(remote_info, "myhost", 999999, { _ => false })
+    assert os_layer.filelock.classify_lock(.Some("carol@other.example.300:50"), "myhost", 100, { _ => false }) == .LockedByOther(remote_info)
+
+    // Boot-time skew (> 1s difference on local host -> stale even if PID was recycled and alive!)
+    assert !os_layer.filelock.is_lock_stale_with_boot(foreign_info, "myhost", 1000, { _ => true })
+    assert !os_layer.filelock.is_lock_stale_with_boot(foreign_info, "myhost", 1001, { _ => true })
+    assert !os_layer.filelock.is_lock_stale_with_boot(foreign_info, "myhost", 999, { _ => true })
+    assert os_layer.filelock.is_lock_stale_with_boot(foreign_info, "myhost", 1002, { _ => true })
+
+    // 2. Real filesystem `.#lock` lifecycle
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t16-lock-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let fpath = "${dir.path()}/shared.el"
+        let lpath = os_layer.filelock.lock_path_for(fpath)
+        assert os_layer.fileio.write_file_atomic(fpath, b"(message \"hi\")\n", false) is .Ok(_)
+
+        // Initially unlocked
+        assert match os_layer.filelock.check_lock(fpath, "testhost", 1001, { _ => true }) {
+            .Ok(.Unlocked) => true,
+            _ => false,
+        }
+
+        // Process 1001 acquires lock
+        assert os_layer.filelock.acquire_lock(fpath, "alice", "testhost", 1001, 1700000000, false) is .Ok(_)
+        assert match os_layer.filelock.check_lock(fpath, "testhost", 1001, { _ => true }) {
+            .Ok(.LockedBySelf) => true,
+            _ => false,
+        }
+
+        // Process 2002 cannot silently overwrite lock when force == false -> Exists error!
+        assert match os_layer.filelock.acquire_lock(fpath, "bob", "testhost", 2002, 1700000000, false) {
+            .Err(e) => e.kind is .Exists,
+            .Ok(_) => false,
+        }
+
+        // While 1001 is alive, process 2002 sees LockedByOther(alice@testhost.1001:1700000000)
+        assert match os_layer.filelock.check_lock(fpath, "testhost", 2002, { pid => pid == 1001 }) {
+            .Ok(.LockedByOther(info)) => info.user == "alice" && info.host == "testhost" && info.pid == 1001 && info.boot_time == 1700000000,
+            _ => false,
+        }
+
+        // After 1001 crashes (dead PID), process 2002 sees StaleLock!
+        assert match os_layer.filelock.check_lock(fpath, "testhost", 2002, { pid => pid == 2002 }) {
+            .Ok(.StaleLock(info)) => info.user == "alice" && info.pid == 1001,
+            _ => false,
+        }
+
+        // Boot-time aware check_lock_with_boot detects stale lock across reboot even if PID is alive
+        assert match os_layer.filelock.check_lock_with_boot(fpath, "testhost", 2002, 1700000100, { _ => true }) {
+            .Ok(.StaleLock(info)) => info.user == "alice" && info.pid == 1001,
+            _ => false,
+        }
+
+        // Foreign process 2002 calling release_lock MUST NOT delete alice's lock!
+        assert os_layer.filelock.release_lock(fpath, "testhost", 2002) is .Ok(_)
+        assert match os_layer.filelock.check_lock(fpath, "testhost", 2002, { pid => pid == 1001 }) {
+            .Ok(.LockedByOther(info)) => info.user == "alice" && info.pid == 1001,
+            _ => false,
+        }
+
+        // Process 2002 takes over stale lock with force == true
+        assert os_layer.filelock.acquire_lock(fpath, "bob", "testhost", 2002, 1700000000, true) is .Ok(_)
+        assert match os_layer.filelock.check_lock(fpath, "testhost", 2002, { _ => true }) {
+            .Ok(.LockedBySelf) => true,
+            _ => false,
+        }
+
+        // Release by owner cleans up `.#shared.el` symlink completely and is idempotent
+        assert os_layer.filelock.release_lock(fpath, "testhost", 2002) is .Ok(_)
+        assert match os_layer.filelock.check_lock(fpath, "testhost", 2002, { _ => true }) {
+            .Ok(.Unlocked) => true,
+            _ => false,
+        }
+        assert match os_layer.fileio.file_lstat(lpath) {
+            .Err(e) => e.kind is .NotFound,
+            .Ok(_) => false,
+        }
+        assert os_layer.filelock.release_lock(fpath, "testhost", 2002) is .Ok(_)
+
+        // Spoiled lock (empty directory at `.#spoiled.el` — 1:1 with Emacs `filelock-tests-unlock-spoiled`):
+        // check_lock, release_lock, and acquire_lock(force=true) MUST fail Invalid and NEVER delete the directory!
+        let sp_file = "${dir.path()}/spoiled.el"
+        let sp_lock = os_layer.filelock.lock_path_for(sp_file)
+        assert os_layer.fileio.make_dir_all(sp_lock) is .Ok(_)
+        assert os_layer.filelock.check_lock(sp_file, "testhost", 2002, { _ => true }) is .Err(_)
+        assert match os_layer.filelock.release_lock(sp_file, "testhost", 2002) {
+            .Err(e) => e.kind is .Invalid,
+            .Ok(_) => false,
+        }
+        assert match os_layer.filelock.acquire_lock(sp_file, "bob", "testhost", 2002, 0, true) {
+            .Err(e) => e.kind is .Invalid,
+            .Ok(_) => false,
+        }
+        assert match os_layer.fileio.file_lstat(sp_lock) {
+            .Ok(st) => st.kind is .Dir,
+            .Err(_) => false,
+        }
+        assert os_layer.fileio.delete_file(sp_lock) is .Ok(_)
+
+        // Corrupt non-empty lock symlink target -> check_lock & release_lock return .Err(Invalid)
+        let bad_file = "${dir.path()}/corrupt.el"
+        let bad_lock = os_layer.filelock.lock_path_for(bad_file)
+        std.sys.Fs.symlink("garbage-not-a-lock", bad_lock)?
+        assert match os_layer.filelock.check_lock(bad_file, "testhost", 2002, { _ => true }) {
+            .Err(e) => e.kind is .Invalid,
+            .Ok(_) => false,
+        }
+        assert match os_layer.filelock.release_lock(bad_file, "testhost", 2002) {
+            .Err(e) => e.kind is .Invalid,
+            .Ok(_) => false,
+        }
+        assert os_layer.fileio.delete_file(bad_lock) is .Ok(_)
+    }
+}
+
+test "parity: filelock bidirectional interoperability with frozen GNU Emacs 32.0.50" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t16-lock-em-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let fpath = "${dir.path()}/interop.txt"
+        assert os_layer.fileio.write_file_atomic(fpath, b"hello interop\n", false) is .Ok(_)
+
+        let my_pid = os_layer.sys.current_pid()
+        let my_host = os_layer.sys.system_name()
+
+        // Direction A: Bloodmacs writes `.#interop.txt` -> GNU Emacs 32 `file-locked-p` inspects it
+        // 1. Live local PID (this test process is alive while Emacs child runs!) -> Emacs reports "bmuser"
+        assert os_layer.filelock.acquire_lock(fpath, "bmuser", my_host, my_pid, 0, false) is .Ok(_)
+        let em_live = run_emacs("(princ (format \"%S\" (file-locked-p \"${fpath}\")))")
+        assert em_live.code == 0
+        assert em_live.stdout == "\"bmuser\""
+
+        // 2. Remote host lock -> Emacs reports "remuser"
+        assert os_layer.filelock.acquire_lock(fpath, "remuser", "remote.invalid", 4242, 0, true) is .Ok(_)
+        let em_rem = run_emacs("(princ (format \"%S\" (file-locked-p \"${fpath}\")))")
+        assert em_rem.code == 0
+        assert em_rem.stdout == "\"remuser\""
+
+        // 3. Dead local PID -> Emacs recognizes stale lock and returns nil
+        assert os_layer.filelock.acquire_lock(fpath, "ghost", my_host, 99999999, 0, true) is .Ok(_)
+        let em_dead = run_emacs("(princ (format \"%S\" (file-locked-p \"${fpath}\")))")
+        assert em_dead.code == 0
+        assert em_dead.stdout == "nil"
+
+        // 4. Release removes lock -> Emacs sees nil and no symlink
+        assert os_layer.filelock.release_lock(fpath, my_host, 99999999) is .Ok(_)
+        let em_free = run_emacs("(princ (format \"%S|%S\" (file-locked-p \"${fpath}\") (file-symlink-p (make-lock-file-name \"${fpath}\"))))")
+        assert em_free.code == 0
+        assert em_free.stdout == "nil|nil"
+
+        // Direction B: GNU Emacs 32 acquires native `.#lock` via `lock-buffer` -> Bloodmacs parses it 1:1
+        let em_make = run_emacs(
+            "(with-current-buffer (find-file-noselect \"${fpath}\") (insert \"x\") (let ((lp (make-lock-file-name \"${fpath}\"))) (princ (format \"%s|%s|%s|%d\" (file-symlink-p lp) (user-login-name) (system-name) (emacs-pid))) (unlock-buffer)) (set-buffer-modified-p nil) (kill-buffer (current-buffer)))",
+        )
+        assert em_make.code == 0
+        let parts = em_make.stdout.split("|")
+        assert parts.len() == 4
+        let raw_target = parts.get_cloned(0) ?? "<missing>"
+        let em_user = parts.get_cloned(1) ?? "<missing>"
+        let em_host = parts.get_cloned(2) ?? "<missing>"
+        let em_pid_s = parts.get_cloned(3) ?? "0"
+        let em_pid = std.num.parse_u64(em_pid_s)?
+
+        let parsed = os_layer.filelock.parse_lock_target(raw_target)
+        assert match parsed {
+            .Some(info) => info.user == em_user && info.host == em_host && info.pid == em_pid && info.boot_time > 0,
+            .None => false,
+        }
+    }
+}
+
+// =========================================================================
+// HAPPY PATH + DIFFERENTIAL ORACLE PARITY: fileio path ops, filesystem ops,
+// and os_layer.sys wrappers
+// =========================================================================
+
+test "happy+parity: expand_file_name and path helpers match GNU Emacs 32.0.50 1:1" {
+    provide { std.sys.Host } {
+        let home = "/home/tester"
+
+        // Expand matrix matching GNU Emacs 32 `expand-file-name`
+        let e1 = os_layer.fileio.expand_file_name("foo", "/a/b", home)
+        let e2 = os_layer.fileio.expand_file_name("foo", "/a/b/", home)
+        let e3 = os_layer.fileio.expand_file_name("/x/y/../z", "/a/b", home)
+        let e4 = os_layer.fileio.expand_file_name("/a/./b/.", "/c", home)
+        let e5 = os_layer.fileio.expand_file_name("/.", "/c", home)
+        let e6 = os_layer.fileio.expand_file_name("/..", "/c", home)
+        let e7 = os_layer.fileio.expand_file_name("/a/b/../..", "/c", home)
+        let e8 = os_layer.fileio.expand_file_name("/a/b/../../..", "/c", home)
+        let e9 = os_layer.fileio.expand_file_name("//host/path", "/c", home)
+        let e10 = os_layer.fileio.expand_file_name("///a//b///c/", "/d", home)
+        let e11 = os_layer.fileio.expand_file_name("~", "/a/b", home)
+        let e12 = os_layer.fileio.expand_file_name("~/sub/../f.el", "/a/b", home)
+        let e13 = os_layer.fileio.expand_file_name("", "/a/b/", home)
+        let e14 = os_layer.fileio.expand_file_name("a/b/", "/c", home)
+        let e15 = os_layer.fileio.expand_file_name("/usr/local/bin/emacs", "/c", home)
+
+        let bm_exp = "(\"${e1}\" \"${e2}\" \"${e3}\" \"${e4}\" \"${e5}\" \"${e6}\" \"${e7}\" \"${e8}\" \"${e9}\" \"${e10}\" \"${e11}\" \"${e12}\" \"${e13}\" \"${e14}\" \"${e15}\")"
+        let em_exp = run_emacs(
+            "(let ((process-environment (cons \"HOME=/home/tester\" process-environment))) (princ (format \"%S\" (list (expand-file-name \"foo\" \"/a/b\") (expand-file-name \"foo\" \"/a/b/\") (expand-file-name \"/x/y/../z\" \"/a/b\") (expand-file-name \"/a/./b/.\" \"/c\") (expand-file-name \"/.\" \"/c\") (expand-file-name \"/..\" \"/c\") (expand-file-name \"/a/b/../..\" \"/c\") (expand-file-name \"/a/b/../../..\" \"/c\") (expand-file-name \"//host/path\" \"/c\") (expand-file-name \"///a//b///c/\" \"/d\") (expand-file-name \"~\" \"/a/b\") (expand-file-name \"~/sub/../f.el\" \"/a/b\") (expand-file-name \"\" \"/a/b/\") (expand-file-name \"a/b/\" \"/c\") (expand-file-name \"/usr/local/bin/emacs\" \"/c\")))))",
+        )
+        assert em_exp.code == 0
+        assert bm_exp == em_exp.stdout
+
+        // Relative default_dir with ~ and relative HOME expansion
+        assert os_layer.fileio.expand_file_name("x.el", "~/proj", home) == "/home/tester/proj/x.el"
+        assert os_layer.fileio.expand_file_name("~/f.el", "/base", "relhome") == "/base/relhome/f.el"
+
+        // Path component helpers vs GNU Emacs 32
+        assert os_layer.fileio.file_name_directory("/a/b/c") == .Some("/a/b/")
+        assert os_layer.fileio.file_name_directory("foo.el") is .None
+        assert os_layer.fileio.file_name_directory("/") == .Some("/")
+
+        let p1 = os_layer.fileio.file_name_nondirectory("/a/b/c")
+        let p2 = os_layer.fileio.file_name_nondirectory("/a/b/")
+        let p3 = os_layer.fileio.file_name_nondirectory("foo.el")
+        let p4 = os_layer.fileio.file_name_as_directory("/a/b")
+        let p5 = os_layer.fileio.file_name_as_directory("/a/b/")
+        let p6 = os_layer.fileio.file_name_as_directory("")
+        let p7 = os_layer.fileio.directory_file_name("/a/b/")
+        let p8 = os_layer.fileio.directory_file_name("/")
+        let p9 = os_layer.fileio.directory_file_name("//")
+        let p10 = os_layer.fileio.directory_file_name("///")
+        let p11 = os_layer.fileio.substitute_in_file_name("/a/b//c/d")
+        let p12 = os_layer.fileio.substitute_in_file_name("/a/b/~/foo")
+        let p13 = os_layer.fileio.substitute_in_file_name("/a/b/~")
+        let p14 = os_layer.fileio.substitute_in_file_name("/tmp/~lock.foo")
+        let p15 = os_layer.fileio.substitute_in_file_name("/a/b/~nonexistentuser/c")
+
+        let bm_parts = "(\"${p1}\" \"${p2}\" \"${p3}\" \"${p4}\" \"${p5}\" \"${p6}\" \"${p7}\" \"${p8}\" \"${p9}\" \"${p10}\" \"${p11}\" \"${p12}\" \"${p13}\" \"${p14}\" \"${p15}\")"
+        let em_parts = run_emacs(
+            "(princ (format \"%S\" (list (file-name-nondirectory \"/a/b/c\") (file-name-nondirectory \"/a/b/\") (file-name-nondirectory \"foo.el\") (file-name-as-directory \"/a/b\") (file-name-as-directory \"/a/b/\") (file-name-as-directory \"\") (directory-file-name \"/a/b/\") (directory-file-name \"/\") (directory-file-name \"//\") (directory-file-name \"///\") (substitute-in-file-name \"/a/b//c/d\") (substitute-in-file-name \"/a/b/~/foo\") (substitute-in-file-name \"/a/b/~\") (substitute-in-file-name \"/tmp/~lock.foo\") (substitute-in-file-name \"/a/b/~nonexistentuser/c\"))))",
+        )
+        assert em_parts.code == 0
+        assert bm_parts == em_parts.stdout
+    }
+}
+
+test "happy+parity: make_dir_all, atomic write + backup, read_file_raw, file_stat/lstat, file_truename, directory_files, delete_file vs Emacs 32" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t16-happy-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dpath = dir.path()
+
+        // 1. make_dir_all + file_exists + file_stat on directory
+        let nested = "${dpath}/sub/deep"
+        assert !os_layer.fileio.file_exists(nested)
+        assert os_layer.fileio.make_dir_all(nested) is .Ok(_)
+        assert os_layer.fileio.file_exists(nested)
+        assert match os_layer.fileio.file_stat(nested) {
+            .Ok(st) => st.kind is .Dir,
+            .Err(_) => false,
+        }
+
+        // 2. Atomic write + backup creation + read_file_raw + file_stat size/mtime
+        let fa = "${nested}/a.txt"
+        let fm = "${nested}/m.txt"
+        let fz = "${nested}/z.txt"
+        let fl = "${nested}/link.txt"
+
+        assert os_layer.fileio.write_file_atomic(fa, b"v1-hello\n", true) is .Ok(_)
+        assert !os_layer.fileio.file_exists("${fa}~")
+        assert_read_eq(fa, b"v1-hello\n")
+
+        // Second atomic write creates `a.txt~` holding v1 and updates `a.txt` to v2
+        assert os_layer.fileio.write_file_atomic(fa, b"v2-updated-content\n", true) is .Ok(_)
+        assert_read_eq(fa, b"v2-updated-content\n")
+        assert_read_eq("${fa}~", b"v1-hello\n")
+        assert !os_layer.fileio.file_exists("${nested}/.a.txt.bloodmacs.tmp")
+
+        let st_a = match os_layer.fileio.file_stat(fa) {
+            .Ok(st) => st,
+            .Err(_) => {
+                assert false
+                std.sys.Fs.stat(fa)?
+            },
+        }
+        assert st_a.kind is .File
+        assert st_a.len == 19
+        assert st_a.modified.ns > 0
+
+        // Create sibling files and symlink
+        assert os_layer.fileio.write_file_atomic(fz, b"zeta", false) is .Ok(_)
+        assert os_layer.fileio.write_file_atomic(fm, b"mid", false) is .Ok(_)
+        std.sys.Fs.symlink("a.txt", fl)?
+
+        // stat follows symlink (File, len 19), lstat does not (Symlink)
+        assert match os_layer.fileio.file_stat(fl) {
+            .Ok(st) => (st.kind is .File) && st.len == 19,
+            .Err(_) => false,
+        }
+        assert match os_layer.fileio.file_lstat(fl) {
+            .Ok(st) => st.kind is .Symlink,
+            .Err(_) => false,
+        }
+
+        // 3. directory_files (short sorted, full sorted, nosort) vs GNU Emacs 32
+        let short_sorted: Vec<str> = match os_layer.fileio.directory_files(nested, os_layer.fileio.DirListOpts { full: false, nosort: false }) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        let full_sorted: Vec<str> = match os_layer.fileio.directory_files(nested, os_layer.fileio.DirListOpts { full: true, nosort: false }) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        let short_unsorted: Vec<str> = match os_layer.fileio.directory_files(nested, os_layer.fileio.DirListOpts { full: false, nosort: true }) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert short_sorted.len() == 5
+        assert full_sorted.len() == 5
+        assert short_unsorted.len() == 5
+
+        let tn_link = match os_layer.fileio.file_truename(fl) {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert false
+                "<err>"
+            },
+        }
+
+        let em = run_emacs(
+            "(let* ((short (delete \"..\" (delete \".\" (directory-files \"${nested}\")))) (full (delq nil (mapcar (lambda (p) (unless (or (string-suffix-p \"/.\" p) (string-suffix-p \"/..\" p)) p)) (directory-files \"${nested}\" t)))) (attrs (file-attributes \"${fa}\")) (tn (file-truename \"${fl}\"))) (princ (format \"%S|%S|%d|%s\" short full (file-attribute-size attrs) tn)))",
+        )
+        assert em.code == 0
+        let bm = "${strs_to_lisp_list(short_sorted)}|${strs_to_lisp_list(full_sorted)}|${st_a.len}|${tn_link}"
+        assert bm == em.stdout
+
+        // 4. delete_file removes files, symlinks, and empty directories
+        assert os_layer.fileio.delete_file(fl) is .Ok(_)
+        assert os_layer.fileio.delete_file(fa) is .Ok(_)
+        assert os_layer.fileio.delete_file("${fa}~") is .Ok(_)
+        assert os_layer.fileio.delete_file(fm) is .Ok(_)
+        assert os_layer.fileio.delete_file(fz) is .Ok(_)
+        assert !os_layer.fileio.file_exists(fa)
+        assert os_layer.fileio.delete_file(nested) is .Ok(_)
+        assert !os_layer.fileio.file_exists(nested)
+    }
+}
+
+test "happy: os_layer.sys deterministic test layers and Host parity with GNU Emacs 32" {
+    // 1. Deterministic Env.Test + Clock.Test
+    provide { std.sys.Env.Test, std.sys.Clock.Test } {
+        assert os_layer.sys.getenv("BM_TEST_KEY") is .None
+        assert os_layer.sys.user_login_name() == "unknown"
+
+        std.sys.Env.Test.set("USER", "fallback_user")
+        assert os_layer.sys.user_login_name() == "fallback_user"
+
+        std.sys.Env.Test.set("LOGNAME", "primary_user")
+        assert os_layer.sys.user_login_name() == "primary_user"
+
+        std.sys.Env.Test.set("BM_TEST_KEY", "hello_env")
+        assert os_layer.sys.getenv("BM_TEST_KEY") == .Some("hello_env")
+
+        let m0 = os_layer.sys.monotonic_ns()
+        std.sys.Clock.Test.advance(std.time.nanos(12345))
+        let m1 = os_layer.sys.monotonic_ns()
+        assert m1 == m0 + 12345
+
+        let ct = os_layer.sys.current_time_secs_ns()
+        assert ct.1 < 1_000_000_000
+    }
+
+    // 2. Host layer + Emacs 32 system-name parity
+    provide { std.sys.Host } {
+        assert os_layer.sys.current_pid() > 0
+        assert !os_layer.sys.home_dir().is_empty()
+        assert !os_layer.sys.user_login_name().is_empty()
+        let host = os_layer.sys.system_name()
+        assert !host.is_empty()
+
+        let t0 = os_layer.sys.monotonic_ns()
+        let t1 = os_layer.sys.monotonic_ns()
+        assert t1 >= t0
+
+        let now = os_layer.sys.current_time_secs_ns()
+        assert now.0 > 1_500_000_000
+        assert now.1 < 1_000_000_000
+
+        let em = run_emacs("(princ (system-name))")
+        assert em.code == 0
+        assert host == em.stdout
+    }
+}

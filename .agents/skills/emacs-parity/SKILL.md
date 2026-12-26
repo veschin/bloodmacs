@@ -53,3 +53,10 @@ Every rule below was live-verified against `artifacts/oracle/install/bin/emacs` 
   - `overlay-properties` returns a fresh copy (`copy-sequence`).
 - **Undo limits (`undo.c:311-360`):** `undo-strong-limit` NEVER discards the most recent undo group; ONLY `undo-outer-limit` (default `24_000_000`) can drop the newest group.
 - **Batch CLI & `kill-emacs`:** `kill-emacs` bypasses both `condition-case` and `unwind-protect` (`Control.Exit(u8)`); `t`/float -> exit `0`, fixnum -> `n & 255`, string -> stderr + exit `1`; 2-arg `floor/ceiling/round/truncate` checks divisor `== 0` (`arith-error`) BEFORE `!is_finite` (`range-error`).
+
+## 6. Files, Codings & Filelock (Task 16)
+- **`detect_eol` (`coding.c:6370-6465`, `MAX_EOL_CHECK_COUNT = 3`):** Scan up to 3 EOL events. ANY bare `\n` (alone or mixed with `\r\n` / `\r`) yields Unix `.Lf` (preserving `\r` losslessly); `\r\n` mixed with lone `\r` (and no bare `\n`) yields DOS `.Crlf`; only lone `\r` yields Mac `.Cr`.
+- **`substitute-in-file-name` (`fileio.c:2040-2048`):** `/~` resets prefix ONLY when followed by `'/'` or end-of-string (so `"/tmp/~lock.foo"` stays `"/tmp/~lock.foo"`).
+- **`file-exists-p` vs `file-truename` on dangling symlinks:** `(file-exists-p dangling)` is `nil` (follows symlinks via `stat`); `(file-truename dangling)` succeeds and returns the resolved target path (matches `std.sys.Fs.resolve`).
+- **Atomic write + backup ordering:** Write & `fsync` the new sibling temp file (`OpenHow.CreateNew`) FIRST, ONLY THEN update backup `path~`, and finally `rename(tmp, path)` — so `ENOSPC`/`EIO` mid-write leaves BOTH original `path` AND prior backup `path~` 100% untouched.
+- **`.#lock` (`filelock.c:368-674`):** `unlock` verifies ownership (`I_OWN_IT`) before unlinking (never deletes a foreign live lock!); spoiled non-symlink `.#file` (e.g. a directory) or corrupt non-empty target fails `file-error` without deleting the spoiled entry; boot-time skew `> 1s` marks local locks stale even on recycled live PIDs.

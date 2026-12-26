@@ -725,6 +725,121 @@ priv fn run_blood_tprops_ov_undo(mut vm: runtime.gc.Vm, planted_slow: bool) -> R
     .Ok((tp_ns, ov_ns, undo_ns))
 }
 
+priv struct Bench16Paths {
+    base: str
+    dir10k: str
+    f50: str
+    f50_out: str
+    f50_em: str
+}
+
+priv fn cleanup_bench16(p: Bench16Paths) needs { std.sys.Fs } {
+    let _ = os_layer.fileio.delete_file(p.f50)
+    let _ = os_layer.fileio.delete_file(p.f50_out)
+    let _ = os_layer.fileio.delete_file(p.f50_em)
+    match os_layer.fileio.directory_files(p.dir10k, os_layer.fileio.DirListOpts { full: true, nosort: true }) {
+        .Ok(entries) => {
+            for e in entries {
+                let _ = os_layer.fileio.delete_file(e)
+            }
+        },
+        .Err(_) => {},
+    }
+    let _ = os_layer.fileio.delete_file(p.dir10k)
+    let _ = os_layer.fileio.delete_file(p.base)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn slow_os_burn(iters: u64, seed: u64) -> u64 {
+    let acc = seed ^ 0x9e3779b97f4a7c15
+    for i in 0..iters {
+        acc = (acc.wrapping_mul(6364136223846793005)).wrapping_add(i ^ (acc >> 33))
+    }
+    acc.black_box()
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn run_blood_os_files(
+    p: Bench16Paths,
+    planted_slow: bool
+) -> Result<(u64, u64, u64), runtime.pool.HeapError> needs { std.sys.Fs } {
+    // 1. 50 MiB zero-copy read into gap buffer + direct 2-half write out (1:1 with Emacs insert-file-contents-literally + write-region)
+    let t0 = std.perf.now_ns()
+    if planted_slow {
+        let _ = slow_os_burn(25000000, 1)
+    }
+    let raw = match os_layer.fileio.read_file_raw(p.f50) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.InvalidArgument { what: "os-read-50mb-fail" }),
+    }
+    let bt = editor.buffer.BufferTable.new()
+    let ubuf = bt.get_buffer_create_with_multibyte("*io50*", false)
+    if bt.set_buffer(ubuf) is .Err(_) {
+        return .Err(.InvalidArgument { what: "os-setbuf-fail" })
+    }
+    if bt.insert_owned_raw(move raw) is .Err(_) {
+        return .Err(.InvalidArgument { what: "os-ins50-fail" })
+    }
+    let bi = bt.current_buffer().to_u64()
+    let gs = bt.bufs[bi].gap.gap_start
+    let ge = bt.bufs[bi].gap.gap_end
+    let g_view = bt.bufs[bi].gap.buf.view_of()
+    if os_layer.fileio.write_file_direct_slices(p.f50_out, g_view[..gs], g_view[ge..]) is .Err(_) {
+        return .Err(.InvalidArgument { what: "os-write50-fail" })
+    }
+    let io_ns = std.perf.now_ns() - t0
+    let nbytes = bt.buffer_size()
+    let _ = nbytes.black_box()
+    if nbytes != 52428800 {
+        return .Err(.InvalidArgument { what: "os-len50-mismatch" })
+    }
+
+    // 2. directory-files on 10,000-entry directory (sorted, matching Emacs directory-files!)
+    let t1 = std.perf.now_ns()
+    if planted_slow {
+        let _ = slow_os_burn(10000000, 2)
+    }
+    let entries = match os_layer.fileio.directory_files(p.dir10k, os_layer.fileio.DirListOpts { full: false, nosort: false }) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.InvalidArgument { what: "os-dir10k-fail" }),
+    }
+    let dir_ns = std.perf.now_ns() - t1
+    let _ = entries.len().black_box()
+    if entries.len() != 10000 {
+        return .Err(.InvalidArgument { what: "os-dir10k-len-mismatch" })
+    }
+
+    // 3. 100,000 expand-file-name calls across 8 realistic paths (exact checksum 12500 * 294 = 3675000!)
+    let paths: [str; 8] = [
+        "foo/bar/../baz/./qux.el",
+        "../../editor/buffer.blood",
+        "~/projects/bloodmacs/./src/../main.blood",
+        "/usr/local//share/emacs/32.0.50/lisp/./subr.el",
+        "a/b/c/d/e/../../../f.txt",
+        "./relative.txt",
+        "/abs/path/already/clean.el",
+        "~//nested/../docs/readme.md",
+    ]
+    let def_dir = "/home/user/work/bloodmacs/sub/"
+    let home = "/home/user"
+    let exp_acc: u64 = 0
+    let t2 = std.perf.now_ns()
+    for i in 0..100000 {
+        if planted_slow && (i & 1023) == 0 { let _ = slow_os_burn(500000, i) }
+        let res = os_layer.fileio.expand_file_name(paths[i & 7], def_dir, home)
+        exp_acc = exp_acc.wrapping_add(res.len())
+    }
+    let exp_ns = std.perf.now_ns() - t2
+    let _ = exp_acc.black_box()
+    if exp_acc != 3675000 {
+        return .Err(.InvalidArgument { what: "os-exp-checksum-mismatch" })
+    }
+
+    .Ok((io_ns, dir_ns, exp_ns))
+}
+
 priv fn median5(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
     let v: Vec<u64> = Vec.with_capacity(5)
     v.push(a); v.push(b); v.push(c); v.push(d); v.push(e)
@@ -951,6 +1066,64 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
     let blood_rss_kib = (std.perf.rss_bytes() ?? 0) / 1024
     let _ = vm.live_count().black_box()
 
+    // Prepare Task 16 benchmark fixtures once on /tmp (cleaned up via defer on every exit!)
+    let b16_base = "/tmp/bm-bench16-${std.perf.now_ns()}"
+    let b16_dir10k = "${b16_base}/d10k"
+    let b16_f50 = "${b16_base}/data50m.bin"
+    let b16_f50_out = "${b16_base}/out50m.bin"
+    let b16_f50_em = "${b16_base}/out50m_em.bin"
+    let b16_paths = Bench16Paths {
+        base: b16_base.clone(),
+        dir10k: b16_dir10k.clone(),
+        f50: b16_f50.clone(),
+        f50_out: b16_f50_out.clone(),
+        f50_em: b16_f50_em.clone(),
+    }
+    defer cleanup_bench16(b16_paths)
+    if os_layer.fileio.make_dir_all(b16_dir10k) is .Err(_) {
+        std.sys.Stdio.eprintln("ERR: mkdir bench16")
+        return 2
+    }
+    let buf50 = std.bytes.Bytes.with_capacity(52428800)
+    let pat64 = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n"
+    for _ in 0..819200 {
+        buf50.push_bytes(pat64)
+    }
+    if os_layer.fileio.write_file_direct(b16_f50, buf50.view_of()) is .Err(_) {
+        std.sys.Stdio.eprintln("ERR: write 50mb fixture")
+        return 2
+    }
+    buf50.clear()
+    let empty_slice = b""
+    for i in 0..10000 {
+        let fp = "${b16_dir10k}/f-${i}.txt"
+        if os_layer.fileio.write_file_direct(fp, empty_slice) is .Err(_) {
+            std.sys.Stdio.eprintln("ERR: write dir10k fixture")
+            return 2
+        }
+    }
+    // Warmup + 5 Blood runs for Task 16 OS/fileio
+    match run_blood_os_files(b16_paths, false) {
+        .Ok(_) => (),
+        .Err(_) => { std.sys.Stdio.eprintln("ERR: os warmup"); return 2 },
+    }
+    let bio50: [u64; 5] = [0; 5]
+    let bd10k: [u64; 5] = [0; 5]
+    let bexp: [u64; 5] = [0; 5]
+    for k in 0..5 {
+        match run_blood_os_files(b16_paths, planted_slow) {
+            .Ok(or) => {
+                bio50[k] = or.0
+                bd10k[k] = or.1
+                bexp[k] = or.2
+            },
+            .Err(_) => { std.sys.Stdio.eprintln("ERR: os loop"); return 2 },
+        }
+    }
+    let blood_io50_ns = median5(bio50[0], bio50[1], bio50[2], bio50[3], bio50[4])
+    let blood_dir10k_ns = median5(bd10k[0], bd10k[1], bd10k[2], bd10k[3], bd10k[4])
+    let blood_exp_ns = median5(bexp[0], bexp[1], bexp[2], bexp[3], bexp[4])
+
     let blood_alloc_ns = median5(ba[0], ba[1], ba[2], ba[3], ba[4])
     let blood_walk_ns = median5(bw[0], bw[1], bw[2], bw[3], bw[4])
     let blood_gc_ns = median5(bg[0], bg[1], bg[2], bg[3], bg[4])
@@ -1031,6 +1204,19 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
     let em_un_ns = parse_u64_line(em_txt, "emacs_un_ns=")
     let em_rss_kib = parse_u64_line(em_txt, "emacs_rss_kib=")
 
+    // Task 16 OS/fileio GNU Emacs 32.0.50 byte-compiled oracle on the EXACT same 50 MiB file & 10k dir!
+    let elisp_os = "(let ((lexical-binding t)) (require 'bytecomp) (let ((fn (byte-compile (lambda (f50 fout d10k) (let ((paths (vector \"foo/bar/../baz/./qux.el\" \"../../editor/buffer.blood\" \"~/projects/bloodmacs/./src/../main.blood\" \"/usr/local//share/emacs/32.0.50/lisp/./subr.el\" \"a/b/c/d/e/../../../f.txt\" \"./relative.txt\" \"/abs/path/already/clean.el\" \"~//nested/../docs/readme.md\")) (defdir \"/home/user/work/bloodmacs/sub/\") (io nil) (d10 nil) (ex nil)) (dotimes (_ 5) (let ((t0 (float-time))) (with-temp-buffer (set-buffer-multibyte nil) (insert-file-contents-literally f50) (write-region (point-min) (point-max) fout nil 'silent)) (push (truncate (* 1e9 (- (float-time) t0))) io)) (let ((t1 (float-time))) (length (directory-files d10k nil nil nil)) (push (truncate (* 1e9 (- (float-time) t1))) d10)) (let ((acc 0) (t2 (float-time))) (dotimes (i 100000) (setq acc (+ acc (length (expand-file-name (aref paths (logand i 7)) defdir))))) (push (truncate (* 1e9 (- (float-time) t2))) ex))) (list (nth 2 (sort io #'<)) (nth 2 (sort d10 #'<)) (nth 2 (sort ex #'<)))))))) (let ((process-environment (cons \"HOME=/home/user\" process-environment))) (funcall fn \"${b16_f50}\" \"${b16_f50_em}\" \"${b16_dir10k}\") (let ((r (funcall fn \"${b16_f50}\" \"${b16_f50_em}\" \"${b16_dir10k}\"))) (princ (format \"emacs_io50_ns=%d\\nemacs_dir10k_ns=%d\\nemacs_exp_ns=%d\\n\" (nth 0 r) (nth 1 r) (nth 2 r)))))))"
+    let cmd_os = std.sys.command("artifacts/oracle/install/bin/emacs")
+    cmd_os.args.push("-Q")
+    cmd_os.args.push("--batch")
+    cmd_os.args.push("--eval")
+    cmd_os.args.push(elisp_os)
+    let out_os = std.sys.Process.run(cmd_os)?
+    let _ = os_layer.fileio.delete_file(b16_f50_em)
+    let em_io50_ns = parse_u64_line(out_os.stdout, "emacs_io50_ns=")
+    let em_dir10k_ns = parse_u64_line(out_os.stdout, "emacs_dir10k_ns=")
+    let em_exp_ns = parse_u64_line(out_os.stdout, "emacs_exp_ns=")
+
     // Task 08 MVP-1 subprocess benchmarks: cold start (< 5 ms!) & real frozen floatfns-tests.el (29 ERT tests)
     let cold_args: [str; 4] = ["-Q", "--batch", "--eval", "(princ (+ 1 2))"]
     let blood_cold_ns = bench_subproc_median5("artifacts/tools/bloodmacs", cold_args, "3", "")?
@@ -1057,6 +1243,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         && em_mx_ns > 0 && em_ld_ns > 0
         && em_bid_ns > 0 && em_bfl_ns > 0 && em_bse_ns > 0
         && em_tp_ns > 0 && em_ov_ns > 0 && em_un_ns > 0
+        && em_io50_ns > 0 && em_dir10k_ns > 0 && em_exp_ns > 0
         && blood_cold_ns > 0 && em_cold_ns > 0 && blood_ert_ns > 0 && em_ert_ns > 0
         && em_rss_kib > 0 && blood_rss_kib > 0 && blood_eval_rss_kib > 0
         && blood_alloc_ns < em_alloc_ns
@@ -1092,6 +1279,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         && blood_tp_ns < em_tp_ns
         && blood_ov_ns < em_ov_ns
         && blood_un_ns < em_un_ns
+        && blood_io50_ns < em_io50_ns
+        && blood_dir10k_ns < em_dir10k_ns
+        && blood_exp_ns < em_exp_ns
         && blood_cold_ns < em_cold_ns
         && blood_cold_ns < 5000000
         && blood_ert_ns < em_ert_ns
@@ -1105,7 +1295,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         && blood_alloc_ns < (15 * n)
         && blood_walk_ns < (2 * n)
 
-    let report = "=== Tasks 02..08 + 13..14 bench-gate (35 workloads vs BYTE-COMPILED GNU Emacs 32.0.50, median 5) ===\n"
+    let report = "=== Tasks 02..08 + 13..14 + 16 bench-gate (38 workloads vs BYTE-COMPILED GNU Emacs 32.0.50, median 5) ===\n"
     report.push("cons_alloc_1M:        blood=${blood_alloc_ns / 1000} us (${alloc_x10 / 10}.${alloc_x10 % 10} ns/op) vs emacs=${em_alloc_ns / 1000} us (${em_alloc_x10 / 10}.${em_alloc_x10 % 10} ns/op)  ratio=${(blood_alloc_ns * 100) / (if em_alloc_ns > 0 { em_alloc_ns } else { 1 })}%\n")
     report.push("cons_walk_1M:         blood=${blood_walk_ns / 1000} us (${walk_x10 / 10}.${walk_x10 % 10} ns/op) vs emacs=${em_walk_ns / 1000} us (${em_walk_x10 / 10}.${em_walk_x10 % 10} ns/op)  ratio=${(blood_walk_ns * 100) / (if em_walk_ns > 0 { em_walk_ns } else { 1 })}%\n")
     report.push("gc_sweep_1M_dead:     blood=${blood_gc_ns / 1000} us vs emacs=${em_gc_ns / 1000} us  ratio=${(blood_gc_ns * 100) / (if em_gc_ns > 0 { em_gc_ns } else { 1 })}%\n")
@@ -1141,10 +1331,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
     report.push("tprop_put_100k:       blood=${blood_tp_ns / 1000} us vs emacs=${em_tp_ns / 1000} us  ratio=${(blood_tp_ns * 100) / (if em_tp_ns > 0 { em_tp_ns } else { 1 })}%\n")
     report.push("overlay_in_50k:       blood=${blood_ov_ns / 1000} us vs emacs=${em_ov_ns / 1000} us  ratio=${(blood_ov_ns * 100) / (if em_ov_ns > 0 { em_ov_ns } else { 1 })}%\n")
     report.push("undo_50k_cycles:      blood=${blood_un_ns / 1000} us vs emacs=${em_un_ns / 1000} us  ratio=${(blood_un_ns * 100) / (if em_un_ns > 0 { em_un_ns } else { 1 })}%\n")
+    report.push("file_io_50mb:         blood=${blood_io50_ns / 1000} us vs emacs=${em_io50_ns / 1000} us  ratio=${(blood_io50_ns * 100) / (if em_io50_ns > 0 { em_io50_ns } else { 1 })}%\n")
+    report.push("dir_files_10k:        blood=${blood_dir10k_ns / 1000} us vs emacs=${em_dir10k_ns / 1000} us  ratio=${(blood_dir10k_ns * 100) / (if em_dir10k_ns > 0 { em_dir10k_ns } else { 1 })}%\n")
+    report.push("expand_fname_100k:    blood=${blood_exp_ns / 1000} us vs emacs=${em_exp_ns / 1000} us  ratio=${(blood_exp_ns * 100) / (if em_exp_ns > 0 { em_exp_ns } else { 1 })}%\n")
     report.push("eval_rss_kib:         blood=${blood_eval_rss_kib} KiB (budget < 16384 KiB)\n")
     report.push("post_gc_rss_kib:      blood=${blood_rss_kib} KiB vs emacs=${em_rss_kib} KiB\n")
     if pass {
-        report.push("GATE: PASS (all 35 workloads + RSS strictly < 1.0x vs byte-compiled Emacs C)\n")
+        report.push("GATE: PASS (all 38 workloads + RSS strictly < 1.0x vs byte-compiled Emacs C)\n")
         std.sys.Stdio.write_out(report)?
         return 0
     }
