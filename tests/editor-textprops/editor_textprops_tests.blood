@@ -1,0 +1,1941 @@
+namespace editor_textprops_tests
+
+// TDD Bad-Paths-First + Happy-Path + Differential Oracle Test Suite for Task 14
+// (`tasks/14-textprops-overlays-undo.md`, `scenarios/14-textprops-overlays-undo.feature`)
+
+priv const EM_BIN: str = "artifacts/oracle/install/bin/emacs"
+
+priv struct EmacsRes {
+    code: i32
+    stdout: str
+    stderr: str
+}
+
+priv fn run_emacs(expr: str) -> EmacsRes needs { std.sys.Process } {
+    let cmd = std.sys.command(EM_BIN)
+    cmd.args.push("-Q")
+    cmd.args.push("--batch")
+    cmd.args.push("--eval")
+    cmd.args.push(expr.clone())
+    try {
+        let out = std.sys.Process.run(cmd)?
+        EmacsRes { code: 0, stdout: out.stdout, stderr: out.stderr }
+    } catch {
+        std.sys.Nonzero { output } => {
+            let c: i32 = match output.status {
+                .Code { code } => code.to_i32(),
+                _ => -1,
+            }
+            EmacsRes { code: c, stdout: output.stdout, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => EmacsRes { code: -2, stdout: "", stderr: "io-error" },
+    }
+}
+
+priv fn intern(mut vm: runtime.gc.Vm, name: str) -> u64 {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            runtime.value.V_NIL
+        },
+    }
+}
+
+priv fn mk_cons(mut vm: runtime.gc.Vm, car: u64, cdr: u64) -> u64 {
+    let c = vm.alloc_cons_fast(car, cdr)
+    assert c != runtime.value.V_UNBOUND
+    c
+}
+
+priv fn mk_plist1(mut vm: runtime.gc.Vm, k: u64, v: u64) -> u64 {
+    let tail = vm.alloc_cons_fast(v, runtime.value.V_NIL)
+    assert tail != runtime.value.V_UNBOUND
+    let head = vm.alloc_cons_fast(k, tail)
+    assert head != runtime.value.V_UNBOUND
+    head
+}
+
+priv fn mk_plist2(mut vm: runtime.gc.Vm, k1: u64, v1: u64, k2: u64, v2: u64) -> u64 {
+    let tail = mk_plist1(mut vm, k2, v2)
+    let c1 = mk_cons(mut vm, v1, tail)
+    mk_cons(mut vm, k1, c1)
+}
+
+priv fn mk_plist3(mut vm: runtime.gc.Vm, k1: u64, v1: u64, k2: u64, v2: u64, k3: u64, v3: u64) -> u64 {
+    let tail = mk_plist2(mut vm, k2, v2, k3, v3)
+    let c1 = mk_cons(mut vm, v1, tail)
+    mk_cons(mut vm, k1, c1)
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn opt_pos_str(v: Option<u64>) -> str {
+    match v {
+        .Some(p) => "${p}",
+        .None => "nil",
+    }
+}
+
+priv fn bool_lisp_str(b: bool) -> str {
+    if b { "t" } else { "nil" }
+}
+
+priv fn opt_val_str(vm: runtime.gc.Vm, v: Option<u64>) -> str {
+    match v {
+        .Some(val) => runtime.printer.prin1_to_str(vm, val),
+        .None => "nil",
+    }
+}
+
+priv fn ov_pair_str(tree: editor.overlay.OverlayTree, id: u32) -> str {
+    let s = editor.overlay.overlay_start(tree, id) ?? 0
+    let e = editor.overlay.overlay_end(tree, id) ?? 0
+    "(${s} . ${e})"
+}
+
+priv fn ov_tags_str(vm: runtime.gc.Vm, tree: editor.overlay.OverlayTree, ids: [u32], tag_sym: u64) -> str {
+    let tags: Vec<i64> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let v = editor.overlay.overlay_get(vm, tree, ids[i], tag_sym)
+        if runtime.value.is_fix(v) {
+            tags.push(runtime.value.as_fix(v))
+        }
+    }
+    // Insertion sort ascending to match Emacs `(sort ... #'<)`
+    if tags.len() > 1 {
+        for i in 1..tags.len() {
+            let key = tags[i]
+            let j = i
+            while j > 0 && tags[j - 1] > key {
+                tags[j] = tags[j - 1]
+                j -= 1
+            }
+            tags[j] = key
+        }
+    }
+    if tags.is_empty() {
+        return "nil"
+    }
+    let s = "("
+    for i in 0..tags.len() {
+        if i > 0 {
+            s = "${s} "
+        }
+        s = "${s}${tags[i]}"
+    }
+    "${s})"
+}
+
+@overflow(wrap)
+priv fn next_lcg(seed: u64) -> u64 {
+    seed * 6364136223846793005 + 1442695040888963407
+}
+
+priv fn apply_undo_entry(
+    mut vm: runtime.gc.Vm,
+    mut table: editor.buffer.BufferTable,
+    mut tree: editor.intervals.IntervalTree,
+    buf_id: u32,
+    e: editor.undo.UndoEntry,
+) {
+    match e {
+        .Boundary => (),
+        .Point(pt) => {
+            let _ = table.goto_char(pt)
+        },
+        .Insert { beg, end } => {
+            assert table.delete_region(beg, end) is .Ok(_)
+            editor.intervals.on_delete(vm, mut tree, beg, end)
+            assert editor.intervals.verify_invariants(vm, tree)
+        },
+        .Delete { pos, text, was_before_point } => {
+            let _ = table.goto_char(pos)
+            let before_chars = table.buffer_size()
+            assert table.insert(text.view_of()) is .Ok(_)
+            let added_chars = table.buffer_size() - before_chars
+            editor.intervals.on_insert(
+                mut tree,
+                pos,
+                added_chars,
+                editor.intervals.StickyFlags { front_sticky: false, rear_nonsticky: false },
+            )
+            assert editor.intervals.verify_invariants(vm, tree)
+            if !was_before_point {
+                let _ = table.goto_char(pos)
+            }
+        },
+        .MarkerAdj { marker_id, delta } => {
+            let cur = table.markers.charpos(marker_id)
+            let target = if delta >= 0 {
+                cur + delta.to_u64()
+            } else {
+                let mag = (-delta).to_u64()
+                if cur > mag { cur - mag } else { 1 }
+            }
+            assert table.set_marker(marker_id, buf_id, target) is .Ok(_)
+        },
+        .PropChange { beg, end, prop, old_val } => {
+            if old_val == runtime.value.V_NIL {
+                assert editor.intervals.remove_text_property(mut vm, mut tree, beg, end, prop) is .Ok(_)
+            } else {
+                assert editor.intervals.put_text_property(mut vm, mut tree, beg, end, prop, old_val) is .Ok(_)
+            }
+            assert editor.intervals.verify_invariants(vm, tree)
+        },
+    }
+}
+
+priv fn apply_undo_group(
+    mut vm: runtime.gc.Vm,
+    mut table: editor.buffer.BufferTable,
+    mut tree: editor.intervals.IntervalTree,
+    buf_id: u32,
+    mut log: editor.undo.UndoLog,
+) -> bool {
+    let group: Vec<editor.undo.UndoEntry> = Vec.with_capacity(16)
+    if !log.pop_undo_group(mut group) {
+        return false
+    }
+    for i in 0..group.len() {
+        apply_undo_entry(mut vm, mut table, mut tree, buf_id, group[i])
+    }
+    true
+}
+
+// Helper exercising real `BufferTable.save_restriction_save`/`restore` + `save_excursion_save`/`restore`
+// unwind on error with overlays.
+priv fn narrowed_overlay_edit_with_error(
+    mut table: editor.buffer.BufferTable,
+    mut ov_tree: editor.overlay.OverlayTree,
+) -> Result<(), editor.buffer.BufferError> {
+    let se = table.save_excursion_save()
+    let sr = table.save_restriction_save()
+    let inner_res = narrowed_overlay_edit_body(mut table, mut ov_tree)
+    table.save_restriction_restore(sr)
+    table.save_excursion_restore(se)
+    inner_res
+}
+
+priv fn narrowed_overlay_edit_body(
+    mut table: editor.buffer.BufferTable,
+    mut ov_tree: editor.overlay.OverlayTree,
+) -> Result<(), editor.buffer.BufferError> {
+    table.narrow_to_region(20, 40)?
+    let _ = table.goto_char(25)
+    table.insert_str("ABC")?
+    editor.overlay.on_insert(mut ov_tree, 25, 3)
+    // Out-of-narrowing delete must fail with ArgsOutOfRange!
+    table.delete_region(5, 10)
+}
+
+// =========================================================================
+// BAD PATH 1: IntervalTree Text Properties, Sticky Flags & Rapid Edits
+// =========================================================================
+
+test "bad: IntervalTree put/remove/set/get/at, copy-on-write safety, coalescing, and property change scans" {
+    let vm = runtime.gc.Vm.new(65536)
+    let face = intern(mut vm, "face")
+    let help = intern(mut vm, "help-echo")
+    let cat = intern(mut vm, "category")
+    let bold = intern(mut vm, "bold")
+    let italic = intern(mut vm, "italic")
+    let tip = intern(mut vm, "tip")
+    let c1 = intern(mut vm, "c1")
+
+    // Empty tree invariants and queries (both without and with non-zero limits)
+    let empty = editor.intervals.IntervalTree.new()
+    assert empty.is_empty()
+    assert empty.total_len() == 0
+    assert empty.node_count() == 0
+    assert empty.height() == 0
+    assert editor.intervals.verify_invariants(vm, empty)
+    assert editor.intervals.text_properties_at(empty, 1) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, empty, 1, face) == runtime.value.V_NIL
+    assert editor.intervals.next_single_property_change(vm, empty, 1, face, 0) is .None
+    assert editor.intervals.previous_single_property_change(vm, empty, 1, face, 0) is .None
+    assert editor.intervals.next_property_change(vm, empty, 1, 0) is .None
+    assert editor.intervals.previous_property_change(vm, empty, 1, 0) is .None
+    assert match editor.intervals.next_single_property_change(vm, empty, 1, face, 5) { .Some(p) => p == 5, .None => false }
+    assert match editor.intervals.previous_single_property_change(vm, empty, 1, face, 1) { .Some(p) => p == 1, .None => false }
+    assert match editor.intervals.next_property_change(vm, empty, 1, 5) { .Some(p) => p == 5, .None => false }
+    assert match editor.intervals.previous_property_change(vm, empty, 1, 1) { .Some(p) => p == 1, .None => false }
+
+    // Initialize [1..21) (20 chars)
+    let tree = editor.intervals.IntervalTree.with_len(20)
+    assert !tree.is_empty()
+    assert tree.total_len() == 20
+    assert tree.node_count() == 1
+    assert editor.intervals.verify_invariants(vm, tree)
+
+    // Overlapping put_text_property across sub-ranges:
+    // [1..4): nil
+    // [4..8): (face bold)
+    // [8..12): (help tip face bold)
+    // [12..16): (help tip)
+    // [16..21): nil
+    assert editor.intervals.put_text_property(mut vm, mut tree, 4, 12, face, bold) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, tree)
+    assert tree.node_count() == 3
+
+    assert editor.intervals.put_text_property(mut vm, mut tree, 8, 16, help, tip) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, tree)
+    assert tree.node_count() == 5
+
+    // Verify COW: updating face on [6..10) to italic does NOT mutate [4..6) or [10..12)!
+    assert editor.intervals.put_text_property(mut vm, mut tree, 6, 10, face, italic) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, tree)
+    assert editor.intervals.get_text_property(vm, tree, 3, face) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, tree, 4, face) == bold
+    assert editor.intervals.get_text_property(vm, tree, 5, face) == bold
+    assert editor.intervals.get_text_property(vm, tree, 6, face) == italic
+    assert editor.intervals.get_text_property(vm, tree, 9, face) == italic
+    assert editor.intervals.get_text_property(vm, tree, 10, face) == bold
+    assert editor.intervals.get_text_property(vm, tree, 11, face) == bold
+    assert editor.intervals.get_text_property(vm, tree, 12, face) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, tree, 7, help) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, tree, 8, help) == tip
+    assert editor.intervals.get_text_property(vm, tree, 15, help) == tip
+    assert editor.intervals.get_text_property(vm, tree, 16, help) == runtime.value.V_NIL
+    assert editor.intervals.text_properties_at(tree, 0) == runtime.value.V_NIL
+    assert editor.intervals.text_properties_at(tree, 21) == runtime.value.V_NIL
+
+    // Verify next_single_property_change & previous_single_property_change (GNU Emacs 32 limit rules!)
+    assert match editor.intervals.next_single_property_change(vm, tree, 1, face, 0) { .Some(p) => p == 4, .None => false }
+    assert match editor.intervals.next_single_property_change(vm, tree, 4, face, 0) { .Some(p) => p == 6, .None => false }
+    assert match editor.intervals.next_single_property_change(vm, tree, 6, face, 0) { .Some(p) => p == 10, .None => false }
+    assert match editor.intervals.next_single_property_change(vm, tree, 10, face, 0) { .Some(p) => p == 12, .None => false }
+    assert editor.intervals.next_single_property_change(vm, tree, 12, face, 0) is .None
+    // Limit stops before change
+    assert match editor.intervals.next_single_property_change(vm, tree, 1, face, 3) { .Some(p) => p == 3, .None => false }
+    // GNU Emacs 32: forward scan with limit <= pos returns .Some(limit), NOT .None!
+    assert match editor.intervals.next_single_property_change(vm, tree, 5, face, 5) { .Some(p) => p == 5, .None => false }
+    assert match editor.intervals.next_single_property_change(vm, tree, 5, face, 3) { .Some(p) => p == 3, .None => false }
+    // Limit after last change (including limit > Z) returns .Some(limit)
+    assert match editor.intervals.next_single_property_change(vm, tree, 12, face, 18) { .Some(p) => p == 18, .None => false }
+    assert match editor.intervals.next_single_property_change(vm, tree, 12, face, 30) { .Some(p) => p == 30, .None => false }
+    assert match editor.intervals.next_single_property_change(vm, tree, 21, face, 30) { .Some(p) => p == 30, .None => false }
+
+    // previous_single_property_change (GNU Emacs 32 limit rules!)
+    assert match editor.intervals.previous_single_property_change(vm, tree, 21, face, 0) { .Some(p) => p == 12, .None => false }
+    assert match editor.intervals.previous_single_property_change(vm, tree, 12, face, 0) { .Some(p) => p == 10, .None => false }
+    assert match editor.intervals.previous_single_property_change(vm, tree, 10, face, 0) { .Some(p) => p == 6, .None => false }
+    assert match editor.intervals.previous_single_property_change(vm, tree, 6, face, 0) { .Some(p) => p == 4, .None => false }
+    assert editor.intervals.previous_single_property_change(vm, tree, 4, face, 0) is .None
+    assert match editor.intervals.previous_single_property_change(vm, tree, 21, face, 15) { .Some(p) => p == 15, .None => false }
+    // GNU Emacs 32: backward scan with limit >= pos returns .Some(limit), NOT .None!
+    assert match editor.intervals.previous_single_property_change(vm, tree, 5, face, 5) { .Some(p) => p == 5, .None => false }
+    assert match editor.intervals.previous_single_property_change(vm, tree, 5, face, 8) { .Some(p) => p == 8, .None => false }
+    assert match editor.intervals.previous_single_property_change(vm, tree, 1, face, 1) { .Some(p) => p == 1, .None => false }
+
+    // next_property_change & previous_property_change stop at ANY interval boundary (4, 6, 8, 10, 12, 16)
+    assert match editor.intervals.next_property_change(vm, tree, 1, 0) { .Some(p) => p == 4, .None => false }
+    assert match editor.intervals.next_property_change(vm, tree, 6, 0) { .Some(p) => p == 8, .None => false }
+    assert match editor.intervals.next_property_change(vm, tree, 12, 0) { .Some(p) => p == 16, .None => false }
+    assert editor.intervals.next_property_change(vm, tree, 16, 0) is .None
+    assert match editor.intervals.next_property_change(vm, tree, 16, 19) { .Some(p) => p == 19, .None => false }
+    assert match editor.intervals.next_property_change(vm, tree, 5, 5) { .Some(p) => p == 5, .None => false }
+    assert match editor.intervals.next_property_change(vm, tree, 5, 3) { .Some(p) => p == 3, .None => false }
+    assert match editor.intervals.next_property_change(vm, tree, 16, 30) { .Some(p) => p == 30, .None => false }
+
+    assert match editor.intervals.previous_property_change(vm, tree, 21, 0) { .Some(p) => p == 16, .None => false }
+    assert match editor.intervals.previous_property_change(vm, tree, 16, 0) { .Some(p) => p == 12, .None => false }
+    assert match editor.intervals.previous_property_change(vm, tree, 12, 0) { .Some(p) => p == 10, .None => false }
+    assert match editor.intervals.previous_property_change(vm, tree, 10, 0) { .Some(p) => p == 8, .None => false }
+    assert match editor.intervals.previous_property_change(vm, tree, 8, 0) { .Some(p) => p == 6, .None => false }
+    assert match editor.intervals.previous_property_change(vm, tree, 6, 0) { .Some(p) => p == 4, .None => false }
+    assert editor.intervals.previous_property_change(vm, tree, 4, 0) is .None
+    assert editor.intervals.previous_property_change(vm, tree, 1, 0) is .None
+    assert match editor.intervals.previous_property_change(vm, tree, 21, 18) { .Some(p) => p == 18, .None => false }
+    assert match editor.intervals.previous_property_change(vm, tree, 5, 5) { .Some(p) => p == 5, .None => false }
+    assert match editor.intervals.previous_property_change(vm, tree, 5, 8) { .Some(p) => p == 8, .None => false }
+
+    // Coalescing on put_text_property: restoring [6..10) to bold merges [4..6)+[6..8) and [8..10)+[10..12)
+    assert editor.intervals.put_text_property(mut vm, mut tree, 6, 10, face, bold) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, tree)
+    assert tree.node_count() == 5
+
+    // Coalescing on remove_text_property: removing help & face collapses back to 1 single nil interval!
+    assert editor.intervals.remove_text_property(mut vm, mut tree, 1, 21, help) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, tree)
+    assert tree.node_count() == 3
+    assert editor.intervals.remove_text_property(mut vm, mut tree, 4, 12, face) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, tree)
+    assert tree.node_count() == 1
+    assert editor.intervals.text_properties_at(tree, 1) == runtime.value.V_NIL
+    assert editor.intervals.text_properties_at(tree, 20) == runtime.value.V_NIL
+
+    // set_text_properties collapsing multiple intervals and coalescing with both sides
+    let pl_c1 = mk_plist1(mut vm, cat, c1)
+    editor.intervals.set_text_properties(vm, mut tree, 1, 21, pl_c1)
+    assert editor.intervals.verify_invariants(vm, tree)
+    assert tree.node_count() == 1
+    assert editor.intervals.put_text_property(mut vm, mut tree, 5, 15, face, bold) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, tree)
+    assert tree.node_count() == 3
+    // Replace [5..15) back to pl_c1 -> must coalesce with [1..5) AND [15..21) into 1 node!
+    let pl_c1_copy = mk_plist1(mut vm, cat, c1)
+    assert editor.intervals.plists_eq(vm, pl_c1, pl_c1_copy)
+    editor.intervals.set_text_properties(vm, mut tree, 5, 15, pl_c1_copy)
+    assert editor.intervals.verify_invariants(vm, tree)
+    assert tree.node_count() == 1
+    assert editor.intervals.get_text_property(vm, tree, 10, cat) == c1
+    assert editor.intervals.get_text_property(vm, tree, 10, face) == runtime.value.V_NIL
+}
+
+test "bad: IntervalTree all 4 StickyFlags combinations, on_insert_props, on_delete, and rapid edit stress synced with BufferTable" {
+    let vm = runtime.gc.Vm.new(131072)
+    let k = intern(mut vm, "k")
+    let va = intern(mut vm, "a")
+    let vb = intern(mut vm, "b")
+    let vc = intern(mut vm, "c")
+
+    let f_default = editor.intervals.StickyFlags { front_sticky: false, rear_nonsticky: false }
+    let f_front = editor.intervals.StickyFlags { front_sticky: true, rear_nonsticky: false }
+    let f_rear_ns = editor.intervals.StickyFlags { front_sticky: false, rear_nonsticky: true }
+    let f_both = editor.intervals.StickyFlags { front_sticky: true, rear_nonsticky: true }
+
+    // 1. Default (front_sticky=false, rear_nonsticky=false):
+    // [1..4): a, [4..7): b
+    let t1 = editor.intervals.IntervalTree.with_len(6)
+    assert editor.intervals.put_text_property(mut vm, mut t1, 1, 4, k, va) is .Ok(_)
+    assert editor.intervals.put_text_property(mut vm, mut t1, 4, 7, k, vb) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, t1)
+    // BOB insert: does NOT inherit front -> nil
+    editor.intervals.on_insert(mut t1, 1, 2, f_default)
+    assert editor.intervals.verify_invariants(vm, t1)
+    assert editor.intervals.get_text_property(vm, t1, 1, k) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, t1, 3, k) == va
+    // Boundary between a [3..6) and b [6..9): inherits left (a)
+    editor.intervals.on_insert(mut t1, 6, 2, f_default)
+    assert editor.intervals.verify_invariants(vm, t1)
+    assert editor.intervals.get_text_property(vm, t1, 6, k) == va
+    assert editor.intervals.get_text_property(vm, t1, 8, k) == vb
+    // EOF insert: inherits rear (b)
+    editor.intervals.on_insert(mut t1, t1.total_len() + 1, 2, f_default)
+    assert editor.intervals.verify_invariants(vm, t1)
+    assert editor.intervals.get_text_property(vm, t1, t1.total_len(), k) == vb
+
+    // 2. Front-sticky only (front_sticky=true, rear_nonsticky=false):
+    let t2 = editor.intervals.IntervalTree.with_len(6)
+    assert editor.intervals.put_text_property(mut vm, mut t2, 1, 4, k, va) is .Ok(_)
+    assert editor.intervals.put_text_property(mut vm, mut t2, 4, 7, k, vb) is .Ok(_)
+    // BOB insert: inherits front (a)!
+    editor.intervals.on_insert(mut t2, 1, 2, f_front)
+    assert editor.intervals.verify_invariants(vm, t2)
+    assert editor.intervals.get_text_property(vm, t2, 1, k) == va
+    assert t2.node_count() == 2
+    // Boundary between nil [1..3) and b [3..6): inherits right (b) when left is nil!
+    let t2b = editor.intervals.IntervalTree.with_len(6)
+    assert editor.intervals.put_text_property(mut vm, mut t2b, 4, 7, k, vb) is .Ok(_)
+    editor.intervals.on_insert(mut t2b, 4, 2, f_front)
+    assert editor.intervals.verify_invariants(vm, t2b)
+    assert editor.intervals.get_text_property(vm, t2b, 3, k) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, t2b, 4, k) == vb
+    assert editor.intervals.get_text_property(vm, t2b, 5, k) == vb
+
+    // 3. Rear-nonsticky only (front_sticky=false, rear_nonsticky=true):
+    let t3 = editor.intervals.IntervalTree.with_len(6)
+    assert editor.intervals.put_text_property(mut vm, mut t3, 1, 4, k, va) is .Ok(_)
+    assert editor.intervals.put_text_property(mut vm, mut t3, 4, 7, k, vb) is .Ok(_)
+    // Boundary between a [1..4) and b [4..7): inserts nil gap!
+    editor.intervals.on_insert(mut t3, 4, 2, f_rear_ns)
+    assert editor.intervals.verify_invariants(vm, t3)
+    assert editor.intervals.get_text_property(vm, t3, 3, k) == va
+    assert editor.intervals.get_text_property(vm, t3, 4, k) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, t3, 5, k) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, t3, 6, k) == vb
+    // Strictly inside a [1..4) at pos 2: splits into [1..2):a [2..3):nil [3..5):a
+    editor.intervals.on_insert(mut t3, 2, 1, f_rear_ns)
+    assert editor.intervals.verify_invariants(vm, t3)
+    assert editor.intervals.get_text_property(vm, t3, 1, k) == va
+    assert editor.intervals.get_text_property(vm, t3, 2, k) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, t3, 3, k) == va
+    // EOF insert: does NOT inherit rear (b) -> nil!
+    editor.intervals.on_insert(mut t3, t3.total_len() + 1, 2, f_rear_ns)
+    assert editor.intervals.verify_invariants(vm, t3)
+    assert editor.intervals.get_text_property(vm, t3, t3.total_len(), k) == runtime.value.V_NIL
+
+    // 4. Both front_sticky=true & rear_nonsticky=true:
+    let t4 = editor.intervals.IntervalTree.with_len(6)
+    assert editor.intervals.put_text_property(mut vm, mut t4, 1, 4, k, va) is .Ok(_)
+    assert editor.intervals.put_text_property(mut vm, mut t4, 4, 7, k, vb) is .Ok(_)
+    // Boundary between a [1..4) and b [4..7): inherits right (b)!
+    editor.intervals.on_insert(mut t4, 4, 2, f_both)
+    assert editor.intervals.verify_invariants(vm, t4)
+    assert editor.intervals.get_text_property(vm, t4, 3, k) == va
+    assert editor.intervals.get_text_property(vm, t4, 4, k) == vb
+    assert editor.intervals.get_text_property(vm, t4, 5, k) == vb
+    // BOB inherits front (a), EOF does NOT inherit rear (nil)
+    editor.intervals.on_insert(mut t4, 1, 1, f_both)
+    assert editor.intervals.verify_invariants(vm, t4)
+    assert editor.intervals.get_text_property(vm, t4, 1, k) == va
+    editor.intervals.on_insert(mut t4, t4.total_len() + 1, 1, f_both)
+    assert editor.intervals.verify_invariants(vm, t4)
+    assert editor.intervals.get_text_property(vm, t4, t4.total_len(), k) == runtime.value.V_NIL
+
+    // 5. on_insert_props & on_delete coalescing (including two separately constructed equal plists!)
+    let pl_a = mk_plist1(mut vm, k, va)
+    let pl_a_sep = mk_plist1(mut vm, k, va)
+    assert pl_a != pl_a_sep
+    let pl_b = mk_plist1(mut vm, k, vb)
+    let t5 = editor.intervals.IntervalTree.new()
+    editor.intervals.on_insert_props(vm, mut t5, 1, 5, pl_a)
+    assert editor.intervals.verify_invariants(vm, t5) && t5.node_count() == 1
+    // Insert pl_b strictly inside pl_a -> 3 intervals: [1..3):a [3..6):b [6..9):a
+    editor.intervals.on_insert_props(vm, mut t5, 3, 3, pl_b)
+    assert editor.intervals.verify_invariants(vm, t5) && t5.node_count() == 3
+    // Replace right span with distinct-address equal plist pl_a_sep, then delete middle [3..6) -> must coalesce!
+    editor.intervals.set_text_properties(vm, mut t5, 6, 9, pl_a_sep)
+    assert t5.node_count() == 3
+    editor.intervals.on_delete(vm, mut t5, 3, 6)
+    assert editor.intervals.verify_invariants(vm, t5) && t5.node_count() == 1 && t5.total_len() == 5
+    // Multi-interval delete leaving two distinct-address equal plists on left & right -> must coalesce!
+    editor.intervals.on_insert_props(vm, mut t5, 3, 2, pl_b)
+    editor.intervals.on_insert_props(vm, mut t5, 5, 2, runtime.value.V_NIL)
+    editor.intervals.set_text_properties(vm, mut t5, 7, 10, pl_a_sep)
+    assert editor.intervals.verify_invariants(vm, t5) && t5.node_count() == 4
+    editor.intervals.on_delete(vm, mut t5, 2, 8) // deletes tail of left pl_a, all of pl_b + nil, head of right pl_a_sep
+    assert editor.intervals.verify_invariants(vm, t5) && t5.node_count() == 1 && t5.total_len() == 3
+    // Delete entire buffer
+    editor.intervals.on_delete(vm, mut t5, 1, 4)
+    assert editor.intervals.verify_invariants(vm, t5) && t5.is_empty() && t5.total_len() == 0
+
+    // 6. Rapid edit stress (320 rounds synced with BufferTable, cycling all 4 StickyFlags + put/remove/delete)
+    let table = editor.buffer.BufferTable.new()
+    let stress = editor.intervals.IntervalTree.new()
+    let seed: u64 = 0x9E3779B97F4A7C15
+    for step in 0..320u64 {
+        seed = next_lcg(seed)
+        let op = (seed >> 16) % 5
+        let sz = table.buffer_size()
+        if sz < 20 || op == 0 {
+            let pos = if sz == 0 { 1 } else { 1 + ((seed >> 24) % (sz + 1)) }
+            let flags = match step % 4 {
+                0 => f_default,
+                1 => f_front,
+                2 => f_rear_ns,
+                _ => f_both,
+            }
+            let _ = table.goto_char(pos)
+            assert table.insert_str("abcd") is .Ok(_)
+            editor.intervals.on_insert(mut stress, pos, 4, flags)
+        } else if op == 1 {
+            let pos = 1 + ((seed >> 24) % (sz + 1))
+            let _ = table.goto_char(pos)
+            assert table.insert_str("XY") is .Ok(_)
+            let pl = if (step & 1) == 0 { pl_a } else { pl_b }
+            editor.intervals.on_insert_props(vm, mut stress, pos, 2, pl)
+        } else if op == 2 {
+            let s = 1 + ((seed >> 24) % sz)
+            let span = 1 + ((seed >> 32) % 12)
+            let e = if s + span <= sz + 1 { s + span } else { sz + 1 }
+            let val = match step % 3 {
+                0 => va,
+                1 => vb,
+                _ => vc,
+            }
+            assert editor.intervals.put_text_property(mut vm, mut stress, s, e, k, val) is .Ok(_)
+        } else if op == 3 {
+            let s = 1 + ((seed >> 24) % sz)
+            let span = 1 + ((seed >> 32) % 10)
+            let e = if s + span <= sz + 1 { s + span } else { sz + 1 }
+            assert editor.intervals.remove_text_property(mut vm, mut stress, s, e, k) is .Ok(_)
+        } else {
+            let s = 1 + ((seed >> 24) % sz)
+            let span = 1 + ((seed >> 32) % 6)
+            let e = if s + span <= sz + 1 { s + span } else { sz + 1 }
+            assert table.delete_region(s, e) is .Ok(_)
+            editor.intervals.on_delete(vm, mut stress, s, e)
+        }
+        assert stress.total_len() == table.buffer_size()
+        assert editor.intervals.verify_invariants(vm, stress)
+        assert stress.height() <= 16
+    }
+}
+
+test "bad: IntervalTree reversed ranges, duplicate-key plists_eq/remove, plist-driven on_insert_sticky, and OOM propagation" {
+    let vm = runtime.gc.Vm.new(65536)
+    let a = intern(mut vm, "a")
+    let b = intern(mut vm, "b")
+    let c = intern(mut vm, "c")
+    let sym_fs = intern(mut vm, "front-sticky")
+    let sym_rns = intern(mut vm, "rear-nonsticky")
+
+    // 1. Reversed (start > end) swapping on put_text_property, remove_text_property, and set_text_properties
+    let t_rev = editor.intervals.IntervalTree.with_len(10)
+    assert editor.intervals.put_text_property(mut vm, mut t_rev, 9, 4, a, runtime.value.mk_fix(1)) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, t_rev)
+    assert editor.intervals.get_text_property(vm, t_rev, 3, a) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, t_rev, 4, a) == runtime.value.mk_fix(1)
+    assert editor.intervals.get_text_property(vm, t_rev, 8, a) == runtime.value.mk_fix(1)
+    assert editor.intervals.get_text_property(vm, t_rev, 9, a) == runtime.value.V_NIL
+
+    assert editor.intervals.remove_text_property(mut vm, mut t_rev, 7, 5, a) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, t_rev)
+    assert editor.intervals.get_text_property(vm, t_rev, 4, a) == runtime.value.mk_fix(1)
+    assert editor.intervals.get_text_property(vm, t_rev, 5, a) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, t_rev, 6, a) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, t_rev, 7, a) == runtime.value.mk_fix(1)
+
+    let pl_b2 = mk_plist1(mut vm, b, runtime.value.mk_fix(2))
+    editor.intervals.set_text_properties(vm, mut t_rev, 8, 3, pl_b2)
+    assert editor.intervals.verify_invariants(vm, t_rev)
+    assert editor.intervals.get_text_property(vm, t_rev, 2, b) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, t_rev, 3, b) == runtime.value.mk_fix(2)
+    assert editor.intervals.get_text_property(vm, t_rev, 7, b) == runtime.value.mk_fix(2)
+    assert editor.intervals.get_text_property(vm, t_rev, 7, a) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, t_rev, 8, a) == runtime.value.mk_fix(1)
+
+    // 2. Duplicate-key plists_eq & remove_text_property removing ALL occurrences
+    let p_dup = mk_plist3(mut vm, a, runtime.value.mk_fix(1), b, runtime.value.mk_fix(2), a, runtime.value.mk_fix(99))
+    let p_clean = mk_plist2(mut vm, b, runtime.value.mk_fix(2), a, runtime.value.mk_fix(1))
+    let p_wrong = mk_plist2(mut vm, a, runtime.value.mk_fix(99), b, runtime.value.mk_fix(2))
+    assert editor.intervals.plists_eq(vm, p_dup, p_clean)
+    assert editor.intervals.plists_eq(vm, p_clean, p_dup)
+    assert !editor.intervals.plists_eq(vm, p_dup, p_wrong)
+    assert !editor.intervals.plists_eq(vm, p_wrong, p_dup)
+
+    let t_dup = editor.intervals.IntervalTree.with_len(10)
+    editor.intervals.set_text_properties(vm, mut t_dup, 2, 8, p_dup)
+    assert editor.intervals.get_text_property(vm, t_dup, 4, a) == runtime.value.mk_fix(1)
+    assert editor.intervals.remove_text_property(mut vm, mut t_dup, 2, 8, a) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, t_dup)
+    // Both occurrences of `a` must be removed (99 must NOT resurface!), while `b` remains 2!
+    assert editor.intervals.get_text_property(vm, t_dup, 4, a) == runtime.value.V_NIL
+    assert editor.intervals.get_text_property(vm, t_dup, 4, b) == runtime.value.mk_fix(2)
+
+    // 3. Real plist-driven on_insert_sticky & merge_properties_sticky
+    // 3a. Two-sided merge: left (a 1) + right (b 2 front-sticky t) -> (front-sticky (b) b 2 a 1)
+    let ts_two = editor.intervals.IntervalTree.with_len(4)
+    assert editor.intervals.put_text_property(mut vm, mut ts_two, 1, 3, a, runtime.value.mk_fix(1)) is .Ok(_)
+    assert editor.intervals.put_text_property(mut vm, mut ts_two, 3, 5, b, runtime.value.mk_fix(2)) is .Ok(_)
+    assert editor.intervals.put_text_property(mut vm, mut ts_two, 3, 5, sym_fs, runtime.value.V_T) is .Ok(_)
+    assert editor.intervals.on_insert_sticky(mut vm, mut ts_two, 3, 1, sym_fs, sym_rns) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, ts_two)
+    assert runtime.printer.prin1_to_str(vm, editor.intervals.text_properties_at(ts_two, 3)) == "(front-sticky (b) b 2 a 1)"
+
+    // 3b. Property-list `(rear-nonsticky (a))`: left (a 1 b 2 rear-nonsticky (a)) -> inherits `(b 2)` only!
+    let ts_rlist = editor.intervals.IntervalTree.with_len(4)
+    assert editor.intervals.put_text_property(mut vm, mut ts_rlist, 1, 3, a, runtime.value.mk_fix(1)) is .Ok(_)
+    assert editor.intervals.put_text_property(mut vm, mut ts_rlist, 1, 3, b, runtime.value.mk_fix(2)) is .Ok(_)
+    let list_a = mk_cons(mut vm, a, runtime.value.V_NIL)
+    assert editor.intervals.put_text_property(mut vm, mut ts_rlist, 1, 3, sym_rns, list_a) is .Ok(_)
+    assert editor.intervals.on_insert_sticky(mut vm, mut ts_rlist, 3, 1, sym_fs, sym_rns) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, ts_rlist)
+    assert runtime.printer.prin1_to_str(vm, editor.intervals.text_properties_at(ts_rlist, 3)) == "(b 2)"
+
+    // 3c. `rear-nonsticky t` -> inherits `nil`
+    let ts_rt = editor.intervals.IntervalTree.with_len(4)
+    assert editor.intervals.put_text_property(mut vm, mut ts_rt, 1, 3, a, runtime.value.mk_fix(1)) is .Ok(_)
+    assert editor.intervals.put_text_property(mut vm, mut ts_rt, 1, 3, sym_rns, runtime.value.V_T) is .Ok(_)
+    assert editor.intervals.on_insert_sticky(mut vm, mut ts_rt, 3, 1, sym_fs, sym_rns) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, ts_rt)
+    assert editor.intervals.text_properties_at(ts_rt, 3) == runtime.value.V_NIL
+
+    // 3d. `front-sticky t` at BOB -> inherits `(front-sticky (a) a 1)`
+    let ts_ft = editor.intervals.IntervalTree.with_len(4)
+    assert editor.intervals.put_text_property(mut vm, mut ts_ft, 1, 3, a, runtime.value.mk_fix(1)) is .Ok(_)
+    assert editor.intervals.put_text_property(mut vm, mut ts_ft, 1, 3, sym_fs, runtime.value.V_T) is .Ok(_)
+    assert editor.intervals.on_insert_sticky(mut vm, mut ts_ft, 1, 1, sym_fs, sym_rns) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, ts_ft)
+    assert runtime.printer.prin1_to_str(vm, editor.intervals.text_properties_at(ts_ft, 1)) == "(front-sticky (a) a 1)"
+
+    // 3e. Direct merge_properties_sticky conflict: left wins over right when both non-nil
+    let pl_left = mk_plist1(mut vm, a, runtime.value.mk_fix(1))
+    let pl_right = mk_plist2(mut vm, a, runtime.value.mk_fix(2), sym_fs, runtime.value.V_T)
+    let merged = match editor.intervals.merge_properties_sticky(mut vm, pl_left, pl_right, sym_fs, sym_rns) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            runtime.value.V_NIL
+        },
+    }
+    assert editor.intervals.plist_get(vm, merged, a) == runtime.value.mk_fix(1)
+
+    // 4. OOM error propagation on put_text_property, remove_text_property, and on_insert_sticky via vm.set_alloc_budget
+    let t_oom = editor.intervals.IntervalTree.with_len(10)
+    assert editor.intervals.put_text_property(mut vm, mut t_oom, 1, 11, a, runtime.value.mk_fix(1)) is .Ok(_)
+    assert editor.intervals.put_text_property(mut vm, mut t_oom, 1, 11, b, runtime.value.mk_fix(2)) is .Ok(_)
+    let cur_allocs = vm.alloc_count()
+    assert cur_allocs > 0
+    vm.set_alloc_budget(cur_allocs) // 0 cons allocations remaining!
+
+    assert match editor.intervals.put_text_property(mut vm, mut t_oom, 2, 6, c, runtime.value.mk_fix(3)) {
+        .Err(.AllocBudgetExceeded { .. }) => true,
+        _ => false,
+    }
+    assert editor.intervals.verify_invariants(vm, t_oom)
+    assert match editor.intervals.remove_text_property(mut vm, mut t_oom, 2, 6, a) {
+        .Err(.AllocBudgetExceeded { .. }) => true,
+        _ => false,
+    }
+    assert editor.intervals.verify_invariants(vm, t_oom)
+    assert match editor.intervals.merge_properties_sticky(mut vm, pl_left, pl_right, sym_fs, sym_rns) {
+        .Err(.AllocBudgetExceeded { .. }) => true,
+        _ => false,
+    }
+    // Restore unlimited budget -> operations succeed cleanly and invariants hold!
+    vm.set_alloc_budget(0)
+    assert editor.intervals.put_text_property(mut vm, mut t_oom, 2, 6, c, runtime.value.mk_fix(3)) is .Ok(_)
+    assert editor.intervals.remove_text_property(mut vm, mut t_oom, 2, 6, a) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, t_oom)
+    assert editor.intervals.get_text_property(vm, t_oom, 4, c) == runtime.value.mk_fix(3)
+    assert editor.intervals.get_text_property(vm, t_oom, 4, a) == runtime.value.V_NIL
+}
+
+// =========================================================================
+// BAD PATH 2: 50,000 Overlays (`itree`), AdvanceFlags, Narrowing & Unwind
+// =========================================================================
+
+test "bad: 50,000 overlays itree AVL height <= 25, O(log N + k) queries, move/delete, and lazy shift on_insert/on_delete" {
+    let vm = runtime.gc.Vm.new(65536)
+    let face = intern(mut vm, "face")
+    let prio = intern(mut vm, "priority")
+    let hl = intern(mut vm, "highlight")
+
+    let n_ov: u64 = 50000
+    let tree = editor.overlay.OverlayTree.with_capacity(n_ov)
+    assert tree.is_empty()
+    assert tree.len() == 0
+    assert tree.height() == 0
+    assert editor.overlay.verify_invariants(tree)
+
+    // Populate 50,000 overlays across [1 .. 500_000]:
+    // Overlay i covers [start, end) where start = 1 + i * 10, len = (i % 5) * 4 (so every 5th is empty, others span 4..16).
+    let ids: Vec<u32> = Vec.with_capacity(n_ov)
+    for i in 0..n_ov {
+        let s = 1 + i * 10
+        let span = (i % 5) * 4
+        let flags = editor.overlay.AdvanceFlags {
+            front_advance: (i & 1) != 0,
+            rear_advance: (i & 2) != 0,
+        }
+        let id = editor.overlay.make_overlay(mut tree, s, s + span, flags)
+        ids.push(id)
+    }
+
+    assert tree.len() == n_ov
+    assert tree.height() <= 25
+    assert editor.overlay.verify_invariants(tree)
+
+    // O(log N + k) overlays_in & overlays_at on 50,000 overlays:
+    let hits: Vec<u32> = Vec.with_capacity(32)
+    editor.overlay.overlays_in(tree, 250001, 250030, mut hits)
+    assert hits.len() == 4
+    assert hits[0] == ids[24999]
+    assert hits[1] == ids[25000]
+    assert hits[2] == ids[25001]
+    assert hits[3] == ids[25002]
+
+    // Reversed overlays_in(beg > end) returns empty!
+    editor.overlay.overlays_in(tree, 250030, 250001, mut hits)
+    assert hits.is_empty()
+
+    // overlays_at excludes empty overlay ids[25000] at 250001, includes only non-empty [start <= pos < end):
+    editor.overlay.overlays_at(tree, 250001, mut hits)
+    assert hits.len() == 1
+    assert hits[0] == ids[24999]
+
+    // Empty-range overlays_in(250001, 250001) includes BOTH [249991, 250007) AND empty [250001, 250001)!
+    editor.overlay.overlays_in(tree, 250001, 250001, mut hits)
+    assert hits.len() == 2
+    assert hits[0] == ids[24999]
+    assert hits[1] == ids[25000]
+
+    // overlay_put / overlay_get / in-place update / freshly copied overlay_properties
+    let sample_id = ids[25001]
+    assert editor.overlay.overlay_put(mut vm, mut tree, sample_id, face, hl) is .Ok(_)
+    assert editor.overlay.overlay_put(mut vm, mut tree, sample_id, prio, runtime.value.mk_fix(10)) is .Ok(_)
+    assert editor.overlay.overlay_get(vm, tree, sample_id, face) == hl
+    assert editor.overlay.overlay_get(vm, tree, sample_id, prio) == runtime.value.mk_fix(10)
+    // Update existing key in place
+    assert editor.overlay.overlay_put(mut vm, mut tree, sample_id, prio, runtime.value.mk_fix(99)) is .Ok(_)
+    assert editor.overlay.overlay_get(vm, tree, sample_id, prio) == runtime.value.mk_fix(99)
+    let props_copy = match editor.overlay.overlay_properties(mut vm, tree, sample_id) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            runtime.value.V_NIL
+        },
+    }
+    assert props_copy != runtime.value.V_NIL
+    assert props_copy != editor.overlay.overlay_properties_raw(tree, sample_id)
+
+    // move_overlay (with reversed args end < start) preserves properties and maintains BST order
+    editor.overlay.move_overlay(mut tree, sample_id, 500, 100)
+    assert editor.overlay.verify_invariants(tree)
+    assert match editor.overlay.overlay_start(tree, sample_id) { .Some(p) => p == 100, .None => false }
+    assert match editor.overlay.overlay_end(tree, sample_id) { .Some(p) => p == 500, .None => false }
+    assert editor.overlay.overlay_get(vm, tree, sample_id, face) == hl
+    assert editor.overlay.overlay_get(vm, tree, sample_id, prio) == runtime.value.mk_fix(99)
+
+    // Delete 500 overlays from the middle -> verify dead status, invariants, and free-list reuse
+    for k in 10000..10500u64 {
+        editor.overlay.delete_overlay(mut tree, ids[k])
+    }
+    assert tree.len() == n_ov - 500
+    assert !editor.overlay.overlay_alive(tree, ids[10000])
+    assert editor.overlay.overlay_start(tree, ids[10000]) is .None
+    assert editor.overlay.overlay_end(tree, ids[10000]) is .None
+    assert editor.overlay.overlay_get(vm, tree, ids[10000], face) == runtime.value.V_NIL
+    assert editor.overlay.verify_invariants(tree)
+
+    // Lazy shift on_insert near beginning shifts ~49,000 overlays in O(log N)!
+    editor.overlay.on_insert(mut tree, 50, 100)
+    assert editor.overlay.verify_invariants(tree)
+    assert tree.height() <= 25
+    // Overlay ids[0] ([1, 1)) < 50: untouched
+    assert match editor.overlay.overlay_start(tree, ids[0]) { .Some(p) => p == 1, .None => false }
+    // Overlay sample_id (was [100, 500)) > 50: shifted by +100 -> [200, 600)
+    assert match editor.overlay.overlay_start(tree, sample_id) { .Some(p) => p == 200, .None => false }
+    assert match editor.overlay.overlay_end(tree, sample_id) { .Some(p) => p == 600, .None => false }
+    // Overlay ids[49999] (was [499991, 500007)) > 50: shifted by +100 -> [500091, 500107)
+    assert match editor.overlay.overlay_start(tree, ids[49999]) { .Some(p) => p == 500091, .None => false }
+    assert match editor.overlay.overlay_end(tree, ids[49999]) { .Some(p) => p == 500107, .None => false }
+
+    // Lazy shift on_delete [50, 150) reverts the +100 shift cleanly!
+    editor.overlay.on_delete(mut tree, 50, 150)
+    assert editor.overlay.verify_invariants(tree)
+    assert match editor.overlay.overlay_start(tree, sample_id) { .Some(p) => p == 100, .None => false }
+    assert match editor.overlay.overlay_end(tree, sample_id) { .Some(p) => p == 500, .None => false }
+    assert match editor.overlay.overlay_start(tree, ids[49999]) { .Some(p) => p == 499991, .None => false }
+    assert match editor.overlay.overlay_end(tree, ids[49999]) { .Some(p) => p == 500007, .None => false }
+
+    // Re-insert 1 overlay -> reuses recycled free-list slot without growing pool!
+    let prev_cap = tree.nodes.len()
+    let reused = editor.overlay.make_overlay(
+        mut tree,
+        10,
+        20,
+        editor.overlay.AdvanceFlags { front_advance: false, rear_advance: false },
+    )
+    assert tree.nodes.len() == prev_cap
+    assert editor.overlay.overlay_alive(tree, reused)
+    assert editor.overlay.verify_invariants(tree)
+}
+
+test "bad: OverlayTree front_advance/rear_advance edge matrix + BufferTable narrowing, widen, and error unwind" {
+    // 1. All 4 AdvanceFlags on non-empty [3, 6) and empty [3, 3) overlays across insert & delete
+    let ov = editor.overlay.OverlayTree.new()
+    let o00 = editor.overlay.make_overlay(mut ov, 3, 6, editor.overlay.AdvanceFlags { front_advance: false, rear_advance: false })
+    let o10 = editor.overlay.make_overlay(mut ov, 3, 6, editor.overlay.AdvanceFlags { front_advance: true, rear_advance: false })
+    let o01 = editor.overlay.make_overlay(mut ov, 3, 6, editor.overlay.AdvanceFlags { front_advance: false, rear_advance: true })
+    let o11 = editor.overlay.make_overlay(mut ov, 3, 6, editor.overlay.AdvanceFlags { front_advance: true, rear_advance: true })
+    let oe00 = editor.overlay.make_overlay(mut ov, 3, 3, editor.overlay.AdvanceFlags { front_advance: false, rear_advance: false })
+    let oe01 = editor.overlay.make_overlay(mut ov, 3, 3, editor.overlay.AdvanceFlags { front_advance: false, rear_advance: true })
+    let oe10 = editor.overlay.make_overlay(mut ov, 3, 3, editor.overlay.AdvanceFlags { front_advance: true, rear_advance: false })
+    let oe11 = editor.overlay.make_overlay(mut ov, 3, 3, editor.overlay.AdvanceFlags { front_advance: true, rear_advance: true })
+
+    // Insert len=2 at pos=3 (exact start of all 8 overlays)
+    editor.overlay.on_insert(mut ov, 3, 2)
+    assert editor.overlay.verify_invariants(ov)
+    assert (editor.overlay.overlay_start(ov, o00) ?? 0) == 3 && (editor.overlay.overlay_end(ov, o00) ?? 0) == 8
+    assert (editor.overlay.overlay_start(ov, o10) ?? 0) == 5 && (editor.overlay.overlay_end(ov, o10) ?? 0) == 8
+    assert (editor.overlay.overlay_start(ov, o01) ?? 0) == 3 && (editor.overlay.overlay_end(ov, o01) ?? 0) == 8
+    assert (editor.overlay.overlay_start(ov, o11) ?? 0) == 5 && (editor.overlay.overlay_end(ov, o11) ?? 0) == 8
+    assert (editor.overlay.overlay_start(ov, oe00) ?? 0) == 3 && (editor.overlay.overlay_end(ov, oe00) ?? 0) == 3
+    assert (editor.overlay.overlay_start(ov, oe01) ?? 0) == 3 && (editor.overlay.overlay_end(ov, oe01) ?? 0) == 5
+    // GNU Emacs 32 `itree_insert_gap`: empty overlay with front_advance=t, rear_advance=nil does NOT advance!
+    assert (editor.overlay.overlay_start(ov, oe10) ?? 0) == 3 && (editor.overlay.overlay_end(ov, oe10) ?? 0) == 3
+    assert (editor.overlay.overlay_start(ov, oe11) ?? 0) == 5 && (editor.overlay.overlay_end(ov, oe11) ?? 0) == 5
+
+    // Insert len=2 at pos=8 (exact end of o00, o10, o01, o11)
+    editor.overlay.on_insert(mut ov, 8, 2)
+    assert editor.overlay.verify_invariants(ov)
+    assert (editor.overlay.overlay_start(ov, o00) ?? 0) == 3 && (editor.overlay.overlay_end(ov, o00) ?? 0) == 8
+    assert (editor.overlay.overlay_start(ov, o10) ?? 0) == 5 && (editor.overlay.overlay_end(ov, o10) ?? 0) == 8
+    assert (editor.overlay.overlay_start(ov, o01) ?? 0) == 3 && (editor.overlay.overlay_end(ov, o01) ?? 0) == 10
+    assert (editor.overlay.overlay_start(ov, o11) ?? 0) == 5 && (editor.overlay.overlay_end(ov, o11) ?? 0) == 10
+
+    // Delete [4, 9): clamps/empties overlapping overlays!
+    editor.overlay.on_delete(mut ov, 4, 9)
+    assert editor.overlay.verify_invariants(ov)
+    assert (editor.overlay.overlay_start(ov, o00) ?? 0) == 3 && (editor.overlay.overlay_end(ov, o00) ?? 0) == 4
+    assert (editor.overlay.overlay_start(ov, o10) ?? 0) == 4 && (editor.overlay.overlay_end(ov, o10) ?? 0) == 4
+    assert (editor.overlay.overlay_start(ov, o01) ?? 0) == 3 && (editor.overlay.overlay_end(ov, o01) ?? 0) == 5
+    assert (editor.overlay.overlay_start(ov, o11) ?? 0) == 4 && (editor.overlay.overlay_end(ov, o11) ?? 0) == 5
+
+    // 2. BufferTable narrowing + real save_restriction + widen + ArgsOutOfRange unwind combined with OverlayTree
+    let table = editor.buffer.BufferTable.new()
+    let buf = table.current_buffer()
+    assert table.insert_str("01234567890123456789012345678901234567890123456789") is .Ok(_) // 50 chars
+    let _ = table.goto_char(30)
+    assert table.narrow_to_region(10, 45) is .Ok(_)
+    assert table.point_min() == 10 && table.point_max() == 45 && table.point() == 30
+
+    let ov2 = editor.overlay.OverlayTree.new()
+    let ov_left = editor.overlay.make_overlay(mut ov2, 2, 8, editor.overlay.AdvanceFlags { front_advance: false, rear_advance: false })
+    let ov_mid = editor.overlay.make_overlay(mut ov2, 22, 32, editor.overlay.AdvanceFlags { front_advance: false, rear_advance: false })
+    let ov_right = editor.overlay.make_overlay(mut ov2, 46, 50, editor.overlay.AdvanceFlags { front_advance: false, rear_advance: false })
+
+    // Direct out-of-narrowing edit rejected with ArgsOutOfRange
+    assert match table.delete_region(1, 5) {
+        .Err(.ArgsOutOfRange { .. }) => true,
+        _ => false,
+    }
+    assert match table.buffer_substring_vec(40, 50) {
+        .Err(.ArgsOutOfRange { .. }) => true,
+        _ => false,
+    }
+
+    // Inner narrowed edit inserts "ABC" at pos 25, then fails on delete_region(5, 10) -> real save_restriction restores [10, 48] & point 33!
+    assert match narrowed_overlay_edit_with_error(mut table, mut ov2) {
+        .Err(.ArgsOutOfRange { .. }) => true,
+        _ => false,
+    }
+    assert table.point_min() == 10
+    assert table.point_max() == 48
+    assert table.point() == 33
+    assert table.markers.buffer_marker_count(buf) == 0
+
+    // Overlays reflect the +3 insertion at pos 25 accurately
+    assert editor.overlay.verify_invariants(ov2)
+    assert (editor.overlay.overlay_start(ov2, ov_left) ?? 0) == 2 && (editor.overlay.overlay_end(ov2, ov_left) ?? 0) == 8
+    assert (editor.overlay.overlay_start(ov2, ov_mid) ?? 0) == 22 && (editor.overlay.overlay_end(ov2, ov_mid) ?? 0) == 35
+    assert (editor.overlay.overlay_start(ov2, ov_right) ?? 0) == 49 && (editor.overlay.overlay_end(ov2, ov_right) ?? 0) == 53
+
+    // widen restores full accessible range [1, 54]
+    table.widen()
+    assert table.point_min() == 1
+    assert table.point_max() == 54
+}
+
+test "bad: OverlayTree reversed overlays_in, EOF Z empty overlays, evaporate, properties copy isolation, before_markers, and OOM" {
+    let vm = runtime.gc.Vm.new(65536)
+    let evap_sym = intern(mut vm, "evaporate")
+    let face = intern(mut vm, "face")
+    let bold = intern(mut vm, "bold")
+    let extra = intern(mut vm, "extra")
+    let junk = intern(mut vm, "junk")
+
+    let f00 = editor.overlay.AdvanceFlags { front_advance: false, rear_advance: false }
+    let ov = editor.overlay.OverlayTree.new()
+    ov.set_evaporate_sym(evap_sym)
+
+    // 10-char buffer -> EOF Z = 11
+    let o_mid = editor.overlay.make_overlay(mut ov, 7, 7, f00)
+    let o_eof = editor.overlay.make_overlay(mut ov, 11, 11, f00)
+    let o_ev1 = editor.overlay.make_overlay(mut ov, 2, 5, f00)
+    let o_ev2 = editor.overlay.make_overlay(mut ov, 6, 9, f00)
+    let o_noev = editor.overlay.make_overlay(mut ov, 6, 9, f00)
+
+    assert editor.overlay.overlay_put(mut vm, mut ov, o_ev1, evap_sym, runtime.value.V_T) is .Ok(_)
+    assert editor.overlay.overlay_put(mut vm, mut ov, o_ev2, evap_sym, runtime.value.V_T) is .Ok(_)
+    // Setting evaporate t then nil disables evaporation
+    assert editor.overlay.overlay_put(mut vm, mut ov, o_noev, evap_sym, runtime.value.V_T) is .Ok(_)
+    assert editor.overlay.overlay_put(mut vm, mut ov, o_noev, evap_sym, runtime.value.V_NIL) is .Ok(_)
+    assert editor.overlay.overlay_put(mut vm, mut ov, o_noev, face, bold) is .Ok(_)
+
+    let hits: Vec<u32> = Vec.with_capacity(16)
+
+    // 1. Reversed overlays_in(8, 2) -> empty!
+    editor.overlay.overlays_in(ov, 8, 2, mut hits)
+    assert hits.is_empty()
+    editor.overlay.overlays_in_z(ov, 8, 2, 11, mut hits)
+    assert hits.is_empty()
+
+    // 2. overlays_in_z: (overlays-in 5 7) excludes interior empty [7, 7), while (overlays-in 5 11) includes EOF [11, 11)!
+    editor.overlay.overlays_in_z(ov, 5, 7, 11, mut hits)
+    assert hits.len() == 2
+    assert hits[0] == o_ev2
+    assert hits[1] == o_noev
+
+    editor.overlay.overlays_in_z(ov, 5, 11, 11, mut hits)
+    assert hits.len() == 4
+    assert hits[0] == o_ev2
+    assert hits[1] == o_noev
+    assert hits[2] == o_mid
+    assert hits[3] == o_eof
+
+    // Non-EOF wrapper overlays_in(5, 11) (buf_z = 0) excludes [11, 11)
+    editor.overlay.overlays_in(ov, 5, 11, mut hits)
+    assert hits.len() == 3
+
+    // Regression: beg == end MUST NOT include empty overlays strictly after end (e.g. [4, 8) + empty [7, 7) on query (5, 5))!
+    let ov_eq = editor.overlay.OverlayTree.new()
+    ov_eq.set_evaporate_sym(evap_sym)
+    let o_span = editor.overlay.make_overlay(mut ov_eq, 4, 8, f00)
+    let _o_empty_after = editor.overlay.make_overlay(mut ov_eq, 7, 7, f00)
+    let o_empty_at = editor.overlay.make_overlay(mut ov_eq, 5, 5, f00)
+    editor.overlay.overlays_in(ov_eq, 5, 5, mut hits)
+    assert hits.len() == 2
+    assert hits[0] == o_span
+    assert hits[1] == o_empty_at
+    // Setting evaporate t on an already-empty overlay deletes it immediately (1:1 with Emacs buffer.c:4118)!
+    assert editor.overlay.overlay_put(mut vm, mut ov_eq, o_empty_at, evap_sym, runtime.value.V_T) is .Ok(_)
+    assert !editor.overlay.overlay_alive(ov_eq, o_empty_at)
+    assert editor.overlay.verify_invariants(ov_eq)
+    editor.overlay.overlays_in(ov_eq, 5, 5, mut hits)
+    assert hits.len() == 1
+    assert hits[0] == o_span
+
+    // 3. evaporate auto-deletion on on_delete and move_overlay
+    editor.overlay.on_delete(mut ov, 2, 5)
+    assert editor.overlay.verify_invariants(ov)
+    assert !editor.overlay.overlay_alive(ov, o_ev1)
+    assert editor.overlay.overlay_alive(ov, o_ev2)
+    assert editor.overlay.overlay_alive(ov, o_noev)
+
+    editor.overlay.move_overlay(mut ov, o_ev2, 4, 4)
+    assert editor.overlay.verify_invariants(ov)
+    assert !editor.overlay.overlay_alive(ov, o_ev2)
+
+    // Non-evaporating overlay stays alive when moved to empty [4, 4)
+    editor.overlay.move_overlay(mut ov, o_noev, 4, 4)
+    assert editor.overlay.verify_invariants(ov)
+    assert editor.overlay.overlay_alive(ov, o_noev)
+
+    // 4. overlay_properties copy isolation: mutating returned plist MUST NOT mutate overlay's internal plist!
+    let raw_before = editor.overlay.overlay_properties_raw(ov, o_noev)
+    let copied = match editor.overlay.overlay_properties(mut vm, ov, o_noev) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            runtime.value.V_NIL
+        },
+    }
+    assert copied != raw_before
+    assert runtime.value.is_cons(copied)
+    let c0_idx = runtime.value.as_cons_idx(copied)
+    let c1_val = vm.cons[c0_idx].cdr
+    assert runtime.value.is_cons(c1_val)
+    let c1_idx = runtime.value.as_cons_idx(c1_val)
+    // Clobber first key & value in the returned copy
+    vm.cons[c0_idx].car = junk
+    vm.cons[c1_idx].car = runtime.value.mk_fix(999)
+    // Overlay's internal plist MUST still have face == bold!
+    assert editor.overlay.overlay_get(vm, ov, o_noev, face) == bold
+    assert editor.overlay.overlay_get(vm, ov, o_noev, junk) == runtime.value.V_NIL
+
+    // 5. on_insert_with_mode(..., true) (`insert-before-markers` mode)
+    let ov_ibm = editor.overlay.OverlayTree.new()
+    let ibm_span = editor.overlay.make_overlay(mut ov_ibm, 3, 6, f00)
+    let ibm_empty = editor.overlay.make_overlay(mut ov_ibm, 3, 3, f00)
+    editor.overlay.on_insert_with_mode(mut ov_ibm, 3, 2, true)
+    assert editor.overlay.verify_invariants(ov_ibm)
+    assert (editor.overlay.overlay_start(ov_ibm, ibm_span) ?? 0) == 5
+    assert (editor.overlay.overlay_end(ov_ibm, ibm_span) ?? 0) == 8
+    assert (editor.overlay.overlay_start(ov_ibm, ibm_empty) ?? 0) == 5
+    assert (editor.overlay.overlay_end(ov_ibm, ibm_empty) ?? 0) == 5
+    editor.overlay.on_insert_with_mode(mut ov_ibm, 8, 2, true)
+    assert editor.overlay.verify_invariants(ov_ibm)
+    assert (editor.overlay.overlay_start(ov_ibm, ibm_span) ?? 0) == 5
+    assert (editor.overlay.overlay_end(ov_ibm, ibm_span) ?? 0) == 10
+
+    // 6. OOM error propagation on overlay_put (new key) & overlay_properties via vm.set_alloc_budget
+    let cur_allocs = vm.alloc_count()
+    assert cur_allocs > 0
+    vm.set_alloc_budget(cur_allocs)
+    assert match editor.overlay.overlay_put(mut vm, mut ov, o_noev, extra, runtime.value.mk_fix(7)) {
+        .Err(.AllocBudgetExceeded { .. }) => true,
+        _ => false,
+    }
+    assert match editor.overlay.overlay_properties(mut vm, ov, o_noev) {
+        .Err(.AllocBudgetExceeded { .. }) => true,
+        _ => false,
+    }
+    // Existing-key in-place update requires 0 conses so still succeeds!
+    assert editor.overlay.overlay_put(mut vm, mut ov, o_noev, face, runtime.value.V_T) is .Ok(_)
+    assert editor.overlay.overlay_get(vm, ov, o_noev, face) == runtime.value.V_T
+    assert editor.overlay.overlay_get(vm, ov, o_noev, extra) == runtime.value.V_NIL
+    // Restore budget -> new-key overlay_put & overlay_properties succeed cleanly!
+    vm.set_alloc_budget(0)
+    assert editor.overlay.overlay_put(mut vm, mut ov, o_noev, extra, runtime.value.mk_fix(7)) is .Ok(_)
+    assert editor.overlay.overlay_get(vm, ov, o_noev, extra) == runtime.value.mk_fix(7)
+    assert editor.overlay.overlay_properties(mut vm, ov, o_noev) is .Ok(_)
+}
+
+// =========================================================================
+// BAD PATH 3: BufferTable save_restriction & Buffer-Local Variables
+// =========================================================================
+
+test "bad: BufferTable save_restriction (widened fast-path, narrowed edits, non-current restore, killed buffer, 0 leaked markers)" {
+    let table = editor.buffer.BufferTable.new()
+    let b1 = table.current_buffer()
+    assert table.insert_str("0123456789") is .Ok(_) // [1..11]
+
+    // 1. Widened fast-path: allocates ZERO markers!
+    let sr_wide = table.save_restriction_save()
+    assert sr_wide.was_widened
+    assert sr_wide.beg_marker == editor.marker.MARKER_NONE
+    assert sr_wide.end_marker == editor.marker.MARKER_NONE
+    assert table.markers.buffer_marker_count(b1) == 0
+
+    assert table.narrow_to_region(3, 8) is .Ok(_)
+    let _ = table.goto_char(5)
+    assert table.insert_str("XY") is .Ok(_) // buffer is now 12 chars, Z=13, narrowed [3, 10]
+    table.save_restriction_restore(sr_wide)
+    assert table.point_min() == 1
+    assert table.point_max() == 13
+    assert table.markers.buffer_marker_count(b1) == 0
+
+    // 2. Narrowed marker tracking across edits (insertion at BEGV keeps BEGV; insertion at ZV advances ZV)
+    assert table.narrow_to_region(4, 9) is .Ok(_)
+    let sr_nar = table.save_restriction_save()
+    assert !sr_nar.was_widened
+    assert sr_nar.beg_marker != editor.marker.MARKER_NONE
+    assert sr_nar.end_marker != editor.marker.MARKER_NONE
+    assert table.markers.buffer_marker_count(b1) == 2
+
+    let _ = table.goto_char(4)
+    assert table.insert_str("A") is .Ok(_) // beg_marker(false) stays 4, end_marker(true) moves 9->10
+    let _ = table.goto_char(10)
+    assert table.insert_str("B") is .Ok(_) // end_marker(true) moves 10->11
+    assert table.narrow_to_region(6, 8) is .Ok(_)
+    table.save_restriction_restore(sr_nar)
+    assert table.point_min() == 4
+    assert table.point_max() == 11
+    assert table.markers.buffer_marker_count(b1) == 0
+    assert !table.markers.get(sr_nar.beg_marker).alive
+    assert !table.markers.get(sr_nar.end_marker).alive
+
+    // 3. Non-current-buffer restore: restores b1's narrowing without switching away from b2!
+    let b2 = table.get_buffer_create("*sr-b2*")
+    assert table.set_buffer(b2) is .Ok(_)
+    assert table.insert_str("abcdefghij") is .Ok(_)
+    assert table.narrow_to_region(2, 5) is .Ok(_)
+
+    assert table.set_buffer(b1) is .Ok(_)
+    table.widen()
+    assert table.narrow_to_region(3, 8) is .Ok(_)
+    let sr_b1 = table.save_restriction_save()
+    assert table.narrow_to_region(4, 6) is .Ok(_)
+    let _ = table.goto_char(5)
+    assert table.insert_str("ZZ") is .Ok(_) // b1 tracked bounds become [3, 10]
+
+    assert table.set_buffer(b2) is .Ok(_)
+    table.save_restriction_restore(sr_b1)
+    assert table.current_buffer() == b2
+    assert table.point_min() == 2 && table.point_max() == 5
+    assert table.markers.buffer_marker_count(b1) == 0
+    assert table.markers.buffer_marker_count(b2) == 0
+    assert table.set_buffer(b1) is .Ok(_)
+    assert table.point_min() == 3 && table.point_max() == 10
+
+    // 4. Killed-buffer safety: no panic, current buffer unaffected, markers freed (0 leaks)!
+    let b_tmp = table.get_buffer_create("*sr-kill*")
+    assert table.set_buffer(b_tmp) is .Ok(_)
+    assert table.insert_str("0123456789") is .Ok(_)
+    assert table.narrow_to_region(2, 6) is .Ok(_)
+    let sr_kill = table.save_restriction_save()
+    assert !sr_kill.was_widened
+    assert table.markers.buffer_marker_count(b_tmp) == 2
+
+    assert table.kill_buffer(b_tmp)
+    let cur_after_kill = table.current_buffer()
+    table.save_restriction_restore(sr_kill)
+    assert table.current_buffer() == cur_after_kill
+    assert !table.markers.get(sr_kill.beg_marker).alive
+    assert !table.markers.get(sr_kill.end_marker).alive
+}
+
+test "bad: BufferTable buffer-local variables (make_local_variable, setq_local, make_variable_buffer_local, set_var, kill_local_variable, kill_all_local_variables)" {
+    let vm = runtime.gc.Vm.new(32768)
+    let s1 = runtime.value.as_idx(intern(mut vm, "blv-one")).to_u32()
+    let s2 = runtime.value.as_idx(intern(mut vm, "blv-two")).to_u32()
+    let s3 = runtime.value.as_idx(intern(mut vm, "blv-three")).to_u32()
+
+    // Empty BufferTable rejects buffer-local mutations with .Err(.NoBuffer)
+    let empty_tbl = editor.buffer.BufferTable.empty()
+    assert match empty_tbl.make_local_variable(s1, runtime.value.V_NIL) { .Err(.NoBuffer) => true, _ => false }
+    assert match empty_tbl.setq_local(s1, runtime.value.V_T) { .Err(.NoBuffer) => true, _ => false }
+    assert match empty_tbl.kill_local_variable(s1) { .Err(.NoBuffer) => true, _ => false }
+    assert !empty_tbl.local_variable_p_current(s1)
+
+    let table = editor.buffer.BufferTable.new()
+    let b1 = table.current_buffer()
+    let b2 = table.get_buffer_create("*blv-b2*")
+
+    // Default values & auto-local flag
+    table.setq_default(s1, runtime.value.mk_fix(10))
+    table.setq_default(s2, runtime.value.mk_fix(20))
+    table.make_variable_buffer_local(s2)
+    assert match table.default_value(s1) { .Some(v) => v == runtime.value.mk_fix(10), .None => false }
+    assert table.default_value(s3) is .None
+
+    // make_local_variable copies default (10) in b1 without affecting b2
+    assert match table.make_local_variable(s1, runtime.value.V_NIL) { .Ok(id) => id == s1, .Err(_) => false }
+    assert table.local_variable_p(s1, b1)
+    assert table.local_variable_p_current(s1)
+    assert !table.local_variable_p(s1, b2)
+    assert match table.buffer_local_value(s1, b1) { .Some(v) => v == runtime.value.mk_fix(10), .None => false }
+
+    // set_var updates local in b1; make_local_variable again is idempotent (does NOT reset local!)
+    assert match table.set_var(s1, runtime.value.mk_fix(100)) { .Ok(v) => v == runtime.value.mk_fix(100), .Err(_) => false }
+    assert table.make_local_variable(s1, runtime.value.V_NIL) is .Ok(_)
+    assert match table.buffer_local_value(s1, b1) { .Some(v) => v == runtime.value.mk_fix(100), .None => false }
+    assert match table.buffer_local_value(s1, b2) { .Some(v) => v == runtime.value.mk_fix(10), .None => false }
+    assert match table.default_value(s1) { .Some(v) => v == runtime.value.mk_fix(10), .None => false }
+
+    // set_var on auto-local s2 automatically makes it buffer-local in b1!
+    assert table.set_var(s2, runtime.value.mk_fix(200)) is .Ok(_)
+    assert table.local_variable_p(s2, b1)
+    assert !table.local_variable_p(s2, b2)
+    assert match table.buffer_local_value(s2, b1) { .Some(v) => v == runtime.value.mk_fix(200), .None => false }
+    assert match table.buffer_local_value(s2, b2) { .Some(v) => v == runtime.value.mk_fix(20), .None => false }
+    assert match table.default_value(s2) { .Some(v) => v == runtime.value.mk_fix(20), .None => false }
+
+    // set_var on non-local, non-auto-local s3 sets the global default!
+    assert table.set_var(s3, runtime.value.mk_fix(30)) is .Ok(_)
+    assert !table.local_variable_p(s3, b1)
+    assert match table.default_value(s3) { .Some(v) => v == runtime.value.mk_fix(30), .None => false }
+
+    // make_local_variable uses fallback_default when no default exists
+    let s4 = runtime.value.as_idx(intern(mut vm, "blv-four")).to_u32()
+    assert table.make_local_variable(s4, runtime.value.mk_fix(44)) is .Ok(_)
+    assert match table.buffer_local_value(s4, b1) { .Some(v) => v == runtime.value.mk_fix(44), .None => false }
+    assert table.buffer_local_value(s4, b2) is .None
+
+    // setq_local in b2 does not affect b1 or default
+    assert table.set_buffer(b2) is .Ok(_)
+    assert table.setq_local(s1, runtime.value.mk_fix(777)) is .Ok(_)
+    assert match table.buffer_local_value(s1, b2) { .Some(v) => v == runtime.value.mk_fix(777), .None => false }
+    assert match table.buffer_local_value(s1, b1) { .Some(v) => v == runtime.value.mk_fix(100), .None => false }
+
+    // kill_local_variable & kill_all_local_variables in b1 leave b2 and defaults untouched
+    assert table.set_buffer(b1) is .Ok(_)
+    assert table.kill_local_variable(s1) is .Ok(_)
+    assert !table.local_variable_p(s1, b1)
+    assert match table.buffer_local_value(s1, b1) { .Some(v) => v == runtime.value.mk_fix(10), .None => false }
+    assert table.local_variable_p(s2, b1)
+    assert table.local_variable_p(s4, b1)
+
+    table.kill_all_local_variables()
+    assert !table.local_variable_p(s2, b1)
+    assert !table.local_variable_p(s4, b1)
+    assert match table.buffer_local_value(s2, b1) { .Some(v) => v == runtime.value.mk_fix(20), .None => false }
+    // b2's local binding is untouched!
+    assert table.local_variable_p(s1, b2)
+    assert match table.buffer_local_value(s1, b2) { .Some(v) => v == runtime.value.mk_fix(777), .None => false }
+
+    // Dead buffer queries return false / .None safely
+    assert table.kill_buffer(b2)
+    assert !table.local_variable_p(s1, b2)
+    assert table.buffer_local_value(s1, b2) is .None
+}
+
+// =========================================================================
+// BAD PATH 4: UndoLog Round-Trip, Coalescing, Markers, Props & Truncation
+// =========================================================================
+
+test "bad: UndoLog multi-step round-trip with BufferTable, markers, text properties, coalescing, and termination" {
+    let vm = runtime.gc.Vm.new(65536)
+    let face = intern(mut vm, "face")
+    let bold = intern(mut vm, "bold")
+    let italic = intern(mut vm, "italic")
+
+    let table = editor.buffer.BufferTable.new()
+    let buf = table.current_buffer()
+    let orig_str = "The quick brown fox jumps over αβγ!"
+    assert table.insert_str(orig_str) is .Ok(_)
+    let orig_bytes = match table.buffer_substring_vec(1, table.point_max()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new(),
+    }
+    let orig_chars = table.buffer_size()
+
+    let intervals = editor.intervals.IntervalTree.with_len(orig_chars)
+    assert editor.intervals.put_text_property(mut vm, mut intervals, 5, 10, face, bold) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, intervals)
+
+    let m1 = match table.create_marker(buf, 11, false) { .Ok(id) => id, .Err(_) => 0 }
+    let orig_m1_pos = table.markers.charpos(m1)
+    assert orig_m1_pos == 11
+
+    let log = editor.undo.UndoLog.default_limits()
+    assert log.limit == editor.undo.DEFAULT_UNDO_LIMIT
+    assert log.strong_limit == editor.undo.DEFAULT_UNDO_STRONG_LIMIT
+    assert log.outer_limit == editor.undo.DEFAULT_UNDO_OUTER_LIMIT
+    assert log.is_empty()
+
+    // --- Group 1: Coalesced contiguous 1-char inserts + point deduplication + boundary deduplication ---
+    let _ = table.goto_char(5)
+    log.record_point(5)
+    log.record_point(99) // consecutive Point must be ignored!
+    assert table.insert_str("A") is .Ok(_)
+    editor.intervals.on_insert(mut intervals, 5, 1, editor.intervals.StickyFlags { front_sticky: false, rear_nonsticky: false })
+    log.record_insert(5, 6)
+    assert table.insert_str("B") is .Ok(_)
+    editor.intervals.on_insert(mut intervals, 6, 1, editor.intervals.StickyFlags { front_sticky: false, rear_nonsticky: false })
+    log.record_insert(6, 7)
+    assert table.insert_str("C") is .Ok(_)
+    editor.intervals.on_insert(mut intervals, 7, 1, editor.intervals.StickyFlags { front_sticky: false, rear_nonsticky: false })
+    log.record_insert(7, 8)
+    // Coalescing verified: only 2 entries total (Point(5) + Insert{5, 8})!
+    assert log.len() == 2
+    log.record_boundary()
+    log.record_boundary() // duplicate boundary must be suppressed!
+    assert log.len() == 3
+
+    let snap_after_g1 = match table.buffer_substring_vec(1, table.point_max()) { .Ok(v) => v, .Err(_) => Vec.new() }
+
+    // --- Group 2: Text property change + explicit marker adjustment ---
+    let old_face = editor.intervals.get_text_property(vm, intervals, 15, face)
+    assert old_face == runtime.value.V_NIL
+    log.record_prop_change(15, 20, face, old_face)
+    assert editor.intervals.put_text_property(mut vm, mut intervals, 15, 20, face, italic) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, intervals)
+
+    let m1_before_move = table.markers.charpos(m1)
+    assert table.set_marker(m1, buf, m1_before_move + 4) is .Ok(_)
+    log.record_marker_adj(m1, -4)
+    log.record_boundary()
+
+    let snap_after_g2 = match table.buffer_substring_vec(1, table.point_max()) { .Ok(v) => v, .Err(_) => Vec.new() }
+
+    // --- Group 3: Delete multibyte slice (record_delete, before_pt=true) ---
+    let del_start = table.buffer_size() - 3 // covers "αβγ"
+    let del_end = table.buffer_size()
+    let del_bytes = match table.buffer_substring_vec(del_start, del_end) { .Ok(v) => v, .Err(_) => Vec.new() }
+    log.record_point(del_end)
+    log.record_delete(del_start, del_bytes.view_of(), true)
+    assert table.delete_region(del_start, del_end) is .Ok(_)
+    editor.intervals.on_delete(vm, mut intervals, del_start, del_end)
+    assert editor.intervals.verify_invariants(vm, intervals)
+    log.record_boundary()
+
+    let snap_after_g3 = match table.buffer_substring_vec(1, table.point_max()) { .Ok(v) => v, .Err(_) => Vec.new() }
+
+    // --- Group 4: Delete via zero-copy record_delete_vec + insert ---
+    let del2 = match table.buffer_substring_vec(1, 5) { .Ok(v) => v, .Err(_) => Vec.new() }
+    log.record_point(1)
+    log.record_delete_vec(1, move del2, false)
+    assert table.delete_region(1, 5) is .Ok(_)
+    editor.intervals.on_delete(vm, mut intervals, 1, 5)
+    let _ = table.goto_char(1)
+    assert table.insert_str("ZZ") is .Ok(_)
+    editor.intervals.on_insert(mut intervals, 1, 2, editor.intervals.StickyFlags { front_sticky: false, rear_nonsticky: false })
+    log.record_insert(1, 3)
+
+    // Verify buffer is currently modified
+    let cur_mod = match table.buffer_substring_vec(1, table.point_max()) { .Ok(v) => v, .Err(_) => Vec.new() }
+    assert !bytes_eq(cur_mod.view_of(), orig_bytes.view_of())
+
+    // Undo Group 4 -> matches snap_after_g3!
+    assert apply_undo_group(mut vm, mut table, mut intervals, buf, mut log)
+    let after_u4 = match table.buffer_substring_vec(1, table.point_max()) { .Ok(v) => v, .Err(_) => Vec.new() }
+    assert bytes_eq(after_u4.view_of(), snap_after_g3.view_of())
+
+    // Undo Group 3 -> restores multibyte "αβγ", matches snap_after_g2!
+    assert apply_undo_group(mut vm, mut table, mut intervals, buf, mut log)
+    let after_u3 = match table.buffer_substring_vec(1, table.point_max()) { .Ok(v) => v, .Err(_) => Vec.new() }
+    assert bytes_eq(after_u3.view_of(), snap_after_g2.view_of())
+
+    // Undo Group 2 -> restores marker & removes italic property, matches snap_after_g1!
+    assert apply_undo_group(mut vm, mut table, mut intervals, buf, mut log)
+    let after_u2 = match table.buffer_substring_vec(1, table.point_max()) { .Ok(v) => v, .Err(_) => Vec.new() }
+    assert bytes_eq(after_u2.view_of(), snap_after_g1.view_of())
+    assert table.markers.charpos(m1) == m1_before_move
+    assert editor.intervals.get_text_property(vm, intervals, 15, face) == runtime.value.V_NIL
+
+    // Undo Group 1 -> bit-for-bit identical to original buffer, point=5, marker=11, face=bold on [5..10)!
+    assert apply_undo_group(mut vm, mut table, mut intervals, buf, mut log)
+    let after_u1 = match table.buffer_substring_vec(1, table.point_max()) { .Ok(v) => v, .Err(_) => Vec.new() }
+    assert bytes_eq(after_u1.view_of(), orig_bytes.view_of())
+    assert table.point() == 5
+    assert table.markers.charpos(m1) == orig_m1_pos
+    assert editor.intervals.get_text_property(vm, intervals, 5, face) == bold
+    assert editor.intervals.get_text_property(vm, intervals, 9, face) == bold
+    assert editor.intervals.get_text_property(vm, intervals, 10, face) == runtime.value.V_NIL
+    assert editor.intervals.verify_invariants(vm, intervals)
+
+    // Terminates cleanly with zero infinite loops!
+    assert !apply_undo_group(mut vm, mut table, mut intervals, buf, mut log)
+    assert log.is_empty()
+    assert log.approx_bytes() == 0
+}
+
+test "bad: UndoLog truncate_to_limits (limit, strong_limit, outer_limit), pop_undo_group boundary preservation, and disable/enable" {
+    // 1. Strict memory cap under heavy edit load + never splits an undo group mid-way
+    let limit: u64 = 400
+    let strong_limit: u64 = 640
+    let log = editor.undo.UndoLog.new(limit, strong_limit)
+
+    let chunk: Vec<u8> = Vec.filled(80, 0x61u8) // 80 bytes -> Delete entry = 48 + 80 = 128B; group (Point 16 + Delete 128 = 144B)
+    for step in 0..80u64 {
+        log.record_point(step + 1)
+        log.record_delete(step + 1, chunk.view_of(), false)
+        log.record_boundary()
+        assert log.approx_bytes() <= strong_limit
+    }
+
+    // Pop remaining groups: EVERY group must be intact (exact pair: Delete + Point, never half-truncated!)
+    let popped_groups: u64 = 0
+    let out: Vec<editor.undo.UndoEntry> = Vec.with_capacity(8)
+    while log.pop_undo_group(mut out) {
+        assert out.len() == 2
+        assert out[0] is .Delete { .. }
+        assert out[1] is .Point(_)
+        popped_groups += 1
+    }
+    assert popped_groups >= 2 && popped_groups <= 4
+    assert log.is_empty() && log.approx_bytes() == 0
+
+    // 2a. GNU Emacs 32 `truncate_undo_list`: strong_limit NEVER discards the newest undo group!
+    // limit=100, strong_limit=200 (default outer_limit=24MB): keeps a 500B newest group and drops older groups.
+    let log2a = editor.undo.UndoLog.new(100, 200)
+    let small: Vec<u8> = Vec.filled(50, 0x62u8) // 48 + 50 = 98B
+    let big_500: Vec<u8> = Vec.filled(452, 0x63u8) // 48 + 452 = 500B (> 200 strong_limit, <= 24MB outer_limit)
+    log2a.record_delete(1, small.view_of(), false)
+    log2a.record_boundary()
+    log2a.record_delete(2, small.view_of(), false)
+    log2a.record_boundary()
+    log2a.record_delete(3, big_500.view_of(), false)
+    log2a.record_boundary()
+    assert !log2a.is_empty()
+    assert log2a.approx_bytes() >= 500
+    assert log2a.pop_undo_group(mut out)
+    assert out.len() == 1
+    assert match out[0] {
+        .Delete { pos, .. } => pos == 3,
+        _ => false,
+    }
+    // Older groups were dropped because newest group already exceeded limit=100!
+    assert !log2a.pop_undo_group(mut out)
+    assert log2a.is_empty() && log2a.approx_bytes() == 0
+
+    // 2b. ONLY `outer_limit` drops the newest undo group: UndoLog.with_limits(100, 200, 300) drops the 500B newest group!
+    let log2b = editor.undo.UndoLog.with_limits(100, 200, 300)
+    log2b.record_delete(1, small.view_of(), false)
+    log2b.record_boundary()
+    assert !log2b.is_empty()
+    log2b.record_delete(2, big_500.view_of(), false)
+    log2b.record_boundary()
+    assert log2b.is_empty()
+    assert log2b.approx_bytes() == 0
+
+    // 3. pop_undo_group leaves the delimiting Boundary intact when older entries remain,
+    //    so subsequent edits never coalesce into surviving older groups!
+    let log_b = editor.undo.UndoLog.default_limits()
+    log_b.record_insert(1, 5)
+    log_b.record_boundary()
+    log_b.record_insert(5, 9)
+    log_b.record_boundary()
+    assert log_b.pop_undo_group(mut out)
+    assert out.len() == 1
+    assert match out[0] {
+        .Insert { beg, end } => beg == 5 && end == 9,
+        _ => false,
+    }
+    // Delimiting Boundary MUST still sit above Group 1's Insert(1, 5):
+    assert log_b.len() == 2
+    // Recording contiguous Insert(5, 7) without a manual boundary must NOT coalesce with Insert(1, 5)!
+    log_b.record_insert(5, 7)
+    assert log_b.len() == 3
+    assert log_b.pop_undo_group(mut out)
+    assert out.len() == 1
+    assert match out[0] {
+        .Insert { beg, end } => beg == 5 && end == 7,
+        _ => false,
+    }
+    assert log_b.pop_undo_group(mut out)
+    assert out.len() == 1
+    assert match out[0] {
+        .Insert { beg, end } => beg == 1 && end == 5,
+        _ => false,
+    }
+    assert !log_b.pop_undo_group(mut out)
+    assert log_b.is_empty() && log_b.approx_bytes() == 0
+
+    // 4. disable() clears history and suppresses all recording; enable() resumes recording
+    let log3 = editor.undo.UndoLog.default_limits()
+    log3.record_point(1)
+    log3.record_insert(1, 5)
+    assert !log3.is_empty()
+
+    log3.disable()
+    assert log3.disabled
+    assert log3.is_empty()
+    assert log3.approx_bytes() == 0
+
+    log3.record_point(2)
+    log3.record_insert(2, 6)
+    log3.record_delete(1, b"hello", true)
+    let owned_del: Vec<u8> = Vec.filled(4, 0x7Au8)
+    log3.record_delete_vec(1, move owned_del, false)
+    log3.record_marker_adj(0, 3)
+    log3.record_prop_change(1, 3, runtime.value.V_T, runtime.value.V_NIL)
+    log3.record_boundary()
+    assert log3.is_empty()
+    assert log3.approx_bytes() == 0
+
+    log3.enable()
+    assert !log3.disabled
+    log3.record_insert(1, 4)
+    assert log3.len() == 1
+    assert log3.approx_bytes() > 0
+}
+
+// =========================================================================
+// HAPPY PATH: Integrated Buffer + Intervals + Overlays + Narrowing + Undo
+// =========================================================================
+
+test "happy: end-to-end editing workflow combining BufferTable, IntervalTree, OverlayTree, narrowing, and full undo" {
+    let vm = runtime.gc.Vm.new(65536)
+    let face = intern(mut vm, "face")
+    let kw = intern(mut vm, "font-lock-keyword-face")
+    let ov_tag = intern(mut vm, "hl")
+
+    let table = editor.buffer.BufferTable.new()
+    let buf = table.current_buffer()
+    assert table.insert_str("defun foo (x) (+ x 1)") is .Ok(_)
+    let orig = match table.buffer_substring_vec(1, table.point_max()) { .Ok(v) => v, .Err(_) => Vec.new() }
+
+    let iv = editor.intervals.IntervalTree.with_len(table.buffer_size())
+    assert editor.intervals.put_text_property(mut vm, mut iv, 1, 6, face, kw) is .Ok(_)
+    assert editor.intervals.verify_invariants(vm, iv)
+
+    let ov = editor.overlay.OverlayTree.new()
+    let o_fn = editor.overlay.make_overlay(mut ov, 7, 10, editor.overlay.AdvanceFlags { front_advance: true, rear_advance: false })
+    assert editor.overlay.overlay_put(mut vm, mut ov, o_fn, ov_tag, runtime.value.V_T) is .Ok(_)
+    assert editor.overlay.verify_invariants(ov)
+
+    let undo = editor.undo.UndoLog.default_limits()
+
+    // Narrow to function name + args "(x)" region [7, 15], edit inside, widen, then undo!
+    assert table.narrow_to_region(7, 15) is .Ok(_)
+    let _ = table.goto_char(10)
+    undo.record_point(10)
+    assert table.insert_str("_bar") is .Ok(_)
+    editor.intervals.on_insert(mut iv, 10, 4, editor.intervals.StickyFlags { front_sticky: false, rear_nonsticky: false })
+    editor.overlay.on_insert(mut ov, 10, 4)
+    undo.record_insert(10, 14)
+    undo.record_boundary()
+
+    let hits: Vec<u32> = Vec.with_capacity(8)
+    editor.overlay.overlays_at(ov, 8, mut hits)
+    assert hits.len() == 1 && hits[0] == o_fn
+    assert editor.overlay.overlay_get(vm, ov, o_fn, ov_tag) == runtime.value.V_T
+    assert (editor.overlay.overlay_start(ov, o_fn) ?? 0) == 7
+    assert (editor.overlay.overlay_end(ov, o_fn) ?? 0) == 10
+
+    table.widen()
+    assert table.point_min() == 1 && table.point_max() == 26
+    assert editor.intervals.get_text_property(vm, iv, 1, face) == kw
+    assert editor.intervals.get_text_property(vm, iv, 6, face) == runtime.value.V_NIL
+
+    // Undo restores original buffer & intervals bit-for-bit!
+    assert apply_undo_group(mut vm, mut table, mut iv, buf, mut undo)
+    let after = match table.buffer_substring_vec(1, table.point_max()) { .Ok(v) => v, .Err(_) => Vec.new() }
+    assert bytes_eq(after.view_of(), orig.view_of())
+    assert table.point() == 10
+    assert iv.total_len() == table.buffer_size()
+    assert editor.intervals.verify_invariants(vm, iv)
+}
+
+// =========================================================================
+// DIFFERENTIAL PARITY: 1:1 Comparison Against Frozen GNU Emacs 32.0.50 Oracle
+// =========================================================================
+
+test "parity: differential verification against frozen GNU Emacs 32.0.50 oracle (text properties, overlays, and undo)" {
+    provide { std.sys.Host } {
+        // 1. Text properties: put-text-property, get-text-property, next/previous-single-property-change, next-property-change
+        let em_tp1 = run_emacs(
+            "(with-temp-buffer (insert \"0123456789\") (put-text-property 3 7 'face 'bold) (put-text-property 5 9 'help-echo 'tip) (princ (format \"%S\" (list (get-text-property 2 'face) (get-text-property 3 'face) (get-text-property 6 'face) (get-text-property 7 'face) (next-single-property-change 1 'face) (next-single-property-change 3 'face) (next-single-property-change 7 'face) (next-single-property-change 1 'face nil 2) (previous-single-property-change 11 'face) (previous-single-property-change 7 'face) (previous-single-property-change 3 'face) (previous-single-property-change 11 'face nil 8) (next-property-change 1) (next-property-change 3) (next-property-change 5) (next-property-change 7) (next-property-change 9)))))",
+        )
+        assert em_tp1.code == 0
+
+        let vm = runtime.gc.Vm.new(65536)
+        let face = intern(mut vm, "face")
+        let bold = intern(mut vm, "bold")
+        let help = intern(mut vm, "help-echo")
+        let tip = intern(mut vm, "tip")
+
+        let iv1 = editor.intervals.IntervalTree.with_len(10)
+        assert editor.intervals.put_text_property(mut vm, mut iv1, 3, 7, face, bold) is .Ok(_)
+        assert editor.intervals.put_text_property(mut vm, mut iv1, 5, 9, help, tip) is .Ok(_)
+        assert editor.intervals.verify_invariants(vm, iv1)
+
+        let g2 = runtime.printer.prin1_to_str(vm, editor.intervals.get_text_property(vm, iv1, 2, face))
+        let g3 = runtime.printer.prin1_to_str(vm, editor.intervals.get_text_property(vm, iv1, 3, face))
+        let g6 = runtime.printer.prin1_to_str(vm, editor.intervals.get_text_property(vm, iv1, 6, face))
+        let g7 = runtime.printer.prin1_to_str(vm, editor.intervals.get_text_property(vm, iv1, 7, face))
+        let n1 = opt_pos_str(editor.intervals.next_single_property_change(vm, iv1, 1, face, 0))
+        let n3 = opt_pos_str(editor.intervals.next_single_property_change(vm, iv1, 3, face, 0))
+        let n7 = opt_pos_str(editor.intervals.next_single_property_change(vm, iv1, 7, face, 0))
+        let nl = opt_pos_str(editor.intervals.next_single_property_change(vm, iv1, 1, face, 2))
+        let p11 = opt_pos_str(editor.intervals.previous_single_property_change(vm, iv1, 11, face, 0))
+        let p7 = opt_pos_str(editor.intervals.previous_single_property_change(vm, iv1, 7, face, 0))
+        let p3 = opt_pos_str(editor.intervals.previous_single_property_change(vm, iv1, 3, face, 0))
+        let pl = opt_pos_str(editor.intervals.previous_single_property_change(vm, iv1, 11, face, 8))
+        let a1 = opt_pos_str(editor.intervals.next_property_change(vm, iv1, 1, 0))
+        let a3 = opt_pos_str(editor.intervals.next_property_change(vm, iv1, 3, 0))
+        let a5 = opt_pos_str(editor.intervals.next_property_change(vm, iv1, 5, 0))
+        let a7 = opt_pos_str(editor.intervals.next_property_change(vm, iv1, 7, 0))
+        let a9 = opt_pos_str(editor.intervals.next_property_change(vm, iv1, 9, 0))
+        let bm_tp1 = "(${g2} ${g3} ${g6} ${g7} ${n1} ${n3} ${n7} ${nl} ${p11} ${p7} ${p3} ${pl} ${a1} ${a3} ${a5} ${a7} ${a9})"
+        assert bm_tp1 == em_tp1.stdout
+
+        // 2. Sticky inheritance parity (`insert-and-inherit` with default, rear-nonsticky, both, front-sticky at BOB)
+        let em_tp2 = run_emacs(
+            "(with-temp-buffer (insert \"AABB\") (put-text-property 1 3 'k 'a) (put-text-property 3 5 'k 'b) (goto-char 3) (insert-and-inherit \"X\") (let ((d (get-text-property 3 'k))) (erase-buffer) (insert \"AABB\") (put-text-property 1 3 'k 'a) (put-text-property 3 5 'k 'b) (put-text-property 1 3 'rear-nonsticky t) (goto-char 3) (insert-and-inherit \"X\") (let ((r (get-text-property 3 'k))) (erase-buffer) (insert \"AABB\") (put-text-property 1 3 'k 'a) (put-text-property 3 5 'k 'b) (put-text-property 1 3 'rear-nonsticky t) (put-text-property 3 5 'front-sticky t) (goto-char 3) (insert-and-inherit \"X\") (let ((b (get-text-property 3 'k))) (erase-buffer) (insert \"AABB\") (put-text-property 1 3 'k 'a) (put-text-property 1 3 'front-sticky t) (goto-char 1) (insert-and-inherit \"X\") (princ (format \"%S\" (list d r b (get-text-property 1 'k))))))))",
+        )
+        assert em_tp2.code == 0
+
+        let k_sym = intern(mut vm, "k")
+        let a_sym = intern(mut vm, "a")
+        let b_sym = intern(mut vm, "b")
+
+        let s_def = editor.intervals.IntervalTree.with_len(4)
+        assert editor.intervals.put_text_property(mut vm, mut s_def, 1, 3, k_sym, a_sym) is .Ok(_)
+        assert editor.intervals.put_text_property(mut vm, mut s_def, 3, 5, k_sym, b_sym) is .Ok(_)
+        editor.intervals.on_insert(mut s_def, 3, 1, editor.intervals.StickyFlags { front_sticky: false, rear_nonsticky: false })
+        let r_def = runtime.printer.prin1_to_str(vm, editor.intervals.get_text_property(vm, s_def, 3, k_sym))
+
+        let s_rns = editor.intervals.IntervalTree.with_len(4)
+        assert editor.intervals.put_text_property(mut vm, mut s_rns, 1, 3, k_sym, a_sym) is .Ok(_)
+        assert editor.intervals.put_text_property(mut vm, mut s_rns, 3, 5, k_sym, b_sym) is .Ok(_)
+        editor.intervals.on_insert(mut s_rns, 3, 1, editor.intervals.StickyFlags { front_sticky: false, rear_nonsticky: true })
+        let r_rns = runtime.printer.prin1_to_str(vm, editor.intervals.get_text_property(vm, s_rns, 3, k_sym))
+
+        let s_both = editor.intervals.IntervalTree.with_len(4)
+        assert editor.intervals.put_text_property(mut vm, mut s_both, 1, 3, k_sym, a_sym) is .Ok(_)
+        assert editor.intervals.put_text_property(mut vm, mut s_both, 3, 5, k_sym, b_sym) is .Ok(_)
+        editor.intervals.on_insert(mut s_both, 3, 1, editor.intervals.StickyFlags { front_sticky: true, rear_nonsticky: true })
+        let r_both = runtime.printer.prin1_to_str(vm, editor.intervals.get_text_property(vm, s_both, 3, k_sym))
+
+        let s_fs = editor.intervals.IntervalTree.with_len(4)
+        assert editor.intervals.put_text_property(mut vm, mut s_fs, 1, 3, k_sym, a_sym) is .Ok(_)
+        editor.intervals.on_insert(mut s_fs, 1, 1, editor.intervals.StickyFlags { front_sticky: true, rear_nonsticky: false })
+        let r_fs = runtime.printer.prin1_to_str(vm, editor.intervals.get_text_property(vm, s_fs, 1, k_sym))
+
+        let bm_tp2 = "(${r_def} ${r_rns} ${r_both} ${r_fs})"
+        assert bm_tp2 == em_tp2.stdout
+
+        // 3. Overlays: overlays-in, overlays-at, front-advance/rear-advance across insert & delete-region
+        let em_ovq = run_emacs(
+            "(with-temp-buffer (insert \"0123456789\") (let ((a (make-overlay 2 5)) (b (make-overlay 5 8)) (e (make-overlay 5 5))) (overlay-put a 'id 1) (overlay-put b 'id 2) (overlay-put e 'id 3) (let ((tags (lambda (ovs) (sort (mapcar (lambda (o) (overlay-get o 'id)) ovs) #'<)))) (princ (format \"%S\" (list (funcall tags (overlays-in 1 5)) (funcall tags (overlays-in 5 5)) (funcall tags (overlays-in 5 6)) (funcall tags (overlays-at 4)) (funcall tags (overlays-at 5))))))))",
+        )
+        assert em_ovq.code == 0
+
+        let id_sym = intern(mut vm, "id")
+        let ovq = editor.overlay.OverlayTree.new()
+        let f00 = editor.overlay.AdvanceFlags { front_advance: false, rear_advance: false }
+        let oa = editor.overlay.make_overlay(mut ovq, 2, 5, f00)
+        let ob = editor.overlay.make_overlay(mut ovq, 5, 8, f00)
+        let oe = editor.overlay.make_overlay(mut ovq, 5, 5, f00)
+        assert editor.overlay.overlay_put(mut vm, mut ovq, oa, id_sym, runtime.value.mk_fix(1)) is .Ok(_)
+        assert editor.overlay.overlay_put(mut vm, mut ovq, ob, id_sym, runtime.value.mk_fix(2)) is .Ok(_)
+        assert editor.overlay.overlay_put(mut vm, mut ovq, oe, id_sym, runtime.value.mk_fix(3)) is .Ok(_)
+
+        let qbuf: Vec<u32> = Vec.with_capacity(8)
+        editor.overlay.overlays_in(ovq, 1, 5, mut qbuf)
+        let q1 = ov_tags_str(vm, ovq, qbuf.view_of(), id_sym)
+        editor.overlay.overlays_in(ovq, 5, 5, mut qbuf)
+        let q2 = ov_tags_str(vm, ovq, qbuf.view_of(), id_sym)
+        editor.overlay.overlays_in(ovq, 5, 6, mut qbuf)
+        let q3 = ov_tags_str(vm, ovq, qbuf.view_of(), id_sym)
+        editor.overlay.overlays_at(ovq, 4, mut qbuf)
+        let q4 = ov_tags_str(vm, ovq, qbuf.view_of(), id_sym)
+        editor.overlay.overlays_at(ovq, 5, mut qbuf)
+        let q5 = ov_tags_str(vm, ovq, qbuf.view_of(), id_sym)
+        let bm_ovq = "(${q1} ${q2} ${q3} ${q4} ${q5})"
+        assert bm_ovq == em_ovq.stdout
+
+        let em_ovm = run_emacs(
+            "(with-temp-buffer (insert \"0123456789\") (let ((o00 (make-overlay 3 6 nil nil nil)) (o10 (make-overlay 3 6 nil t nil)) (o01 (make-overlay 3 6 nil nil t)) (o11 (make-overlay 3 6 nil t t)) (oe00 (make-overlay 3 3 nil nil nil)) (oe01 (make-overlay 3 3 nil nil t)) (oe10 (make-overlay 3 3 nil t nil)) (oe11 (make-overlay 3 3 nil t t))) (goto-char 3) (insert \"AB\") (let ((r1 (list (cons (overlay-start o00) (overlay-end o00)) (cons (overlay-start o10) (overlay-end o10)) (cons (overlay-start o01) (overlay-end o01)) (cons (overlay-start o11) (overlay-end o11)) (cons (overlay-start oe00) (overlay-end oe00)) (cons (overlay-start oe01) (overlay-end oe01)) (cons (overlay-start oe10) (overlay-end oe10)) (cons (overlay-start oe11) (overlay-end oe11))))) (goto-char 8) (insert \"CD\") (let ((r2 (list (cons (overlay-start o00) (overlay-end o00)) (cons (overlay-start o10) (overlay-end o10)) (cons (overlay-start o01) (overlay-end o01)) (cons (overlay-start o11) (overlay-end o11))))) (delete-region 4 9) (let ((r3 (list (cons (overlay-start o00) (overlay-end o00)) (cons (overlay-start o10) (overlay-end o10)) (cons (overlay-start o01) (overlay-end o01)) (cons (overlay-start o11) (overlay-end o11))))) (princ (format \"%S %S %S\" r1 r2 r3)))))))",
+        )
+        assert em_ovm.code == 0
+
+        let ovm = editor.overlay.OverlayTree.new()
+        let m00 = editor.overlay.make_overlay(mut ovm, 3, 6, editor.overlay.AdvanceFlags { front_advance: false, rear_advance: false })
+        let m10 = editor.overlay.make_overlay(mut ovm, 3, 6, editor.overlay.AdvanceFlags { front_advance: true, rear_advance: false })
+        let m01 = editor.overlay.make_overlay(mut ovm, 3, 6, editor.overlay.AdvanceFlags { front_advance: false, rear_advance: true })
+        let m11 = editor.overlay.make_overlay(mut ovm, 3, 6, editor.overlay.AdvanceFlags { front_advance: true, rear_advance: true })
+        let me00 = editor.overlay.make_overlay(mut ovm, 3, 3, editor.overlay.AdvanceFlags { front_advance: false, rear_advance: false })
+        let me01 = editor.overlay.make_overlay(mut ovm, 3, 3, editor.overlay.AdvanceFlags { front_advance: false, rear_advance: true })
+        let me10 = editor.overlay.make_overlay(mut ovm, 3, 3, editor.overlay.AdvanceFlags { front_advance: true, rear_advance: false })
+        let me11 = editor.overlay.make_overlay(mut ovm, 3, 3, editor.overlay.AdvanceFlags { front_advance: true, rear_advance: true })
+
+        editor.overlay.on_insert(mut ovm, 3, 2)
+        let bmr1 = "(${ov_pair_str(ovm, m00)} ${ov_pair_str(ovm, m10)} ${ov_pair_str(ovm, m01)} ${ov_pair_str(ovm, m11)} ${ov_pair_str(ovm, me00)} ${ov_pair_str(ovm, me01)} ${ov_pair_str(ovm, me10)} ${ov_pair_str(ovm, me11)})"
+        editor.overlay.on_insert(mut ovm, 8, 2)
+        let bmr2 = "(${ov_pair_str(ovm, m00)} ${ov_pair_str(ovm, m10)} ${ov_pair_str(ovm, m01)} ${ov_pair_str(ovm, m11)})"
+        editor.overlay.on_delete(mut ovm, 4, 9)
+        let bmr3 = "(${ov_pair_str(ovm, m00)} ${ov_pair_str(ovm, m10)} ${ov_pair_str(ovm, m01)} ${ov_pair_str(ovm, m11)})"
+        let bm_ovm = "${bmr1} ${bmr2} ${bmr3}"
+        assert bm_ovm == em_ovm.stdout
+
+        // 4. Multi-step undo parity (`primitive-undo` across `undo-boundary`, `insert`, `delete-region`)
+        let em_un = run_emacs(
+            "(with-temp-buffer (setq buffer-undo-list nil) (insert \"hello world\") (undo-boundary) (goto-char 7) (insert \"big \") (undo-boundary) (delete-region 1 6) (let ((s0 (buffer-string)) (tail buffer-undo-list)) (setq tail (primitive-undo 1 tail)) (let ((s1 (buffer-string))) (setq tail (primitive-undo 1 tail)) (let ((s2 (buffer-string))) (setq tail (primitive-undo 1 tail)) (princ (format \"%S\" (list s0 s1 s2 (buffer-string))))))))",
+        )
+        assert em_un.code == 0
+
+        let ut = editor.buffer.BufferTable.new()
+        let ub = ut.current_buffer()
+        let uiv = editor.intervals.IntervalTree.new()
+        let ulog = editor.undo.UndoLog.default_limits()
+
+        assert ut.insert_str("hello world") is .Ok(_)
+        editor.intervals.on_insert(mut uiv, 1, 11, editor.intervals.StickyFlags { front_sticky: false, rear_nonsticky: false })
+        ulog.record_insert(1, 12)
+        ulog.record_boundary()
+
+        let _ = ut.goto_char(7)
+        ulog.record_point(7)
+        assert ut.insert_str("big ") is .Ok(_)
+        editor.intervals.on_insert(mut uiv, 7, 4, editor.intervals.StickyFlags { front_sticky: false, rear_nonsticky: false })
+        ulog.record_insert(7, 11)
+        ulog.record_boundary()
+
+        let d_hello = match ut.buffer_substring_vec(1, 6) { .Ok(v) => v, .Err(_) => Vec.new() }
+        ulog.record_point(ut.point())
+        ulog.record_delete_vec(1, move d_hello, false)
+        assert ut.delete_region(1, 6) is .Ok(_)
+        editor.intervals.on_delete(vm, mut uiv, 1, 6)
+
+        let v0 = match ut.buffer_substring_vec(1, ut.point_max()) { .Ok(v) => v, .Err(_) => Vec.new() }
+        let s0 = std.text.from_utf8_slice(v0.view_of())?
+        assert apply_undo_group(mut vm, mut ut, mut uiv, ub, mut ulog)
+        let v1 = match ut.buffer_substring_vec(1, ut.point_max()) { .Ok(v) => v, .Err(_) => Vec.new() }
+        let s1 = std.text.from_utf8_slice(v1.view_of())?
+        assert apply_undo_group(mut vm, mut ut, mut uiv, ub, mut ulog)
+        let v2 = match ut.buffer_substring_vec(1, ut.point_max()) { .Ok(v) => v, .Err(_) => Vec.new() }
+        let s2 = std.text.from_utf8_slice(v2.view_of())?
+        assert apply_undo_group(mut vm, mut ut, mut uiv, ub, mut ulog)
+        let v3 = match ut.buffer_substring_vec(1, ut.point_max()) { .Ok(v) => v, .Err(_) => Vec.new() }
+        let s3 = std.text.from_utf8_slice(v3.view_of())?
+
+        let bm_un = "(\"${s0}\" \"${s1}\" \"${s2}\" \"${s3}\")"
+        assert bm_un == em_un.stdout
+    }
+}
+
+test "parity: differential verification against frozen GNU Emacs 32.0.50 oracle (previous-property-change, limits, merge_properties_sticky, EOF/evaporate/before_markers overlays, save-restriction, and buffer-locals)" {
+    provide { std.sys.Host } {
+        let vm = runtime.gc.Vm.new(65536)
+        let face = intern(mut vm, "face")
+        let bold = intern(mut vm, "bold")
+        let help = intern(mut vm, "help-echo")
+        let tip = intern(mut vm, "tip")
+        let a_sym = intern(mut vm, "a")
+        let b_sym = intern(mut vm, "b")
+        let sym_fs = intern(mut vm, "front-sticky")
+        let sym_rns = intern(mut vm, "rear-nonsticky")
+        let id_sym = intern(mut vm, "id")
+        let evap_sym = intern(mut vm, "evaporate")
+
+        // 1. previous-property-change + full limit edge cases (limit <= pos, limit >= pos, limit > Z, BOB/EOF, empty buffer)
+        let em_lim = run_emacs(
+            "(with-temp-buffer (insert \"0123456789\") (put-text-property 3 7 'face 'bold) (put-text-property 5 9 'help-echo 'tip) (princ (format \"%S\" (list (previous-property-change 11) (previous-property-change 9) (previous-property-change 7) (previous-property-change 5) (previous-property-change 3) (previous-property-change 1) (previous-property-change 11 nil 8) (previous-property-change 5 nil 5) (previous-property-change 5 nil 8) (previous-property-change 1 nil 5) (next-property-change 5 nil 5) (next-property-change 5 nil 3) (next-property-change 11 nil 11) (next-property-change 11 nil 15) (next-property-change 9 nil 15) (next-single-property-change 5 'face nil 5) (next-single-property-change 5 'face nil 3) (next-single-property-change 11 'face nil 15) (previous-single-property-change 5 'face nil 5) (previous-single-property-change 5 'face nil 8) (previous-single-property-change 1 'face nil 1)))))",
+        )
+        assert em_lim.code == 0
+
+        let iv = editor.intervals.IntervalTree.with_len(10)
+        assert editor.intervals.put_text_property(mut vm, mut iv, 3, 7, face, bold) is .Ok(_)
+        assert editor.intervals.put_text_property(mut vm, mut iv, 5, 9, help, tip) is .Ok(_)
+
+        let l01 = opt_pos_str(editor.intervals.previous_property_change(vm, iv, 11, 0))
+        let l02 = opt_pos_str(editor.intervals.previous_property_change(vm, iv, 9, 0))
+        let l03 = opt_pos_str(editor.intervals.previous_property_change(vm, iv, 7, 0))
+        let l04 = opt_pos_str(editor.intervals.previous_property_change(vm, iv, 5, 0))
+        let l05 = opt_pos_str(editor.intervals.previous_property_change(vm, iv, 3, 0))
+        let l06 = opt_pos_str(editor.intervals.previous_property_change(vm, iv, 1, 0))
+        let l07 = opt_pos_str(editor.intervals.previous_property_change(vm, iv, 11, 8))
+        let l08 = opt_pos_str(editor.intervals.previous_property_change(vm, iv, 5, 5))
+        let l09 = opt_pos_str(editor.intervals.previous_property_change(vm, iv, 5, 8))
+        let l10 = opt_pos_str(editor.intervals.previous_property_change(vm, iv, 1, 5))
+        let l11 = opt_pos_str(editor.intervals.next_property_change(vm, iv, 5, 5))
+        let l12 = opt_pos_str(editor.intervals.next_property_change(vm, iv, 5, 3))
+        let l13 = opt_pos_str(editor.intervals.next_property_change(vm, iv, 11, 11))
+        let l14 = opt_pos_str(editor.intervals.next_property_change(vm, iv, 11, 15))
+        let l15 = opt_pos_str(editor.intervals.next_property_change(vm, iv, 9, 15))
+        let l16 = opt_pos_str(editor.intervals.next_single_property_change(vm, iv, 5, face, 5))
+        let l17 = opt_pos_str(editor.intervals.next_single_property_change(vm, iv, 5, face, 3))
+        let l18 = opt_pos_str(editor.intervals.next_single_property_change(vm, iv, 11, face, 15))
+        let l19 = opt_pos_str(editor.intervals.previous_single_property_change(vm, iv, 5, face, 5))
+        let l20 = opt_pos_str(editor.intervals.previous_single_property_change(vm, iv, 5, face, 8))
+        let l21 = opt_pos_str(editor.intervals.previous_single_property_change(vm, iv, 1, face, 1))
+        let bm_lim = "(${l01} ${l02} ${l03} ${l04} ${l05} ${l06} ${l07} ${l08} ${l09} ${l10} ${l11} ${l12} ${l13} ${l14} ${l15} ${l16} ${l17} ${l18} ${l19} ${l20} ${l21})"
+        assert bm_lim == em_lim.stdout
+
+        let em_empty = run_emacs(
+            "(with-temp-buffer (princ (format \"%S\" (list (next-property-change 1) (next-property-change 1 nil 5) (previous-property-change 1) (previous-property-change 1 nil 1) (next-single-property-change 1 'face nil 5) (previous-single-property-change 1 'face nil 1)))))",
+        )
+        assert em_empty.code == 0
+        let iv_empty = editor.intervals.IntervalTree.new()
+        let e1 = opt_pos_str(editor.intervals.next_property_change(vm, iv_empty, 1, 0))
+        let e2 = opt_pos_str(editor.intervals.next_property_change(vm, iv_empty, 1, 5))
+        let e3 = opt_pos_str(editor.intervals.previous_property_change(vm, iv_empty, 1, 0))
+        let e4 = opt_pos_str(editor.intervals.previous_property_change(vm, iv_empty, 1, 1))
+        let e5 = opt_pos_str(editor.intervals.next_single_property_change(vm, iv_empty, 1, face, 5))
+        let e6 = opt_pos_str(editor.intervals.previous_single_property_change(vm, iv_empty, 1, face, 1))
+        let bm_empty = "(${e1} ${e2} ${e3} ${e4} ${e5} ${e6})"
+        assert bm_empty == em_empty.stdout
+
+        // 2. Real plist-driven on_insert_sticky / merge_properties_sticky parity
+        let em_sticky = run_emacs(
+            "(with-temp-buffer (insert \"AABB\") (put-text-property 1 3 'a 1) (put-text-property 3 5 'b 2) (put-text-property 3 5 'front-sticky t) (goto-char 3) (insert-and-inherit \"X\") (let ((p1 (text-properties-at 3))) (erase-buffer) (insert \"AABB\") (put-text-property 1 3 'a 1) (put-text-property 1 3 'b 2) (put-text-property 1 3 'rear-nonsticky '(a)) (goto-char 3) (insert-and-inherit \"X\") (let ((p2 (text-properties-at 3))) (erase-buffer) (insert \"AABB\") (put-text-property 1 3 'a 1) (put-text-property 1 3 'rear-nonsticky t) (goto-char 3) (insert-and-inherit \"X\") (let ((p3 (text-properties-at 3))) (erase-buffer) (insert \"AABB\") (put-text-property 1 3 'a 1) (put-text-property 1 3 'front-sticky t) (goto-char 1) (insert-and-inherit \"X\") (princ (format \"%S\" (list p1 p2 p3 (text-properties-at 1))))))))",
+        )
+        assert em_sticky.code == 0
+
+        let st1 = editor.intervals.IntervalTree.with_len(4)
+        assert editor.intervals.put_text_property(mut vm, mut st1, 1, 3, a_sym, runtime.value.mk_fix(1)) is .Ok(_)
+        assert editor.intervals.put_text_property(mut vm, mut st1, 3, 5, b_sym, runtime.value.mk_fix(2)) is .Ok(_)
+        assert editor.intervals.put_text_property(mut vm, mut st1, 3, 5, sym_fs, runtime.value.V_T) is .Ok(_)
+        assert editor.intervals.on_insert_sticky(mut vm, mut st1, 3, 1, sym_fs, sym_rns) is .Ok(_)
+        let bs1 = runtime.printer.prin1_to_str(vm, editor.intervals.text_properties_at(st1, 3))
+
+        let st2 = editor.intervals.IntervalTree.with_len(4)
+        assert editor.intervals.put_text_property(mut vm, mut st2, 1, 3, a_sym, runtime.value.mk_fix(1)) is .Ok(_)
+        assert editor.intervals.put_text_property(mut vm, mut st2, 1, 3, b_sym, runtime.value.mk_fix(2)) is .Ok(_)
+        let rns_list_a = mk_cons(mut vm, a_sym, runtime.value.V_NIL)
+        assert editor.intervals.put_text_property(mut vm, mut st2, 1, 3, sym_rns, rns_list_a) is .Ok(_)
+        assert editor.intervals.on_insert_sticky(mut vm, mut st2, 3, 1, sym_fs, sym_rns) is .Ok(_)
+        let bs2 = runtime.printer.prin1_to_str(vm, editor.intervals.text_properties_at(st2, 3))
+
+        let st3 = editor.intervals.IntervalTree.with_len(4)
+        assert editor.intervals.put_text_property(mut vm, mut st3, 1, 3, a_sym, runtime.value.mk_fix(1)) is .Ok(_)
+        assert editor.intervals.put_text_property(mut vm, mut st3, 1, 3, sym_rns, runtime.value.V_T) is .Ok(_)
+        assert editor.intervals.on_insert_sticky(mut vm, mut st3, 3, 1, sym_fs, sym_rns) is .Ok(_)
+        let bs3 = runtime.printer.prin1_to_str(vm, editor.intervals.text_properties_at(st3, 3))
+
+        let st4 = editor.intervals.IntervalTree.with_len(4)
+        assert editor.intervals.put_text_property(mut vm, mut st4, 1, 3, a_sym, runtime.value.mk_fix(1)) is .Ok(_)
+        assert editor.intervals.put_text_property(mut vm, mut st4, 1, 3, sym_fs, runtime.value.V_T) is .Ok(_)
+        assert editor.intervals.on_insert_sticky(mut vm, mut st4, 1, 1, sym_fs, sym_rns) is .Ok(_)
+        let bs4 = runtime.printer.prin1_to_str(vm, editor.intervals.text_properties_at(st4, 1))
+
+        let bm_sticky = "(${bs1} ${bs2} ${bs3} ${bs4})"
+        assert bm_sticky == em_sticky.stdout
+
+        // 3. Overlays: reversed overlays-in, EOF Z empty overlay inclusion vs interior exclusion, evaporate, and insert-before-markers
+        let em_ov = run_emacs(
+            "(with-temp-buffer (insert \"0123456789\") (let ((o_mid (make-overlay 7 7)) (o_eof (make-overlay 11 11)) (o_ev1 (make-overlay 2 5)) (o_ev2 (make-overlay 6 9))) (overlay-put o_mid 'id 1) (overlay-put o_eof 'id 2) (overlay-put o_ev1 'id 3) (overlay-put o_ev1 'evaporate t) (overlay-put o_ev2 'id 4) (overlay-put o_ev2 'evaporate t) (let* ((tags (lambda (ovs) (sort (mapcar (lambda (o) (overlay-get o 'id)) ovs) #'<))) (rev (funcall tags (overlays-in 8 2))) (no_mid (funcall tags (overlays-in 5 7))) (with_eof (funcall tags (overlays-in 5 11)))) (delete-region 2 5) (let ((ev1_live (not (null (overlay-buffer o_ev1))))) (move-overlay o_ev2 4 4) (let ((ev2_live (not (null (overlay-buffer o_ev2))))) (princ (format \"%S\" (list rev no_mid with_eof ev1_live ev2_live))))))))",
+        )
+        assert em_ov.code == 0
+
+        let f00 = editor.overlay.AdvanceFlags { front_advance: false, rear_advance: false }
+        let ov = editor.overlay.OverlayTree.new()
+        ov.set_evaporate_sym(evap_sym)
+        let o_mid = editor.overlay.make_overlay(mut ov, 7, 7, f00)
+        let o_eof = editor.overlay.make_overlay(mut ov, 11, 11, f00)
+        let o_ev1 = editor.overlay.make_overlay(mut ov, 2, 5, f00)
+        let o_ev2 = editor.overlay.make_overlay(mut ov, 6, 9, f00)
+        assert editor.overlay.overlay_put(mut vm, mut ov, o_mid, id_sym, runtime.value.mk_fix(1)) is .Ok(_)
+        assert editor.overlay.overlay_put(mut vm, mut ov, o_eof, id_sym, runtime.value.mk_fix(2)) is .Ok(_)
+        assert editor.overlay.overlay_put(mut vm, mut ov, o_ev1, id_sym, runtime.value.mk_fix(3)) is .Ok(_)
+        assert editor.overlay.overlay_put(mut vm, mut ov, o_ev1, evap_sym, runtime.value.V_T) is .Ok(_)
+        assert editor.overlay.overlay_put(mut vm, mut ov, o_ev2, id_sym, runtime.value.mk_fix(4)) is .Ok(_)
+        assert editor.overlay.overlay_put(mut vm, mut ov, o_ev2, evap_sym, runtime.value.V_T) is .Ok(_)
+
+        let qbuf: Vec<u32> = Vec.with_capacity(8)
+        editor.overlay.overlays_in_z(ov, 8, 2, 11, mut qbuf)
+        let q_rev = ov_tags_str(vm, ov, qbuf.view_of(), id_sym)
+        editor.overlay.overlays_in_z(ov, 5, 7, 11, mut qbuf)
+        let q_nomid = ov_tags_str(vm, ov, qbuf.view_of(), id_sym)
+        editor.overlay.overlays_in_z(ov, 5, 11, 11, mut qbuf)
+        let q_witheof = ov_tags_str(vm, ov, qbuf.view_of(), id_sym)
+
+        editor.overlay.on_delete(mut ov, 2, 5)
+        let ev1_live = bool_lisp_str(editor.overlay.overlay_alive(ov, o_ev1))
+        editor.overlay.move_overlay(mut ov, o_ev2, 4, 4)
+        let ev2_live = bool_lisp_str(editor.overlay.overlay_alive(ov, o_ev2))
+        let bm_ov = "(${q_rev} ${q_nomid} ${q_witheof} ${ev1_live} ${ev2_live})"
+        assert bm_ov == em_ov.stdout
+
+        let em_ibm = run_emacs(
+            "(with-temp-buffer (insert \"0123456789\") (let ((o00 (make-overlay 3 6 nil nil nil)) (oe00 (make-overlay 3 3 nil nil nil))) (goto-char 3) (insert-before-markers \"AB\") (let ((p1 (list (cons (overlay-start o00) (overlay-end o00)) (cons (overlay-start oe00) (overlay-end oe00))))) (goto-char 8) (insert-before-markers \"CD\") (let ((p2 (list (cons (overlay-start o00) (overlay-end o00))))) (princ (format \"%S\" (list p1 p2)))))))",
+        )
+        assert em_ibm.code == 0
+
+        let ov_ibm = editor.overlay.OverlayTree.new()
+        let io00 = editor.overlay.make_overlay(mut ov_ibm, 3, 6, f00)
+        let ioe00 = editor.overlay.make_overlay(mut ov_ibm, 3, 3, f00)
+        editor.overlay.on_insert_with_mode(mut ov_ibm, 3, 2, true)
+        let ip1 = "(${ov_pair_str(ov_ibm, io00)} ${ov_pair_str(ov_ibm, ioe00)})"
+        editor.overlay.on_insert_with_mode(mut ov_ibm, 8, 2, true)
+        let ip2 = "(${ov_pair_str(ov_ibm, io00)})"
+        let bm_ibm = "(${ip1} ${ip2})"
+        assert bm_ibm == em_ibm.stdout
+
+        // 4. save-restriction non-current-buffer restore parity
+        let em_sr = run_emacs(
+            "(let ((b1 (generate-new-buffer \"*sr1*\")) (b2 (generate-new-buffer \"*sr2*\"))) (unwind-protect (progn (with-current-buffer b1 (insert \"0123456789\") (narrow-to-region 3 8)) (with-current-buffer b2 (insert \"abcdefghij\") (narrow-to-region 2 5)) (set-buffer b1) (save-restriction (narrow-to-region 4 6) (goto-char 5) (insert \"XY\") (set-buffer b2)) (princ (format \"%S\" (list (eq (current-buffer) b2) (with-current-buffer b2 (cons (point-min) (point-max))) (with-current-buffer b1 (cons (point-min) (point-max))))))) (kill-buffer b1) (kill-buffer b2)))",
+        )
+        assert em_sr.code == 0
+
+        let sr_tbl = editor.buffer.BufferTable.new()
+        let sb1 = sr_tbl.get_buffer_create("*sr1*")
+        let sb2 = sr_tbl.get_buffer_create("*sr2*")
+        assert sr_tbl.set_buffer(sb1) is .Ok(_)
+        assert sr_tbl.insert_str("0123456789") is .Ok(_)
+        assert sr_tbl.narrow_to_region(3, 8) is .Ok(_)
+        assert sr_tbl.set_buffer(sb2) is .Ok(_)
+        assert sr_tbl.insert_str("abcdefghij") is .Ok(_)
+        assert sr_tbl.narrow_to_region(2, 5) is .Ok(_)
+        assert sr_tbl.set_buffer(sb1) is .Ok(_)
+        let saved_r = sr_tbl.save_restriction_save()
+        assert sr_tbl.narrow_to_region(4, 6) is .Ok(_)
+        let _ = sr_tbl.goto_char(5)
+        assert sr_tbl.insert_str("XY") is .Ok(_)
+        assert sr_tbl.set_buffer(sb2) is .Ok(_)
+        sr_tbl.save_restriction_restore(saved_r)
+        let cur_is_b2 = bool_lisp_str(sr_tbl.current_buffer() == sb2)
+        let sb2_min = sr_tbl.point_min()
+        let sb2_max = sr_tbl.point_max()
+        let sb2_bounds = "(${sb2_min} . ${sb2_max})"
+        assert sr_tbl.set_buffer(sb1) is .Ok(_)
+        let sb1_min = sr_tbl.point_min()
+        let sb1_max = sr_tbl.point_max()
+        let sb1_bounds = "(${sb1_min} . ${sb1_max})"
+        let bm_sr = "(${cur_is_b2} ${sb2_bounds} ${sb1_bounds})"
+        assert bm_sr == em_sr.stdout
+
+        // 5. Buffer-local variables parity against live GNU Emacs 32.0.50
+        let em_blv = run_emacs(
+            "(let ((b1 (generate-new-buffer \"*blv-1*\")) (b2 (generate-new-buffer \"*blv-2*\"))) (unwind-protect (progn (set-default 'bm-test-v1 10) (set-default 'bm-test-v2 20) (make-variable-buffer-local 'bm-test-v2) (with-current-buffer b1 (make-local-variable 'bm-test-v1) (let ((init1 (buffer-local-value 'bm-test-v1 b1))) (setq bm-test-v1 100) (setq bm-test-v2 200) (let ((res1 (list init1 (local-variable-p 'bm-test-v1 b1) (local-variable-p 'bm-test-v1 b2) (buffer-local-value 'bm-test-v1 b1) (buffer-local-value 'bm-test-v1 b2) (default-value 'bm-test-v1) (local-variable-p 'bm-test-v2 b1) (local-variable-p 'bm-test-v2 b2) (buffer-local-value 'bm-test-v2 b1) (buffer-local-value 'bm-test-v2 b2) (default-value 'bm-test-v2)))) (kill-local-variable 'bm-test-v1) (let ((ak1 (list (local-variable-p 'bm-test-v1 b1) (buffer-local-value 'bm-test-v1 b1)))) (setq-local bm-test-v1 300) (kill-all-local-variables) (let ((aka (list (local-variable-p 'bm-test-v1 b1) (local-variable-p 'bm-test-v2 b1) (buffer-local-value 'bm-test-v1 b1) (buffer-local-value 'bm-test-v2 b1)))) (princ (format \"%S\" (list res1 ak1 aka))))))))) (kill-buffer b1) (kill-buffer b2)))",
+        )
+        assert em_blv.code == 0
+
+        let blv_tbl = editor.buffer.BufferTable.new()
+        let lb1 = blv_tbl.get_buffer_create("*blv-1*")
+        let lb2 = blv_tbl.get_buffer_create("*blv-2*")
+        let sv1 = runtime.value.as_idx(intern(mut vm, "bm-test-v1")).to_u32()
+        let sv2 = runtime.value.as_idx(intern(mut vm, "bm-test-v2")).to_u32()
+        blv_tbl.setq_default(sv1, runtime.value.mk_fix(10))
+        blv_tbl.setq_default(sv2, runtime.value.mk_fix(20))
+        blv_tbl.make_variable_buffer_local(sv2)
+        assert blv_tbl.set_buffer(lb1) is .Ok(_)
+        assert blv_tbl.make_local_variable(sv1, runtime.value.V_NIL) is .Ok(_)
+        let init1 = opt_val_str(vm, blv_tbl.buffer_local_value(sv1, lb1))
+        assert blv_tbl.set_var(sv1, runtime.value.mk_fix(100)) is .Ok(_)
+        assert blv_tbl.set_var(sv2, runtime.value.mk_fix(200)) is .Ok(_)
+
+        let r_lv1_1 = bool_lisp_str(blv_tbl.local_variable_p(sv1, lb1))
+        let r_lv1_2 = bool_lisp_str(blv_tbl.local_variable_p(sv1, lb2))
+        let r_v1_1 = opt_val_str(vm, blv_tbl.buffer_local_value(sv1, lb1))
+        let r_v1_2 = opt_val_str(vm, blv_tbl.buffer_local_value(sv1, lb2))
+        let r_d1 = opt_val_str(vm, blv_tbl.default_value(sv1))
+        let r_lv2_1 = bool_lisp_str(blv_tbl.local_variable_p(sv2, lb1))
+        let r_lv2_2 = bool_lisp_str(blv_tbl.local_variable_p(sv2, lb2))
+        let r_v2_1 = opt_val_str(vm, blv_tbl.buffer_local_value(sv2, lb1))
+        let r_v2_2 = opt_val_str(vm, blv_tbl.buffer_local_value(sv2, lb2))
+        let r_d2 = opt_val_str(vm, blv_tbl.default_value(sv2))
+        let bm_res1 = "(${init1} ${r_lv1_1} ${r_lv1_2} ${r_v1_1} ${r_v1_2} ${r_d1} ${r_lv2_1} ${r_lv2_2} ${r_v2_1} ${r_v2_2} ${r_d2})"
+
+        assert blv_tbl.kill_local_variable(sv1) is .Ok(_)
+        let ak1_p = bool_lisp_str(blv_tbl.local_variable_p(sv1, lb1))
+        let ak1_v = opt_val_str(vm, blv_tbl.buffer_local_value(sv1, lb1))
+        let bm_ak1 = "(${ak1_p} ${ak1_v})"
+
+        assert blv_tbl.setq_local(sv1, runtime.value.mk_fix(300)) is .Ok(_)
+        blv_tbl.kill_all_local_variables()
+        let aka_1p = bool_lisp_str(blv_tbl.local_variable_p(sv1, lb1))
+        let aka_2p = bool_lisp_str(blv_tbl.local_variable_p(sv2, lb1))
+        let aka_1v = opt_val_str(vm, blv_tbl.buffer_local_value(sv1, lb1))
+        let aka_2v = opt_val_str(vm, blv_tbl.buffer_local_value(sv2, lb1))
+        let bm_aka = "(${aka_1p} ${aka_2p} ${aka_1v} ${aka_2v})"
+
+        let bm_blv = "(${bm_res1} ${bm_ak1} ${bm_aka})"
+        assert bm_blv == em_blv.stdout
+    }
+}

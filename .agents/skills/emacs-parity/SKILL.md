@@ -39,3 +39,17 @@ Every rule below was live-verified against `artifacts/oracle/install/bin/emacs` 
 - **Raw bytes:** `prin1` octal-escapes raw bytes `>= 128` (`\200..\377`); reader supports `\x3fff80..\x3fffff` and `\C-1`; strings NEVER replace invalid UTF-8 with U+FFFD.
 - **`format`:** `%x`/`%o` are signed (`-1`, `-0x1`, `+5`); `%c` enforces `0..=4194303` integer and emits raw byte for `0x3fff80..0x3fffff`; `%N$` updates `next_arg = pos_idx + 1`; `%+#.3o` / `% #.3o` suppress redundant `0` prefix when precision adds leading zeros.
 - **Hangul Jamo:** `L[14]` is `"C"` (`HANGUL SYLLABLE CA` -> `0xCC28`, NOT `"CH"`).
+
+## 5. Text Properties, Overlays (`itree`), Buffers & Undo (Tasks 13–14)
+- **Multibyte raw-byte merges (`buffer.c:2929-2970`):** Deleting `[0xC3, 0x20, 0xA9]` or inserting `[0xC3]` before `[0xA9]` can merge raw bytes into a valid UTF-8 sequence; snap mid-char `bytepos` forward via `advance_to_char_boundary` updating BOTH `bytepos` and `charpos` on `begv`, `pt`, `zv`, and every marker.
+- **Read-only checks:** `(insert "")` and `(delete-region a a)` succeed in a read-only buffer; out-of-bounds `delete-region` signals `args-out-of-range` BEFORE `buffer-read-only`.
+- **Property-change `limit` (`textprop.c:927-1114`):** Whenever `limit != nil`, forward scans (`next-single-property-change`, `next-property-change`) return **`limit`** (NEVER `nil`) on `limit <= pos`, empty buffer, `pos >= Z`, `limit > Z`, or no change; backward scans (`previous-*`) return **`limit`** on `limit >= pos`, empty buffer, `pos <= 1`, or no change. Always compare plists structurally (`plists_eq` / `intervals_equal`).
+- **Sticky text properties (`intervals.c:1022-1145`):** `merge_properties_sticky` merges BOTH left (`!rear-nonsticky`) and right (`front-sticky`) properties (supporting both `t` and property-list forms like `(rear-nonsticky (a))`), with left winning on conflicts and inheriting each property's own stickiness as a list.
+- **Overlays (`itree.c:1134`, `buffer.c:3123-3170`):**
+  - Empty overlay `(p . p)` with `front-advance = t, rear-advance = nil` stays `(p . p)` on insert at `p` (`start_adv` requires `end_adv`!).
+  - `(overlays-in beg end)` with `beg > end` returns `nil` (NEVER swap!).
+  - `(overlays-in beg end)` with `beg < end` excludes empty `[end, end)` EXCEPT when `end >= Z` (empty overlay at EOF `Z` IS included!).
+  - `evaporate` auto-deletes an overlay when `delete-region` or `move-overlay` collapses it to empty.
+  - `overlay-properties` returns a fresh copy (`copy-sequence`).
+- **Undo limits (`undo.c:311-360`):** `undo-strong-limit` NEVER discards the most recent undo group; ONLY `undo-outer-limit` (default `24_000_000`) can drop the newest group.
+- **Batch CLI & `kill-emacs`:** `kill-emacs` bypasses both `condition-case` and `unwind-protect` (`Control.Exit(u8)`); `t`/float -> exit `0`, fixnum -> `n & 255`, string -> stderr + exit `1`; 2-arg `floor/ceiling/round/truncate` checks divisor `== 0` (`arith-error`) BEFORE `!is_finite` (`range-error`).

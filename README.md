@@ -52,13 +52,13 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `fns.c` | 100% |
 | `floatfns.c` | 100% |
 | `bignum.c` | 100% |
-| `editfns.c` | 85% |
+| `editfns.c` | 100% |
 | `ert.el` | 100% |
 | `buffer.c` | 100% |
 | `marker.c` | 100% |
-| `intervals.c` | 50% |
-| `itree.c` | 50% |
-| `undo.c` | 50% |
+| `intervals.c` | 100% |
+| `itree.c` | 100% |
+| `undo.c` | 100% |
 | `search.c` | 45% |
 | `regex-emacs.c` | 45% |
 | `syntax.c` | 45% |
@@ -86,7 +86,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **35%** |
+| **Summary readiness** | **39%** |
 
 ---
 
@@ -124,13 +124,16 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `buffer.c` | `insert` + `delete-region` | 1M bytes + 100k del | 37,712,000 | **3,186,000** | **11.8×** |
 | `buffer.c` | `forward-line` + `goto-char` | 200k lines | 12,423,000 | **1,314,000** | **9.5×** |
 | `editfns.c` | `save-excursion` | 100k ops | 2,743,000 | **1,098,000** | **2.5×** |
+| `intervals.c` | `put-text-property` | 100k ops | 44,940,000 | **25,461,000** | **1.8×** |
+| `itree.c` | `overlays-in` | 50k overlays / 10k q | 1,204,000 | **1,030,000** | **1.2×** |
+| `undo.c` | `insert` + `primitive-undo` | 50k cycles | 12,803,000 | **2,119,000** | **6.0×** |
 
 ### Memory (post-GC RSS)
 
 | Module | Benchmark | Size | Emacs 32, MiB | Bloodmacs, MiB | Delta |
 |---|---|---|---:|---:|---:|
 | `eval.c` | Evaluator VM | idle after GC | 44.9 | **3.7** | **12.1×** |
-| `alloc.c` | Full bench suite | 1M cons heap | 108.0 | **28.1** | **3.8×** |
+| `alloc.c` | Full bench suite | 1M cons + 50k overlays | 117.2 | **46.6** | **2.5×** |
 
 ---
 
