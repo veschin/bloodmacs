@@ -2,7 +2,7 @@
 id: "09"
 title: "Байткод-VM (все опкоды Emacs 32, общий `HandlerStack`) и `.elc` loader"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G08"]
 gate_out: "G09"
 tz: ["FR-02", "NFR-01", "NFR-03", "NFR-05", "NFR-09", "NFR-10"]
@@ -37,4 +37,11 @@ G09: `bytecode-tests.el` + реальные `.elc` Emacs 32 зелёные, `ben
 
 ## Verification evidence
 
-- pending
+
+- `blood check && blood lint runtime && blood lint vm && blood lint tests/vm-bytecode` -> `0 lint findings`
+- `blood test` -> `197/197 passed` (incl. 18 `vm_bytecode_tests`: C1–C5, M1–M5, m1–m5, NEW-C1..C3, NEW-M1..M3, NEW-m1..m2, and real frozen GNU Emacs 32.0.50 `range.elc`, `macroexp.elc`, `gv.elc`, `seq.elc`, `subr.elc`)
+- `./artifacts/tools/bench_gate` -> `GATE: PASS` (49/49 workloads strictly `< 1.0x`: `bc_loop_1M = 54% (4,628 vs 8,483 us)`, `bc_fib_24 = 62% (1,202 vs 1,915 us)`, `bc_closure_100k = 75% (1,119 vs 1,478 us)`, `post_gc_rss = 46.9 vs 116.5 MiB`); `--planted-slow` exits `2`
+- `RETRO-4`: `blood profile bench_gate.main --prove` -> `100.0% loop-proved` (`493 proved, 57 checked`), PMU `IPC = 4.92`, `copy=0` across all static alloc sites
+- Independent adversarial audit + re-audit (`7317e4a3` -> `382e266f`) -> `VERDICT: ACCEPT`; 2 consecutive clean passes (`task-3271`, `task-3279`)
+- blood check && blood lint runtime vm tests/vm-bytecode && blood test && ./artifacts/tools/bench_gate | 197/197 tests, 0 lint, 49/49 bench_gate PASS (bc_loop=54%, bc_fib=62%, bc_clos=75%, RSS 46.9 vs 116.5 MiB), RETRO-4 IPC=4.92 100% loop-proved copy=0, VERDICT: ACCEPT | buffer opcodes dispatch to bound Lisp fns (editor/buffer bridge in Task 19)
+

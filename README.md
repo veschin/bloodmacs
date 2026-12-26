@@ -71,7 +71,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `window.c` | 100% |
 | `xdisp.c` | 100% |
 | `term.c` | 100% |
-| `bytecode.c` | 45% |
+| `bytecode.c` | 100% |
 | `bytecomp.el` | 40% |
 | `byte-opt.el` | 40% |
 | `macroexp.el` | 100% |
@@ -86,7 +86,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **54%** |
+| **Summary readiness** | **56%** |
 
 ---
 
@@ -138,6 +138,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `xdisp.c` | 200×60 frame layout+diff | 500 frames | 24,716,000 | **14,049,000** | **1.8×** |
 | `xdisp.c` | 524 KB long-line O(viewport) | 100 frames | 794,000 | **459,000** | **1.7×** |
 | `window.c` | 10k-line scroll + redisplay | 200 steps | 1,516,000 | **998,000** | **1.5×** |
+| `bytecode.c` | byte-compiled loop | 1M iters | 8,483,000 | **4,628,000** | **1.8×** |
+| `bytecode.c` | recursive `fib(24)` | 150k calls | 1,915,000 | **1,202,000** | **1.6×** |
+| `bytecode.c` | lexical closure dispatch | 100k calls | 1,478,000 | **1,119,000** | **1.3×** |
 
 ### Memory (post-GC RSS)
 
