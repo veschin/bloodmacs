@@ -2,7 +2,7 @@
 id: "27"
 title: "Doom Emacs без правок Doom: `install`/`sync`/`doctor` и модули (ДО порта Lisp!)"
 priority: "P1"
-status: done
+status: unreviewed
 depends_on: ["G26"]
 gate_out: "G27"
 tz: ["FR-09", "FR-08", "NFR-01", "NFR-03", "NFR-04", "NFR-10"]

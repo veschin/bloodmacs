@@ -2,7 +2,7 @@
 id: "21"
 title: "Процессы, PTY (`pkg/pty`), пайпы, сокеты (`Poll`/`Uring`), системный TLS и таймеры"
 priority: "P1"
-status: done
+status: unreviewed
 depends_on: ["G19"]
 gate_out: "G21"
 tz: ["FR-05", "NFR-01", "NFR-03", "NFR-04", "NFR-05", "NFR-10"]

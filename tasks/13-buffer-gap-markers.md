@@ -2,7 +2,7 @@
 id: "13"
 title: "Буферный движок: gap-buffer, raw multibyte/unibyte байты и маркеры"
 priority: "P0"
-status: done
+status: unreviewed
 depends_on: ["G08"]
 gate_out: "G13"
 tz: ["FR-03", "NFR-01", "NFR-03", "NFR-05", "NFR-10"]

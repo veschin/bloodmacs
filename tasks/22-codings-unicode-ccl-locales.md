@@ -2,7 +2,7 @@
 id: "22"
 title: "Полные кодировки, Unicode (`bidi`/normalization/categories), CCL и локали"
 priority: "P1"
-status: done
+status: unreviewed
 depends_on: ["G20"]
 gate_out: "G22"
 tz: ["FR-03", "FR-05", "NFR-01", "NFR-03", "NFR-04", "NFR-09", "NFR-10"]

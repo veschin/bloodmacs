@@ -2,7 +2,7 @@
 id: "25"
 title: "Динамические модули C ABI (`emacs-module.h`) через Blood FFI"
 priority: "P1"
-status: done
+status: unreviewed
 depends_on: ["G20"]
 gate_out: "G25"
 tz: ["FR-10", "NFR-01", "NFR-03", "NFR-04", "NFR-05", "NFR-10"]

@@ -2,7 +2,7 @@
 id: "18"
 title: "Терминальный бэкенд (`pkg/terminal`), окна/фреймы и 1-`write` дифф-redisplay"
 priority: "P0"
-status: done
+status: unreviewed
 depends_on: ["G17"]
 gate_out: "G18"
 tz: ["FR-06", "NFR-01", "NFR-03", "NFR-04", "NFR-09", "NFR-10"]

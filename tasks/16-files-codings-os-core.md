@@ -2,7 +2,7 @@
 id: "16"
 title: "Файлы, базовые кодировки, атомарная запись (`fsync`+rename), lock/backup и ОС-слой"
 priority: "P0"
-status: done
+status: unreviewed
 depends_on: ["G13"]
 gate_out: "G16"
 tz: ["FR-05", "NFR-01", "NFR-03", "NFR-04", "NFR-05", "NFR-09", "NFR-10"]

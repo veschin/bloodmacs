@@ -2,7 +2,7 @@
 id: "26"
 title: "Пакеты: `package.el`, `use-package`, `straight.el`, `autoloads` и `load-path`"
 priority: "P1"
-status: done
+status: unreviewed
 depends_on: ["G23", "G24", "G25"]
 gate_out: "G26"
 tz: ["FR-08", "NFR-01", "NFR-03", "NFR-04", "NFR-09", "NFR-10"]
