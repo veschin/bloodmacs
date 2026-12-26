@@ -927,8 +927,8 @@ test "bad: stack verifier errors, long jumps (>255 & >65535 overflow), >256 cons
             if wr is .Err(_) {
                 let after = std.sys.Fs.read(elc_path)?
                 assert bytes_eq(after.view_of(), sentinel)
-                let tmp_exists = std.sys.Fs.exists("${ro_dir}/.keep.elc.tmp") ?? false
-                assert !tmp_exists
+                let entries = std.sys.Fs.list(ro_dir)?
+                assert entries.len() == 1
             }
         }
     }
@@ -1537,5 +1537,268 @@ test "bad+happy: Task 10 audit regressions (C1..C4, M5..M9, m11..m16)" {
             .Ok(v) => v == runtime.value.mk_fix(42),
             .Err(_) => false,
         }
+    }
+}
+
+test "bad+happy: Task 11 audit regressions (C1..C2, M3..M5, m6..m9)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t11-audit-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dp = dir.path()
+
+        // m6: GNU Emacs 32 `.elc` format version is 31 (0x1f), NOT 23
+        assert compiler.elc_emit.ELC_FORMAT_VERSION == 31u8
+
+        // m8: `encode_lexical_arglist` rejects mandatory + optional > 65535; `ConstSlot` OOB rejected
+        assert match compiler.codegen.encode_lexical_arglist(100, 65500, false) {
+            .Err(.ArglistOverflow { .. }) => true,
+            _ => false,
+        }
+        let vm_err = runtime.gc.Vm.new(32768)
+        let bad_slot: [compiler.opt.AsmInst; 2] = [.ConstSlot(5), .Return]
+        assert match compiler.codegen.compile_asm_with_init_and_caps(vm_err, bad_slot, 0, 2, false) {
+            .Err(.OperandOverflow { .. }) => true,
+            _ => false,
+        }
+
+        // m9: `MissingReturn` rejected for empty & fallthrough streams BEFORE optimization!
+        let empty_insts: [compiler.opt.AsmInst; 0] = []
+        assert match compiler.opt.verify_and_compute_maxdepth(empty_insts, 0) {
+            .Err(.MissingReturn) => true,
+            _ => false,
+        }
+        let fallthrough_insts: [compiler.opt.AsmInst; 1] = [.Const(runtime.value.mk_fix(1))]
+        assert match compiler.opt.verify_and_compute_maxdepth(fallthrough_insts, 0) {
+            .Err(.MissingReturn) => true,
+            _ => false,
+        }
+        assert match compiler.codegen.compile_asm(vm_err, fallthrough_insts) {
+            .Err(.MissingReturn) => true,
+            _ => false,
+        }
+
+        // C1: Lexical capturing `defun` (immutable + mutable boxed) & `defmacro` verified in BOTH Bloodmacs & GNU Emacs 32!
+        let c1_src = r##";;; -*- lexical-binding: t; -*-
+(let ((secret 42))
+  (defun bm-t11-get-secret () secret))
+(let ((c 0))
+  (defun bm-t11-inc () (setq c (1+ c)))
+  (defun bm-t11-get () c))
+(let ((k 10))
+  (defmacro bm-t11-add-k (x) `(+ ,x ,k)))
+"##
+        let vm1 = runtime.gc.Vm.new(65536)
+        let c1_elc = "${dp}/c1_lex_defun.elc"
+        match compiler.frontend.compile_str_to_ir(mut vm1, c1_src) {
+            .Ok(ir1) => {
+                match compiler.codegen.compile_ir_toplevel(mut vm1, ir1, true) {
+                    .Ok(cc1) => {
+                        let b1 = compiler.elc_emit.format_single_bytecode_elc(vm1, cc1, true)
+                        assert compiler.elc_emit.write_elc_atomic(c1_elc, b1.view_of()) is .Ok(_)
+                        // Execute in Bloodmacs
+                        let vm1_run = runtime.gc.Vm.new(65536)
+                        assert runtime.elc_loader.load_elc(mut vm1_run, b1.view_of(), c1_elc) is .Ok(_)
+                        assert match call_installed_fn(mut vm1_run, "bm-t11-get-secret", []) {
+                            .Ok(v) => v == runtime.value.mk_fix(42),
+                            .Err(_) => false,
+                        }
+                        assert match call_installed_fn(mut vm1_run, "bm-t11-inc", []) {
+                            .Ok(v) => v == runtime.value.mk_fix(1),
+                            .Err(_) => false,
+                        }
+                        assert match call_installed_fn(mut vm1_run, "bm-t11-inc", []) {
+                            .Ok(v) => v == runtime.value.mk_fix(2),
+                            .Err(_) => false,
+                        }
+                        assert match call_installed_fn(mut vm1_run, "bm-t11-get", []) {
+                            .Ok(v) => v == runtime.value.mk_fix(2),
+                            .Err(_) => false,
+                        }
+                        // Execute the EXACT SAME `.elc` in live GNU Emacs 32 (including macroexpand of lexical defmacro!)
+                        let em_c1 = run_emacs([
+                            "-Q", "--batch", "-l", c1_elc,
+                            "--eval", "(princ (list (bm-t11-get-secret) (bm-t11-inc) (bm-t11-inc) (bm-t11-get) (macroexpand '(bm-t11-add-k 5)) (eval '(bm-t11-add-k 5) t)))",
+                        ])
+                        assert em_c1.code == 0
+                        assert em_c1.stdout == "(42 1 2 2 (+ 5 10) 15)"
+                    },
+                    .Err(_) => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+
+        // C2: `write_elc_atomic` uses unique nonce temp files (`CreateNew`) and leaves ZERO `.tmp` files!
+        let c2_elc = "${dp}/c2_clean.elc"
+        let fixed_tmp = "${dp}/.c2_clean.elc.tmp"
+        std.sys.Fs.write(fixed_tmp, b"PREEXISTING-CANARY")?
+        assert compiler.elc_emit.write_elc_atomic(c2_elc, b";ELC-NEW") is .Ok(_)
+        // Pre-existing `.c2_clean.elc.tmp` canary was NOT clobbered!
+        let canary_after = std.sys.Fs.read(fixed_tmp)?
+        assert bytes_eq(canary_after.view_of(), b"PREEXISTING-CANARY")
+        let written_after = std.sys.Fs.read(c2_elc)?
+        assert bytes_eq(written_after.view_of(), b";ELC-NEW")
+
+        // M3: `defun` docstring (with special `\x01`, `\x00`, `\x1f` bytes) + `(interactive "P")` emitted as `#@N` + `(#$ . OFF)`
+        // and verified 1:1 in live GNU Emacs 32 (`documentation`, `commandp`, `interactive-form`)!
+        let m3_src = ";;; -*- lexical-binding: t; -*-\n(defun bm-t11-cmd (arg)\n  \"Doc with ctrlA \\001 nul \\000 us \\037 end.\"\n  (interactive \"P\")\n  (if arg 99 77))\n"
+        let vm3 = runtime.gc.Vm.new(65536)
+        let m3_elc = "${dp}/m3_doc_inter.elc"
+        match compiler.frontend.compile_str_to_ir(mut vm3, m3_src) {
+            .Ok(ir3) => {
+                assert ir3.funcs.len() == 1
+                assert ir3.funcs[0].doc is .Some(_)
+                assert ir3.funcs[0].interactive is .Some(_)
+                match compiler.codegen.compile_ir_toplevel(mut vm3, ir3, true) {
+                    .Ok(cc3) => {
+                        let b3 = compiler.elc_emit.format_single_bytecode_elc(vm3, cc3, true)
+                        let s3 = std.text.from_utf8_slice(b3.view_of()) ?? ""
+                        assert s3.contains("#@")
+                        assert s3.contains("(#$$ . ")
+                        assert compiler.elc_emit.write_elc_atomic(m3_elc, b3.view_of()) is .Ok(_)
+                        let em_m3 = run_emacs([
+                            "-Q", "--batch", "-l", m3_elc,
+                            "--eval", "(let ((d (documentation 'bm-t11-cmd))) (prin1 (list (commandp 'bm-t11-cmd) (interactive-form 'bm-t11-cmd) (bm-t11-cmd nil) (bm-t11-cmd t) (string-bytes d) (aref d 15) (aref d 21) (aref d 26))))",
+                        ])
+                        assert em_m3.code == 0
+                        assert em_m3.stdout == "(t (interactive \"P\") 77 99 32 1 0 31)"
+                    },
+                    .Err(_) => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+
+        // M4: Shared constant across slots preserves `eq` identity (`#1=`/`#1#`), AND `#s(hash-table ...)` + `#^[...]` serialize!
+        let vm4 = runtime.gc.Vm.new(65536)
+        let shared_pair = match vm4.alloc_cons(runtime.value.mk_fix(11), runtime.value.mk_fix(22)) { .Ok(v) => v, .Err(_) => 0 }
+        let ht_val = match runtime.tables.make_hash_table(mut vm4, .Equal, .None, 8) { .Ok(v) => v, .Err(_) => 0 }
+        let k_sym = match runtime.obarray.intern_str(mut vm4, "alpha") { .Ok(v) => v, .Err(_) => 0 }
+        let _ = runtime.tables.puthash(mut vm4, ht_val, k_sym, runtime.value.mk_fix(7))
+        let ct_val = match runtime.tables.make_char_table(mut vm4, k_sym, runtime.value.mk_fix(5), 0) { .Ok(v) => v, .Err(_) => 0 }
+        let vec_buf = std.bytes.Bytes.with_capacity(256)
+        let cslots: [u64; 4] = [shared_pair, shared_pair, ht_val, ct_val]
+        compiler.elc_emit.emit_constants_vector(vm4, cslots, mut vec_buf)
+        let vec_str = std.text.from_utf8_slice(vec_buf.view_of()) ?? ""
+        assert vec_str.contains("#1=(11 . 22)")
+        assert vec_str.contains("#1#")
+        assert vec_str.contains("#s(hash-table ")
+        assert vec_str.contains("alpha 7")
+        assert vec_str.contains("#^[")
+        // Verify GNU Emacs 32 reads the emitted constants vector with `eq` identity & hash-table/char-table intact!
+        let em_m4 = run_emacs([
+            "-Q", "--batch",
+            "--eval", "(let ((v (car (read-from-string \"${vec_str}\")))) (princ (list (eq (aref v 0) (aref v 1)) (gethash 'alpha (aref v 2)) (char-table-p (aref v 3)) (aref (aref v 3) ?A))))",
+        ])
+        assert em_m4.code == 0
+        assert em_m4.stdout == "(t 7 t 5)"
+
+        // M5: Long-jump (>255 bytes) + >256 constants `.elc` cross-executed in live GNU Emacs 32!
+        let m5_src = std.bytes.Bytes.with_capacity(8192)
+        m5_src.push_str(";;; -*- lexical-binding: t; -*-\n(defun bm-t11-big (flag)\n  (if flag\n      (list")
+        for k in 0..270 {
+            m5_src.push_str(" \"c-${k}\"")
+        }
+        m5_src.push_str(")\n    'short-branch))\n")
+        let vm5 = runtime.gc.Vm.new(131072)
+        let m5_elc = "${dp}/m5_big.elc"
+        match compiler.frontend.compile_source_to_ir(mut vm5, m5_src.view_of()) {
+            .Ok(ir5) => {
+                match compiler.codegen.compile_ir_toplevel(mut vm5, ir5, true) {
+                    .Ok(cc5) => {
+                        let b5 = compiler.elc_emit.format_single_bytecode_elc(vm5, cc5, true)
+                        assert compiler.elc_emit.write_elc_atomic(m5_elc, b5.view_of()) is .Ok(_)
+                        let em_m5 = run_emacs([
+                            "-Q", "--batch", "-l", m5_elc,
+                            "--eval", "(princ (list (bm-t11-big nil) (length (bm-t11-big t)) (nth 269 (bm-t11-big t))))",
+                        ])
+                        assert em_m5.code == 0
+                        assert em_m5.stdout == "(short-branch 270 c-269)"
+                    },
+                    .Err(_) => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+
+        // M5: `byte-opt` peephole coverage:
+        // (a) jump threading L1 -> L2, Goto L_ret -> Return
+        let jt: [compiler.opt.AsmInst; 6] = [
+            .Const(runtime.value.mk_fix(9)),
+            .Goto(1),
+            .Label(1),
+            .Goto(2),
+            .Label(2),
+            .Return,
+        ]
+        let jt_opt = compiler.opt.optimize(jt)
+        assert jt_opt.len() == 2 && jt_opt[0] == .Const(runtime.value.mk_fix(9)) && jt_opt[1] == .Return
+
+        // (b) `OP_NOT + GotoIfNil` -> `GotoIfNonNil` and `OP_NOT + GotoIfNonNil` -> `GotoIfNil`
+        let not_br: [compiler.opt.AsmInst; 7] = [
+            .StackRef(0),
+            .PrimOp(compiler.opt.OP_NOT),
+            .GotoIfNil(1),
+            .Const(runtime.value.mk_fix(1)),
+            .Return,
+            .Label(1),
+            .Const(runtime.value.mk_fix(2)),
+        ]
+        let not_br_full: [compiler.opt.AsmInst; 8] = [
+            not_br[0], not_br[1], not_br[2], not_br[3], not_br[4], not_br[5], not_br[6], .Return
+        ]
+        let not_opt = compiler.opt.optimize(not_br_full)
+        let saw_not = false
+        let saw_nonnil = false
+        for i in 0..not_opt.len() {
+            if not_opt[i] == .PrimOp(compiler.opt.OP_NOT) { saw_not = true }
+            if not_opt[i] is .GotoIfNonNil(_) { saw_nonnil = true }
+        }
+        assert !saw_not && saw_nonnil
+
+        // (c) `GotoIfNilElsePop + Const(nil)` folds cleanly
+        let else_pop: [compiler.opt.AsmInst; 5] = [
+            .Const(runtime.value.V_NIL),
+            .GotoIfNilElsePop(1),
+            .Const(runtime.value.mk_fix(99)),
+            .Label(1),
+            .Return,
+        ]
+        let ep_opt = compiler.opt.optimize(else_pop)
+        assert ep_opt.len() == 2 && ep_opt[0] == .Const(runtime.value.V_NIL) && ep_opt[1] == .Return
+
+        // (d) `DiscardNKeepTos + Return` collapses, while `Unbind` + `Return` is preserved!
+        let dn_ret: [compiler.opt.AsmInst; 4] = [
+            .Const(runtime.value.mk_fix(1)),
+            .Const(runtime.value.mk_fix(2)),
+            .DiscardNKeepTos(1),
+            .Return,
+        ]
+        let dn_opt = compiler.opt.optimize(dn_ret)
+        let saw_dn = false
+        for i in 0..dn_opt.len() {
+            if dn_opt[i] is .DiscardNKeepTos(_) { saw_dn = true }
+        }
+        assert !saw_dn
+
+        let ub_ret: [compiler.opt.AsmInst; 3] = [
+            .Const(runtime.value.mk_fix(1)),
+            .Unbind(1),
+            .Return,
+        ]
+        let ub_opt = compiler.opt.optimize(ub_ret)
+        assert ub_opt.len() == 3 && ub_opt[1] == .Unbind(1)
+
+        // (e) Bytecode string octal escape: byte 0x07 followed by ASCII '0' (0x30) MUST decode identically in GNU Emacs 32!
+        let oct_buf = std.bytes.Bytes.with_capacity(32)
+        let oct_raw: [u8; 2] = [7u8, '0']
+        compiler.elc_emit.emit_bytecode_string(oct_raw, mut oct_buf)
+        let oct_str = std.text.from_utf8_slice(oct_buf.view_of()) ?? ""
+        let em_oct = run_emacs([
+            "-Q", "--batch",
+            "--eval", "(let ((s ${oct_str})) (princ (list (length s) (aref s 0) (aref s 1))))",
+        ])
+        assert em_oct.code == 0
+        assert em_oct.stdout == "(2 7 48)"
     }
 }

@@ -34,7 +34,7 @@
 
 - [x] 09 Байткод-VM (все опкоды Emacs 32, общий `HandlerStack`) и `.elc` loader -- `tasks/09-bytecode-vm-elc-loader.md` -- G08 -> G09 -- `scenarios/09-bytecode-vm-elc-loader.feature`
 - [x] 10 Нативный Blood-фронтенд компилятора Elisp: macroexp, `cconv` и IR -- `tasks/10-compiler-frontend-cconv.md` -- G09 -> G10 -- `scenarios/10-compiler-frontend-cconv.feature`
-- [ ] 11 Кодогенерация байткода, оптимизатор (`byte-opt`) и атомарный `.elc` эмиттер -- `tasks/11-compiler-codegen-opt-elc.md` -- G10 -> G11 -- `scenarios/11-compiler-codegen-opt-elc.feature`
+- [x] 11 Кодогенерация байткода, оптимизатор (`byte-opt`) и атомарный `.elc` эмиттер -- `tasks/11-compiler-codegen-opt-elc.md` -- G10 -> G11 -- `scenarios/11-compiler-codegen-opt-elc.feature`
 - [ ] 12 Двусторонний `.elc` Gate (`Blood <-> Emacs 32`) и выход компилятора -- `tasks/12-compiler-cross-elc-mvp2-gate.md` -- G11 -> G12 -- `scenarios/12-compiler-cross-elc-mvp2-gate.feature`
 - [ ] 19 Bootstrap (`loadup.el`), быстрый дамп `.bdmp`, буферные `bytecomp-tests` и выход P0 (MVP-3) -- `tasks/19-bootstrap-dump-p0-exit.md` -- G12, G18 -> G19 -- `scenarios/19-bootstrap-dump-p0-exit.feature`
 

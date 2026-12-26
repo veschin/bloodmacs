@@ -738,6 +738,8 @@ priv fn cleanup_bench16(p: Bench16Paths) needs { std.sys.Fs } {
     let _ = os_layer.fileio.delete_file("${p.base}/t09_bench.el")
     let _ = os_layer.fileio.delete_file("${p.base}/t09_bench.elc")
     let _ = os_layer.fileio.delete_file("${p.base}/t10_bench_5k.el")
+    let _ = os_layer.fileio.delete_file("${p.base}/t10_bench_5k.elc")
+    let _ = os_layer.fileio.delete_file("${p.base}/t11_bench_bm.elc")
     let _ = os_layer.fileio.delete_file(p.f50)
     let _ = os_layer.fileio.delete_file(p.f50_out)
     let _ = os_layer.fileio.delete_file(p.f50_em)
@@ -1178,6 +1180,125 @@ priv fn run_blood_t10_frontend(
     .Ok(median5(ts[0], ts[1], ts[2], ts[3], ts[4]))
 }
 
+@inline(never)
+priv fn run_blood_t11_bytecomp(
+    src_path: str,
+    dest_elc: str,
+    planted_slow: bool
+) -> Result<(u64, u64), runtime.pool.HeapError> needs { std.sys.Fs } {
+    // Full end-to-end `byte-compile-file`: read from disk + frontend + macroexp + cconv + byte-opt + codegen + `.elc` format + atomic write!
+    // 1 warmup + 5 timed runs (median of 5), exact parity with Emacs `(byte-compile-file path)`.
+    let w_rt = runtime.gc.Vm.new(131072)
+    let w_bytes = try {
+        std.sys.Fs.read(src_path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(.InvalidArgument { what: "t11-w-read" }),
+    }
+    let w_ir = match compiler.frontend.compile_source_to_ir(mut w_rt, w_bytes.view_of()) {
+        .Ok(m) => m,
+        .Err(_) => return .Err(.InvalidArgument { what: "t11-w-ir" }),
+    }
+    let w_cc = match compiler.codegen.compile_ir_toplevel(mut w_rt, w_ir, true) {
+        .Ok(c) => c,
+        .Err(_) => return .Err(.InvalidArgument { what: "t11-w-cg" }),
+    }
+    let w_elc = compiler.elc_emit.format_single_bytecode_elc(w_rt, w_cc, true)
+    if compiler.elc_emit.write_elc_atomic(dest_elc, w_elc.view_of()) is .Err(_) {
+        return .Err(.InvalidArgument { what: "t11-w-write" })
+    }
+
+    let ts: [u64; 5] = [0; 5]
+    let out_len: u64 = 0
+    for k in 0..5 {
+        let rt = runtime.gc.Vm.new(131072)
+        let t0 = std.perf.now_ns()
+        if planted_slow {
+            let _ = slow_os_burn(150000000, k)
+        }
+        let sbytes = try {
+            std.sys.Fs.read(src_path)?
+        } catch {
+            std.sys.IoError { .. } => return .Err(.InvalidArgument { what: "t11-read" }),
+        }
+        let ir = match compiler.frontend.compile_source_to_ir(mut rt, sbytes.view_of()) {
+            .Ok(m) => m,
+            .Err(_) => return .Err(.InvalidArgument { what: "t11-ir" }),
+        }
+        let cc = match compiler.codegen.compile_ir_toplevel(mut rt, ir, true) {
+            .Ok(c) => c,
+            .Err(_) => return .Err(.InvalidArgument { what: "t11-cg" }),
+        }
+        let elc = compiler.elc_emit.format_single_bytecode_elc(rt, cc, true)
+        let wr_ok = compiler.elc_emit.write_elc_atomic(dest_elc, elc.view_of()) is .Ok(_)
+        ts[k] = std.perf.now_ns() - t0
+        let nbytes = elc.len().black_box()
+        if !wr_ok || nbytes < 1000 {
+            return .Err(.InvalidArgument { what: "t11-chk" })
+        }
+        out_len = nbytes
+    }
+    .Ok((median5(ts[0], ts[1], ts[2], ts[3], ts[4]), out_len))
+}
+
+@inline(never)
+priv fn run_blood_t11_self_compiled(
+    src_bytes: [u8],
+    dest_elc: str,
+    planted_slow: bool
+) -> Result<u64, runtime.pool.HeapError> needs { std.sys.Fs } {
+    // Compile `t09_bench.el` using Bloodmacs's own compiler -> `.elc` -> load via `vm.elc_loader` -> time execution!
+    let c_rt = runtime.gc.Vm.new(65536)
+    let ir = match compiler.frontend.compile_source_to_ir(mut c_rt, src_bytes) {
+        .Ok(m) => m,
+        .Err(_) => return .Err(.InvalidArgument { what: "t11-self-ir" }),
+    }
+    let cc = match compiler.codegen.compile_ir_toplevel(mut c_rt, ir, true) {
+        .Ok(c) => c,
+        .Err(_) => return .Err(.InvalidArgument { what: "t11-self-cg" }),
+    }
+    let elc = compiler.elc_emit.format_single_bytecode_elc(c_rt, cc, true)
+    if compiler.elc_emit.write_elc_atomic(dest_elc, elc.view_of()) is .Err(_) {
+        return .Err(.InvalidArgument { what: "t11-self-write" })
+    }
+
+    let rt = runtime.gc.Vm.new(65536)
+    match vm.elc_loader.load_elc(mut rt, elc.view_of(), dest_elc) {
+        .Ok(_) => (),
+        .Err(_) => return .Err(.InvalidArgument { what: "t11-self-load" }),
+    }
+    let sym_loop = runtime.obarray.intern_str(mut rt, "bm-bc-loop")?
+    let sym_fib = runtime.obarray.intern_str(mut rt, "bm-bc-fib")?
+    let sym_clos = runtime.obarray.intern_str(mut rt, "bm-bc-clos")?
+    let fn_loop = runtime.obarray.symbol_function(rt, sym_loop)?
+    let fn_fib = runtime.obarray.symbol_function(rt, sym_fib)?
+    let fn_clos = runtime.obarray.symbol_function(rt, sym_clos)?
+    let cache = vm.bytecode.BcCache.new()
+
+    // Warmup
+    let _ = vm.bytecode.exec_closure_cached(mut rt, mut cache, fn_loop, [runtime.value.mk_fix(1000)])
+    let _ = vm.bytecode.exec_closure_cached(mut rt, mut cache, fn_fib, [runtime.value.mk_fix(12)])
+    let _ = vm.bytecode.exec_closure_cached(mut rt, mut cache, fn_clos, [runtime.value.mk_fix(1000)])
+
+    let ts: [u64; 5] = [0; 5]
+    for k in 0..5 {
+        let t0 = std.perf.now_ns()
+        if planted_slow {
+            let _ = slow_os_burn(45000000, k + 20)
+        }
+        let r0 = vm.bytecode.exec_closure_cached(mut rt, mut cache, fn_loop, [runtime.value.mk_fix(1000000)])
+        let r1 = vm.bytecode.exec_closure_cached(mut rt, mut cache, fn_fib, [runtime.value.mk_fix(24)])
+        let r2 = vm.bytecode.exec_closure_cached(mut rt, mut cache, fn_clos, [runtime.value.mk_fix(100000)])
+        ts[k] = std.perf.now_ns() - t0
+        let v0 = match r0 { .Ok(v) => runtime.value.as_fix(v).black_box(), _ => return .Err(.InvalidArgument { what: "t11-self-lp" }) }
+        let v1 = match r1 { .Ok(v) => runtime.value.as_fix(v).black_box(), _ => return .Err(.InvalidArgument { what: "t11-self-fb" }) }
+        let v2 = match r2 { .Ok(v) => runtime.value.as_fix(v).black_box(), _ => return .Err(.InvalidArgument { what: "t11-self-cl" }) }
+        if v0 != 499999500000 || v1 != 46368 || v2 != 14999950000 {
+            return .Err(.InvalidArgument { what: "t11-self-chk" })
+        }
+    }
+    .Ok(median5(ts[0], ts[1], ts[2], ts[3], ts[4]))
+}
+
 priv fn median5(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
     let v: Vec<u64> = Vec.with_capacity(5)
     v.push(a); v.push(b); v.push(c); v.push(d); v.push(e)
@@ -1579,6 +1700,21 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         .Ok(v) => v,
         .Err(_) => { std.sys.Stdio.eprintln("ERR: t10 frontend"); return 2 },
     }
+    // Task 11 Full end-to-end `byte-compile-file` (read + frontend + macroexp + cconv + byte-opt + codegen + atomic `.elc`)
+    let b11_elc_bm = "${b16_base}/t11_bench_bm.elc"
+    let b11_res = match run_blood_t11_bytecomp(b10_el, b11_elc_bm, planted_slow) {
+        .Ok(r) => r,
+        .Err(_) => { std.sys.Stdio.eprintln("ERR: t11 bytecomp"); return 2 },
+    }
+    let blood_bcfile_ns = b11_res.0
+    let _ = b11_res.1.black_box()
+
+    // Task 11 M5: Timed execution of Bloodmacs-compiled `.elc` vs Emacs-compiled `.elc` (`bc_self_compiled`)
+    let b11_self_elc = "${b16_base}/t11_self_bm.elc"
+    let blood_bcself_ns = match run_blood_t11_self_compiled(b09_src_bytes, b11_self_elc, planted_slow) {
+        .Ok(v) => v,
+        .Err(_) => { std.sys.Stdio.eprintln("ERR: t11 self-compiled"); return 2 },
+    }
 
     let blood_alloc_ns = median5(ba[0], ba[1], ba[2], ba[3], ba[4])
     let blood_walk_ns = median5(bw[0], bw[1], bw[2], bw[3], bw[4])
@@ -1734,8 +1870,23 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
     cmd_t10.args.push("--eval")
     cmd_t10.args.push(elisp_t10)
     let out_t10 = std.sys.Process.run(cmd_t10)?
-    let _ = os_layer.fileio.delete_file(b10_el)
     let em_fe_ns = parse_u64_line(out_t10.stdout, "emacs_fe_ns=")
+
+    // Task 11 GNU Emacs 32.0.50 byte-compiled `byte-compile-file` on the EXACT SAME 5,000-line file!
+    // Also cross-verifies Blood's emitted `t11_bench_bm.elc` AND `t11_self_bm.elc` load & execute 1:1 in GNU Emacs 32!
+    let elisp_t11 = "(progn (require 'bytecomp) (let ((lexical-binding t) (byte-compile-warnings nil)) (let ((drv (byte-compile (lambda (path bm-elc self-elc) (unless (byte-compile-file path) (error \"bad t11 w\")) (let ((ts nil)) (dotimes (_ 5) (let* ((t0 (float-time)) (ok (byte-compile-file path)) (dt (truncate (* 1e9 (- (float-time) t0))))) (unless ok (error \"bad t11 c\")) (push dt ts))) (load bm-elc nil t t) (unless (= (bm-t10-fn-0 5 10) 59) (error \"bad t11 xcheck\")) (load self-elc nil t t) (unless (and (= (bm-bc-loop 1000) 499500) (= (bm-bc-fib 20) 6765) (= (bm-bc-clos 1000) 1499500)) (error \"bad t11 self xcheck\")) (nth 2 (sort ts #'<))))))) (princ (format \"emacs_bcfile_ns=%d\\n\" (funcall drv \"${b10_el}\" \"${b11_elc_bm}\" \"${b11_self_elc}\"))))))"
+    let cmd_t11 = std.sys.command("artifacts/oracle/install/bin/emacs")
+    cmd_t11.args.push("-Q")
+    cmd_t11.args.push("--batch")
+    cmd_t11.args.push("--eval")
+    cmd_t11.args.push(elisp_t11)
+    let out_t11 = std.sys.Process.run(cmd_t11)?
+    let _ = os_layer.fileio.delete_file(b10_el)
+    let _ = os_layer.fileio.delete_file("${b16_base}/t10_bench_5k.elc")
+    let _ = os_layer.fileio.delete_file(b11_elc_bm)
+    let _ = os_layer.fileio.delete_file(b11_self_elc)
+    let em_bcfile_ns = parse_u64_line(out_t11.stdout, "emacs_bcfile_ns=")
+    let em_bcself_ns = em_bclp_ns + em_bcfb_ns + em_bccl_ns
 
     // Task 08 MVP-1 subprocess benchmarks: cold start (< 5 ms!) & real frozen floatfns-tests.el (29 ERT tests)
     let cold_args: [str; 4] = ["-Q", "--batch", "--eval", "(princ (+ 1 2))"]
@@ -1768,7 +1919,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         && em_km_ns > 0 && em_cmp_ns > 0
         && em_tfr_ns > 0 && em_tll_ns > 0 && em_tsc_ns > 0
         && em_bclp_ns > 0 && em_bcfb_ns > 0 && em_bccl_ns > 0
-        && em_fe_ns > 0
+        && em_fe_ns > 0 && em_bcfile_ns > 0 && em_bcself_ns > 0
         && blood_cold_ns > 0 && em_cold_ns > 0 && blood_ert_ns > 0 && em_ert_ns > 0
         && em_rss_kib > 0 && blood_rss_kib > 0 && blood_eval_rss_kib > 0
         && blood_alloc_ns < em_alloc_ns
@@ -1819,6 +1970,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         && blood_bcfb_ns < em_bcfb_ns
         && blood_bccl_ns < em_bccl_ns
         && blood_fe_ns < em_fe_ns
+        && blood_bcfile_ns < em_bcfile_ns
+        && blood_bcself_ns < em_bcself_ns
         && blood_cold_ns < em_cold_ns
         && blood_cold_ns < 5000000
         && blood_ert_ns < em_ert_ns
@@ -1832,7 +1985,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
         && blood_alloc_ns < (15 * n)
         && blood_walk_ns < (2 * n)
 
-    let report = "=== Tasks 02..10 + 13..18 bench-gate (50 workloads vs BYTE-COMPILED GNU Emacs 32.0.50, median 5) ===\n"
+    let report = "=== Tasks 02..11 + 13..18 bench-gate (52 workloads vs BYTE-COMPILED GNU Emacs 32.0.50, median 5) ===\n"
     report.push("cons_alloc_1M:        blood=${blood_alloc_ns / 1000} us (${alloc_x10 / 10}.${alloc_x10 % 10} ns/op) vs emacs=${em_alloc_ns / 1000} us (${em_alloc_x10 / 10}.${em_alloc_x10 % 10} ns/op)  ratio=${(blood_alloc_ns * 100) / (if em_alloc_ns > 0 { em_alloc_ns } else { 1 })}%\n")
     report.push("cons_walk_1M:         blood=${blood_walk_ns / 1000} us (${walk_x10 / 10}.${walk_x10 % 10} ns/op) vs emacs=${em_walk_ns / 1000} us (${em_walk_x10 / 10}.${em_walk_x10 % 10} ns/op)  ratio=${(blood_walk_ns * 100) / (if em_walk_ns > 0 { em_walk_ns } else { 1 })}%\n")
     report.push("gc_sweep_1M_dead:     blood=${blood_gc_ns / 1000} us vs emacs=${em_gc_ns / 1000} us  ratio=${(blood_gc_ns * 100) / (if em_gc_ns > 0 { em_gc_ns } else { 1 })}%\n")
@@ -1883,10 +2036,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys
     report.push("bc_fib_24:            blood=${blood_bcfb_ns / 1000} us vs emacs=${em_bcfb_ns / 1000} us  ratio=${(blood_bcfb_ns * 100) / (if em_bcfb_ns > 0 { em_bcfb_ns } else { 1 })}%\n")
     report.push("bc_closure_100k:      blood=${blood_bccl_ns / 1000} us vs emacs=${em_bccl_ns / 1000} us  ratio=${(blood_bccl_ns * 100) / (if em_bccl_ns > 0 { em_bccl_ns } else { 1 })}%\n")
     report.push("cconv_frontend_5k:    blood=${blood_fe_ns / 1000} us vs emacs=${em_fe_ns / 1000} us  ratio=${(blood_fe_ns * 100) / (if em_fe_ns > 0 { em_fe_ns } else { 1 })}%\n")
+    report.push("bytecomp_file_5k:     blood=${blood_bcfile_ns / 1000} us vs emacs=${em_bcfile_ns / 1000} us  ratio=${(blood_bcfile_ns * 100) / (if em_bcfile_ns > 0 { em_bcfile_ns } else { 1 })}%\n")
+    report.push("bc_self_compiled:     blood=${blood_bcself_ns / 1000} us vs emacs=${em_bcself_ns / 1000} us  ratio=${(blood_bcself_ns * 100) / (if em_bcself_ns > 0 { em_bcself_ns } else { 1 })}%\n")
     report.push("eval_rss_kib:         blood=${blood_eval_rss_kib} KiB (budget < 16384 KiB)\n")
     report.push("post_gc_rss_kib:      blood=${blood_rss_kib} KiB vs emacs=${em_rss_kib} KiB\n")
     if pass {
-        report.push("GATE: PASS (all 50 workloads + RSS strictly < 1.0x vs byte-compiled Emacs C)\n")
+        report.push("GATE: PASS (all 52 workloads + RSS strictly < 1.0x vs byte-compiled Emacs C)\n")
         std.sys.Stdio.write_out(report)?
         return 0
     }

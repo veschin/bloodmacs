@@ -9,8 +9,8 @@ namespace compiler.elc_emit
 //   closes via linear `Fd`, and atomically renames over `dest_path`. On any error, removes
 //   `.tmp` via `errdefer` and NEVER corrupts an existing `.elc`.
 
-/// Standard modern Emacs `.elc` format version byte (`23` = `0x17`, `>= 22` UTF-8 format).
-pub const ELC_FORMAT_VERSION: u8 = 23u8
+/// Standard GNU Emacs 32.0.50 `.elc` format version byte (`31` = `0x1f`, `(1- emacs-major-version)`).
+pub const ELC_FORMAT_VERSION: u8 = 31u8
 
 // =========================================================================
 // Header & Bytecode String Formatting (1:1 GNU Emacs 32.0.50 lread.c)
@@ -164,7 +164,7 @@ priv fn elc_is_container(vm: runtime.gc.Vm, v: u64) -> bool {
         let i = runtime.value.as_idx(v)
         if i < vm.veclikes.len() {
             let k = runtime.pool.veclike_kind(vm.veclikes[i])
-            return k == .Vector || k == .Record || k == .Closure
+            return k == .Vector || k == .Record || k == .Closure || k == .HashTable || k == .CharTable
         }
     }
     false
@@ -222,9 +222,8 @@ priv fn try_emit_elc_leaf(
     true
 }
 
-priv fn collect_elc_circles(vm: runtime.gc.Vm, root: u64) -> Map<u64, u32> {
-    let seen: Map<u64, u32> = Map.new()
-    if !elc_is_container(vm, root) { return seen }
+priv fn collect_elc_circles_into(vm: runtime.gc.Vm, root: u64, mut seen: Map<u64, u32>) {
+    if !elc_is_container(vm, root) { return }
     let work: Vec<u64> = Vec.with_capacity(64)
     work.push(root)
     while !work.is_empty() {
@@ -264,31 +263,76 @@ priv fn collect_elc_circles(vm: runtime.gc.Vm, root: u64) -> Map<u64, u32> {
                 break
             }
         } else {
-            let len = elc_seq_len(vm, v)
-            let i = len
-            while i > 0 {
-                i -= 1
-                let elem = elc_seq_elem(vm, v, i)
-                if elc_is_container(vm, elem) {
-                    work.reserve(1)
-                    work.push(elem)
+            let vi = runtime.value.as_idx(v)
+            let vk = runtime.pool.veclike_kind(vm.veclikes[vi])
+            if vk == .HashTable {
+                if vm.veclikes[vi] is .HashTable(hid) {
+                    let hi = hid.to_u64()
+                    if hi < vm.hash_tables.len() {
+                        let cap = vm.hash_tables[hi].ctrl.len()
+                        for s in 0..cap {
+                            if vm.hash_tables[hi].ctrl[s] >= 2 {
+                                let k = vm.hash_tables[hi].keys[s]
+                                let val = vm.hash_tables[hi].vals[s]
+                                if elc_is_container(vm, k) { work.reserve(1); work.push(k) }
+                                if elc_is_container(vm, val) { work.reserve(1); work.push(val) }
+                            }
+                        }
+                    }
+                }
+            } else if vk == .CharTable {
+                if vm.veclikes[vi] is .CharTable(cid) {
+                    let ci = cid.to_u64()
+                    if ci < vm.char_tables.len() {
+                        let dv = vm.char_tables[ci].defalt
+                        let pv = vm.char_tables[ci].parent
+                        let pp = vm.char_tables[ci].purpose
+                        if elc_is_container(vm, dv) { work.reserve(1); work.push(dv) }
+                        if elc_is_container(vm, pv) { work.reserve(1); work.push(pv) }
+                        if elc_is_container(vm, pp) { work.reserve(1); work.push(pp) }
+                        let alen = vm.char_tables[ci].ascii.len()
+                        for ai in 0..alen {
+                            let av = vm.char_tables[ci].ascii[ai]
+                            if elc_is_container(vm, av) { work.reserve(1); work.push(av) }
+                        }
+                    }
+                }
+            } else {
+                let len = elc_seq_len(vm, v)
+                let i = len
+                while i > 0 {
+                    i -= 1
+                    let elem = elc_seq_elem(vm, v, i)
+                    if elc_is_container(vm, elem) {
+                        work.reserve(1)
+                        work.push(elem)
+                    }
                 }
             }
         }
     }
+}
+
+priv fn collect_elc_circles(vm: runtime.gc.Vm, root: u64) -> Map<u64, u32> {
+    let seen: Map<u64, u32> = Map.new()
+    collect_elc_circles_into(vm, root, mut seen)
     seen
 }
 
-/// Emits a printed Lisp value suitable for `.elc` output (with `prin1` escaping, circle sharing,
-/// and strict octal-escaping of control bytes `< 32` and bytes `>= 128` inside nested `#[...]`
-/// bytecode strings and unibyte string constants — 100% valid GNU Emacs 32 `.elc` syntax!).
-pub fn emit_elc_value(vm: runtime.gc.Vm, v: u64, mut out: std.bytes.Bytes) {
+/// Emits a printed Lisp value with shared `seen`/`emitted`/`next_id`/`lazy_docs` state
+/// so cross-slot constants preserve `eq` identity and lazy docstrings emit `(#$ . OFFSET)` (M3, M4).
+priv fn emit_elc_value_shared(
+    vm: runtime.gc.Vm,
+    v: u64,
+    seen: Map<u64, u32>,
+    mut emitted: Map<u64, u32>,
+    mut next_id: u32,
+    lazy_docs: Map<u64, u64>,
+    mut out: std.bytes.Bytes
+) {
     if try_emit_elc_leaf(vm, v, false, mut out) {
         return
     }
-    let seen = collect_elc_circles(vm, v)
-    let emitted: Map<u64, u32> = Map.new()
-    let next_id: u32 = 1
     let stack: Vec<ElcPrintTask> = Vec.with_capacity(64)
     stack.push(ElcPrintTask { kind: ELC_TASK_VAL, extra: 0, is_closure: false, v: v, idx: 0 })
 
@@ -325,6 +369,13 @@ pub fn emit_elc_value(vm: runtime.gc.Vm, v: u64, mut out: std.bytes.Bytes) {
                     v: 0,
                     idx: 0,
                 })
+            }
+            // Slot 4 of a `#[...]` closure is its docstring -> emit `(#$ . OFFSET)` if pre-emitted!
+            if task.is_closure && pos == 4 {
+                if lazy_docs.lookup(elem) is .Some(doff) {
+                    emit_lazy_docstring_ref(doff, mut out)
+                    continue
+                }
             }
             // Slot 1 of any `#[...]` closure is ALWAYS a unibyte bytecode string!
             let force_bc = task.is_closure && pos == 1
@@ -424,6 +475,77 @@ pub fn emit_elc_value(vm: runtime.gc.Vm, v: u64, mut out: std.bytes.Bytes) {
             }
             let vi = runtime.value.as_idx(cur)
             let kind = runtime.pool.veclike_kind(vm.veclikes[vi])
+            if kind == .HashTable {
+                // Readable GNU Emacs 32 `#s(hash-table size N test T [weakness W] data (k1 v1 ...))` (M4)!
+                if vm.veclikes[vi] is .HashTable(hid) {
+                    let hi = hid.to_u64()
+                    if hi < vm.hash_tables.len() {
+                        out.push_str("#s(hash-table size ")
+                        out.push_u64(vm.hash_tables[hi].count)
+                        out.push_str(" test ")
+                        match vm.hash_tables[hi].test_kind {
+                            .Eq => out.push_str("eq"),
+                            .Eql => out.push_str("eql"),
+                            .Equal => out.push_str("equal"),
+                        }
+                        match vm.hash_tables[hi].weakness {
+                            .None => (),
+                            .Key => out.push_str(" weakness key"),
+                            .Value => out.push_str(" weakness value"),
+                            .KeyOrValue => out.push_str(" weakness key-or-value"),
+                            .KeyAndValue => out.push_str(" weakness key-and-value"),
+                        }
+                        out.push_str(" data (")
+                        let cap = vm.hash_tables[hi].ctrl.len()
+                        let first = true
+                        for s in 0..cap {
+                            if vm.hash_tables[hi].ctrl[s] >= 2 {
+                                if !first { out.push_byte(' ') }
+                                first = false
+                                emit_elc_value_shared(vm, vm.hash_tables[hi].keys[s], seen, mut emitted, mut next_id, lazy_docs, mut out)
+                                out.push_byte(' ')
+                                emit_elc_value_shared(vm, vm.hash_tables[hi].vals[s], seen, mut emitted, mut next_id, lazy_docs, mut out)
+                            }
+                        }
+                        out.push_str("))")
+                        break
+                    }
+                }
+                out.push_str("#s(hash-table)")
+                break
+            }
+            if kind == .CharTable {
+                // Readable GNU Emacs 32 `#^[default parent purpose a0 ...]` (M4)!
+                if vm.veclikes[vi] is .CharTable(cid) {
+                    let ci = cid.to_u64()
+                    if ci < vm.char_tables.len() {
+                        out.push_str("#^[")
+                        emit_elc_value_shared(vm, vm.char_tables[ci].defalt, seen, mut emitted, mut next_id, lazy_docs, mut out)
+                        out.push_byte(' ')
+                        emit_elc_value_shared(vm, vm.char_tables[ci].parent, seen, mut emitted, mut next_id, lazy_docs, mut out)
+                        out.push_byte(' ')
+                        emit_elc_value_shared(vm, vm.char_tables[ci].purpose, seen, mut emitted, mut next_id, lazy_docs, mut out)
+                        let alen = vm.char_tables[ci].ascii.len()
+                        let last_non_nil: i64 = -1
+                        for ai in 0..alen {
+                            if vm.char_tables[ci].ascii[ai] != runtime.value.V_NIL {
+                                last_non_nil = ai.to_i64()
+                            }
+                        }
+                        if last_non_nil >= 0 {
+                            let end_a = (last_non_nil + 1).to_u64()
+                            for ai in 0..end_a {
+                                out.push_byte(' ')
+                                emit_elc_value_shared(vm, vm.char_tables[ci].ascii[ai], seen, mut emitted, mut next_id, lazy_docs, mut out)
+                            }
+                        }
+                        out.push_byte(']')
+                        break
+                    }
+                }
+                out.push_str("#^[nil nil nil]")
+                break
+            }
             let close_ch: u8 = ']'
             let is_cl = false
             if kind == .Vector {
@@ -464,27 +586,114 @@ pub fn emit_elc_value(vm: runtime.gc.Vm, v: u64, mut out: std.bytes.Bytes) {
     }
 }
 
-/// Emits a constants vector `[c0 c1 ...]` for a `(byte-code ...)` form or `#[...]` closure literal.
-pub fn emit_constants_vector(vm: runtime.gc.Vm, constants: [u64], mut out: std.bytes.Bytes) {
-    out.push_byte('[')
+/// Emits a printed Lisp value suitable for `.elc` output (with `prin1` escaping, circle sharing,
+/// readable hash-tables/char-tables, and strict octal-escaping of bytecode strings).
+pub fn emit_elc_value(vm: runtime.gc.Vm, v: u64, mut out: std.bytes.Bytes) {
+    let seen = collect_elc_circles(vm, v)
+    let emitted: Map<u64, u32> = Map.new()
+    let next_id: u32 = 1
+    let no_docs: Map<u64, u64> = Map.new()
+    emit_elc_value_shared(vm, v, seen, mut emitted, mut next_id, no_docs, mut out)
+}
+
+/// Walks `constants` recursively to pre-emit GNU Emacs 32 `#@N ...\x1f\n` lazy docstring comments
+/// for every compiled closure with a string docstring (M3).
+priv fn preemit_closure_lazy_docs(
+    vm: runtime.gc.Vm,
+    constants: [u64],
+    mut out: std.bytes.Bytes
+) -> Map<u64, u64> {
+    let doc_offsets: Map<u64, u64> = Map.new()
+    let visited: Set<u64> = Set.new()
+    let work: Vec<u64> = Vec.with_capacity(constants.len())
+    for i in 0..constants.len() {
+        work.push(constants[i])
+    }
+    while !work.is_empty() {
+        let v = work.pop() ?? break
+        if !elc_is_container(vm, v) { continue }
+        if visited.contains(v) { continue }
+        let _ = visited.insert(v)
+        if runtime.value.is_cons(v) {
+            let ci = runtime.value.as_cons_idx(v)
+            if ci < vm.cons.len() {
+                work.reserve(2)
+                work.push(vm.cons[ci].cdr)
+                work.push(vm.cons[ci].car)
+            }
+            continue
+        }
+        let vi = runtime.value.as_idx(v)
+        if vi >= vm.veclikes.len() { continue }
+        let vk = runtime.pool.veclike_kind(vm.veclikes[vi])
+        if vk == .Closure {
+            let clen = elc_seq_len(vm, v)
+            if clen >= 5 {
+                let dv = elc_seq_elem(vm, v, 4)
+                if runtime.value.is_str(dv) && doc_offsets.lookup(dv) is .None {
+                    let si = runtime.value.as_idx(dv)
+                    if si < vm.strings.len() && vm.strings[si].alive && vm.strings[si].bytes.len() > 0 {
+                        let off = emit_lazy_docstring_comment(vm.strings[si].bytes.view_of(), mut out)
+                        doc_offsets.insert(dv, off)
+                    }
+                }
+            }
+            if clen >= 3 {
+                work.reserve(1)
+                work.push(elc_seq_elem(vm, v, 2))
+            }
+        } else if vk == .Vector || vk == .Record {
+            let slen = elc_seq_len(vm, v)
+            work.reserve(slen)
+            for i in 0..slen {
+                work.push(elc_seq_elem(vm, v, i))
+            }
+        }
+    }
+    doc_offsets
+}
+
+priv fn emit_constants_vector_with_docs(
+    vm: runtime.gc.Vm,
+    constants: [u64],
+    lazy_docs: Map<u64, u64>,
+    mut out: std.bytes.Bytes
+) {
+    // Share ONE `seen`/`emitted`/`next_id` across ALL slots so shared sub-objects preserve
+    // `eq` identity and emit unique `#1=`/`#2=` labels across the entire vector (M4)!
+    let seen: Map<u64, u32> = Map.new()
     let n = constants.len()
     for i in 0..n {
+        collect_elc_circles_into(vm, constants[i], mut seen)
+    }
+    let emitted: Map<u64, u32> = Map.new()
+    let next_id: u32 = 1
+    out.push_byte('[')
+    for i in 0..n {
         if i > 0 { out.push_byte(' ') }
-        emit_elc_value(vm, constants[i], mut out)
+        emit_elc_value_shared(vm, constants[i], seen, mut emitted, mut next_id, lazy_docs, mut out)
     }
     out.push_byte(']')
 }
 
-/// Emits a top-level `(byte-code "..." [...] maxdepth)\n` form into `out`.
+/// Emits a constants vector `[c0 c1 ...]` for a `(byte-code ...)` form or `#[...]` closure literal.
+pub fn emit_constants_vector(vm: runtime.gc.Vm, constants: [u64], mut out: std.bytes.Bytes) {
+    let no_docs: Map<u64, u64> = Map.new()
+    emit_constants_vector_with_docs(vm, constants, no_docs, mut out)
+}
+
+/// Emits a top-level `(byte-code "..." [...] maxdepth)\n` form into `out`,
+/// automatically emitting `#@N ...\x1f\n` lazy docstrings for closures with docstrings (M3).
 pub fn emit_byte_code_form(
     vm: runtime.gc.Vm,
     compiled: compiler.codegen.CompiledBytecode,
     mut out: std.bytes.Bytes,
 ) {
+    let lazy_docs = preemit_closure_lazy_docs(vm, compiled.constants.view_of(), mut out)
     out.push_str("(byte-code ")
     emit_bytecode_string(compiled.code.view_of(), mut out)
     out.push_byte(' ')
-    emit_constants_vector(vm, compiled.constants.view_of(), mut out)
+    emit_constants_vector_with_docs(vm, compiled.constants.view_of(), lazy_docs, mut out)
     out.push_byte(' ')
     out.push_u64(compiled.maxdepth.to_u64())
     out.push_str(")\n")
@@ -647,9 +856,9 @@ pub fn format_single_bytecode_elc(
 // Atomic `.elc` File Writer (`tmp + fsync + rename`, errdefer cleanup)
 // =========================================================================
 
-/// Computes a sibling temporary path `.BASENAME.tmp` in the exact same directory as `dest_path`
-/// so POSIX `rename(2)` is guaranteed atomic on the same filesystem.
-priv fn sibling_tmp_path(dest_path: str) -> str {
+/// Computes a unique sibling temporary path `.BASENAME.<nonce>.tmp` in the exact same directory
+/// as `dest_path` so POSIX `rename(2)` is atomic and concurrent writers / symlinks never collide (C2).
+priv fn sibling_tmp_path_nonce(dest_path: str, nonce: u64) -> str {
     let raw: [u8] = dest_path
     let n = raw.len()
     let last_slash: i64 = -1
@@ -662,9 +871,9 @@ priv fn sibling_tmp_path(dest_path: str) -> str {
         let split = (last_slash + 1).to_u64()
         let dir: view str = dest_path[0..split]
         let base: view str = dest_path[split..n]
-        "${dir}.${base}.tmp"
+        "${dir}.${base}.${nonce}.tmp"
     } else {
-        ".${dest_path}.tmp"
+        ".${dest_path}.${nonce}.tmp"
     }
 }
 
@@ -684,11 +893,30 @@ priv fn write_sync_and_close(move fd: std.os.Fd, data: [u8]) needs { std.sys.Fs 
 }
 
 priv fn write_elc_atomic_inner(dest_path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let tmp = sibling_tmp_path(dest_path)
-    let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.Truncate)?
-    errdefer remove_quiet(tmp)
-    write_sync_and_close(move fd, data)?
-    std.sys.Fs.rename(tmp, dest_path)?
+    // Concurrency- & symlink-safe `O_CREAT | O_EXCL` (`OpenHow.CreateNew`) with unique nonce retries (C2)!
+    let base_nonce = std.perf.now_ns()
+    for attempt in 0u64..63u64 {
+        let tmp = sibling_tmp_path_nonce(dest_path, base_nonce + attempt)
+        match try std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew) {
+            .Ok(fd) => {
+                errdefer remove_quiet(tmp)
+                write_sync_and_close(move fd, data)?
+                std.sys.Fs.rename(tmp, dest_path)?
+                return
+            },
+            .Err(e) => {
+                if e.kind == .Exists {
+                    continue
+                }
+                fail e
+            },
+        }
+    }
+    let tmp_last = sibling_tmp_path_nonce(dest_path, base_nonce + 63)
+    let fd_last = std.sys.Fs.open(tmp_last, std.sys.OpenHow.CreateNew)?
+    errdefer remove_quiet(tmp_last)
+    write_sync_and_close(move fd_last, data)?
+    std.sys.Fs.rename(tmp_last, dest_path)?
 }
 
 /// Atomically writes `.elc` bytes to `dest_path` via a sibling `.tmp` file, durable sync,
