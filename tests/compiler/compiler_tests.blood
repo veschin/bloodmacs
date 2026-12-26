@@ -1,0 +1,1541 @@
+namespace compiler_tests
+
+// TDD Bad-Paths-First + Happy-Path + Live GNU Emacs 32.0.50 Differential Oracle Test Suite
+// for Tasks 10 & 11:
+//   - Task 10: `compiler.ir`, `compiler.cconv`, `compiler.frontend`
+//   - Task 11: `compiler.opt`, `compiler.codegen`, `compiler.elc_emit`
+//   - Cross-validation against `vm.bytecode`, `vm.elc_loader`, and frozen `artifacts/oracle/install/bin/emacs`.
+
+priv const EM_BIN: str = "artifacts/oracle/install/bin/emacs"
+
+priv struct RunRes {
+    code: i32
+    stdout: str
+    stderr: str
+}
+
+priv fn run_emacs(args: [str]) -> RunRes needs { std.sys.Process } {
+    let cmd = std.sys.command(EM_BIN)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        RunRes { code: 0, stdout: out.stdout, stderr: out.stderr }
+    } catch {
+        std.sys.Nonzero { output } => {
+            let c: i32 = match output.status {
+                .Code { code } => code.to_i32(),
+                _ => -1,
+            }
+            RunRes { code: c, stdout: output.stdout, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => RunRes { code: -2, stdout: "", stderr: "io-error" },
+    }
+}
+
+priv fn run_chmod(mode: str, path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("chmod")
+    cmd.args.push(mode.clone())
+    cmd.args.push(path.clone())
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.Nonzero { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_str_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: [u8] = text
+    let buf: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw {
+        buf.push(b)
+    }
+    std.sys.Fs.write(path, buf)?
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn has_warning_kind(warnings: [compiler.ir.CompileWarning], kind: compiler.ir.CompileWarningKind) -> bool {
+    for i in 0..warnings.len() {
+        if warnings[i].kind == kind { return true }
+    }
+    false
+}
+
+priv fn has_warning_for_sym(
+    vm: runtime.gc.Vm,
+    warnings: [compiler.ir.CompileWarning],
+    kind: compiler.ir.CompileWarningKind,
+    sym_name: str
+) -> bool {
+    let .Some(sv) = runtime.obarray.intern_soft_str(vm, sym_name) else { return false }
+    let .Some(sid) = runtime.symbol.sym_id_of(sv) else { return false }
+    for i in 0..warnings.len() {
+        if warnings[i].kind == kind && warnings[i].sym_id == sid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_sym_fbound(vm: runtime.gc.Vm, name: str) -> bool {
+    let .Some(sv) = runtime.obarray.intern_soft_str(vm, name) else { return false }
+    (runtime.obarray.symbol_flags(vm, sv) & runtime.symbol.SYM_FBOUND) != 0
+}
+
+priv fn is_sym_macro(vm: runtime.gc.Vm, name: str) -> bool {
+    let .Some(sv) = runtime.obarray.intern_soft_str(vm, name) else { return false }
+    (runtime.obarray.symbol_flags(vm, sv) & runtime.symbol.SYM_MACRO) != 0
+}
+
+priv fn compile_and_exec_top(
+    mut vm: runtime.gc.Vm,
+    src: str,
+    optimize_code: bool
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let ir_mod = match compiler.frontend.compile_str_to_ir(mut vm, src) {
+        .Ok(m) => m,
+        .Err(_) => return .Err("frontend-error"),
+    }
+    let compiled = match compiler.codegen.compile_ir_toplevel(mut vm, ir_mod, optimize_code) {
+        .Ok(c) => c,
+        .Err(_) => return .Err("codegen-error"),
+    }
+    let qcode = match runtime.bytecode.decode_bytecode(
+        compiled.code.view_of(),
+        compiled.constants.view_of(),
+        compiled.maxdepth
+    ) {
+        .Ok(q) => q,
+        .Err(_) => return .Err("decode-error"),
+    }
+    match runtime.bytecode.exec_bytecode(mut vm, qcode, []) {
+        .Ok(v) => .Ok(v),
+        .Signal { .. } => .Err("runtime-signal"),
+        .Throw { .. } => .Err("runtime-throw"),
+        .Quit => .Err("runtime-quit"),
+        .Exit(_) => .Err("runtime-exit"),
+    }
+}
+
+priv fn call_installed_fn(mut vm: runtime.gc.Vm, name: str, args: [u64]) -> Result<u64, str> needs { std.sys.Fs } {
+    let .Some(sym_v) = runtime.obarray.intern_soft_str(vm, name) else {
+        return .Err("symbol-not-interned")
+    }
+    let fn_val = match runtime.obarray.symbol_function(vm, sym_v) {
+        .Ok(f) => f,
+        .Err(_) => return .Err("symbol-function-failed"),
+    }
+    if !runtime.bytecode.is_bytecode_closure(vm, fn_val) {
+        return .Err("not-a-bytecode-closure")
+    }
+    match runtime.bytecode.exec_closure(mut vm, fn_val, args) {
+        .Ok(v) => .Ok(v),
+        .Signal { .. } => .Err("closure-signal"),
+        .Throw { .. } => .Err("closure-throw"),
+        .Quit => .Err("closure-quit"),
+        .Exit(_) => .Err("closure-exit"),
+    }
+}
+
+// =========================================================================
+// BAD PATHS (TDD Bad-Paths-First: Frontend, cconv, Macros, Opt, Codegen, .elc)
+// =========================================================================
+
+test "bad: malformed special forms (let, let*, if, while, lambda, cond, setq, condition-case, unwind-protect, catch, defun, quote, EOF)" {
+    provide { std.sys.Host } {
+        let vm = runtime.gc.Vm.new(65536)
+
+        // Malformed `let` / `let*`
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(let)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(let (123) 1)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(let ((x 1 2)) x)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(let ((nil 1)) 1)") {
+            .Err(.SettingConstant { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(let ((:kw 1)) 1)") {
+            .Err(.SettingConstant { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(let ((x 1) . y) x)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(let*)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(let* ((t 1)) 1)") {
+            .Err(.SettingConstant { .. }) => true,
+            _ => false,
+        }
+
+        // Malformed `if` / `while` / `catch` / `prog1` / `quote`
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(if)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(if t)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(while)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(catch)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(prog1)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(quote)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(quote a b)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+
+        // Malformed `lambda` / arglists
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(lambda)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(lambda 42 1)") {
+            .Err(.InvalidArglist { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(lambda (x . y) x)") {
+            .Err(.InvalidArglist { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(lambda (123) 1)") {
+            .Err(.InvalidArglist { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(lambda (&rest) 1)") {
+            .Err(.InvalidArglist { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(lambda (&rest a b) a)") {
+            .Err(.InvalidArglist { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(lambda (&optional a &optional b) a)") {
+            .Err(.InvalidArglist { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(lambda (t) 1)") {
+            .Err(.InvalidArglist { .. }) => true,
+            _ => false,
+        }
+
+        // Malformed `cond` / `setq`
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(cond 42)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(cond (t . 1))") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(setq a)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(setq 1 2)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+
+        // Malformed `condition-case` / `unwind-protect`
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(condition-case)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(condition-case e)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(condition-case 42 (+ 1 2))") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(condition-case t (+ 1 2) (error 0))") {
+            .Err(.SettingConstant { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(condition-case e (+ 1 2) 99)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(unwind-protect)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(unwind-protect 1 . 2)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+
+        // Malformed `defun`, `defvar`, `defconst`, invalid call head, truncated EOF
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(defun)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(defun f)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(defun 42 () 1)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(defun nil () 1)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(defvar)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(defconst x)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(defvar nil 1)") {
+            .Err(.SettingConstant { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "((+ 1 2) 3)") {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert match compiler.frontend.compile_str_to_ir(mut vm, "(+ 1 2") {
+            .Err(.ReadError { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
+test "bad: lexical-binding cookie detection (line 1, shebang line 2, nil/t, Local Variables trailer, default false)" {
+    provide { std.sys.Host } {
+        assert !compiler.frontend.detect_lexical_binding(b"")
+        assert !compiler.frontend.detect_lexical_binding(b"(defun f (x) x)\n")
+        assert compiler.frontend.detect_lexical_binding(b";;; -*- lexical-binding: t -*-\n(defun f (x) x)\n")
+        assert compiler.frontend.detect_lexical_binding(b";;; -*- mode: emacs-lisp; lexical-binding: t; -*-\n")
+        assert !compiler.frontend.detect_lexical_binding(b";;; -*- lexical-binding: nil; -*-\n")
+        assert compiler.frontend.detect_lexical_binding(b"#!/usr/bin/env emacs --script\n;;; -*- lexical-binding: t; -*-\n")
+        assert compiler.frontend.detect_lexical_binding(b"(defun f (x) x)\n;; Local Variables:\n;; lexical-binding: t\n;; End:\n")
+        assert !compiler.frontend.detect_lexical_binding(b"(defun f (x) x)\n;; Local Variables:\n;; lexical-binding: nil\n;; End:\n")
+
+        let vm = runtime.gc.Vm.new(65536)
+        match compiler.frontend.compile_str_to_ir(mut vm, ";;; -*- lexical-binding: t; -*-\n(defun f (x) x)\n") {
+            .Ok(m_lex) => {
+                assert m_lex.lexical_binding
+                assert m_lex.funcs.len() == 1
+                assert m_lex.funcs[0].is_lexical
+            },
+            .Err(_) => assert false,
+        }
+
+        match compiler.frontend.compile_str_to_ir(mut vm, "(defun g (x) x)\n") {
+            .Ok(m_dyn) => {
+                assert !m_dyn.lexical_binding
+                assert m_dyn.funcs.len() == 1
+                assert !m_dyn.funcs[0].is_lexical
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "bad: cconv closure capture, mutable cell boxing, transitive capture, defvar/special exclusion & warnings vs GNU Emacs 32" {
+    provide { std.sys.Host } {
+        let vm = runtime.gc.Vm.new(65536)
+
+        // 1. Read-only captured lexical var -> captured, NOT boxed!
+        match compiler.frontend.compile_str_to_ir(
+            mut vm,
+            ";;; -*- lexical-binding: t; -*-\n(defun make-adder (n) (lambda (x) (+ n x)))\n"
+        ) {
+            .Ok(m_ro) => {
+                assert m_ro.funcs.len() == 2
+                assert m_ro.funcs[0].param_boxed.len() == 1
+                assert !m_ro.funcs[0].param_boxed[0]
+                assert m_ro.funcs[1].captures.len() == 1
+                assert !m_ro.funcs[1].captures[0].boxed
+                assert !m_ro.funcs[1].captures[0].from_capture
+            },
+            .Err(_) => assert false,
+        }
+
+        // 2. Mutated captured lexical var -> MUST be boxed (`boxed == true`)!
+        match compiler.frontend.compile_str_to_ir(
+            mut vm,
+            ";;; -*- lexical-binding: t; -*-\n(defun make-ctr () (let ((c 0)) (lambda () (setq c (1+ c)))))\n"
+        ) {
+            .Ok(m_box) => {
+                assert m_box.funcs.len() == 2
+                assert m_box.binds.len() == 1
+                assert m_box.binds[0].boxed
+                assert m_box.funcs[1].captures.len() == 1
+                assert m_box.funcs[1].captures[0].boxed
+                let saw_boxed_set = false
+                let saw_boxed_ref = false
+                for i in 0..m_box.nodes.len() {
+                    match m_box.nodes[i] {
+                        .LexSet { boxed, .. } => { if boxed { saw_boxed_set = true } },
+                        .LexRef { boxed, .. } => { if boxed { saw_boxed_ref = true } },
+                        _ => {},
+                    }
+                }
+                assert saw_boxed_set
+                assert saw_boxed_ref
+            },
+            .Err(_) => assert false,
+        }
+
+        // 3. Mutated NON-captured lexical var -> NOT boxed!
+        match compiler.frontend.compile_str_to_ir(
+            mut vm,
+            ";;; -*- lexical-binding: t; -*-\n(defun local-mut () (let ((c 0)) (setq c (1+ c)) c))\n"
+        ) {
+            .Ok(m_nobox) => {
+                assert m_nobox.binds.len() == 1
+                assert !m_nobox.binds[0].boxed
+            },
+            .Err(_) => assert false,
+        }
+
+        // 4. Multi-level transitive capture (outer -> mid -> inner)
+        match compiler.frontend.compile_str_to_ir(
+            mut vm,
+            ";;; -*- lexical-binding: t; -*-\n(defun nested-box () (let ((v 1)) (lambda () (lambda () (setq v (1+ v))))))\n"
+        ) {
+            .Ok(m_trans) => {
+                assert m_trans.funcs.len() == 3
+                assert m_trans.binds[0].boxed
+                assert m_trans.funcs[1].captures.len() == 1
+                assert m_trans.funcs[1].captures[0].boxed
+                assert !m_trans.funcs[1].captures[0].from_capture
+                assert m_trans.funcs[2].captures.len() == 1
+                assert m_trans.funcs[2].captures[0].boxed
+                assert m_trans.funcs[2].captures[0].from_capture
+            },
+            .Err(_) => assert false,
+        }
+
+        // 5. Special (`defvar`) variable MUST NEVER enter lexical slots or closure captures!
+        match compiler.frontend.compile_str_to_ir(
+            mut vm,
+            ";;; -*- lexical-binding: t; -*-\n(defvar dyn-special 10)\n(defun use-sp () (let ((dyn-special 20)) (lambda () dyn-special)))\n"
+        ) {
+            .Ok(m_sp) => {
+                assert m_sp.funcs.len() == 2
+                assert m_sp.funcs[1].captures.len() == 0
+                let saw_let_dyn = false
+                let saw_dyn_ref = false
+                for i in 0..m_sp.nodes.len() {
+                    match m_sp.nodes[i] {
+                        .LetDyn { .. } => { saw_let_dyn = true },
+                        .DynRef(_) => { saw_dyn_ref = true },
+                        _ => {},
+                    }
+                }
+                assert saw_let_dyn
+                assert saw_dyn_ref
+            },
+            .Err(_) => assert false,
+        }
+
+        // 6. Dynamic binding (`lexical-binding: nil`): closures NEVER capture lexically
+        match compiler.frontend.compile_str_to_ir(
+            mut vm,
+            ";;; -*- lexical-binding: nil; -*-\n(defun dyn-fn () (let ((x 5)) (lambda () x)))\n"
+        ) {
+            .Ok(m_dyn) => {
+                assert m_dyn.funcs.len() == 2
+                assert m_dyn.funcs[1].captures.len() == 0
+            },
+            .Err(_) => assert false,
+        }
+
+        // 7. Exact GNU Emacs 32 `cconv` warnings: UnusedLexicalVar, `_`-suppression, FreeVarRef, FreeVarAssign, SettingConstant
+        let warn_src = r##";;; -*- lexical-binding: t; -*-
+(defun warn-fn (used unused _ignored)
+  (setq free-w (+ used free-r))
+  (setq nil 1)
+  free-w)
+"##
+        match compiler.frontend.compile_str_to_ir(mut vm, warn_src) {
+            .Ok(m_warn) => {
+                assert has_warning_for_sym(vm, m_warn.warnings.view_of(), .UnusedLexicalArg, "unused")
+                assert !has_warning_for_sym(vm, m_warn.warnings.view_of(), .UnusedLexicalArg, "_ignored")
+                assert !has_warning_for_sym(vm, m_warn.warnings.view_of(), .UnusedLexicalArg, "used")
+                assert has_warning_for_sym(vm, m_warn.warnings.view_of(), .FreeVarRef, "free-r")
+                assert has_warning_for_sym(vm, m_warn.warnings.view_of(), .FreeVarAssign, "free-w")
+                assert has_warning_kind(m_warn.warnings.view_of(), .SettingConstant)
+
+                let saw_fmt_unused = false
+                let saw_fmt_free_r = false
+                let saw_fmt_free_w = false
+                for i in 0..m_warn.warnings.len() {
+                    let msg = compiler.ir.format_warning(vm, m_warn.warnings[i])
+                    if msg.contains("Unused lexical argument") && msg.contains("unused") { saw_fmt_unused = true }
+                    if msg.contains("reference to free variable") && msg.contains("free-r") { saw_fmt_free_r = true }
+                    if msg.contains("assignment to free variable") && msg.contains("free-w") { saw_fmt_free_w = true }
+                }
+                assert saw_fmt_unused
+                assert saw_fmt_free_r
+                assert saw_fmt_free_w
+            },
+            .Err(_) => assert false,
+        }
+
+        // Verify warning categories against frozen GNU Emacs 32.0.50 `batch-byte-compile`
+        let dir = std.r#test.TempDir.with_prefix("bm-cconv-warn-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let el_path = "${dir.path()}/warn_check.el"
+        let em_warn_src = r##";;; -*- lexical-binding: t; -*-
+(defun warn-fn (used unused _ignored)
+  (setq free-w (+ used free-r))
+  free-w)
+"##
+        write_str_file(el_path, em_warn_src)?
+        let em = run_emacs(["-Q", "--batch", "-f", "batch-byte-compile", el_path])
+        assert em.code == 0
+        assert em.stderr.contains("Unused lexical argument")
+        assert em.stderr.contains("reference to free variable")
+        assert em.stderr.contains("assignment to free variable")
+    }
+}
+
+test "bad: macro expansion errors (infinite depth guard, expansion signal, eval-when-compile isolation & error rollback)" {
+    provide { std.sys.Host } {
+        let vm = runtime.gc.Vm.new(65536)
+
+        // 1. Infinite macro recursion hits MAX_MACROEXPAND_DEPTH cleanly AND rolls back macro def!
+        let inf_src = "(defmacro bm-inf-mac () '(bm-inf-mac))\n(bm-inf-mac)\n"
+        assert match compiler.frontend.compile_str_to_ir(mut vm, inf_src) {
+            .Err(.MacroExpansionDepthExceeded { depth, .. }) => depth == compiler.frontend.MAX_MACROEXPAND_DEPTH,
+            _ => false,
+        }
+        assert !is_sym_macro(vm, "bm-inf-mac")
+        assert !is_sym_fbound(vm, "bm-inf-mac")
+
+        // 2. Macro signaling error during expansion reports MacroExpansionFailed AND rolls back!
+        let err_src = "(defmacro bm-err-mac () (signal 'arith-error nil))\n(bm-err-mac)\n"
+        assert match compiler.frontend.compile_str_to_ir(mut vm, err_src) {
+            .Err(.MacroExpansionFailed { sig_sym, .. }) => sig_sym == runtime.symbol.SYM_ARITH_ERROR,
+            _ => false,
+        }
+        assert !is_sym_macro(vm, "bm-err-mac")
+
+        // 3. `eval-when-compile`: macro IS visible during compilation, then cleaned up (zero runtime leak!)
+        let ewc_src = r##";;; -*- lexical-binding: t; -*-
+(eval-when-compile (defmacro bm-ewc-add1 (x) `(+ ,x 1)))
+(defun bm-use-ewc (a) (bm-ewc-add1 a))
+(bm-use-ewc 41)
+"##
+        assert match compile_and_exec_top(mut vm, ewc_src, true) {
+            .Ok(v) => v == runtime.value.mk_fix(42),
+            .Err(_) => false,
+        }
+        // Compile-time-only macro MUST NOT leak into runtime `vm`!
+        assert !is_sym_macro(vm, "bm-ewc-add1")
+        assert !is_sym_fbound(vm, "bm-ewc-add1")
+
+        // 4. `eval-and-compile`: helper works at compile time AND is emitted for runtime!
+        let eac_src = r##";;; -*- lexical-binding: t; -*-
+(eval-and-compile (defmacro bm-eac-dbl (x) `(+ ,x ,x)))
+(bm-eac-dbl 21)
+"##
+        assert match compile_and_exec_top(mut vm, eac_src, true) {
+            .Ok(v) => v == runtime.value.mk_fix(42),
+            .Err(_) => false,
+        }
+
+        // 5. Mid-file compile error after valid `defmacro` rolls back the `defmacro`!
+        let rollback_src = "(defmacro bm-rb-mac (x) x)\n(defun 999 () 1)\n"
+        assert match compiler.frontend.compile_str_to_ir(mut vm, rollback_src) {
+            .Err(.MalformedForm { .. }) => true,
+            _ => false,
+        }
+        assert !is_sym_macro(vm, "bm-rb-mac")
+        assert !is_sym_fbound(vm, "bm-rb-mac")
+    }
+}
+
+test "bad: peephole & constant-folding edge cases (overflow, div-by-0, MOST_NEGATIVE/-1, NaN, side-effect preservation)" {
+    provide { std.sys.Host } {
+        let vm = runtime.gc.Vm.new(65536)
+
+        // 1. Safe arithmetic & boolean folds DO fold to single Const
+        let safe_add: [compiler.opt.AsmInst; 4] = [
+            .Const(runtime.value.mk_fix(20)),
+            .Const(runtime.value.mk_fix(22)),
+            .PrimOp(compiler.opt.OP_PLUS),
+            .Return,
+        ]
+        let folded_add = compiler.opt.optimize(safe_add)
+        assert folded_add.len() == 2
+        assert folded_add[0] == .Const(runtime.value.mk_fix(42))
+        assert folded_add[1] == .Return
+
+        let safe_rem: [compiler.opt.AsmInst; 4] = [
+            .Const(runtime.value.mk_fix(-7)),
+            .Const(runtime.value.mk_fix(3)),
+            .PrimOp(compiler.opt.OP_REM),
+            .Return,
+        ]
+        let folded_rem = compiler.opt.optimize(safe_rem)
+        assert folded_rem.len() == 2
+        assert folded_rem[0] == .Const(runtime.value.mk_fix(-1))
+
+        // 2. Fixnum OVERFLOW MUST NOT be folded!
+        let max_fix = runtime.value.mk_fix(runtime.value.MOST_POSITIVE_FIXNUM)
+        let min_fix = runtime.value.mk_fix(runtime.value.MOST_NEGATIVE_FIXNUM)
+
+        let ovf_add: [compiler.opt.AsmInst; 4] = [
+            .Const(max_fix),
+            .Const(runtime.value.mk_fix(1)),
+            .PrimOp(compiler.opt.OP_PLUS),
+            .Return,
+        ]
+        let opt_ovf_add = compiler.opt.optimize(ovf_add)
+        assert opt_ovf_add.len() == 4
+        assert opt_ovf_add[2] == .PrimOp(compiler.opt.OP_PLUS)
+
+        let ovf_add1: [compiler.opt.AsmInst; 3] = [
+            .Const(max_fix),
+            .PrimOp(compiler.opt.OP_ADD1),
+            .Return,
+        ]
+        assert compiler.opt.optimize(ovf_add1).len() == 3
+
+        let ovf_sub1: [compiler.opt.AsmInst; 3] = [
+            .Const(min_fix),
+            .PrimOp(compiler.opt.OP_SUB1),
+            .Return,
+        ]
+        assert compiler.opt.optimize(ovf_sub1).len() == 3
+
+        let ovf_neg: [compiler.opt.AsmInst; 3] = [
+            .Const(min_fix),
+            .PrimOp(compiler.opt.OP_NEGATE),
+            .Return,
+        ]
+        assert compiler.opt.optimize(ovf_neg).len() == 3
+
+        let ovf_mul: [compiler.opt.AsmInst; 4] = [
+            .Const(max_fix),
+            .Const(runtime.value.mk_fix(2)),
+            .PrimOp(compiler.opt.OP_MULT),
+            .Return,
+        ]
+        assert compiler.opt.optimize(ovf_mul).len() == 4
+
+        // 3. Division / modulo by 0 and `MOST_NEGATIVE_FIXNUM / -1` MUST NOT be folded!
+        let div0: [compiler.opt.AsmInst; 4] = [
+            .Const(runtime.value.mk_fix(10)),
+            .Const(runtime.value.mk_fix(0)),
+            .PrimOp(compiler.opt.OP_QUO),
+            .Return,
+        ]
+        let opt_div0 = compiler.opt.optimize(div0)
+        assert opt_div0.len() == 4
+        assert opt_div0[2] == .PrimOp(compiler.opt.OP_QUO)
+
+        let rem0: [compiler.opt.AsmInst; 4] = [
+            .Const(runtime.value.mk_fix(10)),
+            .Const(runtime.value.mk_fix(0)),
+            .PrimOp(compiler.opt.OP_REM),
+            .Return,
+        ]
+        assert compiler.opt.optimize(rem0).len() == 4
+
+        let div_min: [compiler.opt.AsmInst; 4] = [
+            .Const(min_fix),
+            .Const(runtime.value.mk_fix(-1)),
+            .PrimOp(compiler.opt.OP_QUO),
+            .Return,
+        ]
+        assert compiler.opt.optimize(div_min).len() == 4
+
+        // 4. Float NaN / Inf MUST NOT be mis-folded!
+        let qnan = std.f64.from_bits(0x7FF8000000000000u64)
+        let nan_val = match vm.alloc_float(qnan) { .Ok(v) => v, .Err(_) => 0 }
+        let one_f = match vm.alloc_float(1.0) { .Ok(v) => v, .Err(_) => 0 }
+        assert runtime.value.is_float(nan_val) && runtime.value.is_float(one_f)
+        let nan_eq: [compiler.opt.AsmInst; 4] = [
+            .Const(nan_val),
+            .Const(nan_val),
+            .PrimOp(compiler.opt.OP_EQLSIGN),
+            .Return,
+        ]
+        assert compiler.opt.optimize(nan_eq).len() == 4
+        let nan_add: [compiler.opt.AsmInst; 4] = [
+            .Const(nan_val),
+            .Const(one_f),
+            .PrimOp(compiler.opt.OP_PLUS),
+            .Return,
+        ]
+        assert compiler.opt.optimize(nan_add).len() == 4
+
+        // 5. `(car 42)` can signal wrong-type-argument -> NOT folded; `(car-safe 42)` -> safely folds to nil!
+        let car_int: [compiler.opt.AsmInst; 3] = [
+            .Const(runtime.value.mk_fix(42)),
+            .PrimOp(compiler.opt.OP_CAR),
+            .Return,
+        ]
+        assert compiler.opt.optimize(car_int).len() == 3
+
+        let carsafe_int: [compiler.opt.AsmInst; 3] = [
+            .Const(runtime.value.mk_fix(42)),
+            .PrimOp(compiler.opt.OP_CAR_SAFE),
+            .Return,
+        ]
+        let opt_carsafe = compiler.opt.optimize(carsafe_int)
+        assert opt_carsafe.len() == 2
+        assert opt_carsafe[0] == .Const(runtime.value.V_NIL)
+
+        // 6. Side-effect preservation: VarRef+Discard, Call+Discard MUST NOT be deleted!
+        let sym_x = match runtime.obarray.intern_str(mut vm, "bm-opt-side-x") { .Ok(v) => v, .Err(_) => 0 }
+        let sym_f = match runtime.obarray.intern_str(mut vm, "bm-opt-side-f") { .Ok(v) => v, .Err(_) => 0 }
+        assert sym_x != 0 && sym_f != 0
+        let side_insts: [compiler.opt.AsmInst; 8] = [
+            .VarRef(sym_x),
+            .Discard,
+            .Const(sym_f),
+            .Const(runtime.value.mk_fix(1)),
+            .Call(1),
+            .Discard,
+            .Const(runtime.value.mk_fix(99)),
+            .Return,
+        ]
+        let opt_side = compiler.opt.optimize(side_insts)
+        let saw_varref = false
+        let saw_call = false
+        for i in 0..opt_side.len() {
+            match opt_side[i] {
+                .VarRef(_) => { saw_varref = true },
+                .Call(1) => { saw_call = true },
+                _ => {},
+            }
+        }
+        assert saw_varref
+        assert saw_call
+
+        // 7. Constant folding MUST NOT cross a Label barrier
+        let barrier_insts: [compiler.opt.AsmInst; 7] = [
+            .Const(runtime.value.mk_fix(1)),
+            .GotoIfNil(1),
+            .Const(runtime.value.mk_fix(10)),
+            .Label(1),
+            .Const(runtime.value.mk_fix(20)),
+            .PrimOp(compiler.opt.OP_PLUS),
+            .Return,
+        ]
+        let opt_bar = compiler.opt.fold_constants_and_peephole(barrier_insts)
+        let saw_plus = false
+        for i in 0..opt_bar.len() {
+            if opt_bar[i] == .PrimOp(compiler.opt.OP_PLUS) { saw_plus = true }
+        }
+        assert saw_plus
+
+        // 8. End-to-end differential: unoptimized vs optimized with side effects & div-by-0 handler
+        let diff_src = r##";;; -*- lexical-binding: t; -*-
+(defvar bm-opt-log nil)
+(let ((a (progn (setq bm-opt-log (cons 1 bm-opt-log)) 10))
+      (b (progn (setq bm-opt-log (cons 2 bm-opt-log)) 0)))
+  (list (condition-case e (/ a b) (arith-error (car e))) bm-opt-log))
+"##
+        let vm_unopt = runtime.gc.Vm.new(65536)
+        let vm_opt = runtime.gc.Vm.new(65536)
+        let r_unopt = match compile_and_exec_top(mut vm_unopt, diff_src, false) {
+            .Ok(v) => runtime.printer.prin1_to_str(vm_unopt, v),
+            .Err(_) => "ERR-UNOPT",
+        }
+        let r_opt = match compile_and_exec_top(mut vm_opt, diff_src, true) {
+            .Ok(v) => runtime.printer.prin1_to_str(vm_opt, v),
+            .Err(_) => "ERR-OPT",
+        }
+        assert r_unopt == r_opt
+        assert r_opt == "(arith-error (2 1))"
+    }
+}
+
+test "bad: stack verifier errors, long jumps (>255 & >65535 overflow), >256 constants, and atomic .elc write failure" {
+    provide { std.sys.Host } {
+        let vm = runtime.gc.Vm.new(65536)
+
+        // 1. CFG stack verifier rejects UndefinedLabel, DuplicateLabel, StackUnderflow, DepthMismatch
+        let undef_lbl: [compiler.opt.AsmInst; 2] = [.Goto(99), .Return]
+        assert match compiler.opt.verify_and_compute_maxdepth(undef_lbl, 0) {
+            .Err(.UndefinedLabel { label: 99 }) => true,
+            _ => false,
+        }
+        let dup_lbl: [compiler.opt.AsmInst; 4] = [
+            .Label(1),
+            .Const(runtime.value.V_NIL),
+            .Label(1),
+            .Return,
+        ]
+        assert match compiler.opt.verify_and_compute_maxdepth(dup_lbl, 0) {
+            .Err(.DuplicateLabel { label: 1 }) => true,
+            _ => false,
+        }
+        let underflow: [compiler.opt.AsmInst; 2] = [.Discard, .Return]
+        assert match compiler.opt.verify_and_compute_maxdepth(underflow, 0) {
+            .Err(.StackUnderflow { .. }) => true,
+            _ => false,
+        }
+        let mismatch: [compiler.opt.AsmInst; 6] = [
+            .Const(runtime.value.V_T),
+            .GotoIfNil(1),
+            .Const(runtime.value.mk_fix(1)),
+            .Const(runtime.value.mk_fix(2)),
+            .Label(1),
+            .Return,
+        ]
+        assert match compiler.opt.verify_and_compute_maxdepth(mismatch, 0) {
+            .Err(.DepthMismatch { .. }) => true,
+            _ => false,
+        }
+
+        // 2. Arglist overflow (>127 mandatory)
+        assert match compiler.codegen.encode_lexical_arglist(128, 0, false) {
+            .Err(.ArglistOverflow { mandatory: 128 }) => true,
+            _ => false,
+        }
+
+        // 3. Long jump (> 255 bytes) + > 256 constants (300 distinct fixnums forcing Bconstant2)
+        let big2: Vec<compiler.opt.AsmInst> = Vec.with_capacity(950)
+        let flag_sym = match runtime.obarray.intern_str(mut vm, "bm-longjump-flag") { .Ok(v) => v, .Err(_) => 0 }
+        assert flag_sym != 0
+        let _ = runtime.obarray.set_sym(mut vm, flag_sym, runtime.value.V_NIL)
+        big2.push(.VarRef(flag_sym))
+        big2.push(.GotoIfNil(10))
+        big2.push(.Const(runtime.value.mk_fix(0)))
+        for k in 1..300 {
+            big2.push(.Discard)
+            big2.push(.Const(runtime.value.mk_fix(k.to_i64())))
+        }
+        big2.push(.Goto(20))
+        big2.push(.Label(10))
+        big2.push(.Const(runtime.value.mk_fix(777)))
+        big2.push(.Label(20))
+        big2.push(.Return)
+
+        match compiler.codegen.compile_asm(vm, big2.view_of()) {
+            .Ok(compiled_big) => {
+                assert compiled_big.code.len() > 300
+                assert compiled_big.constants.len() >= 300
+                match runtime.bytecode.decode_bytecode(
+                    compiled_big.code.view_of(),
+                    compiled_big.constants.view_of(),
+                    compiled_big.maxdepth
+                ) {
+                    .Ok(q_big) => {
+                        assert match runtime.bytecode.exec_bytecode(mut vm, q_big, []) {
+                            .Ok(v) => v == runtime.value.mk_fix(777),
+                            _ => false,
+                        }
+                        let _ = runtime.obarray.set_sym(mut vm, flag_sym, runtime.value.V_T)
+                        assert match runtime.bytecode.exec_bytecode(mut vm, q_big, []) {
+                            .Ok(v) => v == runtime.value.mk_fix(299),
+                            _ => false,
+                        }
+                    },
+                    .Err(_) => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+
+        // 4. Jump target overflow (> 65535 bytes) MUST return Err(.JumpTargetOverflow), NEVER truncate!
+        let huge: Vec<compiler.opt.AsmInst> = Vec.with_capacity(66008)
+        huge.push(.Const(runtime.value.V_NIL))
+        huge.push(.Goto(1))
+        for _ in 0..33000 {
+            huge.push(.Dup)
+            huge.push(.Discard)
+        }
+        huge.push(.Label(1))
+        huge.push(.Return)
+        assert match compiler.codegen.compile_asm(vm, huge.view_of()) {
+            .Err(.JumpTargetOverflow { target }) => target > 65535,
+            _ => false,
+        }
+
+        // 5. ConstantPool float eql deduplication (+0.0 vs -0.0 MUST stay distinct!)
+        let pool = compiler.codegen.ConstantPool.new()
+        let fp0 = match vm.alloc_float(0.0) { .Ok(v) => v, .Err(_) => 0 }
+        let fm0 = match vm.alloc_float(std.f64.from_bits(0x8000000000000000u64)) { .Ok(v) => v, .Err(_) => 0 }
+        let f1a = match vm.alloc_float(3.5) { .Ok(v) => v, .Err(_) => 0 }
+        let f1b = match vm.alloc_float(3.5) { .Ok(v) => v, .Err(_) => 0 }
+        let i_p0 = match pool.intern(vm, fp0) { .Ok(i) => i, .Err(_) => 99999u32 }
+        let i_m0 = match pool.intern(vm, fm0) { .Ok(i) => i, .Err(_) => 99999u32 }
+        let i_1a = match pool.intern(vm, f1a) { .Ok(i) => i, .Err(_) => 99999u32 }
+        let i_1b = match pool.intern(vm, f1b) { .Ok(i) => i, .Err(_) => 99999u32 }
+        assert i_p0 != 99999u32 && i_m0 != 99999u32
+        assert i_p0 != i_m0
+        assert i_1a == i_1b
+
+        // 6. Atomic `.elc` writer: missing dir fails cleanly; read-only dir preserves existing `.elc` & leaves no `.tmp`!
+        let dir = std.r#test.TempDir.with_prefix("bm-elc-atomic-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dp = dir.path()
+
+        assert match compiler.elc_emit.write_elc_atomic("${dp}/no-such-dir/fail.elc", b";ELC") {
+            .Err(_) => true,
+            .Ok(_) => false,
+        }
+
+        let ro_dir = "${dp}/ro"
+        std.sys.Fs.make_dir_all(ro_dir)?
+        let elc_path = "${ro_dir}/keep.elc"
+        let sentinel: [u8; 16] = b"ORIGINAL-ELC-OK!"
+        std.sys.Fs.write(elc_path, b"ORIGINAL-ELC-OK!")?
+        if run_chmod("555", ro_dir) {
+            let wr = compiler.elc_emit.write_elc_atomic(elc_path, b"CORRUPTED-NEW-DATA")
+            let _ = run_chmod("755", ro_dir)
+            if wr is .Err(_) {
+                let after = std.sys.Fs.read(elc_path)?
+                assert bytes_eq(after.view_of(), sentinel)
+                let tmp_exists = std.sys.Fs.exists("${ro_dir}/.keep.elc.tmp") ?? false
+                assert !tmp_exists
+            }
+        }
+    }
+}
+
+// =========================================================================
+// HAPPY PATHS: End-to-End Compilation, Optimization, VM Execution, `.elc` Round-Trip
+// =========================================================================
+
+test "happy: end-to-end compile -> opt -> codegen -> vm.bytecode (arith, recursion, let/let*, while, cond, and/or, prog1, defmacro, defun)" {
+    provide { std.sys.Host } {
+        let src = r##";;; -*- lexical-binding: t; -*-
+(defmacro bm-when (c &rest body) `(if ,c (progn ,@body)))
+(defun bm-fact (n) (if (<= n 1) 1 (* n (bm-fact (1- n)))))
+(defun bm-fib (n) (if (< n 2) n (+ (bm-fib (- n 1)) (bm-fib (- n 2)))))
+(defun bm-sum-while (limit)
+  (let ((i 1) (acc 0))
+    (while (<= i limit)
+      (setq acc (+ acc i))
+      (setq i (1+ i)))
+    acc))
+(defun bm-let-scope ()
+  (let ((x 10))
+    (list
+      (let ((x 20) (y x)) (list x y))
+      (let* ((x 20) (y (+ x 5))) (list x y)))))
+(defun bm-cond-logic ()
+  (let ((ticks 0))
+    (let ((c1 (cond (nil 'no) ((progn (setq ticks (1+ ticks)) (+ 10 20))) (t 'fallback)))
+          (a1 (and nil (setq ticks (+ ticks 100))))
+          (o1 (or 77 (setq ticks (+ ticks 100))))
+          (p1 (prog1 55 (setq ticks (1+ ticks))))
+          (w1 (bm-when t (setq ticks (1+ ticks)) 88)))
+      (list c1 a1 o1 p1 w1 ticks))))
+(list (bm-fact 10) (bm-fib 12) (bm-sum-while 100) (bm-let-scope) (bm-cond-logic) (+ 1 2 3 4))
+"##
+
+        // Differential: unoptimized vs optimized MUST produce identical results!
+        let vm_u = runtime.gc.Vm.new(131072)
+        let vm_o = runtime.gc.Vm.new(131072)
+        let res_u = match compile_and_exec_top(mut vm_u, src, false) {
+            .Ok(v) => runtime.printer.prin1_to_str(vm_u, v),
+            .Err(e) => e,
+        }
+        let res_o = match compile_and_exec_top(mut vm_o, src, true) {
+            .Ok(v) => runtime.printer.prin1_to_str(vm_o, v),
+            .Err(e) => e,
+        }
+        let expected = "(3628800 144 5050 ((20 10) (20 25)) (30 nil 77 55 88 3) 10)"
+        assert res_u == expected
+        assert res_o == expected
+
+        // Direct closure invocation via `runtime.bytecode.exec_closure`
+        assert match call_installed_fn(mut vm_o, "bm-fact", [runtime.value.mk_fix(6)]) {
+            .Ok(v) => v == runtime.value.mk_fix(720),
+            .Err(_) => false,
+        }
+    }
+}
+
+test "happy: control flow compilation & execution (catch/throw, condition-case, unwind-protect)" {
+    provide { std.sys.Host } {
+        let src = r##";;; -*- lexical-binding: t; -*-
+(defvar bm-cf-trace nil)
+(defun bm-test-catch ()
+  (catch 'done
+    (let ((i 0))
+      (while (< i 10)
+        (if (= i 5) (throw 'done (* i 10)))
+        (setq i (1+ i))))))
+(defun bm-test-nested-catch ()
+  (catch 'outer (+ 1 (catch 'inner (throw 'outer 99)))))
+(defun bm-test-cc ()
+  (list
+    (condition-case e (/ 1 0) (arith-error (car e)))
+    (condition-case e (signal 'void-variable '(foo)) (arith-error 'wrong) (void-variable (car e)))
+    (condition-case nil (signal 'error '("x")) (error 'caught))))
+(defun bm-test-unwind ()
+  (setq bm-cf-trace nil)
+  (let ((r1 (unwind-protect (progn (setq bm-cf-trace (cons 'b1 bm-cf-trace)) 42)
+              (setq bm-cf-trace (cons 'c1 bm-cf-trace))))
+        (r2 (catch 'esc
+              (unwind-protect (progn (setq bm-cf-trace (cons 'b2 bm-cf-trace)) (throw 'esc 77))
+                (setq bm-cf-trace (cons 'c2 bm-cf-trace))))))
+    (list r1 r2 bm-cf-trace)))
+(list (bm-test-catch) (bm-test-nested-catch) (bm-test-cc) (bm-test-unwind))
+"##
+
+        let vm_u = runtime.gc.Vm.new(131072)
+        let vm_o = runtime.gc.Vm.new(131072)
+        let res_u = match compile_and_exec_top(mut vm_u, src, false) {
+            .Ok(v) => runtime.printer.prin1_to_str(vm_u, v),
+            .Err(e) => e,
+        }
+        let res_o = match compile_and_exec_top(mut vm_o, src, true) {
+            .Ok(v) => runtime.printer.prin1_to_str(vm_o, v),
+            .Err(e) => e,
+        }
+        let expected = "(50 99 (arith-error void-variable caught) (42 77 (c2 b2 c1 b1)))"
+        assert res_u == expected
+        assert res_o == expected
+    }
+}
+
+test "happy: .elc emitter, lazy docstrings (#@N + #$), and vm.elc_loader round-trip" {
+    provide { std.sys.Host } {
+        let vm = runtime.gc.Vm.new(65536)
+        let src = ";;; -*- lexical-binding: t; -*-\n(defun bm-sq (x) (* x x))\n"
+        match compiler.frontend.compile_str_to_ir(mut vm, src) {
+            .Ok(ir_mod) => {
+                assert ir_mod.funcs.len() == 1
+                match compiler.codegen.lower_ir_function(mut vm, ir_mod, 0, true) {
+                    .Ok(lowered) => {
+                        match compiler.codegen.compile_asm_with_init(
+                            vm,
+                            lowered.insts.view_of(),
+                            lowered.init_depth,
+                            true
+                        ) {
+                            .Ok(compiled_fn) => {
+                                let argspec = match compiler.codegen.encode_lexical_arglist(1, 0, false) {
+                                    .Ok(a) => a,
+                                    .Err(_) => 0,
+                                }
+                                let fn_sym = match runtime.obarray.intern_str(mut vm, "bm-sq") {
+                                    .Ok(s) => s,
+                                    .Err(_) => 0,
+                                }
+                                assert argspec != 0 && fn_sym != 0
+
+                                // Build `.elc` with header + lazy docstring + defalias
+                                let em = compiler.elc_emit.ElcEmitter.new(true)
+                                let doc_off = em.add_lazy_docstring(b"Square X fast.")
+                                em.add_defalias(vm, fn_sym, argspec, compiled_fn, .None, .None)
+                                let elc_bytes = compiler.elc_emit.ElcEmitter.finish(move em)
+
+                                // Validate header & lazy docstring offset resolution via `vm.elc_loader`
+                                assert match runtime.elc_loader.parse_elc_header(elc_bytes.view_of()) {
+                                    .Ok(h) => h.version == compiler.elc_emit.ELC_FORMAT_VERSION,
+                                    .Err(_) => false,
+                                }
+                                assert match runtime.elc_loader.resolve_lazy_doc(elc_bytes.view_of(), doc_off) {
+                                    .Ok(s) => s == "Square X fast.",
+                                    .Err(_) => false,
+                                }
+
+                                // Verify `emit_lazy_docstring_ref` produces exact `(#$ . OFFSET)` syntax
+                                let ref_buf = std.bytes.Bytes.with_capacity(32)
+                                compiler.elc_emit.emit_lazy_docstring_ref(doc_off, mut ref_buf)
+                                let ref_str = std.text.from_utf8_slice(ref_buf.view_of()) ?? ""
+                                assert ref_str == "(#$$ . ${doc_off})"
+
+                                // Write atomically, read back, load into FRESH VM via `runtime.elc_loader.load_elc`, execute!
+                                let dir = std.r#test.TempDir.with_prefix("bm-elc-rt-")?
+                                defer std.r#test.TempDir.close(move dir)?
+                                let out_path = "${dir.path()}/bm_sq.elc"
+                                assert match compiler.elc_emit.write_elc_atomic(out_path, elc_bytes.view_of()) {
+                                    .Ok(_) => true,
+                                    .Err(_) => false,
+                                }
+                                let disk_bytes = std.sys.Fs.read(out_path)?
+                                assert bytes_eq(disk_bytes.view_of(), elc_bytes.view_of())
+
+                                let vm2 = runtime.gc.Vm.new(65536)
+                                assert match runtime.elc_loader.load_elc(mut vm2, disk_bytes.view_of(), out_path) {
+                                    .Ok(_) => true,
+                                    .Err(_) => false,
+                                }
+                                assert match call_installed_fn(mut vm2, "bm-sq", [runtime.value.mk_fix(9)]) {
+                                    .Ok(v) => v == runtime.value.mk_fix(81),
+                                    .Err(_) => false,
+                                }
+                            },
+                            .Err(_) => assert false,
+                        }
+                    },
+                    .Err(_) => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+// =========================================================================
+// LIVE GNU EMACS 32.0.50 BIDIRECTIONAL `.elc` COMPATIBILITY TESTS
+// =========================================================================
+
+test "happy: live GNU Emacs 32.0.50 loads and executes Bloodmacs-emitted .elc 1:1 (Direction A)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cross-a-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let elc_path = "${dir.path()}/from_bloodmacs.elc"
+
+        let src = r##";;; -*- lexical-binding: t; -*-
+(defmacro bm-inc2 (x) `(+ ,x 2))
+(defvar bm-em-log nil)
+(defun bm-fact (n) (if (<= n 1) 1 (* n (bm-fact (1- n)))))
+(defun bm-fib (n) (if (< n 2) n (+ (bm-fib (- n 1)) (bm-fib (- n 2)))))
+(defun bm-loop (n)
+  (let ((i 0) (s 0))
+    (while (< i n)
+      (setq s (+ s (bm-inc2 i)))
+      (setq i (1+ i)))
+    s))
+(defun bm-ctrl ()
+  (setq bm-em-log nil)
+  (let ((c (catch 'k (unwind-protect (progn (setq bm-em-log (cons 'in bm-em-log)) (throw 'k 123))
+                       (setq bm-em-log (cons 'out bm-em-log)))))
+        (d (cond ((= 1 2) 'no) ((+ 40 2)) (t 'bad))))
+    (list c d bm-em-log)))
+"##
+
+        let vm = runtime.gc.Vm.new(131072)
+        match compiler.frontend.compile_str_to_ir(mut vm, src) {
+            .Ok(ir_mod) => {
+                match compiler.codegen.compile_ir_toplevel(mut vm, ir_mod, true) {
+                    .Ok(compiled_top) => {
+                        let elc_bytes = compiler.elc_emit.format_single_bytecode_elc(vm, compiled_top, true)
+                        assert match compiler.elc_emit.write_elc_atomic(elc_path, elc_bytes.view_of()) {
+                            .Ok(_) => true,
+                            .Err(_) => false,
+                        }
+
+                        // Load and run in fresh Bloodmacs `vm.elc_loader`
+                        let bm_vm = runtime.gc.Vm.new(131072)
+                        assert match runtime.elc_loader.load_elc(mut bm_vm, elc_bytes.view_of(), elc_path) {
+                            .Ok(_) => true,
+                            .Err(_) => false,
+                        }
+                        let bm_f = match call_installed_fn(mut bm_vm, "bm-fact", [runtime.value.mk_fix(8)]) {
+                            .Ok(v) => runtime.printer.prin1_to_str(bm_vm, v),
+                            .Err(e) => e,
+                        }
+                        let bm_fib = match call_installed_fn(mut bm_vm, "bm-fib", [runtime.value.mk_fix(11)]) {
+                            .Ok(v) => runtime.printer.prin1_to_str(bm_vm, v),
+                            .Err(e) => e,
+                        }
+                        let bm_loop = match call_installed_fn(mut bm_vm, "bm-loop", [runtime.value.mk_fix(10)]) {
+                            .Ok(v) => runtime.printer.prin1_to_str(bm_vm, v),
+                            .Err(e) => e,
+                        }
+                        let bm_ctrl = match call_installed_fn(mut bm_vm, "bm-ctrl", []) {
+                            .Ok(v) => runtime.printer.prin1_to_str(bm_vm, v),
+                            .Err(e) => e,
+                        }
+                        let bm_summary = "(${bm_f} ${bm_fib} ${bm_loop} ${bm_ctrl})"
+                        assert bm_summary == "(40320 89 65 (123 42 (out in)))"
+
+                        // Load the EXACT SAME Bloodmacs-emitted `.elc` inside frozen GNU Emacs 32.0.50!
+                        let em = run_emacs([
+                            "-Q", "--batch",
+                            "-l", elc_path.clone(),
+                            "--eval", "(princ (list (bm-fact 8) (bm-fib 11) (bm-loop 10) (bm-ctrl)))",
+                        ])
+                        assert em.code == 0
+                        assert em.stdout == bm_summary
+                    },
+                    .Err(_) => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "happy: live GNU Emacs 32.0.50 batch-byte-compile .elc loads and executes 1:1 in Bloodmacs vm (Direction B)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cross-b-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let el_path = "${dir.path()}/from_emacs.el"
+        let elc_path = "${dir.path()}/from_emacs.elc"
+
+        let src = r##";;; -*- lexical-binding: t; -*-
+(defun em-fact (n) (if (<= n 1) 1 (* n (em-fact (1- n)))))
+(defun em-sum (n)
+  (let ((i 1) (acc 0))
+    (while (<= i n)
+      (setq acc (+ acc i))
+      (setq i (1+ i)))
+    acc))
+(defun em-catch-cc (x)
+  (list
+    (catch 'hit (if (> x 0) (throw 'hit (* x 3)) 0))
+    (condition-case e (/ 10 0) (arith-error (car e)))))
+"##
+        write_str_file(el_path, src)?
+
+        // Compile `.el` -> `.elc` using frozen GNU Emacs 32.0.50
+        let em_comp = run_emacs(["-Q", "--batch", "-f", "batch-byte-compile", el_path])
+        assert em_comp.code == 0
+
+        // Execute `.elc` in GNU Emacs 32 for oracle ground truth
+        let em_run = run_emacs([
+            "-Q", "--batch",
+            "-l", elc_path.clone(),
+            "--eval", "(princ (list (em-fact 9) (em-sum 50) (em-catch-cc 7)))",
+        ])
+        assert em_run.code == 0
+        assert em_run.stdout == "(362880 1275 (21 arith-error))"
+
+        // Load the EXACT Emacs-compiled `.elc` into Bloodmacs `vm.elc_loader` and execute!
+        let elc_bytes = std.sys.Fs.read(elc_path)?
+        let bm_vm = runtime.gc.Vm.new(131072)
+        assert match runtime.elc_loader.load_elc(mut bm_vm, elc_bytes.view_of(), elc_path) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        let r_fact = match call_installed_fn(mut bm_vm, "em-fact", [runtime.value.mk_fix(9)]) {
+            .Ok(v) => runtime.printer.prin1_to_str(bm_vm, v),
+            .Err(e) => e,
+        }
+        let r_sum = match call_installed_fn(mut bm_vm, "em-sum", [runtime.value.mk_fix(50)]) {
+            .Ok(v) => runtime.printer.prin1_to_str(bm_vm, v),
+            .Err(e) => e,
+        }
+        let r_cc = match call_installed_fn(mut bm_vm, "em-catch-cc", [runtime.value.mk_fix(7)]) {
+            .Ok(v) => runtime.printer.prin1_to_str(bm_vm, v),
+            .Err(e) => e,
+        }
+        assert "(${r_fact} ${r_sum} ${r_cc})" == em_run.stdout
+    }
+}
+
+test "bad: cross-Emacs .elc parity for multi-clause condition-case and lexical capturing closures" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-cross-parity-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let cc_elc = "${dir.path()}/cc_parity.elc"
+        let cl_elc = "${dir.path()}/closure_parity.elc"
+
+        // 1. Multi-clause `condition-case`: GNU Emacs 32 `find_handler_clause` requires each
+        //    `Bpushconditioncase` spec to be a CONS list `(arith-error)`, NOT a bare symbol `arith-error`!
+        let cc_src = r##";;; -*- lexical-binding: t; -*-
+(defun bm-cc-multi ()
+  (condition-case e
+      (signal 'void-variable '(missing-var))
+    (arith-error 'wrong-arith)
+    (void-variable (car e))))
+"##
+        let vm1 = runtime.gc.Vm.new(65536)
+        match compiler.frontend.compile_str_to_ir(mut vm1, cc_src) {
+            .Ok(ir1) => {
+                match compiler.codegen.compile_ir_toplevel(mut vm1, ir1, true) {
+                    .Ok(c1) => {
+                        let b1 = compiler.elc_emit.format_single_bytecode_elc(vm1, c1, true)
+                        assert match compiler.elc_emit.write_elc_atomic(cc_elc, b1.view_of()) {
+                            .Ok(_) => true,
+                            .Err(_) => false,
+                        }
+                        let em_cc = run_emacs(["-Q", "--batch", "-l", cc_elc, "--eval", "(princ (bm-cc-multi))"])
+                        assert em_cc.code == 0
+                        assert em_cc.stdout == "void-variable"
+                    },
+                    .Err(_) => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+
+        // 2. Capturing lexical closures (immutable + mutable boxed counter) executed in GNU Emacs 32
+        let cl_src = r##";;; -*- lexical-binding: t; -*-
+(defun bm-make-adder (n) (lambda (x) (+ n x)))
+(defun bm-make-counter (start) (let ((c start)) (lambda () (setq c (1+ c)))))
+"##
+        let vm2 = runtime.gc.Vm.new(65536)
+        match compiler.frontend.compile_str_to_ir(mut vm2, cl_src) {
+            .Ok(ir2) => {
+                match compiler.codegen.compile_ir_toplevel(mut vm2, ir2, true) {
+                    .Ok(c2) => {
+                        let b2 = compiler.elc_emit.format_single_bytecode_elc(vm2, c2, true)
+                        assert match compiler.elc_emit.write_elc_atomic(cl_elc, b2.view_of()) {
+                            .Ok(_) => true,
+                            .Err(_) => false,
+                        }
+                        let em_cl = run_emacs([
+                            "-Q", "--batch",
+                            "-l", cl_elc,
+                            "--eval", "(let ((add10 (bm-make-adder 10)) (ctr (bm-make-counter 0))) (princ (list (funcall add10 32) (funcall ctr) (funcall ctr) (funcall ctr))))",
+                        ])
+                        assert em_cl.code == 0
+                        assert em_cl.stdout == "(42 1 2 3)"
+                    },
+                    .Err(_) => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "bad+happy: Task 10 audit regressions (C1..C4, M5..M9, m11..m16)" {
+    provide { std.sys.Host } {
+        let vm = runtime.gc.Vm.new(131072)
+
+        // C1: Multi-eval-when-compile snapshot poisoning, SYM_SPECIAL leak, fset_epoch bump,
+        // defmacro file-local isolation, and eval-and-compile error rollback!
+        let epoch0 = vm.fset_epoch
+        let c1_src = r##";;; -*- lexical-binding: t; -*-
+(eval-when-compile
+  (let ((s (intern "bm-t10-ewc-dyn")))
+    (fset s (lambda () 11))
+    (set s 22))
+  (defvar bm-t10-ewc-spec 33))
+(eval-when-compile
+  (defmacro bm-t10-ewc-m2 (x) `(+ ,x 1)))
+(defmacro bm-t10-filea-mac (x) `(* ,x 2))
+(defun bm-t10-use (a) (bm-t10-filea-mac (bm-t10-ewc-m2 a)))
+"##
+        assert compiler.frontend.compile_str_to_ir(mut vm, c1_src) is .Ok(_)
+        assert vm.fset_epoch > epoch0
+        assert !is_sym_fbound(vm, "bm-t10-ewc-dyn")
+        assert !is_sym_macro(vm, "bm-t10-ewc-m2")
+        assert !is_sym_macro(vm, "bm-t10-filea-mac")
+        // Verify SYM_SPECIAL did NOT leak from eval-when-compile defvar!
+        if runtime.obarray.intern_soft_str(vm, "bm-t10-ewc-spec") is .Some(sv) {
+            if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+                assert (vm.syms[sid.to_u64()].flags & runtime.symbol.SYM_SPECIAL) == 0
+            }
+        }
+        // eval-and-compile error rollback (including defvar + non-toplevel eval-and-compile)
+        let eac_err = "(eval-and-compile (defvar bm-t10-eac-rb 7) (defun bm-t10-eac-f () 1))\n(defun 123 () 0)\n"
+        assert compiler.frontend.compile_str_to_ir(mut vm, eac_err) is .Err(_)
+        assert !is_sym_fbound(vm, "bm-t10-eac-f")
+        if runtime.obarray.intern_soft_str(vm, "bm-t10-eac-rb") is .Some(sv) {
+            if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+                assert (vm.syms[sid.to_u64()].flags & (runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND)) == 0
+            }
+        }
+
+        // C2: `(defalias 'm '(macro . (lambda ...)))` and symbol-aliased macro `(defalias 'my-when 'when)`!
+        let c2_src = r##";;; -*- lexical-binding: t; -*-
+(eval-when-compile
+  (defalias 'bm-t10-cons-mac '(macro . (lambda (x) (list '+ x 10))))
+  (defalias 'bm-t10-when-alias 'when))
+(defun bm-t10-c2 (a) (bm-t10-when-alias (> a 0) (bm-t10-cons-mac a)))
+(bm-t10-c2 32)
+"##
+        assert match compile_and_exec_top(mut vm, c2_src, true) {
+            .Ok(v) => v == runtime.value.mk_fix(42),
+            .Err(_) => false,
+        }
+
+        // C3: `(garbage-collect)` inside macro and `eval-when-compile` MUST NOT sweep live AST/IR constants!
+        let c3_src = r##";;; -*- lexical-binding: t; -*-
+(eval-when-compile
+  (defmacro bm-t10-gc-mac (s)
+    (garbage-collect)
+    `(list ,s "macro-gc-ok")))
+(defun bm-t10-c3 ()
+  (let ((a "before-gc"))
+    (cons a (bm-t10-gc-mac "inside-gc"))))
+(bm-t10-c3)
+"##
+        assert match compile_and_exec_top(mut vm, c3_src, true) {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(\"before-gc\" \"inside-gc\" \"macro-gc-ok\")",
+            .Err(_) => false,
+        }
+
+        // C4: `condition-case` multi-handler shared binding (0 spurious/duplicate warnings),
+        // 0-handler warning, AND special var bound lexically with `ShadowDynamicVar` (1:1 Emacs 32)!
+        let c4_multi = r##";;; -*- lexical-binding: t; -*-
+(defun bm-t10-cc-multi (x)
+  (condition-case err
+      (/ 1 x)
+    (arith-error 0)
+    (error (car err))))
+"##
+        match compiler.frontend.compile_str_to_ir(mut vm, c4_multi) {
+            .Ok(m4) => {
+                assert !has_warning_for_sym(vm, m4.warnings.view_of(), .UnusedLexicalVar, "err")
+            },
+            .Err(_) => assert false,
+        }
+        let c4_zero = r##";;; -*- lexical-binding: t; -*-
+(defun bm-t10-cc-zero (x)
+  (condition-case unused-cc-e (+ x 1)))
+"##
+        match compiler.frontend.compile_str_to_ir(mut vm, c4_zero) {
+            .Ok(m4z) => {
+                assert has_warning_for_sym(vm, m4z.warnings.view_of(), .UnusedLexicalVar, "unused-cc-e")
+            },
+            .Err(_) => assert false,
+        }
+        let c4_special = r##";;; -*- lexical-binding: t; -*-
+(defvar bm-t10-cc-sp 'outer)
+(defun bm-t10-cc-shadow ()
+  (condition-case bm-t10-cc-sp
+      (signal 'error 'boom)
+    (error (list bm-t10-cc-sp (symbol-value 'bm-t10-cc-sp)))))
+(bm-t10-cc-shadow)
+"##
+        match compiler.frontend.compile_str_to_ir(mut vm, c4_special) {
+            .Ok(m4s) => {
+                assert has_warning_for_sym(vm, m4s.warnings.view_of(), .ShadowDynamicVar, "bm-t10-cc-sp")
+            },
+            .Err(_) => assert false,
+        }
+        assert match compile_and_exec_top(mut vm, c4_special, true) {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "((error . boom) outer)",
+            .Err(_) => false,
+        }
+
+        // M5: `cond` lowers left-to-right and skips dead clauses after `(t ...)` (zero bogus FreeVarRef!)
+        let m5_src = r##";;; -*- lexical-binding: t; -*-
+(defun bm-t10-cond-dead (x)
+  (cond
+   (t x)
+   (nil (lambda () x))))
+"##
+        match compiler.frontend.compile_str_to_ir(mut vm, m5_src) {
+            .Ok(m5) => {
+                assert !has_warning_for_sym(vm, m5.warnings.view_of(), .FreeVarRef, "x")
+            },
+            .Err(_) => assert false,
+        }
+
+        // M6: Vector backquote `` `[1 ,x 3] `` via `runtime.macro` subr 503!
+        let m6_src = r##";;; -*- lexical-binding: t; -*-
+(defun bm-t10-bq-vec (x) `[1 ,x 3])
+(bm-t10-bq-vec 2)
+"##
+        assert match compile_and_exec_top(mut vm, m6_src, true) {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "[1 2 3]",
+            .Err(_) => false,
+        }
+
+        // M7: Point-in-time `defvar` does NOT retroactively turn earlier lexical var dynamic,
+        // and function-local `defvar` does NOT leak to later functions!
+        let m7_src = r##";;; -*- lexical-binding: t; -*-
+(defun bm-t10-before-defvar ()
+  (let ((bm-t10-late 10))
+    (lambda () bm-t10-late)))
+(defvar bm-t10-late 99)
+(defun bm-t10-local-dv ()
+  (defvar bm-t10-loc-sp)
+  bm-t10-loc-sp)
+(defun bm-t10-after-local ()
+  (let ((bm-t10-loc-sp 7))
+    (lambda () bm-t10-loc-sp)))
+(list (funcall (bm-t10-before-defvar)) (funcall (bm-t10-after-local)))
+"##
+        assert match compile_and_exec_top(mut vm, m7_src, true) {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(10 7)",
+            .Err(_) => false,
+        }
+
+        // M9: `with-no-warnings`, `with-suppressed-warnings`, `declare-function`, `UnboundFunction`,
+        // `ObsoleteFunction`, `ObsoleteVar`, mixed lexical+dynamic `let`, `unwind-protect` capturing/mutating lexical var!
+        let m9_warn_src = r##";;; -*- lexical-binding: t; -*-
+(declare-function bm-t10-declared "ext.el" (x))
+(defun bm-t10-old-fn (x) (declare (obsolete "30.1")) x)
+(make-obsolete-variable 'bm-t10-old-var 'bm-t10-new-var "30.1")
+(defun bm-t10-wtest (unused-arg)
+  (bm-t10-declared 1)
+  (bm-t10-missing-fn 2)
+  (bm-t10-old-fn 3)
+  (with-no-warnings (bm-t10-suppressed-fn 4))
+  (with-suppressed-warnings ((free-vars bm-t10-sup-fv)) bm-t10-sup-fv)
+  bm-t10-old-var)
+"##
+        match compiler.frontend.compile_str_to_ir(mut vm, m9_warn_src) {
+            .Ok(m9) => {
+                // m11: Exact `UnusedLexicalArg` for function parameter!
+                assert has_warning_for_sym(vm, m9.warnings.view_of(), .UnusedLexicalArg, "unused-arg")
+                assert !has_warning_for_sym(vm, m9.warnings.view_of(), .UnboundFunction, "bm-t10-declared")
+                assert has_warning_for_sym(vm, m9.warnings.view_of(), .UnboundFunction, "bm-t10-missing-fn")
+                assert has_warning_for_sym(vm, m9.warnings.view_of(), .ObsoleteFunction, "bm-t10-old-fn")
+                assert !has_warning_for_sym(vm, m9.warnings.view_of(), .UnboundFunction, "bm-t10-suppressed-fn")
+                assert !has_warning_for_sym(vm, m9.warnings.view_of(), .FreeVarRef, "bm-t10-sup-fv")
+                assert has_warning_for_sym(vm, m9.warnings.view_of(), .ObsoleteVar, "bm-t10-old-var")
+            },
+            .Err(_) => assert false,
+        }
+
+        let m9_exec_src = r##";;; -*- lexical-binding: t; -*-
+(defvar bm-t10-dyn-mix 100)
+(defun bm-t10-mix-uwp ()
+  (let ((x 1) (bm-t10-dyn-mix 20))
+    (unwind-protect
+        (+ x (symbol-value 'bm-t10-dyn-mix))
+      (setq x (+ x 10)))
+    x))
+(bm-t10-mix-uwp)
+"##
+        assert match compile_and_exec_top(mut vm, m9_exec_src, true) {
+            .Ok(v) => v == runtime.value.mk_fix(11),
+            .Err(_) => false,
+        }
+
+        // m12, m13, m15: `detect_lexical_binding` edge cases, `defvar` excess/dotted args, docstring after `declare`!
+        assert !compiler.frontend.detect_lexical_binding(b";; Local Variables:\n;; my-lexical-binding: t\n;; End:\n")
+        assert !compiler.frontend.detect_lexical_binding(b";; Local Variables:\n;; lexical-binding: nil ; off\n;; End:\n")
+        assert !compiler.frontend.detect_lexical_binding(b";; Local Variables:\n;; lexical-binding: t\n;; End:\n\x0c(defun f () 1)\n")
+        assert compiler.frontend.detect_lexical_binding(b"(defun f () 1)\n\x0c;; Local Variables:\n;; lexical-binding: t ; on\n;; End:\n")
+        assert compiler.frontend.compile_str_to_ir(mut vm, "(defvar bm-t10-bad 1 \"doc\" extra)") is .Err(.MalformedForm { .. })
+        assert compiler.frontend.compile_str_to_ir(mut vm, "(defvar bm-t10-bad2 1 . 2)") is .Err(.MalformedForm { .. })
+        let m15_src = r##";;; -*- lexical-binding: t; -*-
+(defun bm-t10-doc-after-decl ()
+  (declare (indent 1))
+  "not-a-docstring"
+  42)
+(bm-t10-doc-after-decl)
+"##
+        assert match compile_and_exec_top(mut vm, m15_src, true) {
+            .Ok(v) => v == runtime.value.mk_fix(42),
+            .Err(_) => false,
+        }
+    }
+}

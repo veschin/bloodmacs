@@ -1,0 +1,856 @@
+namespace compiler.cconv
+
+// GNU Emacs 32.0.50 `cconv` closure-conversion analysis pass over flat arena `compiler.ir.IrModule`:
+// - Pass 1 (Analysis):
+//   * Tracks nested lexical scopes, dynamic (`let` / `defvar` / `special`) scopes, and function frames.
+//   * Special variables (`SYM_SPECIAL` or declared in `module.specials`) are NEVER lexically captured.
+//   * Tracks every lexical binding's `read_count`, `write_count`, and cross-closure `captured` flag.
+//   * Transitively records captures across arbitrarily nested lambdas (multi-level closure conversion).
+//   * Emits exact GNU Emacs warnings: `UnusedLexicalVar`, `FreeVarRef`, `FreeVarAssign`, `SettingConstant`.
+// - Mid-pass (Finalization):
+//   * Marks `boxed = captured && write_count > 0` (1:1 with `cconv.el` single-cons cell boxing!).
+//   * Assigns lexical slot indices and populates `IrFunction.captures` (`CaptureInfo`).
+// - Pass 2 (Flat O(N) Rewrite):
+//   * Rewrites lexical `DynRef` -> `LexRef { slot, boxed }` and `DynSet` -> `LexSet { slot, boxed, val }`.
+//   * Updates `IrBind.slot/boxed`, `IrCondHandler.var_slot/var_boxed`, `IrFunction.param_slots/param_boxed`.
+//   * Populates `MakeClosure { fn_idx, cap_start, cap_len }` capture slot lists in `module.list_pool`.
+
+priv const BIND_KIND_LET: u8 = 0
+priv const BIND_KIND_PARAM: u8 = 1
+priv const BIND_KIND_COND: u8 = 2
+
+@derive(Copy)
+priv struct BindingInfo {
+    sym: u32
+    owner_fn: u32
+    slot: u32
+    read_count: u32
+    write_count: u32
+    captured: bool
+    boxed: bool
+    is_temp: bool
+    bind_idx: u32
+    kind: u8
+    node_id: u32
+}
+
+@derive(Copy)
+priv struct ScopeEntry {
+    sym: u32
+    binding_id: u32
+    fn_idx: u32
+    is_lex: bool
+}
+
+@derive(Copy)
+priv struct FnCapEntry {
+    fn_idx: u32
+    binding_id: u32
+    inner_slot: u32
+}
+
+priv struct CconvState {
+    bindings: Vec<BindingInfo>
+    scope_stack: Vec<ScopeEntry>
+    fn_stack: Vec<u32>
+    fn_parent: Vec<u32>
+    fn_visited: Vec<bool>
+    fn_next_slot: Vec<u32>
+    top_next_slot: u32
+    fn_cap_lists: Vec<Vec<FnCapEntry>>
+    fn_cap_map: Map<u64, u32>
+    active_specials: Set<u32>
+    local_special_map: Map<u32, u32>
+    node_binding: Vec<u32>
+    node_owner_fn: Vec<u32>
+    bind_to_bid: Vec<u32>
+    handler_to_bid: Vec<u32>
+    let_all_special: Vec<bool>
+}
+
+priv fn cconv_state_new(m: compiler.ir.IrModule) -> CconvState {
+    let n_nodes = m.nodes.len()
+    let n_binds = m.binds.len()
+    let n_handlers = m.handlers.len()
+    let n_funcs = m.funcs.len()
+    let cap_lists: Vec<Vec<FnCapEntry>> = Vec.with_capacity(n_funcs)
+    for _ in 0..n_funcs {
+        cap_lists.push(Vec.new())
+    }
+    let act_sp: Set<u32> = Set.new()
+    for i in 0..m.specials.len() {
+        let _ = act_sp.insert(m.specials[i])
+    }
+    let loc_sp: Map<u32, u32> = Map.new()
+    for i in 0..m.local_special_at.len() {
+        let pair = m.local_special_at[i]
+        loc_sp.insert(pair.0, pair.1)
+    }
+    CconvState {
+        bindings: Vec.with_capacity(n_binds + n_funcs * 4 + 8),
+        scope_stack: Vec.with_capacity(64),
+        fn_stack: Vec.with_capacity(16),
+        fn_parent: Vec.filled(n_funcs, compiler.ir.IR_NONE),
+        fn_visited: Vec.filled(n_funcs, false),
+        fn_next_slot: Vec.filled(n_funcs, 0u32),
+        top_next_slot: 0,
+        fn_cap_lists: cap_lists,
+        fn_cap_map: Map.new(),
+        active_specials: act_sp,
+        local_special_map: loc_sp,
+        node_binding: Vec.filled(n_nodes, compiler.ir.IR_NONE),
+        node_owner_fn: Vec.filled(n_nodes, compiler.ir.IR_NONE),
+        bind_to_bid: Vec.filled(n_binds, compiler.ir.IR_NONE),
+        handler_to_bid: Vec.filled(n_handlers, compiler.ir.IR_NONE),
+        let_all_special: Vec.filled(n_nodes, false),
+    }
+}
+
+@inline(always)
+priv fn is_active_special(vm: runtime.gc.Vm, active_specials: Set<u32>, sym_id: u32) -> bool {
+    if compiler.ir.is_temp_sym(sym_id) {
+        return false
+    }
+    let si = sym_id.to_u64()
+    if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_SPECIAL) != 0 {
+        return true
+    }
+    active_specials.contains(sym_id)
+}
+
+/// Returns true iff `sym_id` is a dynamic/special variable (either `SYM_SPECIAL` in `vm` or declared in `specials`).
+pub fn is_special_var(vm: runtime.gc.Vm, specials: [u32], sym_id: u32) -> bool {
+    if compiler.ir.is_temp_sym(sym_id) {
+        return false
+    }
+    let si = sym_id.to_u64()
+    if si < vm.syms.len() {
+        if (vm.syms[si].flags & runtime.symbol.SYM_SPECIAL) != 0 {
+            return true
+        }
+    }
+    for i in 0..specials.len() {
+        if specials[i] == sym_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff `sym_id` is a constant (`nil`, `t`, keyword, or `SYM_CONSTANT`).
+pub fn is_constant_sym(vm: runtime.gc.Vm, sym_id: u32) -> bool {
+    if compiler.ir.is_temp_sym(sym_id) {
+        return false
+    }
+    if sym_id == runtime.symbol.SYM_NIL || sym_id == runtime.symbol.SYM_T {
+        return true
+    }
+    let si = sym_id.to_u64()
+    if si < vm.syms.len() {
+        return (vm.syms[si].flags & (runtime.symbol.SYM_CONSTANT | runtime.symbol.SYM_KEYWORD)) != 0
+    }
+    false
+}
+
+/// Returns true iff the symbol's name starts with `_` or is uninterned
+/// (GNU Emacs 32 `cconv.el` conventions suppressing `UnusedLexicalVar`).
+priv fn starts_with_underscore(vm: runtime.gc.Vm, sym_id: u32) -> bool {
+    if compiler.ir.is_temp_sym(sym_id) {
+        return true
+    }
+    let si = sym_id.to_u64()
+    if si < vm.syms.len() {
+        if (vm.syms[si].flags & runtime.symbol.SYM_INTERNED) == 0 {
+            return true
+        }
+        return vm.syms[si].name.len() > 0 && vm.syms[si].name.byte(0) == '_'
+    }
+    false
+}
+
+/// Returns true iff `sym_id` is marked as an obsolete variable in `m.obsolete_vars`
+/// or via `'byte-obsolete-variable` on its plist in `vm`.
+priv fn is_obsolete_var(vm: runtime.gc.Vm, m: compiler.ir.IrModule, sym_id: u32) -> bool {
+    if compiler.ir.is_temp_sym(sym_id) {
+        return false
+    }
+    for i in 0..m.obsolete_vars.len() {
+        if m.obsolete_vars[i] == sym_id {
+            return true
+        }
+    }
+    let si = sym_id.to_u64()
+    if si < vm.syms.len() {
+        let cur = vm.syms[si].plist
+        let steps: u32 = 0
+        while runtime.value.is_cons(cur) && steps < 256 {
+            let key = vm.car_fast(cur)
+            let rest = vm.cdr_fast(cur)
+            if !runtime.value.is_cons(rest) { break }
+            let val = vm.car_fast(rest)
+            if runtime.symbol.sym_id_of(key) is .Some(ksid) {
+                let ki = ksid.to_u64()
+                if ki < vm.syms.len() && vm.syms[ki].name == "byte-obsolete-variable" && val != runtime.value.V_NIL {
+                    return true
+                }
+            }
+            cur = vm.cdr_fast(rest)
+            steps += 1
+        }
+    }
+    false
+}
+
+priv fn fn_name_of(m: compiler.ir.IrModule, fn_idx: u32) -> u32 {
+    if fn_idx == compiler.ir.IR_NONE {
+        return runtime.symbol.SYM_NIL
+    }
+    let fi = fn_idx.to_u64()
+    if fi < m.funcs.len() {
+        return m.funcs[fi].name_sym
+    }
+    runtime.symbol.SYM_NIL
+}
+
+priv fn emit_warning_at(
+    mut m: compiler.ir.IrModule,
+    node_id: u32,
+    fn_idx: u32,
+    kind: compiler.ir.CompileWarningKind,
+    sym_id: u32
+) {
+    if compiler.ir.is_warning_suppressed(m, node_id, fn_idx, kind, sym_id) {
+        return
+    }
+    let loc = if node_id != compiler.ir.IR_NONE {
+        m.node_loc(node_id)
+    } else if fn_idx != compiler.ir.IR_NONE && fn_idx.to_u64() < m.funcs.len() {
+        (m.funcs[fn_idx.to_u64()].line, m.funcs[fn_idx.to_u64()].col)
+    } else {
+        (1u32, 1u32)
+    }
+    let w = compiler.ir.CompileWarning {
+        kind: kind,
+        sym_id: sym_id,
+        fn_sym_id: fn_name_of(m, fn_idx),
+        line: loc.0,
+        col: loc.1,
+    }
+    m.warnings.push(w)
+    if fn_idx != compiler.ir.IR_NONE {
+        let fi = fn_idx.to_u64()
+        if fi < m.funcs.len() {
+            m.funcs[fi].warnings.push(w)
+        }
+    }
+}
+
+priv fn alloc_slot(mut st: CconvState, cur_fn: u32) -> u32 {
+    if cur_fn == compiler.ir.IR_NONE {
+        let s = st.top_next_slot
+        st.top_next_slot += 1
+        return s
+    }
+    let fi = cur_fn.to_u64()
+    let s = st.fn_next_slot[fi]
+    st.fn_next_slot[fi] = s + 1
+    s
+}
+
+priv fn add_binding(
+    mut st: CconvState,
+    sym: u32,
+    owner_fn: u32,
+    bind_idx: u32,
+    kind: u8,
+    node_id: u32
+) -> u32 {
+    let slot = alloc_slot(mut st, owner_fn)
+    let bid = st.bindings.len().to_u32()
+    st.bindings.push(BindingInfo {
+        sym: sym,
+        owner_fn: owner_fn,
+        slot: slot,
+        read_count: 0,
+        write_count: 0,
+        captured: false,
+        boxed: false,
+        is_temp: compiler.ir.is_temp_sym(sym),
+        bind_idx: bind_idx,
+        kind: kind,
+        node_id: node_id,
+    })
+    bid
+}
+
+@inline(always)
+priv fn cap_key(fn_idx: u32, binding_id: u32) -> u64 {
+    (fn_idx.to_u64() << 32) | binding_id.to_u64()
+}
+
+priv fn record_fn_capture(mut st: CconvState, fn_idx: u32, binding_id: u32) {
+    let k = cap_key(fn_idx, binding_id)
+    if st.fn_cap_map.lookup(k) is .Some(_) {
+        return
+    }
+    st.fn_cap_map.insert(k, 0u32)
+    let fi = fn_idx.to_u64()
+    if fi < st.fn_cap_lists.len() {
+        st.fn_cap_lists[fi].push(FnCapEntry {
+            fn_idx: fn_idx,
+            binding_id: binding_id,
+            inner_slot: 0,
+        })
+    }
+}
+
+priv fn mark_captured_chain(mut st: CconvState, binding_id: u32) {
+    let bi = binding_id.to_u64()
+    let owner = st.bindings[bi].owner_fn
+    st.bindings[bi].captured = true
+    let k = st.fn_stack.len()
+    while k > 0 {
+        k -= 1
+        let fi = st.fn_stack[k]
+        if fi == owner {
+            break
+        }
+        record_fn_capture(mut st, fi, binding_id)
+    }
+}
+
+/// Searches `scope_stack` from top down for `sym`.
+/// Respects lexical boundary: when `cur_is_lex == false`, skips lexical bindings belonging to outer functions.
+priv fn lookup_scope(st: CconvState, sym: u32, cur_fn: u32, cur_is_lex: bool) -> Option<ScopeEntry> {
+    let i = st.scope_stack.len()
+    while i > 0 {
+        i -= 1
+        let e = st.scope_stack[i]
+        if e.sym == sym {
+            if e.is_lex && !cur_is_lex && e.fn_idx != cur_fn && !compiler.ir.is_temp_sym(sym) {
+                continue
+            }
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+priv fn analyze_var_access(
+    vm: runtime.gc.Vm,
+    mut m: compiler.ir.IrModule,
+    mut st: CconvState,
+    node_id: u32,
+    sym: u32,
+    is_write: bool,
+    cur_fn: u32,
+    cur_is_lex: bool
+) {
+    let ni = node_id.to_u64()
+    st.node_owner_fn[ni] = cur_fn
+
+    if is_write && is_constant_sym(vm, sym) {
+        emit_warning_at(mut m, node_id, cur_fn, .SettingConstant, sym)
+        return
+    }
+
+    if lookup_scope(st, sym, cur_fn, cur_is_lex) is .Some(entry) {
+        if entry.is_lex && entry.binding_id != compiler.ir.IR_NONE {
+            let bid = entry.binding_id
+            let bi = bid.to_u64()
+            st.node_binding[ni] = bid
+            if is_write {
+                st.bindings[bi].write_count += 1
+            } else {
+                st.bindings[bi].read_count += 1
+            }
+            if st.bindings[bi].owner_fn != cur_fn {
+                mark_captured_chain(mut st, bid)
+            }
+        } else if is_obsolete_var(vm, m, sym) {
+            emit_warning_at(mut m, node_id, cur_fn, .ObsoleteVar, sym)
+        }
+        return
+    }
+
+    if is_obsolete_var(vm, m, sym) {
+        emit_warning_at(mut m, node_id, cur_fn, .ObsoleteVar, sym)
+    }
+
+    if is_constant_sym(vm, sym) || is_active_special(vm, st.active_specials, sym) {
+        return
+    }
+
+    if is_write {
+        emit_warning_at(mut m, node_id, cur_fn, .FreeVarAssign, sym)
+    } else {
+        emit_warning_at(mut m, node_id, cur_fn, .FreeVarRef, sym)
+    }
+}
+
+priv fn analyze_func(
+    vm: runtime.gc.Vm,
+    mut m: compiler.ir.IrModule,
+    mut st: CconvState,
+    fn_idx: u32,
+    parent_fn: u32
+) {
+    let fi = fn_idx.to_u64()
+    if fi >= m.funcs.len() || st.fn_visited[fi] {
+        return
+    }
+    st.fn_visited[fi] = true
+    st.fn_parent[fi] = parent_fn
+    st.fn_stack.push(fn_idx)
+
+    let scope_mark = st.scope_stack.len()
+    let fn_is_lex = m.funcs[fi].is_lexical
+    let body_id = m.funcs[fi].body
+    let param_count = m.funcs[fi].params.len()
+
+    if param_count > 0 {
+        st.scope_stack.reserve(param_count)
+        st.bindings.reserve(param_count)
+    }
+    let local_sp_added: Vec<u32> = Vec.new()
+    for pi in 0..param_count {
+        let p_sym = m.funcs[fi].params[pi]
+        let is_sp = is_active_special(vm, st.active_specials, p_sym)
+        if fn_is_lex && !is_sp {
+            let bid = add_binding(mut st, p_sym, fn_idx, pi.to_u32(), BIND_KIND_PARAM, compiler.ir.IR_NONE)
+            st.scope_stack.push(ScopeEntry {
+                sym: p_sym,
+                binding_id: bid,
+                fn_idx: fn_idx,
+                is_lex: true,
+            })
+        } else {
+            st.scope_stack.push(ScopeEntry {
+                sym: p_sym,
+                binding_id: compiler.ir.IR_NONE,
+                fn_idx: fn_idx,
+                is_lex: false,
+            })
+        }
+    }
+
+    if body_id != compiler.ir.IR_NONE {
+        analyze_node_with_local_sp(vm, mut m, mut st, body_id, fn_idx, fn_is_lex, mut local_sp_added)
+    }
+
+    for ls_i in 0..local_sp_added.len() {
+        let _ = st.active_specials.remove(local_sp_added[ls_i])
+    }
+    st.scope_stack.truncate(scope_mark)
+    let ftop = st.fn_stack.len()
+    if ftop > 0 {
+        st.fn_stack.truncate(ftop - 1)
+    }
+}
+
+priv fn analyze_node(
+    vm: runtime.gc.Vm,
+    mut m: compiler.ir.IrModule,
+    mut st: CconvState,
+    node_id: u32,
+    cur_fn: u32,
+    cur_is_lex: bool
+) {
+    let dummy_local_sp: Vec<u32> = Vec.new()
+    analyze_node_with_local_sp(vm, mut m, mut st, node_id, cur_fn, cur_is_lex, mut dummy_local_sp)
+}
+
+priv fn analyze_node_with_local_sp(
+    vm: runtime.gc.Vm,
+    mut m: compiler.ir.IrModule,
+    mut st: CconvState,
+    node_id: u32,
+    cur_fn: u32,
+    cur_is_lex: bool,
+    mut local_sp_added: Vec<u32>
+) {
+    if node_id == compiler.ir.IR_NONE {
+        return
+    }
+    let ni = node_id.to_u64()
+    if ni >= m.nodes.len() {
+        return
+    }
+    if st.local_special_map.lookup(node_id) is .Some(lsym) {
+        if !st.active_specials.contains(lsym) {
+            let _ = st.active_specials.insert(lsym)
+            local_sp_added.push(lsym)
+        }
+    }
+    st.node_owner_fn[ni] = cur_fn
+    let node = m.nodes[ni]
+    match node {
+        .Const(_) => (),
+        .LexRef { .. } => (),
+        .LexSet { val, .. } => {
+            analyze_node_with_local_sp(vm, mut m, mut st, val, cur_fn, cur_is_lex, mut local_sp_added)
+        },
+        .DynRef(sym) => {
+            analyze_var_access(vm, mut m, mut st, node_id, sym, false, cur_fn, cur_is_lex)
+        },
+        .DynSet { sym, val } => {
+            analyze_node_with_local_sp(vm, mut m, mut st, val, cur_fn, cur_is_lex, mut local_sp_added)
+            analyze_var_access(vm, mut m, mut st, node_id, sym, true, cur_fn, cur_is_lex)
+        },
+        .If { cond, then_b, else_b } => {
+            analyze_node_with_local_sp(vm, mut m, mut st, cond, cur_fn, cur_is_lex, mut local_sp_added)
+            analyze_node_with_local_sp(vm, mut m, mut st, then_b, cur_fn, cur_is_lex, mut local_sp_added)
+            analyze_node_with_local_sp(vm, mut m, mut st, else_b, cur_fn, cur_is_lex, mut local_sp_added)
+        },
+        .While { cond, body } => {
+            analyze_node_with_local_sp(vm, mut m, mut st, cond, cur_fn, cur_is_lex, mut local_sp_added)
+            analyze_node_with_local_sp(vm, mut m, mut st, body, cur_fn, cur_is_lex, mut local_sp_added)
+        },
+        .Progn { start, len } => {
+            let end = start.to_u64() + len.to_u64()
+            for i in start.to_u64()..end {
+                let child = m.list_pool[i]
+                analyze_node_with_local_sp(vm, mut m, mut st, child, cur_fn, cur_is_lex, mut local_sp_added)
+            }
+        },
+        .LetLex { bind_start, bind_len, body } => {
+            let b_start = bind_start.to_u64()
+            let b_end = b_start + bind_len.to_u64()
+            // Evaluate all init forms in the OUTER scope before pushing any bindings
+            for bi in b_start..b_end {
+                let init_id = m.binds[bi].init
+                analyze_node_with_local_sp(vm, mut m, mut st, init_id, cur_fn, cur_is_lex, mut local_sp_added)
+            }
+            let scope_mark = st.scope_stack.len()
+            if bind_len > 0 {
+                st.scope_stack.reserve(bind_len.to_u64())
+                st.bindings.reserve(bind_len.to_u64())
+            }
+            let all_sp = bind_len > 0
+            for bi in b_start..b_end {
+                let b_sym = m.binds[bi].sym
+                let is_temp = compiler.ir.is_temp_sym(b_sym)
+                let is_sp = !is_temp && is_active_special(vm, st.active_specials, b_sym)
+                if !is_sp && (cur_is_lex || is_temp) {
+                    all_sp = false
+                    let bid = add_binding(mut st, b_sym, cur_fn, bi.to_u32(), BIND_KIND_LET, node_id)
+                    st.bind_to_bid[bi] = bid
+                    st.scope_stack.push(ScopeEntry {
+                        sym: b_sym,
+                        binding_id: bid,
+                        fn_idx: cur_fn,
+                        is_lex: true,
+                    })
+                } else {
+                    st.scope_stack.push(ScopeEntry {
+                        sym: b_sym,
+                        binding_id: compiler.ir.IR_NONE,
+                        fn_idx: cur_fn,
+                        is_lex: false,
+                    })
+                }
+            }
+            if all_sp {
+                st.let_all_special[ni] = true
+            }
+            analyze_node_with_local_sp(vm, mut m, mut st, body, cur_fn, cur_is_lex, mut local_sp_added)
+            st.scope_stack.truncate(scope_mark)
+        },
+        .LetDyn { bind_start, bind_len, body } => {
+            let b_start = bind_start.to_u64()
+            let b_end = b_start + bind_len.to_u64()
+            for bi in b_start..b_end {
+                let init_id = m.binds[bi].init
+                analyze_node_with_local_sp(vm, mut m, mut st, init_id, cur_fn, cur_is_lex, mut local_sp_added)
+            }
+            let scope_mark = st.scope_stack.len()
+            if bind_len > 0 {
+                st.scope_stack.reserve(bind_len.to_u64())
+                st.bindings.reserve(bind_len.to_u64())
+            }
+            for bi in b_start..b_end {
+                let b_sym = m.binds[bi].sym
+                st.scope_stack.push(ScopeEntry {
+                    sym: b_sym,
+                    binding_id: compiler.ir.IR_NONE,
+                    fn_idx: cur_fn,
+                    is_lex: false,
+                })
+            }
+            analyze_node_with_local_sp(vm, mut m, mut st, body, cur_fn, cur_is_lex, mut local_sp_added)
+            st.scope_stack.truncate(scope_mark)
+        },
+        .Call { fun, arg_start, arg_len } => {
+            analyze_node_with_local_sp(vm, mut m, mut st, fun, cur_fn, cur_is_lex, mut local_sp_added)
+            let end = arg_start.to_u64() + arg_len.to_u64()
+            for i in arg_start.to_u64()..end {
+                let arg_id = m.list_pool[i]
+                analyze_node_with_local_sp(vm, mut m, mut st, arg_id, cur_fn, cur_is_lex, mut local_sp_added)
+            }
+        },
+        .BuiltinCall { sym_id: _, arg_start, arg_len } => {
+            let end = arg_start.to_u64() + arg_len.to_u64()
+            for i in arg_start.to_u64()..end {
+                let arg_id = m.list_pool[i]
+                analyze_node_with_local_sp(vm, mut m, mut st, arg_id, cur_fn, cur_is_lex, mut local_sp_added)
+            }
+        },
+        .MakeClosure { fn_idx, .. } => {
+            analyze_func(vm, mut m, mut st, fn_idx, cur_fn)
+        },
+        .Catch { tag, body } => {
+            analyze_node_with_local_sp(vm, mut m, mut st, tag, cur_fn, cur_is_lex, mut local_sp_added)
+            analyze_node_with_local_sp(vm, mut m, mut st, body, cur_fn, cur_is_lex, mut local_sp_added)
+        },
+        .UnwindProtect { body, cleanup } => {
+            analyze_node_with_local_sp(vm, mut m, mut st, body, cur_fn, cur_is_lex, mut local_sp_added)
+            analyze_node_with_local_sp(vm, mut m, mut st, cleanup, cur_fn, cur_is_lex, mut local_sp_added)
+        },
+        .ConditionCase { var_sym, body, handler_start, handler_len } => {
+            analyze_node_with_local_sp(vm, mut m, mut st, body, cur_fn, cur_is_lex, mut local_sp_added)
+            let h_start = handler_start.to_u64()
+            let h_end = h_start + handler_len.to_u64()
+            // 1:1 GNU Emacs 32 `cconv.el:809-819`:
+            // - Under `lexical-binding: t`, `condition-case` ALWAYS binds `var_sym` lexically
+            //   (even if `var_sym` is special/defvar, emitting `ShadowDynamicVar`).
+            // - ONE shared binding across ALL handler clauses (including 0 handlers!) so reading
+            //   `var_sym` in any handler satisfies read_count and unused emits at most 1 warning.
+            let shared_bid = compiler.ir.IR_NONE
+            if var_sym != runtime.symbol.SYM_NIL && cur_is_lex {
+                if is_active_special(vm, st.active_specials, var_sym) {
+                    emit_warning_at(mut m, node_id, cur_fn, .ShadowDynamicVar, var_sym)
+                }
+                shared_bid = add_binding(mut st, var_sym, cur_fn, handler_start, BIND_KIND_COND, node_id)
+            }
+            if handler_len > 0 {
+                st.scope_stack.reserve(1)
+            }
+            for hi in h_start..h_end {
+                let scope_mark = st.scope_stack.len()
+                if var_sym != runtime.symbol.SYM_NIL {
+                    if cur_is_lex {
+                        st.handler_to_bid[hi] = shared_bid
+                        st.scope_stack.push(ScopeEntry {
+                            sym: var_sym,
+                            binding_id: shared_bid,
+                            fn_idx: cur_fn,
+                            is_lex: true,
+                        })
+                    } else {
+                        st.scope_stack.push(ScopeEntry {
+                            sym: var_sym,
+                            binding_id: compiler.ir.IR_NONE,
+                            fn_idx: cur_fn,
+                            is_lex: false,
+                        })
+                    }
+                }
+                let h_body = m.handlers[hi].body
+                analyze_node_with_local_sp(vm, mut m, mut st, h_body, cur_fn, cur_is_lex, mut local_sp_added)
+                st.scope_stack.truncate(scope_mark)
+            }
+        },
+        .Defun { name_sym: _, fn_idx } => {
+            analyze_func(vm, mut m, mut st, fn_idx, cur_fn)
+        },
+        .Defmacro { name_sym: _, fn_idx } => {
+            analyze_func(vm, mut m, mut st, fn_idx, cur_fn)
+        },
+    }
+}
+
+priv fn find_capture_inner_slot(st: CconvState, fn_idx: u32, binding_id: u32) -> Option<u32> {
+    st.fn_cap_map.lookup(cap_key(fn_idx, binding_id))
+}
+
+priv fn resolve_slot_in_fn(st: CconvState, cur_fn: u32, binding_id: u32) -> u32 {
+    let b = st.bindings[binding_id.to_u64()]
+    if b.owner_fn == cur_fn {
+        return b.slot
+    }
+    if find_capture_inner_slot(st, cur_fn, binding_id) is .Some(s) {
+        return s
+    }
+    b.slot
+}
+
+/// Runs the complete GNU Emacs 32 `cconv` closure-conversion analysis and IR rewrite pass on `m`.
+pub fn run_cconv(vm: runtime.gc.Vm, mut m: compiler.ir.IrModule) {
+    let st = cconv_state_new(m)
+
+    // Pass 1: Analyze all top-level forms in source order, activating top-level `defvar`/`defconst`
+    // specials at their exact point of declaration (1:1 `cconv.el:705, 765`, zero retroactive leaks!).
+    let top_len = m.top_level.len()
+    let sp_cursor: u64 = 0
+    let sp_len = m.top_special_at.len()
+    for i in 0..top_len {
+        let i_u32 = i.to_u32()
+        while sp_cursor < sp_len && m.top_special_at[sp_cursor].0 <= i_u32 {
+            let _ = st.active_specials.insert(m.top_special_at[sp_cursor].1)
+            sp_cursor += 1
+        }
+        let root_id = m.top_level[i]
+        analyze_node(vm, mut m, mut st, root_id, compiler.ir.IR_NONE, m.lexical_binding)
+    }
+    while sp_cursor < sp_len {
+        let _ = st.active_specials.insert(m.top_special_at[sp_cursor].1)
+        sp_cursor += 1
+    }
+
+    // Also analyze any unvisited functions (e.g. standalone functions in synthetic IR tests)
+    let n_funcs = m.funcs.len()
+    for fi in 0..n_funcs {
+        if !st.fn_visited[fi] {
+            analyze_func(vm, mut m, mut st, fi.to_u32(), compiler.ir.IR_NONE)
+        }
+    }
+
+    // Mid-pass A: Compute `boxed = captured && write_count > 0` and emit exact GNU Emacs 32
+    // `UnusedLexicalArg` (function parameters) vs `UnusedLexicalVar` (`let` / `condition-case`) warnings.
+    let n_binds = st.bindings.len()
+    for bi in 0..n_binds {
+        let b = st.bindings[bi]
+        let is_boxed = b.captured && b.write_count > 0
+        st.bindings[bi].boxed = is_boxed
+        if !b.is_temp && b.read_count == 0 && !starts_with_underscore(vm, b.sym) {
+            let wkind = if b.kind == BIND_KIND_PARAM {
+                compiler.ir.CompileWarningKind.UnusedLexicalArg
+            } else {
+                compiler.ir.CompileWarningKind.UnusedLexicalVar
+            }
+            emit_warning_at(mut m, b.node_id, b.owner_fn, wkind, b.sym)
+        }
+    }
+
+    // Mid-pass B: O(F + C) assign capture inner_slots in outer-to-inner order and populate `IrFunction.captures`
+    for fi in 0..n_funcs {
+        let f_u32 = fi.to_u32()
+        let parent_fn = st.fn_parent[fi]
+        let cap_count = st.fn_cap_lists[fi].len()
+        if cap_count > 0 {
+            m.funcs[fi].captures.reserve(cap_count)
+            for ci in 0..cap_count {
+                let bid = st.fn_cap_lists[fi][ci].binding_id
+                let b = st.bindings[bid.to_u64()]
+                let inner_slot = st.fn_next_slot[fi]
+                st.fn_next_slot[fi] = inner_slot + 1
+                st.fn_cap_lists[fi][ci].inner_slot = inner_slot
+                st.fn_cap_map.insert(cap_key(f_u32, bid), inner_slot)
+
+                let from_cap = b.owner_fn != parent_fn
+                let outer_slot = if !from_cap {
+                    b.slot
+                } else {
+                    find_capture_inner_slot(st, parent_fn, bid) ?? b.slot
+                }
+                m.funcs[fi].captures.push(compiler.ir.CaptureInfo {
+                    sym: b.sym,
+                    outer_slot: outer_slot,
+                    inner_slot: inner_slot,
+                    boxed: b.boxed,
+                    from_capture: from_cap,
+                })
+            }
+        }
+        m.funcs[fi].max_lex_slots = st.fn_next_slot[fi]
+    }
+
+    // Pass 2A: Propagate slot/boxed metadata to `module.binds`, `module.handlers`, and `module.funcs[fi].param_*`
+    // Dynamic/special bindings MUST keep `slot = IR_NONE` so codegen emits `VarBind` instead of lexical slots.
+    for bi in 0..m.binds.len() {
+        let bid = st.bind_to_bid[bi]
+        if bid != compiler.ir.IR_NONE {
+            let b = st.bindings[bid.to_u64()]
+            m.binds[bi].slot = b.slot
+            m.binds[bi].boxed = b.boxed
+        } else {
+            m.binds[bi].slot = compiler.ir.IR_NONE
+            m.binds[bi].boxed = false
+        }
+    }
+
+    for hi in 0..m.handlers.len() {
+        let bid = st.handler_to_bid[hi]
+        if bid != compiler.ir.IR_NONE {
+            let b = st.bindings[bid.to_u64()]
+            m.handlers[hi].var_slot = b.slot
+            m.handlers[hi].var_boxed = b.boxed
+            m.handlers[hi].var_is_lex = true
+        } else {
+            m.handlers[hi].var_slot = compiler.ir.IR_NONE
+            m.handlers[hi].var_boxed = false
+            m.handlers[hi].var_is_lex = false
+        }
+    }
+
+    // Reset all param_slots to IR_NONE first so special (`defvar`) params inside lexical
+    // `defun`/`lambda` are never mistakenly assigned lexical slot 0.
+    for fi in 0..n_funcs {
+        let np = m.funcs[fi].param_slots.len()
+        for pi in 0..np {
+            m.funcs[fi].param_slots[pi] = compiler.ir.IR_NONE
+            m.funcs[fi].param_boxed[pi] = false
+        }
+    }
+
+    for bi in 0..n_binds {
+        let b = st.bindings[bi]
+        if b.kind == BIND_KIND_PARAM && b.owner_fn != compiler.ir.IR_NONE {
+            let fi = b.owner_fn.to_u64()
+            let pi = b.bind_idx.to_u64()
+            if fi < m.funcs.len() && pi < m.funcs[fi].param_slots.len() {
+                m.funcs[fi].param_slots[pi] = b.slot
+                m.funcs[fi].param_boxed[pi] = b.boxed
+            }
+        }
+    }
+
+    // Pass 2B: Flat O(N) linear rewrite of `module.nodes`
+    let n_nodes = m.nodes.len()
+    for ni in 0..n_nodes {
+        let node = m.nodes[ni]
+        match node {
+            .DynRef(_) => {
+                let bid = st.node_binding[ni]
+                if bid != compiler.ir.IR_NONE {
+                    let b = st.bindings[bid.to_u64()]
+                    let slot = resolve_slot_in_fn(st, st.node_owner_fn[ni], bid)
+                    m.nodes[ni] = .LexRef { slot: slot, boxed: b.boxed }
+                }
+            },
+            .DynSet { sym: _, val } => {
+                let bid = st.node_binding[ni]
+                if bid != compiler.ir.IR_NONE {
+                    let b = st.bindings[bid.to_u64()]
+                    let slot = resolve_slot_in_fn(st, st.node_owner_fn[ni], bid)
+                    m.nodes[ni] = .LexSet { slot: slot, boxed: b.boxed, val: val }
+                }
+            },
+            .LetLex { bind_start, bind_len, body } => {
+                if st.let_all_special[ni] {
+                    m.nodes[ni] = .LetDyn { bind_start: bind_start, bind_len: bind_len, body: body }
+                }
+            },
+            .MakeClosure { fn_idx, .. } => {
+                let fi = fn_idx.to_u64()
+                if fi < m.funcs.len() {
+                    let cap_len = m.funcs[fi].captures.len()
+                    if cap_len > 0 {
+                        let cap_start = m.list_pool.len().to_u32()
+                        m.list_pool.reserve(cap_len)
+                        for ci in 0..cap_len {
+                            let outer_slot = m.funcs[fi].captures[ci].outer_slot
+                            m.list_pool.push(outer_slot)
+                        }
+                        m.nodes[ni] = .MakeClosure {
+                            fn_idx: fn_idx,
+                            cap_start: cap_start,
+                            cap_len: cap_len.to_u32(),
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}

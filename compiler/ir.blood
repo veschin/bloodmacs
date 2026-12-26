@@ -1,0 +1,368 @@
+namespace compiler.ir
+
+// Flat arena IR for the native Elisp compiler frontend:
+// - All IR nodes live in a single contiguous `Vec<IrNode>` indexed by `u32` (0 `Box` trees, 0 heap pointers).
+// - All child index lists live in a flat `list_pool: Vec<u32>`.
+// - All lexical/dynamic let-bindings live in a flat `binds: Vec<IrBind>`.
+// - All condition-case handlers live in a flat `handlers: Vec<IrCondHandler>`.
+// - All functions/lambdas live in `funcs: Vec<IrFunction>` indexed by `fn_idx: u32`.
+
+/// Sentinel for absent IR node / absent binding / top-level owner.
+pub const IR_NONE: u32 = 4294967295
+
+/// Base ID for compiler-generated temporary lexical symbols (above all real SymIds).
+/// Temp symbols are always lexically bound and never trigger unused/free variable warnings.
+pub const IR_TEMP_BASE: u32 = 2147483648
+
+@inline(always)
+pub fn is_temp_sym(sym_id: u32) -> bool {
+    sym_id >= IR_TEMP_BASE
+}
+
+/// Flat arena IR node (`@derive(Copy, Eq, Show)` — zero heap allocations per node!).
+///
+/// Pool conventions:
+/// - `Progn`: `list_pool[start .. start + len]` holds child `IrId`s.
+/// - `LetLex` / `LetDyn`: `binds[bind_start .. bind_start + bind_len]` holds `IrBind`s.
+/// - `Call` / `BuiltinCall`: `list_pool[arg_start .. arg_start + arg_len]` holds argument `IrId`s.
+/// - `MakeClosure`: `list_pool[cap_start .. cap_start + cap_len]` holds outer lexical slot indices
+///   matching `funcs[fn_idx].captures` 1:1.
+/// - `ConditionCase`: `handlers[handler_start .. handler_start + handler_len]` holds `IrCondHandler`s.
+@derive(Copy, Eq, Show)
+pub enum IrNode {
+    Const(u64)
+    LexRef { slot: u32, boxed: bool }
+    LexSet { slot: u32, boxed: bool, val: u32 }
+    DynRef(u32)
+    DynSet { sym: u32, val: u32 }
+    If { cond: u32, then_b: u32, else_b: u32 }
+    While { cond: u32, body: u32 }
+    Progn { start: u32, len: u32 }
+    LetLex { bind_start: u32, bind_len: u32, body: u32 }
+    LetDyn { bind_start: u32, bind_len: u32, body: u32 }
+    Call { fun: u32, arg_start: u32, arg_len: u32 }
+    BuiltinCall { sym_id: u32, arg_start: u32, arg_len: u32 }
+    MakeClosure { fn_idx: u32, cap_start: u32, cap_len: u32 }
+    Catch { tag: u32, body: u32 }
+    UnwindProtect { body: u32, cleanup: u32 }
+    ConditionCase { var_sym: u32, body: u32, handler_start: u32, handler_len: u32 }
+    Defun { name_sym: u32, fn_idx: u32 }
+    Defmacro { name_sym: u32, fn_idx: u32 }
+}
+
+/// Binding entry for `LetLex` and `LetDyn` in `IrModule.binds`.
+@derive(Copy, Eq, Show)
+pub struct IrBind {
+    pub sym: u32
+    pub init: u32
+    pub slot: u32
+    pub boxed: bool
+}
+
+/// Handler clause entry for `ConditionCase` in `IrModule.handlers`.
+@derive(Copy, Eq, Show)
+pub struct IrCondHandler {
+    pub cond_val: u64
+    pub body: u32
+    pub var_slot: u32
+    pub var_boxed: bool
+    pub var_is_lex: bool
+}
+
+/// Closure capture descriptor computed by `compiler.cconv` (1:1 with GNU Emacs 32 `cconv.el`).
+@derive(Copy, Eq, Show)
+pub struct CaptureInfo {
+    pub sym: u32
+    pub outer_slot: u32
+    pub inner_slot: u32
+    pub boxed: bool
+    pub from_capture: bool
+}
+
+/// GNU Emacs 32 `cconv` / `bytecomp` warning categories.
+@derive(Copy, Eq, Show)
+pub enum CompileWarningKind {
+    UnusedLexicalVar
+    UnusedLexicalArg
+    ShadowDynamicVar
+    FreeVarRef
+    FreeVarAssign
+    InvalidArglist
+    SettingConstant
+    UnboundFunction
+    ObsoleteFunction
+    ObsoleteVar
+}
+
+@inline(always)
+pub fn warning_kind_bit(kind: CompileWarningKind) -> u32 {
+    match kind {
+        .UnusedLexicalVar => 1u32,
+        .UnusedLexicalArg => 1u32,
+        .ShadowDynamicVar => 256u32,
+        .FreeVarRef => 2u32,
+        .FreeVarAssign => 4u32,
+        .InvalidArglist => 8u32,
+        .SettingConstant => 16u32,
+        .UnboundFunction => 32u32,
+        .ObsoleteFunction => 64u32,
+        .ObsoleteVar => 128u32,
+    }
+}
+
+/// Warning suppression span created by `with-no-warnings` / `with-suppressed-warnings`.
+/// Covers IR nodes `[node_start, node_end)` and functions `[fn_start, fn_end)`.
+/// `sym_id == IR_NONE` suppresses all symbols for the warning kinds in `kind_mask`.
+@derive(Copy, Eq, Show)
+pub struct SuppressSpan {
+    pub node_start: u32
+    pub node_end: u32
+    pub fn_start: u32
+    pub fn_end: u32
+    pub kind_mask: u32
+    pub sym_id: u32
+}
+
+/// Compact `@derive(Copy)` compiler diagnostic record (zero heap allocation per warning).
+@derive(Copy, Eq, Show)
+pub struct CompileWarning {
+    pub kind: CompileWarningKind
+    pub sym_id: u32
+    pub fn_sym_id: u32
+    pub line: u32 = 1
+    pub col: u32 = 1
+}
+
+@inline(always)
+pub fn pack_loc(line: u32, col: u32) -> u64 {
+    (line.to_u64() << 32) | col.to_u64()
+}
+
+@inline(always)
+pub fn loc_line(packed: u64) -> u32 {
+    let l = (packed >> 32).to_u32()
+    if l == 0 { 1u32 } else { l }
+}
+
+@inline(always)
+pub fn loc_col(packed: u64) -> u32 {
+    let c = (packed & 4294967295u64).to_u32()
+    if c == 0 { 1u32 } else { c }
+}
+
+/// Fatal frontend compilation error.
+@derive(Eq, Show)
+pub enum CompileError {
+    ReadError { detail: str }
+    MacroExpansionDepthExceeded { sym_id: u32, depth: u32 }
+    MacroExpansionFailed { sym_id: u32, sig_sym: u32 }
+    MalformedForm { form: str, detail: str }
+    InvalidArglist { fn_sym: u32, detail: str }
+    SettingConstant { sym_id: u32 }
+    EvalWhenCompileError { sig_sym: u32 }
+    HeapError(runtime.pool.HeapError)
+}
+
+/// Compiled function / lambda descriptor inside `IrModule.funcs`.
+pub struct IrFunction {
+    pub name_sym: u32
+    pub min_args: u16
+    pub max_args: u16
+    pub has_rest: bool
+    pub is_lexical: bool
+    pub params: Vec<u32>
+    pub param_slots: Vec<u32>
+    pub param_boxed: Vec<bool>
+    pub captures: Vec<CaptureInfo>
+    pub body: u32
+    pub max_lex_slots: u32
+    pub warnings: Vec<CompileWarning>
+    pub line: u32
+    pub col: u32
+}
+
+/// Flat arena compilation unit produced by `compiler.frontend` and analyzed by `compiler.cconv`.
+pub struct IrModule {
+    pub nodes: Vec<IrNode>
+    pub node_locs: Vec<u64>
+    pub list_pool: Vec<u32>
+    pub binds: Vec<IrBind>
+    pub handlers: Vec<IrCondHandler>
+    pub funcs: Vec<IrFunction>
+    pub top_level: Vec<u32>
+    pub specials: Vec<u32>
+    pub top_special_at: Vec<(u32, u32)>
+    pub local_special_at: Vec<(u32, u32)>
+    pub declared_fns: Vec<u32>
+    pub obsolete_fns: Vec<u32>
+    pub obsolete_vars: Vec<u32>
+    pub suppress_spans: Vec<SuppressSpan>
+    pub lexical_binding: bool
+    pub warnings: Vec<CompileWarning>
+}
+
+pub fn IrModule.new(lexical_binding: bool) -> IrModule {
+    IrModule {
+        nodes: Vec.with_capacity(64),
+        node_locs: Vec.with_capacity(64),
+        list_pool: Vec.with_capacity(64),
+        binds: Vec.with_capacity(32),
+        handlers: Vec.new(),
+        funcs: Vec.with_capacity(16),
+        top_level: Vec.with_capacity(16),
+        specials: Vec.new(),
+        top_special_at: Vec.new(),
+        local_special_at: Vec.new(),
+        declared_fns: Vec.new(),
+        obsolete_fns: Vec.new(),
+        obsolete_vars: Vec.new(),
+        suppress_spans: Vec.new(),
+        lexical_binding: lexical_binding,
+        warnings: Vec.new(),
+    }
+}
+
+pub fn IrModule.push_node(mut m: IrModule, n: IrNode) -> u32 {
+    let id = m.nodes.len().to_u32()
+    m.nodes.push(n)
+    m.node_locs.push(pack_loc(1, 1))
+    id
+}
+
+pub fn IrModule.push_node_at(mut m: IrModule, n: IrNode, line: u32, col: u32) -> u32 {
+    let id = m.nodes.len().to_u32()
+    m.nodes.push(n)
+    m.node_locs.push(pack_loc(line, col))
+    id
+}
+
+pub fn IrModule.node_loc(m: IrModule, node_id: u32) -> (u32, u32) {
+    let ni = node_id.to_u64()
+    if ni < m.node_locs.len() {
+        let p = m.node_locs[ni]
+        return (loc_line(p), loc_col(p))
+    }
+    (1u32, 1u32)
+}
+
+/// Returns true iff warning `(kind, sym_id)` at `(node_id, fn_idx)` is suppressed by
+/// an active `with-no-warnings` or `with-suppressed-warnings` span in `m`.
+pub fn is_warning_suppressed(
+    m: IrModule,
+    node_id: u32,
+    fn_idx: u32,
+    kind: CompileWarningKind,
+    sym_id: u32
+) -> bool {
+    let n = m.suppress_spans.len()
+    if n == 0 {
+        return false
+    }
+    let bit = warning_kind_bit(kind)
+    for i in 0..n {
+        let sp = m.suppress_spans[i]
+        if (sp.kind_mask & bit) == 0 {
+            continue
+        }
+        if sp.sym_id != IR_NONE && sp.sym_id != sym_id {
+            continue
+        }
+        let in_node = node_id != IR_NONE && node_id >= sp.node_start && node_id < sp.node_end
+        let in_fn = fn_idx != IR_NONE && fn_idx >= sp.fn_start && fn_idx < sp.fn_end
+        if in_node || in_fn {
+            return true
+        }
+    }
+    false
+}
+
+pub fn IrModule.push_list(mut m: IrModule, items: [u32]) -> (u32, u32) {
+    let start = m.list_pool.len().to_u32()
+    let len = items.len()
+    if len > 0 {
+        m.list_pool.reserve(len)
+        for i in 0..len {
+            m.list_pool.push(items[i])
+        }
+    }
+    (start, len.to_u32())
+}
+
+pub fn IrModule.push_bind(mut m: IrModule, b: IrBind) -> u32 {
+    let id = m.binds.len().to_u32()
+    m.binds.push(b)
+    id
+}
+
+pub fn IrModule.push_handler(mut m: IrModule, h: IrCondHandler) -> u32 {
+    let id = m.handlers.len().to_u32()
+    m.handlers.push(h)
+    id
+}
+
+pub fn IrModule.push_func(mut m: IrModule, move f: IrFunction) -> u32 {
+    let id = m.funcs.len().to_u32()
+    m.funcs.push(move f)
+    id
+}
+
+pub fn IrModule.add_warning(mut m: IrModule, w: CompileWarning) {
+    m.warnings.push(w)
+}
+
+pub fn IrModule.node_count(m: IrModule) -> u64 {
+    m.nodes.len()
+}
+
+@derive(Copy, Eq)
+pub struct FnArity {
+    pub min_args: u16
+    pub max_args: u16
+    pub has_rest: bool
+    pub is_lexical: bool
+}
+
+pub fn IrFunction.new(
+    name_sym: u32,
+    arity: FnArity,
+    move params: Vec<u32>
+) -> IrFunction {
+    let np = params.len()
+    IrFunction {
+        name_sym: name_sym,
+        min_args: arity.min_args,
+        max_args: arity.max_args,
+        has_rest: arity.has_rest,
+        is_lexical: arity.is_lexical,
+        params: params,
+        param_slots: Vec.filled(np, IR_NONE),
+        param_boxed: Vec.filled(np, false),
+        captures: Vec.new(),
+        body: IR_NONE,
+        max_lex_slots: 0,
+        warnings: Vec.new(),
+        line: 1,
+        col: 1,
+    }
+}
+
+/// Formats a `CompileWarning` using exact GNU Emacs 32.0.50 warning phrasing.
+pub fn format_warning(vm: runtime.gc.Vm, w: CompileWarning) -> str {
+    let sym_name = if w.sym_id.to_u64() < vm.syms.len() {
+        vm.syms[w.sym_id.to_u64()].name.clone()
+    } else {
+        "?"
+    }
+    match w.kind {
+        .UnusedLexicalVar => "Unused lexical variable `$sym_name'",
+        .UnusedLexicalArg => "Unused lexical argument `$sym_name'",
+        .ShadowDynamicVar => "Lexical variable shadows the dynamic variable $sym_name",
+        .FreeVarRef => "reference to free variable `$sym_name'",
+        .FreeVarAssign => "assignment to free variable `$sym_name'",
+        .InvalidArglist => "Malformed arglist in `$sym_name'",
+        .SettingConstant => "Attempt to set constant symbol `$sym_name'",
+        .UnboundFunction => "the function `$sym_name' is not known to be defined",
+        .ObsoleteFunction => "`$sym_name' is an obsolete function",
+        .ObsoleteVar => "`$sym_name' is an obsolete variable",
+    }
+}

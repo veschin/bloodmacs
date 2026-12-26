@@ -2,7 +2,7 @@
 id: "10"
 title: "Нативный Blood-фронтенд компилятора Elisp: macroexp, `cconv` и IR"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G09"]
 gate_out: "G10"
 tz: ["FR-02", "NFR-01", "NFR-03", "NFR-05", "NFR-10"]
@@ -36,4 +36,10 @@ G10: дифф-тесты `cconv`/warnings зелёные, `bench-gate` exit 0 (<
 
 ## Verification evidence
 
-- pending
+
+- `blood check && blood lint compiler && blood lint tests/compiler` -> `0 lint findings`
+- `blood test` -> `210/210 passed` (incl. 13 `compiler_tests`: C1–C4, M5–M9, m11–m16, live GNU Emacs 32.0.50 `cconv` warnings parity & bidirectional `.elc` sanity)
+- `./artifacts/tools/bench_gate` -> `GATE: PASS` (50/50 workloads strictly `< 1.0x`: `cconv_frontend_5k = 9% (1,118 vs 11,814 us, 10.6× faster)` on 5,000-line lexical file with 500 user macro expansions & 1,001 functions); `--planted-slow` exits `2`
+- Independent adversarial audit + re-review (`4d44b724`) -> `VERDICT: ACCEPT`; 2 consecutive clean passes (`task-3454`, Clean Pass 2)
+- blood check && blood lint compiler tests/compiler && blood test && ./artifacts/tools/bench_gate | 210/210 tests, 0 lint, 50/50 bench_gate PASS (cconv_frontend_5k=9% 1108 vs 11637 us = 10.5x faster than Emacs cconv.el), VERDICT: ACCEPT | byte-opt/codegen/elc_emit audited in Task 11, diag & batch-byte-compile in Task 12
+
