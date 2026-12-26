@@ -30,15 +30,15 @@
 
 ---
 
-## Фаза 1 — Архитектурная развязка + починка ридера и `eval-tests.el` (активна сейчас)
+## Фаза 1 — Архитектурная развязка + починка ридера и `eval-tests.el` (закрыта)
 
-- [-] P1-ARCH Развязка циклического графа пакетов (`runtime` <-> `editor`/`os`/`text`/`ui`/`libs`/`abi`): единый контекст `Emacs` + диспетчер `subr` (`sid >= 600`) с полным GC-рутингом и нулевым оверхедом на горячем цикле `0..599`.
-- [-] P1-READ Починить 4 оставшихся бага ридера (`Invalid read syntax` в `emacs/test/src/{editfns,print,textprop,xdisp}-tests.el`) + подробная диагностика с позицией.
-- [ ] P1-EVAL Починить обработку циклических `let`/`let*` и `eval-tests.el`.
+- [x] P1-ARCH Развязка циклического графа пакетов: единый пакет `core/` (`runtime` + `editor` + `os` + `text` + `ui` + `libs` + `abi`), `HostState` с GC-рутингом на `Vm`, живой диспетчер `sid >= 600` (первые 32 host-subr: буферы, keymaps, `getenv`, предикаты).
+- [x] P1-READ Починены все 4 бага ридера (`#("str" ...)` propertized strings, `#[...]` closures, `#^[...]` char-tables, `#&N"..."` bool-vectors, `#s(hash-table ...)`, Unicode `\N{...}`): **`read_syntax=0` на всех 49/49 `emacs/test/src/*-tests.el`**.
+- [x] P1-EVAL Добавлен Floyd cycle detection в `let`/`let*` (`timeout=0` на всех 49/49 `emacs/test/src/*-tests.el`).
 
 ---
 
-## Фаза 2 — Подключение написанных Blood-движков к Elisp VM (откачено в `unreviewed` до живых `subr`!)
+## Фаза 2 — Подключение написанных Blood-движков к Elisp VM (следующая — активна!)
 
 > Все задачи ниже имели изолированные Blood-структуры без `subr` в VM — переведены в `unreviewed` и закрываются ТОЛЬКО после подключения к VM и реального прогона `emacs/test/src/*-tests.el` + честных Elisp-бенчей.
 

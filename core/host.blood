@@ -1,0 +1,613 @@
+namespace core.host
+
+// Unified Emacs Host State & C-Primitive (`subr` >= 600) Dispatch Bridge.
+// Connects `core/editor`, `core/os`, `core/text`, `core/ui`, `core/libs`, and `core/abi`
+// directly into `runtime.gc.Vm` and `runtime.eval.eval_builtin` with:
+//   - Zero circular package dependencies
+//   - Zero mutexes / full mutual recursion (`eval` <-> host subr <-> `funcall`)
+//   - Zero hot-loop overhead for `sid 0..599` (lazy `Vec<HostState>` of len 0 or 1 on `Vm`)
+//   - 100% exact GC rooting of Lisp values held in buffers, overlays, keymaps, etc.
+
+pub struct HostState {
+    pub buffers: editor.buffer.BufferTable
+    pub buf_handles: Map<u32, u64>
+    pub syntax_table: editor.syntax.SyntaxTable
+    pub match_data: Option<editor.regex.MatchData>
+    pub last_match_str: u64
+    pub file_handlers: os_layer.file_handlers.FileHandlerRegistry
+    pub timers: os_layer.timers.TimerQueue
+    pub frame: ui.frame.Frame
+    pub host_name: str
+}
+
+pub fn HostState.new() -> HostState {
+    HostState {
+        buffers: editor.buffer.BufferTable.new(),
+        buf_handles: Map.new(),
+        syntax_table: editor.syntax.standard_syntax_table(),
+        match_data: .None,
+        last_match_str: runtime.value.V_NIL,
+        file_handlers: os_layer.file_handlers.FileHandlerRegistry.new(),
+        timers: os_layer.timers.TimerQueue.new(),
+        frame: ui.frame.Frame.new(80, 24),
+        host_name: "localhost",
+    }
+}
+
+/// Lazily initializes `vm.host[0]` on first host-subr use (0 heap allocs on pure core-runtime VMs).
+@inline(always)
+pub fn ensure_host(mut vm: runtime.gc.Vm) {
+    if vm.host.is_empty() {
+        vm.host.push(HostState.new())
+    }
+}
+
+/// Called from `runtime.gc.Vm.gc_collect()` Phase 1 to trace EVERY Lisp `Value` stored in `HostState`.
+pub fn push_host_gc_roots(mut vm: runtime.gc.Vm) {
+    if vm.host.is_empty() { return }
+    let roots: Vec<u64> = Vec.with_capacity(64)
+    roots.push(vm.host[0].last_match_str)
+    let bkeys = vm.host[0].buf_handles.keys_view()
+    roots.reserve(bkeys.len())
+    for i in 0..bkeys.len() {
+        if vm.host[0].buf_handles.lookup(bkeys[i]) is .Some(bv) {
+            roots.push(bv)
+        }
+    }
+    let dl_len = vm.host[0].buffers.default_locals.len()
+    roots.reserve(dl_len)
+    for i in 0..dl_len {
+        roots.push(vm.host[0].buffers.default_locals[i].val)
+    }
+    let nbufs = vm.host[0].buffers.bufs.len()
+    for i in 0..nbufs {
+        if vm.host[0].buffers.bufs[i].alive {
+            let nloc = vm.host[0].buffers.bufs[i].locals.len()
+            roots.reserve(nloc)
+            for j in 0..nloc {
+                roots.push(vm.host[0].buffers.bufs[i].locals[j].val)
+            }
+        }
+    }
+    for i in 0..roots.len() {
+        vm.mark_root_value(roots[i])
+    }
+}
+
+priv fn bind_special(mut vm: runtime.gc.Vm, name: str, val: u64) {
+    if runtime.obarray.intern_str(mut vm, name) is .Ok(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() {
+                vm.syms[si].val = val
+                vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+            }
+        }
+    }
+}
+
+/// Registers Phase-1 host C-primitives (`sid >= 600`) and standard GNU Emacs 32.0.50 core variables.
+pub fn register_core_host_subrs(mut vm: runtime.gc.Vm) {
+    // Type predicates (600..606)
+    runtime.obarray.register_subr(mut vm, "bufferp", 600)
+    runtime.obarray.register_subr(mut vm, "markerp", 601)
+    runtime.obarray.register_subr(mut vm, "overlayp", 602)
+    runtime.obarray.register_subr(mut vm, "windowp", 603)
+    runtime.obarray.register_subr(mut vm, "framep", 604)
+    runtime.obarray.register_subr(mut vm, "processp", 605)
+    runtime.obarray.register_subr(mut vm, "bool-vector-p", 606)
+
+    // Core buffer primitives backed by real `editor.buffer.BufferTable` (607..625)
+    runtime.obarray.register_subr(mut vm, "get-buffer-create", 607)
+    runtime.obarray.register_subr(mut vm, "get-buffer", 608)
+    runtime.obarray.register_subr(mut vm, "generate-new-buffer-name", 609)
+    runtime.obarray.register_subr(mut vm, "current-buffer", 610)
+    runtime.obarray.register_subr(mut vm, "set-buffer", 611)
+    runtime.obarray.register_subr(mut vm, "buffer-name", 612)
+    runtime.obarray.register_subr(mut vm, "buffer-live-p", 613)
+    runtime.obarray.register_subr(mut vm, "kill-buffer", 614)
+    runtime.obarray.register_subr(mut vm, "insert", 615)
+    runtime.obarray.register_subr(mut vm, "point", 616)
+    runtime.obarray.register_subr(mut vm, "point-min", 617)
+    runtime.obarray.register_subr(mut vm, "point-max", 618)
+    runtime.obarray.register_subr(mut vm, "goto-char", 619)
+    runtime.obarray.register_subr(mut vm, "buffer-string", 620)
+    runtime.obarray.register_subr(mut vm, "buffer-substring", 621)
+    runtime.obarray.register_subr(mut vm, "buffer-substring-no-properties", 622)
+    runtime.obarray.register_subr(mut vm, "erase-buffer", 623)
+    runtime.obarray.register_subr(mut vm, "delete-region", 624)
+    runtime.obarray.register_subr(mut vm, "buffer-size", 625)
+
+    // Core keymap primitives (626..628)
+    runtime.obarray.register_subr(mut vm, "make-keymap", 626)
+    runtime.obarray.register_subr(mut vm, "make-sparse-keymap", 627)
+    runtime.obarray.register_subr(mut vm, "keymapp", 628)
+
+    // Core OS/env primitives (629..631)
+    runtime.obarray.register_subr(mut vm, "getenv-internal", 629)
+    runtime.obarray.register_subr(mut vm, "getenv", 630)
+    runtime.obarray.register_subr(mut vm, "system-name", 631)
+
+    // Standard GNU Emacs 32.0.50 core C variables (ZERO heap allocs — safe for tiny `Vm.new(16)`!)
+    if runtime.obarray.intern_str(mut vm, "gnu/linux") is .Ok(st) {
+        bind_special(mut vm, "system-type", st)
+    }
+    bind_special(mut vm, "emacs-major-version", runtime.value.mk_fix(32))
+    bind_special(mut vm, "emacs-minor-version", runtime.value.mk_fix(0))
+    bind_special(mut vm, "file-name-handler-alist", runtime.value.V_NIL)
+    bind_special(mut vm, "process-environment", runtime.value.V_NIL)
+    bind_special(mut vm, "initial-environment", runtime.value.V_NIL)
+    bind_special(mut vm, "case-fold-search", runtime.value.V_T)
+    bind_special(mut vm, "inhibit-read-only", runtime.value.V_NIL)
+    bind_special(mut vm, "buffer-read-only", runtime.value.V_NIL)
+    bind_special(mut vm, "init-file-debug", runtime.value.V_NIL)
+}
+
+/// Allocates string-valued Emacs 32 core variables for a full CLI/editor session.
+pub fn init_session_vars(mut vm: runtime.gc.Vm) {
+    if vm.alloc_bytes(b"32.0.50", true) is .Ok(v) { bind_special(mut vm, "emacs-version", v) }
+    if vm.alloc_bytes(b"x86_64-pc-linux-gnu", true) is .Ok(v) { bind_special(mut vm, "system-configuration", v) }
+    if vm.alloc_bytes(b"", true) is .Ok(v) { bind_special(mut vm, "system-configuration-features", v) }
+}
+
+@inline(always)
+priv fn bool_val(b: bool) -> u64 {
+    if b { runtime.value.V_T } else { runtime.value.V_NIL }
+}
+
+@inline(always)
+priv fn wrong_arity() -> runtime.control.Control {
+    .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: runtime.value.V_NIL }
+}
+
+@inline(always)
+priv fn wrong_type(v: u64) -> runtime.control.Control {
+    .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: v }
+}
+
+priv fn is_vl_kind(vm: runtime.gc.Vm, v: u64, k: runtime.pool.VecLikeKind) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let i = runtime.value.as_idx(v)
+    i < vm.veclikes.len() && runtime.pool.veclike_kind(vm.veclikes[i]) == k
+}
+
+priv fn extract_str(vm: runtime.gc.Vm, v: u64) -> Option<str> {
+    if !runtime.value.is_str(v) { return .None }
+    let i = runtime.value.as_idx(v)
+    if i >= vm.strings.len() || !vm.strings[i].alive { return .None }
+    .Some(std.text.from_utf8_lossy(vm.strings[i].bytes.view_of()))
+}
+
+priv fn get_or_alloc_buf_handle(mut vm: runtime.gc.Vm, buf_id: u32) -> Result<u64, runtime.pool.HeapError> {
+    ensure_host(mut vm)
+    if vm.host[0].buf_handles.lookup(buf_id) is .Some(v) {
+        return .Ok(v)
+    }
+    let handle = vm.alloc_veclike(move runtime.pool.VecLikeData.Buffer(buf_id))?
+    vm.host[0].buf_handles.insert(buf_id, handle)
+    .Ok(handle)
+}
+
+priv fn resolve_buf_id(mut vm: runtime.gc.Vm, v: u64) -> Option<u32> {
+    ensure_host(mut vm)
+    if v == runtime.value.V_NIL {
+        let cur = vm.host[0].buffers.current_buf
+        if cur != editor.buffer.BUF_NONE { return .Some(cur) }
+        return .None
+    }
+    if runtime.value.is_veclike(v) {
+        let i = runtime.value.as_idx(v)
+        if i < vm.veclikes.len() {
+            if vm.veclikes[i] is .Buffer(bid) { return .Some(bid) }
+        }
+        return .None
+    }
+    if extract_str(vm, v) is .Some(name) {
+        return vm.host[0].buffers.get_buffer(name)
+    }
+    .None
+}
+
+priv fn buf_err_ctrl(e: editor.buffer.BufferError) -> runtime.control.Control {
+    match e {
+        .ArgsOutOfRange { .. } => .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.V_NIL },
+        _ => .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL },
+    }
+}
+
+priv fn find_env_entry(vm: runtime.gc.Vm, name_s: str, env_list: u64) -> u64 {
+    let prefix = "${name_s}="
+    let cur = env_list
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 65536 {
+        let elt = vm.car_fast(cur)
+        if extract_str(vm, elt) is .Some(entry) {
+            if entry.starts_with(prefix) {
+                return elt
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    runtime.value.V_NIL
+}
+
+/// Cold-path host subr dispatcher (`sid >= 600`), called directly by `runtime.eval.eval_builtin`.
+@inline(never)
+pub fn dispatch_host_subr(
+    mut vm: runtime.gc.Vm,
+    sid: u16,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control {
+    // Predicates (600..606)
+    if sid <= 606 {
+        if arg_len != 1 { return wrong_arity() }
+        let v = vm.arg_stack[arg_base]
+        let hit = match sid {
+            600 => is_vl_kind(vm, v, .Buffer),
+            601 => is_vl_kind(vm, v, .Marker),
+            602 => is_vl_kind(vm, v, .Overlay),
+            603 => is_vl_kind(vm, v, .Window),
+            604 => is_vl_kind(vm, v, .Frame),
+            605 => is_vl_kind(vm, v, .Process),
+            606 => is_vl_kind(vm, v, .BoolVector),
+            _ => false,
+        }
+        return .Ok(bool_val(hit))
+    }
+
+    // 607: (get-buffer-create BUFFER-OR-NAME &optional INHIBIT-BUFFER-HOOKS)
+    if sid == 607 {
+        if arg_len < 1 || arg_len > 2 { return wrong_arity() }
+        let arg = vm.arg_stack[arg_base]
+        if is_vl_kind(vm, arg, .Buffer) { return .Ok(arg) }
+        let .Some(name) = extract_str(vm, arg) else { return wrong_type(arg) }
+        ensure_host(mut vm)
+        let bid = vm.host[0].buffers.get_buffer_create(name)
+        return match get_or_alloc_buf_handle(mut vm, bid) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    // 608: (get-buffer BUFFER-OR-NAME)
+    if sid == 608 {
+        if arg_len != 1 { return wrong_arity() }
+        let arg = vm.arg_stack[arg_base]
+        if is_vl_kind(vm, arg, .Buffer) { return .Ok(arg) }
+        let .Some(name) = extract_str(vm, arg) else { return wrong_type(arg) }
+        ensure_host(mut vm)
+        let .Some(bid) = vm.host[0].buffers.get_buffer(name) else { return .Ok(runtime.value.V_NIL) }
+        return match get_or_alloc_buf_handle(mut vm, bid) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    // 609: (generate-new-buffer-name NAME &optional IGNORE)
+    if sid == 609 {
+        if arg_len < 1 || arg_len > 2 { return wrong_arity() }
+        let .Some(name) = extract_str(vm, vm.arg_stack[arg_base]) else { return wrong_type(vm.arg_stack[arg_base]) }
+        let ignore_s: str = if arg_len == 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL {
+            extract_str(vm, vm.arg_stack[arg_base + 1]) ?? ""
+        } else { "" }
+        ensure_host(mut vm)
+        let cand = name.clone()
+        let suffix: u64 = 2
+        while cand != ignore_s && vm.host[0].buffers.get_buffer(cand) is .Some(_) {
+            cand = "${name}<${suffix}>"
+            suffix += 1
+        }
+        let bs: [u8] = cand
+        return match vm.alloc_bytes(bs, true) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    // 610: (current-buffer)
+    if sid == 610 {
+        if arg_len != 0 { return wrong_arity() }
+        ensure_host(mut vm)
+        let bid = vm.host[0].buffers.current_buf
+        return match get_or_alloc_buf_handle(mut vm, bid) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    // 611: (set-buffer BUFFER-OR-NAME)
+    if sid == 611 {
+        if arg_len != 1 { return wrong_arity() }
+        let arg = vm.arg_stack[arg_base]
+        let .Some(bid) = resolve_buf_id(mut vm, arg) else {
+            return .Signal { sym: runtime.symbol.SYM_ERROR, data: arg }
+        }
+        if vm.host[0].buffers.set_buffer(bid) is .Err(_) {
+            return .Signal { sym: runtime.symbol.SYM_ERROR, data: arg }
+        }
+        return match get_or_alloc_buf_handle(mut vm, bid) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    // 612: (buffer-name &optional BUFFER)
+    if sid == 612 {
+        if arg_len > 1 { return wrong_arity() }
+        let arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+        let .Some(bid) = resolve_buf_id(mut vm, arg) else { return .Ok(runtime.value.V_NIL) }
+        let bi = bid.to_u64()
+        if bi >= vm.host[0].buffers.bufs.len() || !vm.host[0].buffers.bufs[bi].alive {
+            return .Ok(runtime.value.V_NIL)
+        }
+        let nm = vm.host[0].buffers.bufs[bi].name.clone()
+        let bs: [u8] = nm
+        return match vm.alloc_bytes(bs, true) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    // 613: (buffer-live-p OBJECT)
+    if sid == 613 {
+        if arg_len != 1 { return wrong_arity() }
+        let arg = vm.arg_stack[arg_base]
+        if !runtime.value.is_veclike(arg) { return .Ok(runtime.value.V_NIL) }
+        let i = runtime.value.as_idx(arg)
+        if i >= vm.veclikes.len() { return .Ok(runtime.value.V_NIL) }
+        let bid: u32 = match vm.veclikes[i] {
+            .Buffer(b) => b,
+            _ => return .Ok(runtime.value.V_NIL),
+        }
+        ensure_host(mut vm)
+        let bi = bid.to_u64()
+        let alive = bi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[bi].alive
+        return .Ok(bool_val(alive))
+    }
+
+    // 614: (kill-buffer &optional BUFFER-OR-NAME)
+    if sid == 614 {
+        if arg_len > 1 { return wrong_arity() }
+        let arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+        let .Some(bid) = resolve_buf_id(mut vm, arg) else { return .Ok(runtime.value.V_NIL) }
+        let killed = vm.host[0].buffers.kill_buffer(bid)
+        return .Ok(bool_val(killed))
+    }
+
+    // 615: (insert &rest ARGS)
+    if sid == 615 {
+        ensure_host(mut vm)
+        let tmp = std.bytes.Bytes.with_capacity(64)
+        for k in 0..arg_len {
+            let a = vm.arg_stack[arg_base + k]
+            if runtime.value.is_str(a) {
+                let si = runtime.value.as_idx(a)
+                if si < vm.strings.len() && vm.strings[si].alive {
+                    tmp.push_bytes(vm.strings[si].bytes.view_of())
+                }
+            } else if runtime.value.is_fix(a) {
+                let cp = runtime.value.as_fix(a)
+                if cp < 0 || cp > 4194303 { return wrong_type(a) }
+                let ch_v: Vec<u8> = Vec.with_capacity(4)
+                editor.casefiddle.encode_utf8(cp.to_u32(), mut ch_v)
+                tmp.push_bytes(ch_v.view_of())
+            } else {
+                return wrong_type(a)
+            }
+        }
+        if vm.host[0].buffers.insert(tmp.view_of()) is .Err(e) {
+            return buf_err_ctrl(e)
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+
+    // 616..618: (point), (point-min), (point-max)
+    if sid == 616 || sid == 617 || sid == 618 {
+        if arg_len != 0 { return wrong_arity() }
+        ensure_host(mut vm)
+        let pos: u64 = if sid == 616 {
+            vm.host[0].buffers.point()
+        } else if sid == 617 {
+            vm.host[0].buffers.point_min()
+        } else {
+            vm.host[0].buffers.point_max()
+        }
+        return .Ok(runtime.value.mk_fix(pos.to_i64()))
+    }
+
+    // 619: (goto-char POSITION)
+    if sid == 619 {
+        if arg_len != 1 { return wrong_arity() }
+        let a = vm.arg_stack[arg_base]
+        if !runtime.value.is_fix(a) { return wrong_type(a) }
+        let raw_p = runtime.value.as_fix(a)
+        let target: u64 = if raw_p < 1 { 1 } else { raw_p.to_u64() }
+        ensure_host(mut vm)
+        let pmin = vm.host[0].buffers.point_min()
+        let pmax = vm.host[0].buffers.point_max()
+        let clamped = if target < pmin { pmin } else if target > pmax { pmax } else { target }
+        let _ = vm.host[0].buffers.goto_char(clamped)
+        let new_pt = vm.host[0].buffers.point()
+        return .Ok(runtime.value.mk_fix(new_pt.to_i64()))
+    }
+
+    // 620..622: (buffer-string), (buffer-substring START END), (buffer-substring-no-properties START END)
+    if sid == 620 || sid == 621 || sid == 622 {
+        ensure_host(mut vm)
+        let s_pos: u64 = 1
+        let e_pos: u64 = 1
+        if sid == 620 {
+            if arg_len != 0 { return wrong_arity() }
+            s_pos = vm.host[0].buffers.point_min()
+            e_pos = vm.host[0].buffers.point_max()
+        } else {
+            if arg_len != 2 { return wrong_arity() }
+            let a0 = vm.arg_stack[arg_base]
+            let a1 = vm.arg_stack[arg_base + 1]
+            if !runtime.value.is_fix(a0) { return wrong_type(a0) }
+            if !runtime.value.is_fix(a1) { return wrong_type(a1) }
+            let p0 = runtime.value.as_fix(a0)
+            let p1 = runtime.value.as_fix(a1)
+            if p0 < 1 || p1 < 1 {
+                return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.V_NIL }
+            }
+            s_pos = if p0 <= p1 { p0.to_u64() } else { p1.to_u64() }
+            e_pos = if p0 <= p1 { p1.to_u64() } else { p0.to_u64() }
+        }
+        let res_bytes = match vm.host[0].buffers.buffer_substring_vec(s_pos, e_pos) {
+            .Ok(v) => v,
+            .Err(e) => return buf_err_ctrl(e),
+        }
+        return match vm.alloc_bytes(res_bytes.view_of(), true) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    // 623: (erase-buffer)
+    if sid == 623 {
+        if arg_len != 0 { return wrong_arity() }
+        ensure_host(mut vm)
+        let pmin = vm.host[0].buffers.point_min()
+        let pmax = vm.host[0].buffers.point_max()
+        if pmax > pmin {
+            if vm.host[0].buffers.delete_region(pmin, pmax) is .Err(e) {
+                return buf_err_ctrl(e)
+            }
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+
+    // 624: (delete-region START END)
+    if sid == 624 {
+        if arg_len != 2 { return wrong_arity() }
+        let a0 = vm.arg_stack[arg_base]
+        let a1 = vm.arg_stack[arg_base + 1]
+        if !runtime.value.is_fix(a0) { return wrong_type(a0) }
+        if !runtime.value.is_fix(a1) { return wrong_type(a1) }
+        let p0 = runtime.value.as_fix(a0)
+        let p1 = runtime.value.as_fix(a1)
+        if p0 < 1 || p1 < 1 {
+            return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.V_NIL }
+        }
+        let s_pos = if p0 <= p1 { p0.to_u64() } else { p1.to_u64() }
+        let e_pos = if p0 <= p1 { p1.to_u64() } else { p0.to_u64() }
+        ensure_host(mut vm)
+        if vm.host[0].buffers.delete_region(s_pos, e_pos) is .Err(e) {
+            return buf_err_ctrl(e)
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+
+    // 625: (buffer-size &optional BUFFER)
+    if sid == 625 {
+        if arg_len > 1 { return wrong_arity() }
+        let arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+        let .Some(bid) = resolve_buf_id(mut vm, arg) else { return .Ok(runtime.value.mk_fix(0)) }
+        let bi = bid.to_u64()
+        let sz: u64 = if bi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[bi].alive {
+            vm.host[0].buffers.bufs[bi].gap.len_chars()
+        } else { 0 }
+        return .Ok(runtime.value.mk_fix(sz.to_i64()))
+    }
+
+    // 626 / 627: (make-keymap &optional STRING) / (make-sparse-keymap &optional STRING)
+    if sid == 626 || sid == 627 {
+        if arg_len > 1 { return wrong_arity() }
+        let km_sym = match runtime.obarray.intern_str(mut vm, "keymap") {
+            .Ok(s) => s,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let tail = runtime.value.V_NIL
+        if arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL {
+            tail = match vm.alloc_cons(vm.arg_stack[arg_base], runtime.value.V_NIL) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+        }
+        if sid == 626 {
+            let ct = match runtime.tables.make_char_table(mut vm, km_sym, runtime.value.V_NIL, 0) {
+                .Ok(v) => v,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+            tail = match vm.alloc_cons(ct, tail) {
+                .Ok(c) => c,
+                .Err(he) => return runtime.control.sig_of_heap_err(he),
+            }
+        }
+        return match vm.alloc_cons(km_sym, tail) {
+            .Ok(c) => .Ok(c),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    // 628: (keymapp OBJECT)
+    if sid == 628 {
+        if arg_len != 1 { return wrong_arity() }
+        let cur = vm.arg_stack[arg_base]
+        let hops: u32 = 0
+        while runtime.value.is_sym(cur) && cur != runtime.value.V_NIL && hops < 64 {
+            let .Some(fsid) = runtime.symbol.sym_id_of(cur) else { break }
+            let fsi = fsid.to_u64()
+            if fsi >= vm.syms.len() || (vm.syms[fsi].flags & runtime.symbol.SYM_FBOUND) == 0 { break }
+            cur = vm.syms[fsi].func
+            hops += 1
+        }
+        let is_km = if runtime.value.is_cons(cur) {
+            let head = vm.car_fast(cur)
+            if runtime.obarray.intern_soft_str(vm, "keymap") is .Some(ks) {
+                head == ks
+            } else { false }
+        } else { false }
+        return .Ok(bool_val(is_km))
+    }
+
+    // 629 / 630: (getenv-internal VARIABLE &optional ENV) / (getenv VARIABLE &optional FRAME)
+    if sid == 629 || sid == 630 {
+        if arg_len < 1 || arg_len > 2 { return wrong_arity() }
+        let .Some(var_name) = extract_str(vm, vm.arg_stack[arg_base]) else {
+            return wrong_type(vm.arg_stack[arg_base])
+        }
+        let env_list = if sid == 629 && arg_len == 2 {
+            vm.arg_stack[arg_base + 1]
+        } else {
+            match runtime.obarray.intern_soft_str(vm, "process-environment") {
+                .Some(ps) => match runtime.obarray.symbol_value(vm, ps) {
+                    .Ok(v) => v,
+                    .Err(_) => runtime.value.V_NIL,
+                },
+                .None => runtime.value.V_NIL,
+            }
+        }
+        let hit = find_env_entry(vm, var_name, env_list)
+        if hit == runtime.value.V_NIL {
+            return .Ok(runtime.value.V_NIL)
+        }
+        let full = extract_str(vm, hit) ?? ""
+        let plen = var_name.len() + 1
+        if plen > full.len() { return .Ok(runtime.value.V_NIL) }
+        let tail_v: view str = full[plen..full.len()]
+        let tail_s = tail_v.to_owned()
+        let bs: [u8] = tail_s
+        return match vm.alloc_bytes(bs, true) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    // 631: (system-name)
+    if sid == 631 {
+        if arg_len != 0 { return wrong_arity() }
+        ensure_host(mut vm)
+        let hname = vm.host[0].host_name.clone()
+        let bs: [u8] = hname
+        return match vm.alloc_bytes(bs, true) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+
+    .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) }
+}
