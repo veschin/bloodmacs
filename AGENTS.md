@@ -16,7 +16,7 @@
   - `101` (`5`): `VecLikeId(u32)` -> `vm.veclikes[id]` (`Bignum`, `Vector`, `Record`, `Closure`, `Finalizer`, `WeakTable`, `HashTable(u32)`, `CharTable(u32)`, `Subr(u16)`).
   - `111` (`7`): `FloatId(u32)` -> `vm.floats[id]`.
 - **Dedicated Zero-Clone Slabs on `Vm` (`runtime/gc.blood`):** `vm.hash_tables[hid]`, `vm.char_tables[cid]`, `vm.syms[sid]`.
-- **Shared Execution Stacks (`eval` + Bytecode VM):** `vm.specpdl`, `vm.lex_stack`, `vm.arg_stack`, `vm.handlers` (`HandlerStack`), all rooted in Phase-1 GC.
+- **Shared Execution Stacks (`eval` + Bytecode VM):** `vm.specpdl`, `vm.lex_stack`, `vm.arg_stack`, `vm.bc_stack`, `vm.handlers` (`HandlerStack`), all rooted in Phase-1 GC; cache invalidation epochs `vm.gc_epoch`, `vm.mut_epoch`, `vm.fset_epoch`.
 - **Disjoint `u16` `SubrId` Registry (`runtime/eval.blood`):**
   - `0..=99`: Task 05 pre-interned builtins (`+ - * / = < <= > >= 1+ 1- car cdr cons list eq eql equal not null consp setcar setcdr set symbol-value fset signal throw funcall apply`).
   - `100..=199`: `runtime/subr_data.blood` (predicates, symbols, reader/printer/format bridge).
@@ -33,8 +33,9 @@
 1. **NEVER `let x = slice[i]` / `b.view_of()[0]` on non-`Copy` structs** (`VecLikeData`, `RawStr`, `HashTableData`, `Buffer`) — Blood silently deep-clones the struct and its inner `Vec`s (measured 3,600x slowdown!). Always index `vm.slabs[i].field` directly or match in place.
 2. **NEVER put fixed-size `[T; N]` arrays inside structs stored in a `Vec`** for hot indexing (`vec[i].arr[j]` copies the whole `[T; N]` by value — measured 14x slowdown!). Use `Vec<T>` instead.
 3. **Avoid returning large non-`Copy` `Result<u64, HeapError>` in tight loops** (64B `sret`): return `@derive(Copy)` `Control` or sentinel `V_UNBOUND` on hot paths; construct `HeapError` only in `@inline(never)` cold paths.
-4. **Bitwise NOT on integers:** Blood rejects `!u64` / `!u32` — always use `x ^ std.u64.MAX` / `x ^ 0xFFFFFFFFu32`.
-5. **Other v0.0.22 syntax/lint rules:**
+4. **Tight VM dispatch loops (RETRO-4):** Keep hot loop locals minimal (bundle cold state in a struct, use `std.mem.take` for hot `Vec`s like `stack`/`insns`/`consts`/`frames` and restore before cold/alloc/GC calls, end every hot `match` arm with `continue` so `non_local` checks sink out of the hot path, and reuse cached buffers across calls for zero per-call allocs).
+5. **Bitwise NOT on integers:** Blood rejects `!u64` / `!u32` — always use `x ^ std.u64.MAX` / `x ^ 0xFFFFFFFFu32`.
+6. **Other v0.0.22 syntax/lint rules:**
    - Do NOT write `let _ = (mut_param, ...)` (moves `mut` param -> `mut_place_empty`).
    - Char literals `'A'` require a typed slot (`let c: u8 = 'A'` or `65`, never `'A'.to_u32()`).
    - `$` interpolates inside `"..."`; use `$$` or raw `r"..."`.

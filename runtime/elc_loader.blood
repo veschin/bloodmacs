@@ -1,0 +1,1282 @@
+namespace runtime.elc_loader
+
+// GNU Emacs 32.0.50 `.elc` loader:
+// - Validates `;ELC<ver>\x00\x00\x00` header (accepts Emacs 20..=32 including 0x17=23 and 0x1f=31;
+//   rejects corrupt magic, padding, or unsupported versions cleanly).
+// - Iterative `.elc` S-expression reader supporting `#[arglist bytecode constants maxdepth doc interactive]`,
+//   `#@N` lazy docstring skipping / offset extraction, `#$` load-file reference, `#s(hash-table ...)`
+//   jump tables, `#n=`/`#n#` read labels, and `#&N"..."` bool-vectors.
+// - Validates bytecode closures through `runtime.bytecode.decode_bytecode_with_arity` on load so corrupt
+//   `.elc` files are rejected cleanly without traps or partial state.
+
+pub const ELC_MIN_VERSION: u8 = 20
+pub const ELC_MAX_VERSION: u8 = 32
+priv const DOC_TERMINATOR: u8 = 31
+
+@derive(Eq, Show)
+pub enum ElcError {
+    TruncatedHeader
+    BadMagic
+    UnsupportedVersion { version: u8 }
+    CorruptHeaderPadding
+    InvalidSyntax { detail: str, offset: u64 }
+    UnexpectedEof { offset: u64 }
+    InvalidByteCodeObject { detail: str }
+    InvalidDocOffset { offset: u64 }
+    BytecodeValidation { err: runtime.bytecode.BytecodeError }
+    Heap { err: runtime.pool.HeapError }
+    EvalSignal { sym: u32, data: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ElcHeader {
+    pub version: u8
+    pub body_offset: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct LazyDocEntry {
+    pub start_offset: u64
+    pub byte_len: u64
+}
+
+/// First-class representation of GNU Emacs `#[arglist bytecode constants maxdepth doc interactive]`.
+@derive(Eq, Show)
+pub struct ByteCodeObj {
+    pub arglist: u64
+    pub bytecode: u64
+    pub constants: u64
+    pub maxdepth: u32
+    pub doc: Option<u64>
+    pub interactive: Option<u64>
+    pub doc_offset: Option<u64>
+}
+
+pub struct ElcFile {
+    pub header: ElcHeader
+    pub forms: Vec<u64>
+    pub lazy_docs: Vec<LazyDocEntry>
+}
+
+// =========================================================================
+// Header Parsing & Lazy Docstring Offset Resolution
+// =========================================================================
+
+/// Parses and validates a GNU Emacs `.elc` binary header (`;ELC<ver>\x00\x00\x00\n`).
+pub fn parse_elc_header(data: [u8]) -> Result<ElcHeader, ElcError> {
+    let n = data.len()
+    if n < 8 {
+        return .Err(.TruncatedHeader)
+    }
+    if data[0] != ';' || data[1] != 'E' || data[2] != 'L' || data[3] != 'C' {
+        return .Err(.BadMagic)
+    }
+    let ver = data[4]
+    if ver < ELC_MIN_VERSION || ver > ELC_MAX_VERSION {
+        return .Err(.UnsupportedVersion { version: ver })
+    }
+    if data[5] != 0 || data[6] != 0 || data[7] != 0 {
+        return .Err(.CorruptHeaderPadding)
+    }
+    let pos: u64 = 8
+    while pos < n && data[pos] != '\n' {
+        pos += 1
+    }
+    if pos < n && data[pos] == '\n' {
+        pos += 1
+    }
+    .Ok(ElcHeader { version: ver, body_offset: pos })
+}
+
+@inline(always)
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline(always)
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+@inline(always)
+priv fn is_delim_byte(b: u8) -> bool {
+    is_ws_byte(b) || b == '(' || b == ')' || b == '[' || b == ']'
+        || b == '"' || b == ';' || b == '\'' || b == '`' || b == ','
+}
+
+priv fn is_delim_at(src: [u8], pos: u64) -> bool {
+    let n = src.len()
+    if pos >= n { return true }
+    let b = src[pos]
+    if is_delim_byte(b) { return true }
+    b == 194 && pos + 1 < n && src[pos + 1] == 160
+}
+
+/// Skips a `#@N` lazy docstring block starting at `pos` (`data[pos] == '#'`, `data[pos + 1] == '@'`).
+/// Returns `(next_pos, optional_lazy_doc_entry)`. `#@00` skips to EOF and returns `.None`.
+pub fn skip_lazy_doc_at(data: [u8], pos: u64) -> Result<(u64, Option<LazyDocEntry>), ElcError> {
+    let n = data.len()
+    if pos + 2 >= n || data[pos] != '#' || data[pos + 1] != '@' {
+        return .Err(.InvalidSyntax { detail: "expected-#@", offset: pos })
+    }
+    let p = pos + 2
+    if !is_digit_byte(data[p]) {
+        return .Err(.InvalidSyntax { detail: "missing-#@-length", offset: pos })
+    }
+    let skip_n: u64 = 0
+    let digits: u64 = 0
+    while p < n && is_digit_byte(data[p]) {
+        let d = (data[p] - '0').to_u64()
+        if skip_n > (std.u64.MAX - d) / 10 {
+            return .Err(.InvalidDocOffset { offset: pos })
+        }
+        skip_n = skip_n * 10 + d
+        digits += 1
+        p += 1
+    }
+    // `#@00` skips to EOF and reads as `nil`
+    if skip_n == 0 {
+        if digits >= 2 {
+            return .Ok((n, .None))
+        }
+        return .Ok((p, .None))
+    }
+    if skip_n > n - p {
+        return .Err(.InvalidDocOffset { offset: pos })
+    }
+    let content_start = if p < n { p + 1 } else { p }
+    let content_len = if skip_n > 0 { skip_n - 1 } else { 0 }
+    .Ok((p + skip_n, .Some(LazyDocEntry { start_offset: content_start, byte_len: content_len })))
+}
+
+/// Resolves a lazy docstring at 0-based byte offset `offset` inside raw `.elc` bytes
+/// (reads bytes from `offset` up to the `\x1f` unit-separator terminator and unescapes
+/// GNU Emacs `^A` (`\x01`) escapes: `\x01\x01 -> \x01`, `\x010 -> \x00`, `\x01_ -> \x1f`).
+pub fn resolve_lazy_doc_bytes(data: [u8], offset: u64) -> Result<Vec<u8>, ElcError> {
+    let n = data.len()
+    if offset >= n {
+        return .Err(.InvalidDocOffset { offset: offset })
+    }
+    let end = offset
+    while end < n && data[end] != DOC_TERMINATOR {
+        end += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(end - offset)
+    let i = offset
+    while i < end {
+        let b = data[i]
+        if b == 1 && i + 1 < end {
+            let nxt = data[i + 1]
+            if nxt == 1 {
+                out.push(1)
+                i += 2
+                continue
+            } else if nxt == '0' {
+                out.push(0)
+                i += 2
+                continue
+            } else if nxt == '_' {
+                out.push(DOC_TERMINATOR)
+                i += 2
+                continue
+            }
+        }
+        out.push(b)
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Resolves a lazy docstring at 0-based byte offset `offset` as a UTF-8 `str`.
+pub fn resolve_lazy_doc(data: [u8], offset: u64) -> Result<str, ElcError> {
+    let bytes = resolve_lazy_doc_bytes(data, offset)?
+    let slice = bytes.view_of()
+    let s = try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(slice),
+    }
+    .Ok(s)
+}
+
+// =========================================================================
+// `ByteCodeObj` Conversion & Validation
+// =========================================================================
+
+priv fn extract_doc_offset(vm: runtime.gc.Vm, doc_val: u64) -> Option<u64> {
+    if runtime.value.is_fix(doc_val) {
+        let n = runtime.value.as_fix(doc_val)
+        if n > 0 { return .Some(n.to_u64()) }
+        if n < 0 { return .Some((-n).to_u64()) }
+        return .None
+    }
+    if runtime.value.is_cons(doc_val) {
+        let d = vm.cdr_fast(doc_val)
+        if runtime.value.is_fix(d) {
+            let n = runtime.value.as_fix(d)
+            if n > 0 { return .Some(n.to_u64()) }
+            if n < 0 { return .Some((-n).to_u64()) }
+        }
+    }
+    .None
+}
+
+/// Extracts a typed `ByteCodeObj` from a Lisp bytecode closure value (`#[...]`).
+pub fn ByteCodeObj.from_lisp_val(vm: runtime.gc.Vm, v: u64) -> Result<ByteCodeObj, ElcError> {
+    if !runtime.value.is_veclike(v) {
+        return .Err(.InvalidByteCodeObject { detail: "not-a-veclike" })
+    }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() {
+        return .Err(.InvalidByteCodeObject { detail: "invalid-veclike-index" })
+    }
+    match vm.veclikes[vi] {
+        .Closure(elems) => {
+            if elems.len() < 4 || elems.len() > 6 {
+                return .Err(.InvalidByteCodeObject { detail: "expected-4-to-6-elements" })
+            }
+            let arglist = elems[0]
+            let bytestr = elems[1]
+            let consts = elems[2]
+            let md_val = elems[3]
+            if !runtime.value.is_str(bytestr) {
+                return .Err(.InvalidByteCodeObject { detail: "bytecode-slot-not-string" })
+            }
+            if !runtime.value.is_veclike(consts) {
+                return .Err(.InvalidByteCodeObject { detail: "constants-slot-not-vector" })
+            }
+            let ci = runtime.value.as_idx(consts)
+            if ci >= vm.veclikes.len() || runtime.pool.veclike_kind(vm.veclikes[ci]) != .Vector {
+                return .Err(.InvalidByteCodeObject { detail: "constants-slot-not-vector" })
+            }
+            if !runtime.value.is_fix(md_val) {
+                return .Err(.InvalidByteCodeObject { detail: "maxdepth-slot-not-fixnum" })
+            }
+            let md_i = runtime.value.as_fix(md_val)
+            if md_i < 0 || md_i > 1048576 {
+                return .Err(.InvalidByteCodeObject { detail: "maxdepth-out-of-range" })
+            }
+            let doc_opt: Option<u64> = if elems.len() >= 5 { .Some(elems[4]) } else { .None }
+            let inter_opt: Option<u64> = if elems.len() >= 6 { .Some(elems[5]) } else { .None }
+            let doff: Option<u64> = if doc_opt is .Some(dv) { extract_doc_offset(vm, dv) } else { .None }
+            .Ok(ByteCodeObj {
+                arglist: arglist,
+                bytecode: bytestr,
+                constants: consts,
+                maxdepth: md_i.to_u32(),
+                doc: doc_opt,
+                interactive: inter_opt,
+                doc_offset: doff,
+            })
+        },
+        _ => .Err(.InvalidByteCodeObject { detail: "not-a-bytecode-closure" }),
+    }
+}
+
+/// Allocates a Lisp bytecode closure (`VecLikeData.Closure`) from a `ByteCodeObj`.
+pub fn ByteCodeObj.to_lisp_val(mut vm: runtime.gc.Vm, obj: ByteCodeObj) -> Result<u64, ElcError> {
+    let cap: u64 = if obj.interactive.is_some() { 6 } else if obj.doc.is_some() { 5 } else { 4 }
+    let elems: Vec<u64> = Vec.with_capacity(cap)
+    elems.push(obj.arglist)
+    elems.push(obj.bytecode)
+    elems.push(obj.constants)
+    elems.push(runtime.value.mk_fix(obj.maxdepth.to_i64()))
+    if obj.interactive is .Some(iv) {
+        elems.push(obj.doc ?? runtime.value.V_NIL)
+        elems.push(iv)
+    } else if obj.doc is .Some(dv) {
+        elems.push(dv)
+    }
+    match vm.alloc_veclike(move runtime.pool.VecLikeData.Closure(elems)) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(.Heap { err: he }),
+    }
+}
+
+/// Computes and validates the initial operand stack slot count for a `ByteCodeObj`'s `arglist`.
+@overflow(wrap)
+pub fn bytecode_obj_init_slots(arglist: u64) -> Result<u32, ElcError> {
+    if runtime.value.is_fix(arglist) {
+        let tmpl = runtime.value.as_fix(arglist)
+        if tmpl < 0 {
+            return .Err(.InvalidByteCodeObject { detail: "negative-arglist-template" })
+        }
+        let mandatory = (tmpl & 127).to_u64()
+        let nonrest = (tmpl >> 8).to_u64()
+        let has_rest: u64 = if (tmpl & 128) != 0 { 1 } else { 0 }
+        if nonrest > 1048576 || mandatory > nonrest {
+            return .Err(.InvalidByteCodeObject { detail: "invalid-arglist-template" })
+        }
+        return .Ok((nonrest + has_rest).to_u32())
+    }
+    if arglist == runtime.value.V_NIL || runtime.value.is_cons(arglist) {
+        return .Ok(0)
+    }
+    .Err(.InvalidByteCodeObject { detail: "invalid-arglist" })
+}
+
+/// Statically validates a `ByteCodeObj` via `runtime.bytecode.decode_bytecode_with_arity` (and validates switch targets).
+pub fn validate_bytecode_obj(rt: runtime.gc.Vm, obj: ByteCodeObj) -> Result<(), ElcError> {
+    let init_slots = bytecode_obj_init_slots(obj.arglist)?
+    let bsi = runtime.value.as_idx(obj.bytecode)
+    if !runtime.value.is_str(obj.bytecode) || bsi >= rt.strings.len() || !rt.strings[bsi].alive {
+        return .Err(.InvalidByteCodeObject { detail: "invalid-bytecode-string" })
+    }
+    let cvi = runtime.value.as_idx(obj.constants)
+    if !runtime.value.is_veclike(obj.constants) || cvi >= rt.veclikes.len() {
+        return .Err(.InvalidByteCodeObject { detail: "invalid-constants-vector" })
+    }
+    let const_elems: Vec<u64> = match rt.veclikes[cvi] {
+        .Vector(ce) => ce.clone(),
+        _ => return .Err(.InvalidByteCodeObject { detail: "invalid-constants-vector" }),
+    }
+    match runtime.bytecode.decode_bytecode_with_arity(
+        rt.strings[bsi].bytes.view_of(),
+        const_elems.view_of(),
+        obj.maxdepth,
+        init_slots
+    ) {
+        .Ok(_) => .Ok(()),
+        .Err(be) => .Err(.BytecodeValidation { err: be }),
+    }
+}
+
+/// Validates a Lisp bytecode closure value directly (used by `defalias` and `.elc` loader).
+pub fn validate_bytecode_val(rt: runtime.gc.Vm, v: u64) -> Result<(), ElcError> {
+    let obj = ByteCodeObj.from_lisp_val(rt, v)?
+    validate_bytecode_obj(rt, obj)
+}
+
+/// Decodes and statically validates a `ByteCodeObj` into a 64-bit `QuickCode` program.
+pub fn decode_bytecode_obj(rt: runtime.gc.Vm, obj: ByteCodeObj) -> Result<runtime.bytecode.QuickCode, ElcError> {
+    let init_slots = bytecode_obj_init_slots(obj.arglist)?
+    let bsi = runtime.value.as_idx(obj.bytecode)
+    if !runtime.value.is_str(obj.bytecode) || bsi >= rt.strings.len() || !rt.strings[bsi].alive {
+        return .Err(.InvalidByteCodeObject { detail: "invalid-bytecode-string" })
+    }
+    let cvi = runtime.value.as_idx(obj.constants)
+    if !runtime.value.is_veclike(obj.constants) || cvi >= rt.veclikes.len() {
+        return .Err(.InvalidByteCodeObject { detail: "invalid-constants-vector" })
+    }
+    let const_elems: Vec<u64> = match rt.veclikes[cvi] {
+        .Vector(ce) => ce.clone(),
+        _ => return .Err(.InvalidByteCodeObject { detail: "invalid-constants-vector" }),
+    }
+    match runtime.bytecode.decode_bytecode_with_arity(
+        rt.strings[bsi].bytes.view_of(),
+        const_elems.view_of(),
+        obj.maxdepth,
+        init_slots
+    ) {
+        .Ok(q) => .Ok(q.clone()),
+        .Err(be) => .Err(.BytecodeValidation { err: be }),
+    }
+}
+
+// =========================================================================
+// Iterative `.elc` S-Expression Reader (`#[...]`, `#@N`, `#$`, `#s(...)`)
+// =========================================================================
+
+@derive(Copy, Eq)
+priv enum ElcFrameKind {
+    List
+    Vector
+    ByteCode
+    Record
+    PropStr
+    CharTable
+    Prefix
+}
+
+priv const LIST_START: u8 = 0
+priv const LIST_ELEMS: u8 = 1
+priv const LIST_AFTER_DOT: u8 = 2
+priv const LIST_DONE_DOT: u8 = 3
+
+@derive(Copy)
+priv struct ElcFrame {
+    kind: ElcFrameKind
+    head: u64
+    tail: u64
+    state: u8
+}
+
+@derive(Copy)
+priv struct LabelBinding {
+    num: u64
+    val: u64
+}
+
+priv fn label_lookup(labels: Vec<LabelBinding>, num: u64) -> Option<u64> {
+    let i = labels.len()
+    while i > 0 {
+        i -= 1
+        if labels[i].num == num {
+            return .Some(labels[i].val)
+        }
+    }
+    .None
+}
+
+priv fn label_bind_pending(mut labels: Vec<LabelBinding>, mut pending: Vec<u64>, val: u64) {
+    if pending.is_empty() { return }
+    labels.reserve(pending.len())
+    for i in 0..pending.len() {
+        labels.push(LabelBinding { num: pending[i], val: val })
+    }
+    pending.clear()
+}
+
+priv fn copy_tail_u64(buf: Vec<u64>, start: u64) -> Vec<u64> {
+    let n = buf.len() - start
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in start..buf.len() {
+        out.push(buf[i])
+    }
+    out
+}
+
+priv fn skip_elc_ws_and_comments(
+    src: [u8],
+    start: u64,
+    mut lazy_docs: Vec<LazyDocEntry>
+) -> Result<(u64, bool), ElcError> {
+    let n = src.len()
+    let pos = start
+    while pos < n {
+        let b = src[pos]
+        if is_ws_byte(b) {
+            pos += 1
+            continue
+        }
+        if b == 194 && pos + 1 < n && src[pos + 1] == 160 {
+            pos += 2
+            continue
+        }
+        if b == ';' {
+            pos += 1
+            pos = std.bytes.find_byte(src, pos, n, '\n')
+            if pos < n { pos += 1 }
+            continue
+        }
+        if b == '#' && pos + 1 < n {
+            let nxt = src[pos + 1]
+            if nxt == '@' {
+                // `#@00` yields `nil` and skips to EOF immediately (`lread.c:3419-3425`)
+                if pos + 3 < n && src[pos + 2] == '0' && src[pos + 3] == '0'
+                    && (pos + 4 >= n || !is_digit_byte(src[pos + 4]))
+                {
+                    return .Ok((n, true))
+                }
+                let sr = skip_lazy_doc_at(src, pos)?
+                pos = sr.0
+                if sr.1 is .Some(entry) {
+                    lazy_docs.push(entry)
+                }
+                continue
+            }
+            if nxt == '!' {
+                pos += 2
+                pos = std.bytes.find_byte(src, pos, n, '\n')
+                if pos < n { pos += 1 }
+                continue
+            }
+        }
+        break
+    }
+    .Ok((pos, false))
+}
+
+priv fn sym_name_eq(vm: runtime.gc.Vm, v: u64, expected: str) -> bool {
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.syms.len() {
+            return vm.syms[si].name == expected
+        }
+    }
+    false
+}
+
+/// Builds a real `runtime.tables.HashTableData` when reading `#s(hash-table ...)` from `.elc`
+/// (used by GNU Emacs `Bswitch` jump tables!). If `patch_target != V_NIL`, patches that pre-allocated
+/// veclike slot in place so `#n=#s(hash-table ...)` read labels resolve to the real hash table.
+priv fn build_elc_hash_table(mut vm: runtime.gc.Vm, elems: [u64], patch_target: u64) -> Result<u64, ElcError> {
+    let test_kind = runtime.tables.HashTest.Eql
+    let weakness = runtime.tables.TableWeakness.None
+    let init_cap: u64 = 16
+    let data_list = runtime.value.V_NIL
+    let i: u64 = 1
+    while i + 1 < elems.len() {
+        let key = elems[i]
+        let val = elems[i + 1]
+        if sym_name_eq(vm, key, "test") {
+            if sym_name_eq(vm, val, "eq") { test_kind = .Eq }
+            else if sym_name_eq(vm, val, "eql") { test_kind = .Eql }
+            else if sym_name_eq(vm, val, "equal") { test_kind = .Equal }
+        } else if sym_name_eq(vm, key, "size") && runtime.value.is_fix(val) {
+            let sz = runtime.value.as_fix(val)
+            if sz > 0 {
+                init_cap = if sz > 1048576 { 1048576 } else { sz.to_u64() }
+            }
+        } else if sym_name_eq(vm, key, "weakness") {
+            if sym_name_eq(vm, val, "key") { weakness = .Key }
+            else if sym_name_eq(vm, val, "value") { weakness = .Value }
+            else if sym_name_eq(vm, val, "key-or-value") { weakness = .KeyOrValue }
+            else if sym_name_eq(vm, val, "key-and-value") || val == runtime.value.V_T { weakness = .KeyAndValue }
+        } else if sym_name_eq(vm, key, "data") {
+            if val != runtime.value.V_NIL && !runtime.value.is_cons(val) {
+                return .Err(.InvalidSyntax { detail: "invalid-hash-table-data", offset: 0 })
+            }
+            data_list = val
+        }
+        i += 2
+    }
+    let ht = match runtime.tables.make_hash_table(mut vm, test_kind, weakness, init_cap) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(.Heap { err: he }),
+    }
+    let cur = data_list
+    let slow = data_list
+    let toggle = false
+    while runtime.value.is_cons(cur) {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) {
+            return .Err(.InvalidSyntax { detail: "odd-hash-table-data", offset: 0 })
+        }
+        let v = vm.car_fast(rest)
+        match runtime.tables.puthash(mut vm, ht, k, v) {
+            .Ok(_) => (),
+            .Err(he) => return .Err(.Heap { err: he }),
+        }
+        cur = vm.cdr_fast(rest)
+        if toggle {
+            if runtime.value.is_cons(slow) {
+                let s1 = vm.cdr_fast(slow)
+                slow = if runtime.value.is_cons(s1) { vm.cdr_fast(s1) } else { s1 }
+            }
+            if cur == slow && cur != runtime.value.V_NIL {
+                return .Err(.InvalidSyntax { detail: "circular-hash-table-data", offset: 0 })
+            }
+        }
+        toggle = !toggle
+    }
+    if cur != runtime.value.V_NIL {
+        return .Err(.InvalidSyntax { detail: "improper-hash-table-data", offset: 0 })
+    }
+    if patch_target != runtime.value.V_NIL {
+        let tmp_idx = runtime.value.as_idx(ht)
+        let tgt_idx = runtime.value.as_idx(patch_target)
+        let ht_data = std.Vec.replace(mut vm.veclikes, tmp_idx, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+        vm.veclikes[tgt_idx] = ht_data
+        vm.free_veclikes.push(tmp_idx.to_u32())
+        if vm.live_total > 0 { vm.live_total -= 1 }
+        if vm.stats.live_veclikes > 0 { vm.stats.live_veclikes -= 1 }
+        return .Ok(patch_target)
+    }
+    .Ok(ht)
+}
+
+priv fn finalize_bytecode_elems(mut vm: runtime.gc.Vm, move elems: Vec<u64>, patch_target: u64) -> Result<u64, ElcError> {
+    if elems.len() < 4 || elems.len() > 6 {
+        return .Err(.InvalidByteCodeObject { detail: "expected-4-to-6-elements" })
+    }
+    if !runtime.value.is_str(elems[1]) {
+        return .Err(.InvalidByteCodeObject { detail: "bytecode-slot-not-string" })
+    }
+    let bsi = runtime.value.as_idx(elems[1])
+    if bsi >= vm.strings.len() || !vm.strings[bsi].alive {
+        return .Err(.InvalidByteCodeObject { detail: "bytecode-slot-not-string" })
+    }
+    // GNU Emacs `lread.c:3284`: bytecode strings in `#[...]` are forced unibyte
+    vm.strings[bsi].multibyte = false
+    if !runtime.value.is_veclike(elems[2]) {
+        return .Err(.InvalidByteCodeObject { detail: "constants-slot-not-vector" })
+    }
+    let ci = runtime.value.as_idx(elems[2])
+    if ci >= vm.veclikes.len() || runtime.pool.veclike_kind(vm.veclikes[ci]) != .Vector {
+        return .Err(.InvalidByteCodeObject { detail: "constants-slot-not-vector" })
+    }
+    if !runtime.value.is_fix(elems[3]) || runtime.value.as_fix(elems[3]) < 0 || runtime.value.as_fix(elems[3]) > 1048576 {
+        return .Err(.InvalidByteCodeObject { detail: "invalid-maxdepth-slot" })
+    }
+    if patch_target != runtime.value.V_NIL {
+        vm.veclikes[runtime.value.as_idx(patch_target)] = runtime.pool.VecLikeData.Closure(elems)
+        return .Ok(patch_target)
+    }
+    match vm.alloc_veclike(move runtime.pool.VecLikeData.Closure(elems)) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(.Heap { err: he }),
+    }
+}
+
+/// Reads one `.elc` S-expression starting at `start`, returning `(value, next_pos)`.
+/// Supports `#[...]`, `#@N`, `#$`, `#s(hash-table ...)`, `#n=`/`#n#`, `#&N"..."`, and standard Lisp syntax.
+@overflow(wrap)
+pub fn read_elc_form(
+    mut vm: runtime.gc.Vm,
+    src: [u8],
+    start: u64,
+    load_file_val: u64,
+    mut lazy_docs: Vec<LazyDocEntry>
+) -> Result<(u64, u64), ElcError> {
+    let n = src.len()
+    let pos = start
+    let frames: Vec<ElcFrame> = Vec.with_capacity(64)
+    let vec_buf: Vec<u64> = Vec.with_capacity(32)
+    let labels: Vec<LabelBinding> = Vec.new()
+    let pending_labels: Vec<u64> = Vec.new()
+    let prop_pending: Vec<u64> = Vec.new()
+
+    while true {
+        let sk = skip_elc_ws_and_comments(src, pos, mut lazy_docs)?
+        pos = sk.0
+        if sk.1 {
+            // `#@00` at top-level or inside form yields `nil`
+            if frames.is_empty() {
+                return .Ok((runtime.value.V_NIL, pos))
+            }
+            return .Err(.UnexpectedEof { offset: pos })
+        }
+        if pos >= n {
+            return .Err(.UnexpectedEof { offset: pos })
+        }
+
+        let b = src[pos]
+        let val: u64 = runtime.value.V_NIL
+
+        if b == ')' {
+            if !pending_labels.is_empty() {
+                return .Err(.InvalidSyntax { detail: "missing-object-after-label", offset: pos })
+            }
+            if frames.is_empty() {
+                return .Err(.InvalidSyntax { detail: "unexpected-rparen", offset: pos })
+            }
+            let top = frames.len() - 1
+            let f = frames[top]
+            if f.kind == .List {
+                if f.state == LIST_AFTER_DOT {
+                    return .Err(.InvalidSyntax { detail: "missing-cdr-after-dot", offset: pos })
+                }
+                pos += 1
+                frames.truncate(top)
+                val = if f.state == LIST_START { runtime.value.V_NIL } else { f.head }
+            } else if f.kind == .Record {
+                pos += 1
+                frames.truncate(top)
+                let elems = copy_tail_u64(vec_buf, f.tail)
+                vec_buf.truncate(f.tail)
+                if elems.is_empty() {
+                    return .Err(.InvalidSyntax { detail: "empty-record", offset: pos })
+                }
+                if sym_name_eq(vm, elems[0], "hash-table") {
+                    val = build_elc_hash_table(mut vm, elems.view_of(), f.head)?
+                } else if f.head != runtime.value.V_NIL {
+                    vm.veclikes[runtime.value.as_idx(f.head)] = runtime.pool.VecLikeData.Record(elems)
+                    val = f.head
+                } else {
+                    val = match vm.alloc_veclike(move runtime.pool.VecLikeData.Record(elems)) {
+                        .Ok(rv) => rv,
+                        .Err(he) => return .Err(.Heap { err: he }),
+                    }
+                }
+            } else if f.kind == .PropStr {
+                pos += 1
+                frames.truncate(top)
+                let elems = copy_tail_u64(vec_buf, f.tail)
+                vec_buf.truncate(f.tail)
+                if elems.is_empty() || !runtime.value.is_str(elems[0]) {
+                    return .Err(.InvalidSyntax { detail: "invalid-propertized-string", offset: pos })
+                }
+                val = elems[0]
+                let pbase = f.state.to_u64()
+                if prop_pending.len() > pbase {
+                    labels.reserve(prop_pending.len() - pbase)
+                    for li in pbase..prop_pending.len() {
+                        labels.push(LabelBinding { num: prop_pending[li], val: val })
+                    }
+                    prop_pending.truncate(pbase)
+                }
+            } else {
+                return .Err(.InvalidSyntax { detail: "unexpected-rparen", offset: pos })
+            }
+        } else if b == ']' {
+            if !pending_labels.is_empty() {
+                return .Err(.InvalidSyntax { detail: "missing-object-after-label", offset: pos })
+            }
+            if frames.is_empty() {
+                return .Err(.InvalidSyntax { detail: "unexpected-rbracket", offset: pos })
+            }
+            let top = frames.len() - 1
+            let f = frames[top]
+            if f.kind == .Vector {
+                pos += 1
+                frames.truncate(top)
+                let elems = copy_tail_u64(vec_buf, f.tail)
+                vec_buf.truncate(f.tail)
+                if f.head != runtime.value.V_NIL {
+                    vm.veclikes[runtime.value.as_idx(f.head)] = runtime.pool.VecLikeData.Vector(elems)
+                    val = f.head
+                } else {
+                    val = match vm.alloc_vector(move elems) {
+                        .Ok(vv) => vv,
+                        .Err(he) => return .Err(.Heap { err: he }),
+                    }
+                }
+            } else if f.kind == .CharTable {
+                pos += 1
+                frames.truncate(top)
+                let elems = copy_tail_u64(vec_buf, f.tail)
+                vec_buf.truncate(f.tail)
+                let def_v = if !elems.is_empty() { elems[0] } else { runtime.value.V_NIL }
+                let subtype = if elems.len() >= 3 { elems[2] } else { runtime.value.V_NIL }
+                let ct = match runtime.tables.make_char_table(mut vm, subtype, def_v, 0) {
+                    .Ok(v) => v,
+                    .Err(he) => return .Err(.Heap { err: he }),
+                }
+                if elems.len() >= 2 && elems[1] != runtime.value.V_NIL {
+                    let _ = runtime.tables.set_char_table_parent(mut vm, ct, elems[1])
+                }
+                // Populate char-table entries `elems[3..]` (GNU Emacs 4-level/flat print syntax)
+                if elems.len() > 3 {
+                    let n_ent = elems.len() - 3
+                    for ei in 0..n_ent {
+                        let ev = elems[3 + ei]
+                        if ev != runtime.value.V_NIL {
+                            let _ = runtime.tables.set_char_table_range(mut vm, ct, runtime.value.mk_fix(ei.to_i64()), ev)
+                        }
+                    }
+                }
+                if f.head != runtime.value.V_NIL {
+                    let tmp_idx = runtime.value.as_idx(ct)
+                    let tgt_idx = runtime.value.as_idx(f.head)
+                    let ct_data = std.Vec.replace(mut vm.veclikes, tmp_idx, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+                    vm.veclikes[tgt_idx] = ct_data
+                    vm.free_veclikes.push(tmp_idx.to_u32())
+                    if vm.live_total > 0 { vm.live_total -= 1 }
+                    if vm.stats.live_veclikes > 0 { vm.stats.live_veclikes -= 1 }
+                    val = f.head
+                } else {
+                    val = ct
+                }
+            } else if f.kind == .ByteCode {
+                pos += 1
+                frames.truncate(top)
+                let elems = copy_tail_u64(vec_buf, f.tail)
+                vec_buf.truncate(f.tail)
+                val = finalize_bytecode_elems(mut vm, move elems, f.head)?
+            } else {
+                return .Err(.InvalidSyntax { detail: "unexpected-rbracket", offset: pos })
+            }
+        } else {
+            if !frames.is_empty() {
+                let top = frames.len() - 1
+                if frames[top].kind == .List && frames[top].state == LIST_DONE_DOT {
+                    return .Err(.InvalidSyntax { detail: "invalid-dotted-list", offset: pos })
+                }
+            }
+
+            if b == '.' && is_delim_at(src, pos + 1) {
+                if !pending_labels.is_empty() || frames.is_empty() {
+                    return .Err(.InvalidSyntax { detail: "unexpected-dot", offset: pos })
+                }
+                let top = frames.len() - 1
+                if frames[top].kind != .List || frames[top].state != LIST_ELEMS {
+                    return .Err(.InvalidSyntax { detail: "unexpected-dot", offset: pos })
+                }
+                frames[top].state = LIST_AFTER_DOT
+                pos += 1
+                continue
+            } else if b == '(' {
+                pos += 1
+                let sk2 = skip_elc_ws_and_comments(src, pos, mut lazy_docs)?
+                pos = sk2.0
+                if pos >= n { return .Err(.UnexpectedEof { offset: pos }) }
+                if src[pos] == ')' {
+                    pos += 1
+                    val = runtime.value.V_NIL
+                } else {
+                    let prealloc = runtime.value.V_NIL
+                    if !pending_labels.is_empty() {
+                        prealloc = match vm.alloc_cons(runtime.value.V_NIL, runtime.value.V_NIL) {
+                            .Ok(c) => c,
+                            .Err(he) => return .Err(.Heap { err: he }),
+                        }
+                        label_bind_pending(mut labels, mut pending_labels, prealloc)
+                    }
+                    frames.push(ElcFrame { kind: .List, head: prealloc, tail: prealloc, state: LIST_START })
+                    continue
+                }
+            } else if b == '[' {
+                pos += 1
+                let prealloc = runtime.value.V_NIL
+                if !pending_labels.is_empty() {
+                    let empty_v: Vec<u64> = Vec.new()
+                    prealloc = match vm.alloc_vector(move empty_v) {
+                        .Ok(v) => v,
+                        .Err(he) => return .Err(.Heap { err: he }),
+                    }
+                    label_bind_pending(mut labels, mut pending_labels, prealloc)
+                }
+                frames.push(ElcFrame { kind: .Vector, head: prealloc, tail: vec_buf.len(), state: 0 })
+                continue
+            } else if b == '\'' || b == '`' || b == ',' {
+                let sym_val: u64 = if b == '\'' {
+                    pos += 1
+                    runtime.symbol.sym_val_of(runtime.symbol.SYM_QUOTE)
+                } else if b == '`' {
+                    pos += 1
+                    runtime.symbol.sym_val_of(runtime.symbol.SYM_BACKQUOTE)
+                } else if pos + 1 < n && src[pos + 1] == '@' {
+                    pos += 2
+                    runtime.symbol.sym_val_of(runtime.symbol.SYM_COMMA_AT)
+                } else {
+                    pos += 1
+                    runtime.symbol.sym_val_of(runtime.symbol.SYM_COMMA)
+                }
+                let prealloc = runtime.value.V_NIL
+                if !pending_labels.is_empty() {
+                    prealloc = match vm.alloc_cons(sym_val, runtime.value.V_NIL) {
+                        .Ok(c) => c,
+                        .Err(he) => return .Err(.Heap { err: he }),
+                    }
+                    label_bind_pending(mut labels, mut pending_labels, prealloc)
+                }
+                frames.push(ElcFrame { kind: .Prefix, head: prealloc, tail: sym_val, state: 0 })
+                continue
+            } else if b == '#' {
+                if pos + 1 >= n { return .Err(.UnexpectedEof { offset: pos }) }
+                let c = src[pos + 1]
+                if c == '[' {
+                    pos += 2
+                    let prealloc = runtime.value.V_NIL
+                    if !pending_labels.is_empty() {
+                        let empty_c: Vec<u64> = Vec.new()
+                        prealloc = match vm.alloc_veclike(move runtime.pool.VecLikeData.Closure(empty_c)) {
+                            .Ok(v) => v,
+                            .Err(he) => return .Err(.Heap { err: he }),
+                        }
+                        label_bind_pending(mut labels, mut pending_labels, prealloc)
+                    }
+                    frames.push(ElcFrame { kind: .ByteCode, head: prealloc, tail: vec_buf.len(), state: 0 })
+                    continue
+                } else if c == '$' {
+                    pos += 2
+                    val = load_file_val
+                } else if c == '\'' {
+                    pos += 2
+                    let sym_val = runtime.symbol.sym_val_of(runtime.symbol.SYM_FUNCTION)
+                    let prealloc = runtime.value.V_NIL
+                    if !pending_labels.is_empty() {
+                        prealloc = match vm.alloc_cons(sym_val, runtime.value.V_NIL) {
+                            .Ok(cc) => cc,
+                            .Err(he) => return .Err(.Heap { err: he }),
+                        }
+                        label_bind_pending(mut labels, mut pending_labels, prealloc)
+                    }
+                    frames.push(ElcFrame { kind: .Prefix, head: prealloc, tail: sym_val, state: 0 })
+                    continue
+                } else if c == 's' {
+                    if pos + 2 >= n || src[pos + 2] != '(' {
+                        return .Err(.InvalidSyntax { detail: "invalid-#s-syntax", offset: pos })
+                    }
+                    pos += 3
+                    let prealloc = runtime.value.V_NIL
+                    if !pending_labels.is_empty() {
+                        let empty_r: Vec<u64> = Vec.new()
+                        prealloc = match vm.alloc_veclike(move runtime.pool.VecLikeData.Record(empty_r)) {
+                            .Ok(rv) => rv,
+                            .Err(he) => return .Err(.Heap { err: he }),
+                        }
+                        label_bind_pending(mut labels, mut pending_labels, prealloc)
+                    }
+                    frames.push(ElcFrame { kind: .Record, head: prealloc, tail: vec_buf.len(), state: 0 })
+                    continue
+                } else if c == '(' {
+                    // Propertized string `#("str" beg end props ...)`
+                    pos += 2
+                    let pbase = prop_pending.len().to_u8()
+                    if !pending_labels.is_empty() {
+                        prop_pending.reserve(pending_labels.len())
+                        for li in 0..pending_labels.len() {
+                            prop_pending.push(pending_labels[li])
+                        }
+                        pending_labels.clear()
+                    }
+                    frames.push(ElcFrame { kind: .PropStr, head: runtime.value.V_NIL, tail: vec_buf.len(), state: pbase })
+                    continue
+                } else if c == '^' {
+                    // Char-table `#^[...]` or sub-char-table `#^^[...]`
+                    let p2 = pos + 2
+                    if p2 < n && src[p2] == '^' {
+                        p2 += 1
+                        if p2 >= n || src[p2] != '[' {
+                            return .Err(.InvalidSyntax { detail: "invalid-#^^-syntax", offset: pos })
+                        }
+                        pos = p2 + 1
+                        let prealloc = runtime.value.V_NIL
+                        if !pending_labels.is_empty() {
+                            let empty_v: Vec<u64> = Vec.new()
+                            prealloc = match vm.alloc_vector(move empty_v) {
+                                .Ok(v) => v,
+                                .Err(he) => return .Err(.Heap { err: he }),
+                            }
+                            label_bind_pending(mut labels, mut pending_labels, prealloc)
+                        }
+                        frames.push(ElcFrame { kind: .Vector, head: prealloc, tail: vec_buf.len(), state: 0 })
+                        continue
+                    }
+                    if p2 >= n || src[p2] != '[' {
+                        return .Err(.InvalidSyntax { detail: "invalid-#^-syntax", offset: pos })
+                    }
+                    pos = p2 + 1
+                    let prealloc = runtime.value.V_NIL
+                    if !pending_labels.is_empty() {
+                        let empty_r: Vec<u64> = Vec.new()
+                        prealloc = match vm.alloc_veclike(move runtime.pool.VecLikeData.Record(empty_r)) {
+                            .Ok(rv) => rv,
+                            .Err(he) => return .Err(.Heap { err: he }),
+                        }
+                        label_bind_pending(mut labels, mut pending_labels, prealloc)
+                    }
+                    frames.push(ElcFrame { kind: .CharTable, head: prealloc, tail: vec_buf.len(), state: 0 })
+                    continue
+                } else if c == '_' {
+                    // Shorthand / symbol `#_foo` -> read symbol after `#_`
+                    pos += 2
+                    match runtime.reader.read_from_bytes(mut vm, src, pos) {
+                        .Ok(rr) => { val = rr.0; pos = rr.1 },
+                        .Err(he) => return .Err(.Heap { err: he }),
+                    }
+                } else if c == '&' {
+                    // Bool-vector `#&N"..."` (requires at least 1 digit for N)
+                    pos += 2
+                    let dstart = pos
+                    while pos < n && is_digit_byte(src[pos]) {
+                        pos += 1
+                    }
+                    if pos == dstart || pos >= n || src[pos] != '"' {
+                        return .Err(.InvalidSyntax { detail: "invalid-bool-vector", offset: pos })
+                    }
+                    match runtime.reader.read_from_bytes(mut vm, src, pos) {
+                        .Ok(sr) => { val = sr.0; pos = sr.1 },
+                        .Err(he) => return .Err(.Heap { err: he }),
+                    }
+                } else if is_digit_byte(c) {
+                    let lstart = pos
+                    let p = pos + 1
+                    let num: u64 = 0
+                    while p < n && is_digit_byte(src[p]) {
+                        let d = (src[p] - '0').to_u64()
+                        if num > (std.u64.MAX - d) / 10 {
+                            return .Err(.InvalidSyntax { detail: "read-label-overflow", offset: lstart })
+                        }
+                        num = num * 10 + d
+                        p += 1
+                    }
+                    if p >= n { return .Err(.UnexpectedEof { offset: p }) }
+                    let term = src[p]
+                    if term == '=' {
+                        pos = p + 1
+                        pending_labels.push(num)
+                        continue
+                    } else if term == '#' {
+                        pos = p + 1
+                        let .Some(resolved) = label_lookup(labels, num) else {
+                            return .Err(.InvalidSyntax { detail: "unknown-read-label", offset: lstart })
+                        }
+                        val = resolved
+                    } else if term == 'r' || term == 'R' {
+                        match runtime.reader.read_from_bytes(mut vm, src, pos) {
+                            .Ok(rr) => { val = rr.0; pos = rr.1 },
+                            .Err(he) => return .Err(.Heap { err: he }),
+                        }
+                    } else {
+                        return .Err(.InvalidSyntax { detail: "invalid-hash-syntax", offset: lstart })
+                    }
+                } else {
+                    // Delegate `#:`, `##`, `#x`, `#o`, `#b` to `runtime.reader`
+                    match runtime.reader.read_from_bytes(mut vm, src, pos) {
+                        .Ok(rr) => { val = rr.0; pos = rr.1 },
+                        .Err(he) => return .Err(.Heap { err: he }),
+                    }
+                }
+            } else {
+                // Delegate strings (`"`), char literals (`?`), numbers & symbols directly to `runtime.reader`
+                match runtime.reader.read_from_bytes(mut vm, src, pos) {
+                    .Ok(rr) => { val = rr.0; pos = rr.1 },
+                    .Err(he) => return .Err(.Heap { err: he }),
+                }
+            }
+        }
+
+        if !pending_labels.is_empty() {
+            label_bind_pending(mut labels, mut pending_labels, val)
+        }
+
+        while !frames.is_empty() {
+            let top = frames.len() - 1
+            let kind = frames[top].kind
+            if kind == .Prefix {
+                let pf = frames[top]
+                frames.truncate(top)
+                let inner = match vm.alloc_cons(val, runtime.value.V_NIL) {
+                    .Ok(c) => c,
+                    .Err(he) => return .Err(.Heap { err: he }),
+                }
+                if pf.head != runtime.value.V_NIL {
+                    vm.cons[runtime.value.as_cons_idx(pf.head)].cdr = inner
+                    val = pf.head
+                } else {
+                    val = match vm.alloc_cons(pf.tail, inner) {
+                        .Ok(c) => c,
+                        .Err(he) => return .Err(.Heap { err: he }),
+                    }
+                }
+            } else if kind == .List {
+                let st = frames[top].state
+                if st == LIST_START {
+                    if frames[top].head != runtime.value.V_NIL {
+                        vm.cons[runtime.value.as_cons_idx(frames[top].head)].car = val
+                        frames[top].tail = frames[top].head
+                        frames[top].state = LIST_ELEMS
+                        break
+                    }
+                    let cell = match vm.alloc_cons(val, runtime.value.V_NIL) {
+                        .Ok(c) => c,
+                        .Err(he) => return .Err(.Heap { err: he }),
+                    }
+                    frames[top].head = cell
+                    frames[top].tail = cell
+                    frames[top].state = LIST_ELEMS
+                } else if st == LIST_ELEMS {
+                    let cell = match vm.alloc_cons(val, runtime.value.V_NIL) {
+                        .Ok(c) => c,
+                        .Err(he) => return .Err(.Heap { err: he }),
+                    }
+                    vm.cons[runtime.value.as_cons_idx(frames[top].tail)].cdr = cell
+                    frames[top].tail = cell
+                } else if st == LIST_AFTER_DOT {
+                    vm.cons[runtime.value.as_cons_idx(frames[top].tail)].cdr = val
+                    frames[top].state = LIST_DONE_DOT
+                } else {
+                    return .Err(.InvalidSyntax { detail: "invalid-dotted-list", offset: pos })
+                }
+                break
+            } else {
+                vec_buf.push(val)
+                break
+            }
+        }
+        if frames.is_empty() {
+            return .Ok((val, pos))
+        }
+    }
+    .Err(.UnexpectedEof { offset: pos })
+}
+
+// =========================================================================
+// Full `.elc` File Parsing & Loading
+// =========================================================================
+
+/// Parses an entire `.elc` byte buffer: validates header, reads all top-level forms
+/// and records all `#@N` lazy docstring offsets.
+pub fn parse_elc_file(mut vm: runtime.gc.Vm, data: [u8], filename: str) -> Result<ElcFile, ElcError> {
+    let hdr = parse_elc_header(data)?
+    let load_file_val = if filename.is_empty() {
+        runtime.value.V_NIL
+    } else {
+        match vm.alloc_bytes(filename, true) {
+            .Ok(sv) => sv,
+            .Err(he) => return .Err(.Heap { err: he }),
+        }
+    }
+    let forms: Vec<u64> = Vec.with_capacity(16)
+    let lazy_docs: Vec<LazyDocEntry> = Vec.with_capacity(16)
+    let pos = hdr.body_offset
+    let n = data.len()
+    while pos < n {
+        let sk = skip_elc_ws_and_comments(data, pos, mut lazy_docs)?
+        pos = sk.0
+        if sk.1 || pos >= n {
+            break
+        }
+        let rr = read_elc_form(mut vm, data, pos, load_file_val, mut lazy_docs)?
+        forms.push(rr.0)
+        pos = rr.1
+    }
+    .Ok(ElcFile { header: hdr, forms: forms, lazy_docs: lazy_docs })
+}
+
+/// Evaluates a top-level `.elc` form, preserving full `runtime.control.Control`
+/// (`.Ok`, `.Signal`, `.Throw`, `.Quit`, `.Exit`) for `runtime.load` (NEW-M3).
+pub fn eval_elc_form_ctrl(mut rt: runtime.gc.Vm, form: u64) -> Result<runtime.control.Control, ElcError> needs { std.sys.Fs } {
+    if !runtime.value.is_cons(form) {
+        return .Ok(runtime.eval.eval(mut rt, form))
+    }
+
+    let head = rt.car_fast(form)
+    let args = rt.cdr_fast(form)
+
+    // `(defalias 'name #[...] [doc])` or `(fset 'name #[...])`
+    if sym_name_eq(rt, head, "defalias") || sym_name_eq(rt, head, "fset") {
+        if !runtime.value.is_cons(args) {
+            return .Err(.InvalidSyntax { detail: "malformed-defalias", offset: 0 })
+        }
+        let sym_expr = rt.car_fast(args)
+        let rest = rt.cdr_fast(args)
+        if !runtime.value.is_cons(rest) {
+            return .Err(.InvalidSyntax { detail: "malformed-defalias", offset: 0 })
+        }
+        let def_expr = rt.car_fast(rest)
+        let sym_val = match eval_elc_form_ctrl(mut rt, sym_expr)? {
+            .Ok(v) => v,
+            other => return .Ok(other),
+        }
+        let def_val = if runtime.bytecode.is_bytecode_closure(rt, def_expr) {
+            def_expr
+        } else {
+            match eval_elc_form_ctrl(mut rt, def_expr)? {
+                .Ok(v) => v,
+                other => return .Ok(other),
+            }
+        }
+        // Validate bytecode object BEFORE installing it into `rt.syms`, keeping `(macro . #[...])` intact!
+        let is_macro = false
+        let check_val = def_val
+        if runtime.value.is_cons(def_val) && sym_name_eq(rt, rt.car_fast(def_val), "macro") {
+            is_macro = true
+            check_val = rt.cdr_fast(def_val)
+        }
+        if runtime.bytecode.is_bytecode_closure(rt, check_val) {
+            let obj = ByteCodeObj.from_lisp_val(rt, check_val)?
+            validate_bytecode_obj(rt, obj)?
+        }
+        let installed = match runtime.obarray.fset(mut rt, sym_val, def_val, is_macro) {
+            .Ok(v) => v,
+            .Err(he) => return .Err(.Heap { err: he }),
+        }
+        let rest2 = rt.cdr_fast(rest)
+        if runtime.value.is_cons(rest2) {
+            let doc_val = match eval_elc_form_ctrl(mut rt, rt.car_fast(rest2))? {
+                .Ok(v) => v,
+                other => return .Ok(other),
+            }
+            if doc_val != runtime.value.V_NIL {
+                if runtime.obarray.intern_str(mut rt, "function-documentation") is .Ok(doc_key) {
+                    let arg_base = rt.arg_stack.len()
+                    rt.arg_stack.push(sym_val)
+                    rt.arg_stack.push(doc_key)
+                    rt.arg_stack.push(doc_val)
+                    let _ = runtime.subr_data.dispatch(mut rt, 135, arg_base, 3)
+                    rt.arg_stack.truncate(arg_base)
+                }
+            }
+        }
+        return .Ok(.Ok(installed))
+    }
+
+    // `(byte-code bytestr consts maxdepth)`
+    if sym_name_eq(rt, head, "byte-code") {
+        if !runtime.value.is_cons(args) {
+            return .Err(.InvalidByteCodeObject { detail: "missing-byte-code-args" })
+        }
+        let b_expr = rt.car_fast(args)
+        let r1 = rt.cdr_fast(args)
+        if !runtime.value.is_cons(r1) {
+            return .Err(.InvalidByteCodeObject { detail: "missing-byte-code-consts" })
+        }
+        let c_expr = rt.car_fast(r1)
+        let r2 = rt.cdr_fast(r1)
+        if !runtime.value.is_cons(r2) {
+            return .Err(.InvalidByteCodeObject { detail: "missing-byte-code-maxdepth" })
+        }
+        let m_expr = rt.car_fast(r2)
+        let b_val = match eval_elc_form_ctrl(mut rt, b_expr)? {
+            .Ok(v) => v,
+            other => return .Ok(other),
+        }
+        let c_val = match eval_elc_form_ctrl(mut rt, c_expr)? {
+            .Ok(v) => v,
+            other => return .Ok(other),
+        }
+        let m_val = match eval_elc_form_ctrl(mut rt, m_expr)? {
+            .Ok(v) => v,
+            other => return .Ok(other),
+        }
+        if !runtime.value.is_str(b_val) || !runtime.value.is_veclike(c_val) || !runtime.value.is_fix(m_val) {
+            return .Err(.InvalidByteCodeObject { detail: "invalid-byte-code-arg-types" })
+        }
+        let md_i = runtime.value.as_fix(m_val)
+        if md_i < 0 || md_i > 1048576 {
+            return .Err(.InvalidByteCodeObject { detail: "maxdepth-out-of-range" })
+        }
+        let bsi = runtime.value.as_idx(b_val)
+        let cvi = runtime.value.as_idx(c_val)
+        if bsi >= rt.strings.len() || !rt.strings[bsi].alive || cvi >= rt.veclikes.len() {
+            return .Err(.InvalidByteCodeObject { detail: "invalid-byte-code-object" })
+        }
+        let raw_bytes = rt.strings[bsi].bytes.clone()
+        let const_elems: Vec<u64> = match rt.veclikes[cvi] {
+            .Vector(ce) => ce.clone(),
+            _ => return .Err(.InvalidByteCodeObject { detail: "constants-not-vector" }),
+        }
+        return match runtime.bytecode.decode_bytecode(raw_bytes.view_of(), const_elems.view_of(), md_i.to_u32()) {
+            .Ok(q) => .Ok(runtime.bytecode.exec_bytecode(mut rt, q, [])),
+            .Err(be) => .Err(.BytecodeValidation { err: be }),
+        }
+    }
+
+    // `(progn ...)`
+    if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_PROGN) {
+        let out = runtime.value.V_NIL
+        let cur = args
+        while runtime.value.is_cons(cur) {
+            match eval_elc_form_ctrl(mut rt, rt.car_fast(cur))? {
+                .Ok(v) => { out = v },
+                other => return .Ok(other),
+            }
+            cur = rt.cdr_fast(cur)
+        }
+        return .Ok(.Ok(out))
+    }
+
+    // General top-level form (including `(provide 'feature)` -> subr 529!): delegate to `runtime.eval.eval`
+    .Ok(runtime.eval.eval(mut rt, form))
+}
+
+priv fn eval_elc_form(mut rt: runtime.gc.Vm, form: u64) -> Result<u64, ElcError> needs { std.sys.Fs } {
+    match eval_elc_form_ctrl(mut rt, form)? {
+        .Ok(v) => .Ok(v),
+        .Signal { sym, data } => .Err(.EvalSignal { sym: sym, data: data }),
+        .Throw { tag, .. } => .Err(.EvalSignal { sym: runtime.symbol.SYM_NO_CATCH, data: tag }),
+        .Quit => .Err(.EvalSignal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }),
+        .Exit(code) => .Err(.EvalSignal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.mk_fix(code.to_i64()) }),
+    }
+}
+
+/// Public top-level `.elc` form evaluator (used by `runtime.load` on `;ELC` files).
+pub fn eval_elc_form_pub(mut rt: runtime.gc.Vm, form: u64) -> Result<u64, ElcError> needs { std.sys.Fs } {
+    eval_elc_form(mut rt, form)
+}
+
+/// Parses, validates, and loads an `.elc` byte buffer into `rt` (installing `defalias`/`fset`
+/// bytecode definitions and evaluating top-level forms with all parsed forms rooted across GC).
+pub fn load_elc(mut rt: runtime.gc.Vm, data: [u8], filename: str) -> Result<ElcFile, ElcError> needs { std.sys.Fs } {
+    let parsed = parse_elc_file(mut rt, data, filename)?
+    let root_mark = rt.roots_stack.len()
+    for i in 0..parsed.forms.len() {
+        rt.root_push(.Stack, parsed.forms[i])
+    }
+    for i in 0..parsed.forms.len() {
+        match eval_elc_form(mut rt, parsed.forms[i]) {
+            .Ok(_) => (),
+            .Err(e) => {
+                rt.roots_stack.truncate(root_mark)
+                return .Err(e)
+            },
+        }
+    }
+    rt.roots_stack.truncate(root_mark)
+    .Ok(parsed)
+}
