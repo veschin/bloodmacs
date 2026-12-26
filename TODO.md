@@ -44,7 +44,7 @@
 - [ ] 21 Процессы, PTY (`pkg/pty`), пайпы, сокеты (`Poll`/`Uring`), системный TLS и таймеры -- `tasks/21-process-pty-net-tls-timers.md` -- G19 -> G21 -- `scenarios/21-process-pty-net-tls-timers.feature`
 - [ ] 22 Полные кодировки, Unicode (`bidi`/normalization/categories), CCL и локали -- `tasks/22-codings-unicode-ccl-locales.md` -- G20 -> G22 -- `scenarios/22-codings-unicode-ccl-locales.feature`
 - [ ] 23 Полный файловый слой: `file-name-handlers`, TRAMP-примитивы, `file-notify` и архивы -- `tasks/23-full-file-layer-tramp-notify.md` -- G21, G22 -> G23 -- `scenarios/23-full-file-layer-tramp-notify.feature`
-- [ ] 24 Нативные форматы на Blood `std`/`pkg`: JSON, XML, zlib/gzip, SQLite под Elisp API -- `tasks/24-formats-parsers-native.md` -- G20 -> G24 -- `scenarios/24-formats-parsers-native.feature`
+- [x] 24 Нативные форматы на Blood `std`/`pkg`: JSON, XML, zlib/gzip, SQLite под Elisp API -- `tasks/24-formats-parsers-native.md` -- G20 -> G24 -- `scenarios/24-formats-parsers-native.feature`
 - [ ] 25 Динамические модули C ABI (`emacs-module.h`) через Blood FFI -- `tasks/25-dynamic-modules-abi.md` -- G20 -> G25 -- `scenarios/25-dynamic-modules-abi.feature`
 - [ ] 26 Пакеты: `package.el`, `use-package`, `straight.el`, `autoloads` и `load-path` -- `tasks/26-packages-ecosystem.md` -- G23, G24, G25 -> G26 -- `scenarios/26-packages-ecosystem.feature`
 - [ ] 27 Doom Emacs без правок Doom: `install`/`sync`/`doctor` и модули (ДО порта Lisp!) -- `tasks/27-doom-emacs-unmodified.md` -- G26 -> G27 -- `scenarios/27-doom-emacs-unmodified.feature`

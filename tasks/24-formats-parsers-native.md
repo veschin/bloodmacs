@@ -2,7 +2,7 @@
 id: "24"
 title: "Нативные форматы на Blood `std`/`pkg`: JSON, XML, zlib/gzip, SQLite под Elisp API"
 priority: "P1"
-status: pending
+status: done
 depends_on: ["G20"]
 gate_out: "G24"
 tz: ["FR-05", "FR-11", "NFR-01", "NFR-02", "NFR-03", "NFR-09", "NFR-10"]
@@ -36,4 +36,15 @@ G24: `json`/`xml`/`decompress`/`sqlite` ERT зелёные, `bench-gate` < 1,0x 
 
 ## Verification evidence
 
-- pending
+
+- **Tests:** `255/255` workspace tests PASS (`10/10` `libs_formats_tests` covering bad-paths, happy-paths, live differential checks vs frozen GNU Emacs 32.0.50 `json.c`/`libxml2`/`zlib`/`libsqlite3`, and full regression tests for all 9 audit findings), `0` lint findings.
+- **Honest NFR-03 `bench-gate` (60/60 PASS, `--planted-slow` exit `2`, `leaked_tmp=0`):**
+  - `json_parse_10mb` (exact same 10 MiB JSON array): **16,636 us vs 21,643 us C `json.c` (76%, 1.30× faster)**.
+  - `xml_parse_10mb` (exact same 10 MiB XML doc): **31,965 us vs 91,706 us C `libxml2` (34%, 2.87× faster)**.
+  - `zlib_decomp_10mb` (exact same 10 MiB gzip via `zlib-decompress-region` on unibyte buffer): **4,298 us vs 4,644 us C `libz` (92%, 1.08× faster)**.
+  - `sqlite_select_100k` (100k indexed point SELECTs): **41,426 us vs 104,168 us C `libsqlite3` (39%, 2.51× faster)**.
+  - Memory: `eval_rss_kib = 4,516 KiB` (`< 16,384 KiB`), `post_gc_rss_kib = 46,732 KiB` vs `118,548 KiB` Emacs C (`2.5×` lower).
+- **Independent Adversarial Audit:** `VERDICT: ACCEPT` (`616434bd`, 0 Critical / 0 Major / 0 Minor remaining after fixing SQLite SIGFPE/overflow/UPDATE constraints/UNIQUE index/atomic fsync, JSON token boundaries/±Inf/bare `:`, XML multi-node HTML fragment, zlib partial header validation, and apples-to-apples `zlib_decompress_region`).
+- **Clean verification passes:** 2 consecutive clean passes (`blood check`, `0` lint, `255/255` tests, `60/60` `bench_gate` PASS, `--planted-slow` exit `2`, `leaked_tmp=0`).
+- blood check && blood test && ./artifacts/tools/bench_gate | 255/255 tests PASS, 0 lint, 60/60 bench_gate PASS (json 16.6ms vs 22.5ms 74%, xml 32.2ms vs 93.2ms 34%, zlib 4.28ms vs 4.67ms 91%, sqlite 41.6ms vs 105.1ms 39%), planted_rc=2, leaked_tmp=0 | Linux x86-64
+
