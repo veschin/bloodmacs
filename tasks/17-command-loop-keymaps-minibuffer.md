@@ -2,7 +2,7 @@
 id: "17"
 title: "Командный цикл, keymaps, `interactive`, минибуфер и completion"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G15", "G16"]
 gate_out: "G17"
 tz: ["FR-06", "NFR-01", "NFR-03", "NFR-04", "NFR-10"]
@@ -36,4 +36,9 @@ G17: `keymap`/`minibuf`/`keyboard` ERT + скриптованные интера
 
 ## Verification evidence
 
-- pending
+
+- `blood check && blood lint tests/ui-input && blood test` -> `ok: check`, `0 lint findings` across `ui/{keymap,keyboard,minibuf}` and `tests/ui-input`, `164/164 PASS` (27 Task 17 tests incl. live GNU Emacs 32.0.50 differential oracle parity for keymap cycles/inheritance/`BINDING_NIL` vs `remove_key`/prefix merging/`overriding-local-map` vs `overriding-terminal-local-map`, `safe_run_hooks` error removal, `command_loop_step`, `call_interactively` `"p"/"P"/"r"/"R"/"s"/"f"/"b"` + expression specs, `ESC -> Meta` at arbitrary depth, Unicode `try-completion`/`all-completions`/`test-completion`, empty `RET`, and recursive minibuffer `C-g` recovery).
+- `./artifacts/tools/bench_gate` -> `GATE: PASS` (`43/43` workloads strictly `< 1.0x` vs byte-compiled GNU Emacs 32.0.50): `lookup_key_100k = 540 us vs 6,843 us (7%, 12.7x)`, `all_completions_20k = 401 us vs 2,484 us (16%, 6.2x, 20k >30B heap command names)`, `post_gc_rss = 46.9 vs 118.0 MiB`; `--planted-slow` exits `2`.
+- Independent adversarial RDD review (`29bc2619`): 4 Critical + 6 Major + 5 Minor defects fixed and re-audited -> `VERDICT: ACCEPT`; 2 consecutive clean passes verified; `.agents/skills/emacs-parity/SKILL.md` Section 8 updated.
+- blood check && blood lint tests/ui-input && blood test && ./artifacts/tools/bench_gate | 164/164 PASS, 0 lint, 43/43 bench_gate PASS (lookup_key_100k 7%, all_completions_20k 16%, RSS 46.9 vs 115.5 MiB) | P0.C command loop, keymaps, interactive & minibuffer complete
+

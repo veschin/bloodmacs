@@ -1,0 +1,731 @@
+namespace ui.minibuf
+
+// GNU Emacs 32-compatible recursive minibuffer state, completion engine
+// (`try-completion`, `all-completions`, `test-completion`), history navigation,
+// and panic/quit-safe recursive entry/exit guards (`minibuf.c`).
+
+@derive(Eq, Show)
+pub enum CompletionResult {
+    Exact
+    Unique(str)
+    CommonPrefix(str)
+    NoMatch
+}
+
+@derive(Copy, Eq, Show)
+pub enum MinibufAbort {
+    Quit
+    Eof
+}
+
+pub struct MinibufferState {
+    pub depth: u32
+    pub prompt: str
+    pub input: Vec<u8>
+    pub point: u64
+    pub history: Vec<str>
+    pub hist_idx: u64
+    pub saved_draft: Vec<u8>
+}
+
+/// Saved outer minibuffer frame returned by `enter_minibuf` and consumed by `exit_minibuf`.
+/// Pair with `defer ui.minibuf.exit_minibuf(mut mb, move saved)` to guarantee `depth`
+/// restoration on normal exit, `C-g` quit, or error unwind.
+pub struct MinibufferFrame {
+    pub prev_prompt: str
+    pub prev_input: Vec<u8>
+    pub prev_point: u64
+    pub prev_hist_idx: u64
+    pub prev_draft: Vec<u8>
+}
+
+pub fn MinibufferState.new() -> MinibufferState {
+    MinibufferState {
+        depth: 0,
+        prompt: "",
+        input: Vec.with_capacity(64),
+        point: 0,
+        history: Vec.new(),
+        hist_idx: 0,
+        saved_draft: Vec.new(),
+    }
+}
+
+pub fn minibuffer_depth(mb: MinibufferState) -> u32 {
+    mb.depth
+}
+
+pub fn minibuffer_contents(mb: MinibufferState) -> str {
+    std.text.from_utf8_lossy(mb.input)
+}
+
+// =========================================================================
+// Recursive Minibuffer Entry / Exit Guards (C-g & Error Unwind Safe)
+// =========================================================================
+
+/// Enter a (possibly recursive) minibuffer level: saves outer prompt/input/point/hist_idx,
+/// increments `mb.depth`, and initializes the active prompt and initial input.
+pub fn enter_minibuf(mut mb: MinibufferState, prompt: str, initial: str) -> MinibufferFrame {
+    let saved = MinibufferFrame {
+        prev_prompt: mb.prompt.clone(),
+        prev_input: mb.input.clone(),
+        prev_point: mb.point,
+        prev_hist_idx: mb.hist_idx,
+        prev_draft: mb.saved_draft.clone(),
+    }
+    mb.depth += 1
+    mb.prompt = prompt.clone()
+    mb.input = std.bytes.of_str(initial)
+    mb.point = mb.input.len()
+    mb.hist_idx = mb.history.len()
+    mb.saved_draft.clear()
+    saved
+}
+
+/// Exit the current minibuffer level: restores outer frame and decrements `mb.depth`
+/// (saturating at 0). Safe to call from `defer` on normal return, `C-g` quit, or error.
+pub fn exit_minibuf(mut mb: MinibufferState, move saved: MinibufferFrame) {
+    let MinibufferFrame { prev_prompt, prev_input, prev_point, prev_hist_idx, prev_draft } = move saved
+    if mb.depth > 0 {
+        mb.depth -= 1
+    }
+    mb.prompt = prev_prompt
+    mb.input = prev_input
+    mb.point = prev_point
+    let hlen = mb.history.len()
+    mb.hist_idx = if prev_hist_idx <= hlen { prev_hist_idx } else { hlen }
+    mb.saved_draft = prev_draft
+}
+
+/// Abort the current minibuffer level (e.g. on `C-g`), guaranteeing `depth` decrement
+/// and restoration of the enclosing minibuffer frame.
+pub fn abort_minibuf(mut mb: MinibufferState, move saved: MinibufferFrame) {
+    exit_minibuf(mut mb, move saved)
+}
+
+/// Scoped recursive minibuffer guard: runs `body` inside an entered minibuffer frame and
+/// guarantees `exit_minibuf` runs on every structured exit (return, `fail`, `?`, or `C-g`).
+pub fn with_minibuf<T>(
+    mut mb: MinibufferState,
+    prompt: str,
+    initial: str,
+    body: (mut MinibufferState) -> T fails E,
+) -> T fails E {
+    let saved = enter_minibuf(mut mb, prompt, initial)
+    defer exit_minibuf(mut mb, move saved)
+    body(mut mb)?
+}
+
+// =========================================================================
+// Fast Single-Pass GNU Emacs 32 Completion (`try_completion`, `all_completions`, `test_completion`)
+// =========================================================================
+
+@inline(always)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+@inline(always)
+priv fn str_is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128 { return false }
+    }
+    true
+}
+
+priv fn has_prefix_ci(cand: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    let clen = cand.len()
+    if plen == 0 { return true }
+    let pi: u64 = 0
+    let ci: u64 = 0
+    while pi < plen {
+        if ci >= clen { return false }
+        let pb = prefix.byte(pi)
+        let cb = cand.byte(ci)
+        if pb < 128 && cb < 128 {
+            if ascii_lower(cb) != ascii_lower(pb) { return false }
+            pi += 1
+            ci += 1
+        } else {
+            let pd = editor.casefiddle.decode_utf8(prefix, pi)
+            let cd = editor.casefiddle.decode_utf8(cand, ci)
+            if pd.1 == 0 || cd.1 == 0 { return false }
+            if editor.casefiddle.case_fold_char(cd.0) != editor.casefiddle.case_fold_char(pd.0) {
+                return false
+            }
+            pi += pd.1
+            ci += cd.1
+        }
+    }
+    true
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    let alen = a.len()
+    let blen = b.len()
+    let ai: u64 = 0
+    let bi: u64 = 0
+    while ai < alen && bi < blen {
+        let ab = a.byte(ai)
+        let bb = b.byte(bi)
+        if ab < 128 && bb < 128 {
+            if ascii_lower(ab) != ascii_lower(bb) { return false }
+            ai += 1
+            bi += 1
+        } else {
+            let ad = editor.casefiddle.decode_utf8(a, ai)
+            let bd = editor.casefiddle.decode_utf8(b, bi)
+            if ad.1 == 0 || bd.1 == 0 { return false }
+            if editor.casefiddle.case_fold_char(ad.0) != editor.casefiddle.case_fold_char(bd.0) {
+                return false
+            }
+            ai += ad.1
+            bi += bd.1
+        }
+    }
+    ai == alen && bi == blen
+}
+
+@inline(always)
+priv fn common_len_cs(a: str, b: str, start: u64, limit: u64) -> u64 {
+    let max_n = if limit < b.len() { limit } else { b.len() }
+    let i = start
+    while i < max_n && a.byte(i) == b.byte(i) {
+        i += 1
+    }
+    i
+}
+
+/// Computes longest case-insensitive common prefix byte-length in `a` (`<= limit`) matching `b`.
+priv fn common_len_ci(a: str, b: str, limit: u64) -> u64 {
+    let alen = if limit < a.len() { limit } else { a.len() }
+    let blen = b.len()
+    let ai: u64 = 0
+    let bi: u64 = 0
+    while ai < alen && bi < blen {
+        let ab = a.byte(ai)
+        let bb = b.byte(bi)
+        if ab < 128 && bb < 128 {
+            if ascii_lower(ab) != ascii_lower(bb) { break }
+            ai += 1
+            bi += 1
+        } else {
+            let ad = editor.casefiddle.decode_utf8(a, ai)
+            let bd = editor.casefiddle.decode_utf8(b, bi)
+            if ad.1 == 0 || bd.1 == 0 { break }
+            if editor.casefiddle.case_fold_char(ad.0) != editor.casefiddle.case_fold_char(bd.0) {
+                break
+            }
+            ai += ad.1
+            bi += bd.1
+        }
+    }
+    ai
+}
+
+/// Exact GNU Emacs 32 `try-completion` (`minibuf.c:1779-1820`):
+/// - `.NoMatch`: no candidate matches `prefix`.
+/// - `.Exact`: all matching candidates are byte-identical to `prefix` (Emacs `t`).
+/// - `.Unique(s)`: unique distinct matching candidate (differs from `prefix` by extension or case).
+/// - `.CommonPrefix(s)`: multiple distinct matches (including case-distinct matches under `ignore_case`);
+///   prefers a candidate matching `prefix` case-sensitively when `ignore_case == true`.
+pub fn try_completion(prefix: str, candidates: [str], ignore_case: bool) -> CompletionResult {
+    let plen = prefix.len()
+    let n = candidates.len()
+    let has_match = false
+    let best_idx: u64 = 0
+    let best_matches_prefix_cs = false
+    let common_len: u64 = 0
+    let multiple_distinct = false
+
+    if !ignore_case {
+        if plen > 0 {
+            let p0 = prefix.byte(0)
+            for i in 0..n {
+                if candidates[i].len() >= plen && candidates[i].byte(0) == p0 && candidates[i].starts_with(prefix) {
+                    if !has_match {
+                        has_match = true
+                        best_idx = i
+                        common_len = candidates[i].len()
+                    } else if candidates[i] != candidates[best_idx] {
+                        multiple_distinct = true
+                        common_len = common_len_cs(candidates[best_idx], candidates[i], plen, common_len)
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                if !has_match {
+                    has_match = true
+                    best_idx = i
+                    common_len = candidates[i].len()
+                } else if candidates[i] != candidates[best_idx] {
+                    multiple_distinct = true
+                    common_len = common_len_cs(candidates[best_idx], candidates[i], 0, common_len)
+                }
+            }
+        }
+    } else {
+        let p_ascii = str_is_ascii(prefix)
+        let p0_lo: u8 = if plen > 0 { ascii_lower(prefix.byte(0)) } else { 0 }
+        for i in 0..n {
+            let matched = if plen == 0 {
+                true
+            } else if p_ascii && candidates[i].len() >= plen && candidates[i].byte(0) < 128 {
+                ascii_lower(candidates[i].byte(0)) == p0_lo && has_prefix_ci(candidates[i], prefix)
+            } else {
+                has_prefix_ci(candidates[i], prefix)
+            }
+            if matched {
+                let cs_pref = candidates[i].starts_with(prefix)
+                if !has_match {
+                    has_match = true
+                    best_idx = i
+                    best_matches_prefix_cs = cs_pref
+                    common_len = candidates[i].len()
+                } else {
+                    if candidates[i] != candidates[best_idx] {
+                        multiple_distinct = true
+                    }
+                    // Prefer a candidate that preserves `prefix`'s exact case (matching Emacs `minibuf.c:1795`)
+                    if !best_matches_prefix_cs && cs_pref {
+                        let new_cl = common_len_ci(candidates[i], candidates[best_idx], common_len)
+                        best_idx = i
+                        best_matches_prefix_cs = true
+                        common_len = new_cl
+                    } else {
+                        common_len = common_len_ci(candidates[best_idx], candidates[i], common_len)
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_match {
+        return .NoMatch
+    }
+    if !multiple_distinct {
+        if candidates[best_idx] == prefix {
+            return .Exact
+        }
+        return .Unique(candidates[best_idx].clone())
+    }
+    let safe_len = candidates[best_idx].floor_char_boundary(common_len)
+    let slice: view str = candidates[best_idx][0..safe_len]
+    .CommonPrefix(slice.to_owned())
+}
+
+/// Fast single-pass GNU Emacs 32 `all-completions` with pre-allocated output vector,
+/// zero hidden slice-element clones, hoisted first-byte filter, and full Unicode case-folding.
+pub fn all_completions(prefix: str, candidates: [str], ignore_case: bool) -> Vec<str> {
+    let n = candidates.len()
+    let plen = prefix.len()
+    if plen == 0 {
+        let out: Vec<str> = Vec.with_capacity(n)
+        for i in 0..n {
+            out.push(candidates[i].clone())
+        }
+        return out
+    }
+    let init_cap: u64 = if n < 64 { n } else { 64 }
+    let out: Vec<str> = Vec.with_capacity(init_cap)
+    if !ignore_case {
+        let p0 = prefix.byte(0)
+        for i in 0..n {
+            if candidates[i].len() >= plen && candidates[i].byte(0) == p0 && candidates[i].starts_with(prefix) {
+                out.push(candidates[i].clone())
+            }
+        }
+    } else {
+        let p_ascii = str_is_ascii(prefix)
+        let p0_lo = ascii_lower(prefix.byte(0))
+        for i in 0..n {
+            let ok = if p_ascii && candidates[i].len() >= plen && candidates[i].byte(0) < 128 {
+                ascii_lower(candidates[i].byte(0)) == p0_lo && has_prefix_ci(candidates[i], prefix)
+            } else {
+                has_prefix_ci(candidates[i], prefix)
+            }
+            if ok {
+                out.push(candidates[i].clone())
+            }
+        }
+    }
+    out
+}
+
+/// Exact GNU Emacs 32 `test-completion`: returns true iff `input` matches a candidate exactly
+/// (case-insensitively with Unicode folding when `ignore_case` is true).
+pub fn test_completion(input: str, candidates: [str], ignore_case: bool) -> bool {
+    let ilen = input.len()
+    let n = candidates.len()
+    if !ignore_case {
+        if ilen > 0 {
+            let i0 = input.byte(0)
+            for i in 0..n {
+                if candidates[i].len() == ilen && candidates[i].byte(0) == i0 && candidates[i] == input {
+                    return true
+                }
+            }
+        } else {
+            for i in 0..n {
+                if candidates[i].is_empty() {
+                    return true
+                }
+            }
+        }
+    } else {
+        if ilen > 0 {
+            let i_ascii = str_is_ascii(input)
+            let i0_lo = ascii_lower(input.byte(0))
+            for i in 0..n {
+                if i_ascii && candidates[i].len() > 0 && candidates[i].byte(0) < 128 {
+                    if candidates[i].len() == ilen && ascii_lower(candidates[i].byte(0)) == i0_lo && eq_ci(candidates[i], input) {
+                        return true
+                    }
+                } else if eq_ci(candidates[i], input) {
+                    return true
+                }
+            }
+        } else {
+            for i in 0..n {
+                if candidates[i].is_empty() {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// =========================================================================
+// Minibuffer Editing, History, `read_from_minibuffer`, and `completing_read`
+// =========================================================================
+
+priv fn insert_bytes_at(mut buf: Vec<u8>, at: u64, src: [u8]) {
+    let slen = src.len()
+    if slen == 0 { return }
+    let old_len = buf.len()
+    let pos = if at <= old_len { at } else { old_len }
+    buf.reserve(slen)
+    for _ in 0..slen {
+        buf.push(0)
+    }
+    let tail = old_len - pos
+    let i = tail
+    while i > 0 {
+        i -= 1
+        buf[pos + slen + i] = buf[pos + i]
+    }
+    for j in 0..slen {
+        buf[pos + j] = src[j]
+    }
+}
+
+priv fn delete_bytes_range(mut buf: Vec<u8>, start: u64, end: u64) {
+    if start >= end || end > buf.len() { return }
+    let delta = end - start
+    let new_len = buf.len() - delta
+    for i in start..new_len {
+        buf[i] = buf[i + delta]
+    }
+    buf.truncate(new_len)
+}
+
+@inline(always)
+priv fn is_utf8_cont(b: u8) -> bool {
+    (b & 192) == 128
+}
+
+priv fn prev_char_pos(buf: [u8], pos: u64) -> u64 {
+    if pos == 0 { return 0 }
+    let p = if pos > buf.len() { buf.len() } else { pos }
+    p -= 1
+    while p > 0 && is_utf8_cont(buf[p]) {
+        p -= 1
+    }
+    p
+}
+
+priv fn next_char_pos(buf: [u8], pos: u64) -> u64 {
+    let n = buf.len()
+    if pos >= n { return n }
+    let p = pos + 1
+    while p < n && is_utf8_cont(buf[p]) {
+        p += 1
+    }
+    p
+}
+
+pub fn set_input(mut mb: MinibufferState, text: str) {
+    mb.input = std.bytes.of_str(text)
+    mb.point = mb.input.len()
+}
+
+pub fn insert_str(mut mb: MinibufferState, s: str) {
+    let slen = s.len()
+    if slen == 0 { return }
+    insert_bytes_at(mut mb.input, mb.point, s)
+    mb.point += slen
+}
+
+pub fn insert_char(mut mb: MinibufferState, ch: u32) {
+    // Reject UTF-16 surrogates (0xD800..0xDFFF) so buffer always stays valid UTF-8.
+    if ch >= 55296 && ch <= 57343 { return }
+    if ch < 128 {
+        let b: [u8; 1] = [ch.to_u8()]
+        insert_bytes_at(mut mb.input, mb.point, b)
+        mb.point += 1
+        return
+    }
+    if ch < 2048 {
+        let b: [u8; 2] = [
+            (192 | (ch >> 6)).to_u8(),
+            (128 | (ch & 63)).to_u8(),
+        ]
+        insert_bytes_at(mut mb.input, mb.point, b)
+        mb.point += 2
+        return
+    }
+    if ch < 65536 {
+        let b: [u8; 3] = [
+            (224 | (ch >> 12)).to_u8(),
+            (128 | ((ch >> 6) & 63)).to_u8(),
+            (128 | (ch & 63)).to_u8(),
+        ]
+        insert_bytes_at(mut mb.input, mb.point, b)
+        mb.point += 3
+        return
+    }
+    if ch <= 1114111 {
+        let b: [u8; 4] = [
+            (240 | (ch >> 18)).to_u8(),
+            (128 | ((ch >> 12) & 63)).to_u8(),
+            (128 | ((ch >> 6) & 63)).to_u8(),
+            (128 | (ch & 63)).to_u8(),
+        ]
+        insert_bytes_at(mut mb.input, mb.point, b)
+        mb.point += 4
+    }
+}
+
+pub fn delete_backward_char(mut mb: MinibufferState) -> bool {
+    if mb.point == 0 { return false }
+    let prev = prev_char_pos(mb.input, mb.point)
+    delete_bytes_range(mut mb.input, prev, mb.point)
+    mb.point = prev
+    true
+}
+
+pub fn delete_forward_char(mut mb: MinibufferState) -> bool {
+    if mb.point >= mb.input.len() { return false }
+    let next = next_char_pos(mb.input, mb.point)
+    delete_bytes_range(mut mb.input, mb.point, next)
+    true
+}
+
+pub fn move_point(mut mb: MinibufferState, delta: i64) {
+    if delta < 0 {
+        let steps: u64 = if delta == std.i64.MIN { mb.input.len() } else { (-delta).to_u64() }
+        for _ in 0..steps {
+            if mb.point == 0 { break }
+            mb.point = prev_char_pos(mb.input, mb.point)
+        }
+    } else if delta > 0 {
+        let steps = delta.to_u64()
+        let limit = mb.input.len()
+        for _ in 0..steps {
+            if mb.point >= limit { break }
+            mb.point = next_char_pos(mb.input, mb.point)
+        }
+    }
+}
+
+pub fn beginning_of_line(mut mb: MinibufferState) {
+    mb.point = 0
+}
+
+pub fn end_of_line(mut mb: MinibufferState) {
+    mb.point = mb.input.len()
+}
+
+pub fn history_push(mut mb: MinibufferState, entry: str) {
+    if entry.is_empty() { return }
+    let n = mb.history.len()
+    if n == 0 || mb.history[n - 1] != entry {
+        mb.history.push(entry.clone())
+    }
+    mb.hist_idx = mb.history.len()
+}
+
+pub fn history_prev(mut mb: MinibufferState) -> bool {
+    if mb.history.is_empty() || mb.hist_idx == 0 {
+        return false
+    }
+    if mb.hist_idx == mb.history.len() {
+        mb.saved_draft = mb.input.clone()
+    }
+    mb.hist_idx -= 1
+    let item = mb.history[mb.hist_idx].clone()
+    set_input(mut mb, item)
+    true
+}
+
+pub fn history_next(mut mb: MinibufferState) -> bool {
+    let n = mb.history.len()
+    if mb.hist_idx >= n {
+        return false
+    }
+    mb.hist_idx += 1
+    if mb.hist_idx == n {
+        mb.input = mb.saved_draft.clone()
+        mb.point = mb.input.len()
+    } else {
+        let item = mb.history[mb.hist_idx].clone()
+        set_input(mut mb, item)
+    }
+    true
+}
+
+priv fn handle_minibuf_edit_key(mut mb: MinibufferState, ev: ui.keyboard.KeyEvent) {
+    let raw = ev.raw
+    if raw == ui.keyboard.KEY_DEL || raw == ui.keyboard.KEY_BS {
+        let _ = delete_backward_char(mut mb)
+    } else if raw == 4 || raw == ui.keyboard.KEY_DELETE {
+        // C-d or Delete
+        let _ = delete_forward_char(mut mb)
+    } else if raw == 1 || raw == ui.keyboard.KEY_HOME {
+        // C-a or Home
+        beginning_of_line(mut mb)
+    } else if raw == 5 || raw == ui.keyboard.KEY_END {
+        // C-e or End
+        end_of_line(mut mb)
+    } else if raw == 2 || raw == ui.keyboard.KEY_LEFT {
+        // C-b or Left
+        move_point(mut mb, -1)
+    } else if raw == 6 || raw == ui.keyboard.KEY_RIGHT {
+        // C-f or Right
+        move_point(mut mb, 1)
+    } else if raw == 16 || raw == ui.keyboard.KEY_UP || raw == (ui.keyboard.MOD_META | 'p') {
+        // C-p, Up, or M-p
+        let _ = history_prev(mut mb)
+    } else if raw == 14 || raw == ui.keyboard.KEY_DOWN || raw == (ui.keyboard.MOD_META | 'n') {
+        // C-n, Down, or M-n
+        let _ = history_next(mut mb)
+    } else if raw == 11 {
+        // C-k: kill to end of minibuffer
+        mb.input.truncate(mb.point)
+    } else if raw >= 32 && raw < 127 {
+        insert_char(mut mb, raw)
+    } else if raw >= 128 && (raw & ui.keyboard.CHAR_MASK) == raw {
+        insert_char(mut mb, raw)
+    }
+}
+
+/// Reads one minibuffer event from `q`, translating TTY `ESC <key>` into `M-<key>`
+/// (while preserving `ESC C-g` as quit and standalone `ESC` at EOF).
+priv fn read_minibuf_event(mut q: ui.keyboard.EventQueue) -> Option<ui.keyboard.KeyEvent> {
+    let .Some(ev) = q.read_event() else { return .None }
+    if ev.raw == ui.keyboard.KEY_ESC {
+        let .Some(ev2) = q.read_event() else { return .Some(ev) }
+        if ui.keyboard.is_quit_event(ev2) {
+            return .Some(ev2)
+        }
+        return .Some(ev2.with_meta())
+    }
+    .Some(ev)
+}
+
+/// Interactive/scripted `read-from-minibuffer` with `defer exit_minibuf` depth guard.
+pub fn read_from_minibuffer(
+    mut mb: MinibufferState,
+    prompt: str,
+    initial: str,
+    mut q: ui.keyboard.EventQueue,
+) -> Result<str, MinibufAbort> {
+    let saved = enter_minibuf(mut mb, prompt, initial)
+    defer exit_minibuf(mut mb, move saved)
+
+    while true {
+        let .Some(ev) = read_minibuf_event(mut q) else {
+            return .Err(.Eof)
+        }
+        if ui.keyboard.is_quit_event(ev) {
+            return .Err(.Quit)
+        }
+        if ev.raw == ui.keyboard.KEY_RET || ev.raw == ui.keyboard.KEY_LF {
+            let result = minibuffer_contents(mb)
+            history_push(mut mb, result)
+            return .Ok(result)
+        }
+        handle_minibuf_edit_key(mut mb, ev)
+    }
+    .Err(.Eof)
+}
+
+/// Options for `completing_read` (matching GNU Emacs `REQUIRE-MATCH` and `completion-ignore-case`).
+@derive(Copy, Eq, Show)
+pub struct CompletingOpts {
+    pub require_match: bool
+    pub ignore_case: bool
+}
+
+/// Interactive/scripted `completing-read` with TAB completion, `require_match` validation,
+/// Emacs empty-`RET` exit (`minibuf.c:2014-2016`), TTY `ESC -> Meta`, and guaranteed `depth`
+/// restoration via `defer exit_minibuf` on `C-g` quit or EOF.
+pub fn completing_read(
+    mut mb: MinibufferState,
+    prompt: str,
+    candidates: [str],
+    opts: CompletingOpts,
+    initial: str,
+    mut q: ui.keyboard.EventQueue,
+) -> Result<str, MinibufAbort> {
+    let require_match = opts.require_match
+    let ignore_case = opts.ignore_case
+    let saved = enter_minibuf(mut mb, prompt, initial)
+    defer exit_minibuf(mut mb, move saved)
+
+    while true {
+        let .Some(ev) = read_minibuf_event(mut q) else {
+            return .Err(.Eof)
+        }
+        if ui.keyboard.is_quit_event(ev) {
+            return .Err(.Quit)
+        }
+        if ev.raw == ui.keyboard.KEY_TAB {
+            let cur = minibuffer_contents(mb)
+            let comp = try_completion(cur, candidates, ignore_case)
+            match move comp {
+                .Unique(s) => set_input(mut mb, s),
+                .CommonPrefix(s) => set_input(mut mb, s),
+                .Exact => (),
+                .NoMatch => (),
+            }
+        } else if ev.raw == ui.keyboard.KEY_RET || ev.raw == ui.keyboard.KEY_LF {
+            let cur = minibuffer_contents(mb)
+            // GNU Emacs 32 (`minibuf.c:2014-2016`): empty RET ALWAYS exits immediately returning "" (or def)
+            if cur.is_empty() || !require_match || test_completion(cur, candidates, ignore_case) {
+                history_push(mut mb, cur)
+                return .Ok(cur)
+            }
+            let comp = try_completion(cur, candidates, ignore_case)
+            match move comp {
+                .Unique(s) => {
+                    set_input(mut mb, s)
+                    history_push(mut mb, s)
+                    return .Ok(s)
+                },
+                .CommonPrefix(s) => set_input(mut mb, s),
+                .Exact => {
+                    history_push(mut mb, cur)
+                    return .Ok(cur)
+                },
+                .NoMatch => (),
+            }
+        } else {
+            handle_minibuf_edit_key(mut mb, ev)
+        }
+    }
+    .Err(.Eof)
+}

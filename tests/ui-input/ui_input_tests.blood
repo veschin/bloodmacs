@@ -1,0 +1,1733 @@
+namespace ui_input_tests
+
+// TDD Bad-Paths-First + Happy-Path + Differential Oracle Test Suite for Task 17
+// (`tasks/17-command-loop-keymaps-minibuffer.md`, `scenarios/17-command-loop-keymaps-minibuffer.feature`)
+// Covers:
+//   - `ui.keymap`: dense/sparse keymaps, multi-key prefix chains, parent inheritance & cycle rejection,
+//     active-keymap priority (overriding -> minor -> local -> global), default bindings, `[remap]`
+//     resolution, `copy_keymap`, unbinding, and tag disjointness with `runtime.value`.
+//   - `ui.keyboard`: key events & modifiers (`C-x C-f`, `M-x`, `C-M-a`, `RET`, `TAB`, `ESC`, `<up>`,
+//     `<f1>`, `S-TAB`, UTF-8), `C-g` immediate quit, `ESC x -> M-x` translation, `parse_interactive_spec`,
+//     prefix arguments (`C-u`, `C-u C-u`, `C-u 42`, `M--`, `M-3`), `this-command`/`last-command`,
+//     `unread-command-events`, keyboard macro record/replay, and scripted command-loop dispatch.
+//   - `ui.minibuf`: `try_completion`, `all_completions`, `test_completion` (case-sensitive/insensitive
+//     + UTF-8 char boundaries), `read_from_minibuffer`, `completing_read`, recursive minibuffer
+//     entry/exit/unwind guards, history navigation (`M-p`/`M-n` & `C-p`/`C-n`/`Up`/`Down`),
+//     `C-g` abort restoring minibuffer/buffer/window state, and `read-string` / `y-or-n-p` / `yes-or-no-p`
+//     workflows.
+
+priv const EM_BIN: str = "artifacts/oracle/install/bin/emacs"
+
+priv struct EmacsRes {
+    code: i32
+    stdout: str
+    stderr: str
+}
+
+priv fn run_emacs(expr: str) -> EmacsRes needs { std.sys.Process } {
+    let cmd = std.sys.command(EM_BIN)
+    cmd.args.push("-Q")
+    cmd.args.push("--batch")
+    cmd.args.push("--eval")
+    cmd.args.push(expr.clone())
+    try {
+        let out = std.sys.Process.run(cmd)?
+        EmacsRes { code: 0, stdout: out.stdout, stderr: out.stderr }
+    } catch {
+        std.sys.Nonzero { output } => {
+            let c: i32 = match output.status {
+                .Code { code } => code.to_i32(),
+                _ => -1,
+            }
+            EmacsRes { code: c, stdout: output.stdout, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => EmacsRes { code: -2, stdout: "", stderr: "io-error" },
+    }
+}
+
+priv fn intern(mut vm: runtime.gc.Vm, name: str) -> u64 {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            runtime.value.V_NIL
+        },
+    }
+}
+
+priv fn push_ascii(mut q: ui.keyboard.EventQueue, s: str) {
+    let n = s.len()
+    q.events.reserve(n)
+    for i in 0..n {
+        q.push_event(ui.keyboard.KeyEvent.from_char(s.byte(i).to_u32()))
+    }
+}
+
+priv fn push_utf8_chars(mut q: ui.keyboard.EventQueue, s: str) {
+    for ch in s.chars() {
+        q.push_event(ui.keyboard.KeyEvent.from_char(ch))
+    }
+}
+
+priv fn format_completion_res(move r: ui.minibuf.CompletionResult) -> str {
+    match move r {
+        .Exact => "t",
+        .Unique(s) => s,
+        .CommonPrefix(s) => s,
+        .NoMatch => "nil",
+    }
+}
+
+priv fn format_str_list(xs: Vec<str>) -> str {
+    if xs.is_empty() {
+        return "nil"
+    }
+    let out = std.bytes.Bytes.with_capacity(xs.len() * 16 + 2)
+    out.push_byte('(')
+    for i in 0..xs.len() {
+        if i > 0 {
+            out.push_byte(' ')
+        }
+        out.push_byte('"')
+        out.push_str(xs[i])
+        out.push_byte('"')
+    }
+    out.push_byte(')')
+    std.bytes.Bytes.into_str(move out) ?? "nil"
+}
+
+@derive(Copy, Eq, Show)
+priv struct SimMinibufFail {
+    code: u32
+}
+
+priv fn recursive_minibuf_fail_inner(
+    mut mb: ui.minibuf.MinibufferState,
+    depth_limit: u32,
+) -> str fails { SimMinibufFail } {
+    ui.minibuf.with_minibuf(mut mb, "L2: ", "inner2") { mut m2 =>
+        assert ui.minibuf.minibuffer_depth(m2) == 2
+        assert ui.minibuf.minibuffer_contents(m2) == "inner2"
+        if depth_limit == 2 {
+            fail SimMinibufFail { code: 42 }
+        }
+        ui.minibuf.with_minibuf(mut m2, "L3: ", "inner3") { mut m3 =>
+            assert ui.minibuf.minibuffer_depth(m3) == 3
+            assert ui.minibuf.minibuffer_contents(m3) == "inner3"
+            if depth_limit >= 3 {
+                fail SimMinibufFail { code: 99 }
+            }
+            ""
+        }?
+    }?
+}
+
+/// Models Emacs `y-or-n-p` over `ui.keyboard.EventQueue`: accepts `y`/`SPC` -> true,
+/// `n`/`DEL` -> false, `C-g` -> `.Err(.Quit)`, EOF -> `.Err(.Eof)`, ignores other keys.
+priv fn sim_y_or_n_p(mut q: ui.keyboard.EventQueue) -> Result<bool, ui.minibuf.MinibufAbort> {
+    while true {
+        let .Some(ev) = q.read_event() else {
+            return .Err(.Eof)
+        }
+        if ui.keyboard.is_quit_event(ev) {
+            return .Err(.Quit)
+        }
+        let y_lo: u32 = 'y'
+        let y_hi: u32 = 'Y'
+        let spc: u32 = ' '
+        let n_lo: u32 = 'n'
+        let n_hi: u32 = 'N'
+        if ev.raw == y_lo || ev.raw == y_hi || ev.raw == spc {
+            return .Ok(true)
+        }
+        if ev.raw == n_lo || ev.raw == n_hi || ev.raw == ui.keyboard.KEY_DEL {
+            return .Ok(false)
+        }
+    }
+    .Err(.Eof)
+}
+
+/// Models Emacs `yes-or-no-p` over `ui.minibuf.read_from_minibuffer`: loops until `"yes"` or `"no"`,
+/// propagating `.Err(.Quit)` on `C-g` and `.Err(.Eof)` on EOF.
+priv fn sim_yes_or_no_p(
+    mut mb: ui.minibuf.MinibufferState,
+    prompt: str,
+    mut q: ui.keyboard.EventQueue,
+) -> Result<bool, ui.minibuf.MinibufAbort> {
+    while true {
+        let ans = ui.minibuf.read_from_minibuffer(mut mb, prompt, "", mut q)?
+        if ans == "yes" {
+            return .Ok(true)
+        }
+        if ans == "no" {
+            return .Ok(false)
+        }
+    }
+    .Err(.Eof)
+}
+
+// =========================================================================
+// SECTION A: KEYMAPS (`ui.keymap`)
+// =========================================================================
+
+test "bad: set-keymap-parent rejects self-cycle, 2-cycle, deep N-cycle, and invalid ids (oracle parity)" {
+    provide { std.sys.Host } {
+        let em = run_emacs(r#"(let ((a (make-sparse-keymap)) (b (make-sparse-keymap)) (c (make-sparse-keymap))) (set-keymap-parent a b) (set-keymap-parent b c) (princ (list (condition-case e (set-keymap-parent a a) (error (cadr e))) (condition-case e (set-keymap-parent b a) (error (cadr e))) (condition-case e (set-keymap-parent c a) (error (cadr e))))))"#)
+        assert em.code == 0
+        assert em.stdout == "(Cyclic keymap inheritance Cyclic keymap inheritance Cyclic keymap inheritance)"
+
+        let pool = ui.keymap.KeymapPool.new()
+        let a = pool.make_sparse_keymap("A")
+        let b = pool.make_sparse_keymap("B")
+        let c = pool.make_sparse_keymap("C")
+        let d = pool.make_sparse_keymap("D")
+        let e = pool.make_sparse_keymap("E")
+
+        // Self-cycle A -> A rejected
+        let self_res = pool.set_keymap_parent(a, .Some(a))
+        assert match self_res {
+            .Err(msg) => msg == "Cyclic keymap inheritance",
+            _ => false,
+        }
+        assert pool.keymap_parent(a) is .None
+
+        // Build chain A -> B -> C -> D -> E
+        assert pool.set_keymap_parent(a, .Some(b)) is .Ok(())
+        assert pool.set_keymap_parent(b, .Some(c)) is .Ok(())
+        assert pool.set_keymap_parent(c, .Some(d)) is .Ok(())
+        assert pool.set_keymap_parent(d, .Some(e)) is .Ok(())
+
+        // 2-cycle B -> A rejected; original parent C preserved
+        assert match pool.set_keymap_parent(b, .Some(a)) {
+            .Err(msg) => msg == "Cyclic keymap inheritance",
+            _ => false,
+        }
+        assert pool.keymap_parent(b) == .Some(c)
+
+        // Deep 5-cycle E -> A and mid-cycle E -> C rejected; E still has no parent
+        assert match pool.set_keymap_parent(e, .Some(a)) {
+            .Err(msg) => msg == "Cyclic keymap inheritance",
+            _ => false,
+        }
+        assert match pool.set_keymap_parent(e, .Some(c)) {
+            .Err(msg) => msg == "Cyclic keymap inheritance",
+            _ => false,
+        }
+        assert pool.keymap_parent(e) is .None
+
+        // Invalid keymap id / invalid parent id rejected
+        assert pool.set_keymap_parent(999, .Some(a)) is .Err(_)
+        assert pool.set_keymap_parent(a, .Some(999)) is .Err(_)
+        assert pool.keymap_parent(999) is .None
+
+        // Detaching parent breaks chain so E -> A becomes valid
+        assert pool.set_keymap_parent(c, .None) is .Ok(())
+        assert pool.keymap_parent(c) is .None
+        assert pool.set_keymap_parent(e, .Some(a)) is .Ok(())
+        assert pool.keymap_parent(e) == .Some(a)
+    }
+}
+
+test "bad: define-key rejects non-prefix intermediate keys, invalid ids, and lookup returns TooLong (oracle parity)" {
+    provide { std.sys.Host } {
+        let em = run_emacs(r#"(let ((m (make-keymap))) (define-key m (kbd "C-c f") 'foo) (princ (list (lookup-key m (kbd "C-c f x")) (condition-case e (progn (define-key m (kbd "C-c f y") 'bar) 'ok) (error (car e))))))"#)
+        assert em.code == 0
+        assert em.stdout == "(2 error)"
+
+        let pool = ui.keymap.KeymapPool.new()
+        let km = pool.make_keymap("Test")
+        let cc = ui.keyboard.KeyEvent.ctrl('c').raw
+        let ch_f: u32 = 'f'
+        let ch_x: u32 = 'x'
+        let ch_y: u32 = 'y'
+        let cmd_foo: u64 = 1001
+        let cmd_bar: u64 = 1002
+
+        let seq_cf: [u32; 2] = [cc, ch_f]
+        assert pool.define_key(km, seq_cf, cmd_foo) is .Ok(())
+
+        // Lookup of C-c f x returns TooLong(2) matching Emacs `(lookup-key m (kbd "C-c f x")) => 2`
+        let seq_cfx: [u32; 3] = [cc, ch_f, ch_x]
+        assert pool.lookup_key(km, seq_cfx) == .TooLong(2)
+
+        // Defining C-c f y fails because C-c f is already a non-prefix command
+        let seq_cfy: [u32; 3] = [cc, ch_f, ch_y]
+        assert match pool.define_key(km, seq_cfy, cmd_bar) {
+            .Err(msg) => msg == "Key sequence starts with non-prefix key",
+            _ => false,
+        }
+
+        // Single-key non-prefix conflict at index 0
+        let cx = ui.keyboard.KeyEvent.ctrl('x').raw
+        let seq_cx: [u32; 1] = [cx]
+        let seq_cxf: [u32; 2] = [cx, ch_f]
+        assert pool.define_key(km, seq_cx, cmd_foo) is .Ok(())
+        assert pool.define_key(km, seq_cxf, cmd_bar) is .Err(_)
+        assert pool.lookup_key(km, seq_cxf) == .TooLong(1)
+
+        // Empty key sequence: define_key is no-op Ok, lookup_key returns Prefix(km)
+        let empty: [u32; 0] = []
+        assert pool.define_key(km, empty, cmd_foo) is .Ok(())
+        assert pool.lookup_key(km, empty) == .Prefix(km)
+
+        // Out-of-bounds keymap id safely returns Err / Unbound
+        assert pool.define_key(777, seq_cx, cmd_foo) is .Err(_)
+        assert pool.set_default_binding(777, .Some(cmd_foo)) is .Err(_)
+        assert pool.define_remap(777, cmd_foo, cmd_bar) is .Err(_)
+        assert pool.copy_keymap(777) is .Err(_)
+        assert pool.lookup_key(777, seq_cx) == .Unbound
+        assert pool.lookup_remap(777, cmd_foo) is .None
+    }
+}
+
+test "bad: active keymap precedence conflicts (overriding -> minor[0..n] -> local -> global) vs Emacs 32" {
+    provide { std.sys.Host } {
+        let em = run_emacs(r#"(with-temp-buffer (let ((old-g (current-global-map)) (g (make-sparse-keymap)) (l (make-sparse-keymap)) (m1 (make-sparse-keymap)) (m2 (make-sparse-keymap)) (ov (make-sparse-keymap))) (define-key g "a" 'g-a) (define-key g "b" 'g-b) (define-key g "c" 'g-c) (define-key g "d" 'g-d) (define-key g "e" 'g-e) (define-key g (kbd "C-x C-f") 'g-find) (define-key l "b" 'l-b) (define-key l "c" 'l-c) (define-key l "d" 'l-d) (define-key l "e" 'l-e) (define-key l (kbd "C-x a") 'l-cxa) (define-key m2 "c" 'm2-c) (define-key m2 "d" 'm2-d) (define-key m2 "e" 'm2-e) (define-key m1 "d" 'm1-d) (define-key m1 "e" 'm1-e) (define-key ov "e" 'ov-e) (use-local-map l) (unwind-protect (progn (use-global-map g) (let ((minor-mode-map-alist (list (cons 't m1) (cons 't m2))) (overriding-terminal-local-map ov)) (princ (list (key-binding "a") (key-binding "b") (key-binding "c") (key-binding "d") (key-binding "e") (key-binding (kbd "C-x a")) (key-binding (kbd "C-x C-f")))))) (use-global-map old-g))))"#)
+        assert em.code == 0
+        assert em.stdout == "(g-a l-b m2-c m1-d ov-e l-cxa g-find)"
+
+        let pool = ui.keymap.KeymapPool.new()
+        let g = pool.make_sparse_keymap("global")
+        let l = pool.make_sparse_keymap("local")
+        let m1 = pool.make_sparse_keymap("minor-1")
+        let m2 = pool.make_sparse_keymap("minor-2")
+        let ov = pool.make_sparse_keymap("overriding")
+
+        let k_a: [u32; 1] = ['a']
+        let k_b: [u32; 1] = ['b']
+        let k_c: [u32; 1] = ['c']
+        let k_d: [u32; 1] = ['d']
+        let k_e: [u32; 1] = ['e']
+        let cx = ui.keyboard.KeyEvent.ctrl('x').raw
+        let cf = ui.keyboard.KeyEvent.ctrl('f').raw
+        let k_cxa: [u32; 2] = [cx, 'a']
+        let k_cxf: [u32; 2] = [cx, cf]
+
+        // Populate all 5 layers mirroring the Emacs oracle expression above
+        assert pool.define_key(g, k_a, 10) is .Ok(())
+        assert pool.define_key(g, k_b, 11) is .Ok(())
+        assert pool.define_key(g, k_c, 12) is .Ok(())
+        assert pool.define_key(g, k_d, 13) is .Ok(())
+        assert pool.define_key(g, k_e, 14) is .Ok(())
+        assert pool.define_key(g, k_cxf, 15) is .Ok(())
+
+        assert pool.define_key(l, k_b, 21) is .Ok(())
+        assert pool.define_key(l, k_c, 22) is .Ok(())
+        assert pool.define_key(l, k_d, 23) is .Ok(())
+        assert pool.define_key(l, k_e, 24) is .Ok(())
+        assert pool.define_key(l, k_cxa, 25) is .Ok(())
+
+        assert pool.define_key(m2, k_c, 32) is .Ok(())
+        assert pool.define_key(m2, k_d, 33) is .Ok(())
+        assert pool.define_key(m2, k_e, 34) is .Ok(())
+
+        assert pool.define_key(m1, k_d, 43) is .Ok(())
+        assert pool.define_key(m1, k_e, 44) is .Ok(())
+
+        assert pool.define_key(ov, k_e, 54) is .Ok(())
+
+        let active = ui.keymap.ActiveKeymaps.new(.Some(g))
+        active.local_map = .Some(l)
+        active.minor_maps.push(m1)
+        active.minor_maps.push(m2)
+        active.overriding_terminal = .Some(ov)
+
+        assert ui.keymap.key_binding_active(pool, active, k_a) == .Found(10)
+        assert ui.keymap.key_binding_active(pool, active, k_b) == .Found(21)
+        assert ui.keymap.key_binding_active(pool, active, k_c) == .Found(32)
+        assert ui.keymap.key_binding_active(pool, active, k_d) == .Found(43)
+        assert ui.keymap.key_binding_active(pool, active, k_e) == .Found(54)
+        // Prefix fallthrough: local defines C-x a, global defines C-x C-f
+        assert ui.keymap.key_binding_active(pool, active, k_cxa) == .Found(25)
+        assert ui.keymap.key_binding_active(pool, active, k_cxf) == .Found(15)
+
+        // Non-prefix shadow in higher-priority minor map blocks fallthrough -> Unbound (`key-binding` returns nil!)
+        let blocker = pool.make_sparse_keymap("blocker")
+        let k_cx: [u32; 1] = [cx]
+        assert pool.define_key(blocker, k_cx, 99) is .Ok(())
+        let minors: [u32; 1] = [blocker]
+        assert ui.keymap.key_binding_priority(pool, .None, minors, .Some(l), .Some(g), k_cxf) == .Unbound
+    }
+}
+
+test "bad: copy-keymap must deep-copy prefix sub-keymaps without aliasing original (oracle parity)" {
+    provide { std.sys.Host } {
+        let em = run_emacs(r#"(let* ((orig (make-sparse-keymap)) (_ (define-key orig (kbd "C-x f") 'orig-f)) (_ (define-key orig (kbd "C-x b") 'orig-b)) (cp (copy-keymap orig))) (define-key cp (kbd "C-x f") 'copy-f) (define-key cp (kbd "C-x b") nil) (define-key cp (kbd "C-x k") 'copy-k) (princ (list (lookup-key orig (kbd "C-x f")) (lookup-key orig (kbd "C-x b")) (lookup-key orig (kbd "C-x k")) (lookup-key cp (kbd "C-x f")) (lookup-key cp (kbd "C-x b")) (lookup-key cp (kbd "C-x k")))))"#)
+        assert em.code == 0
+        assert em.stdout == "(orig-f orig-b nil copy-f nil copy-k)"
+
+        let pool = ui.keymap.KeymapPool.new()
+        let orig = pool.make_sparse_keymap("orig")
+        let cx = ui.keyboard.KeyEvent.ctrl('x').raw
+        let k_f: [u32; 2] = [cx, 'f']
+        let k_b: [u32; 2] = [cx, 'b']
+        let k_k: [u32; 2] = [cx, 'k']
+
+        assert pool.define_key(orig, k_f, 100) is .Ok(())
+        assert pool.define_key(orig, k_b, 200) is .Ok(())
+
+        let cp = match pool.copy_keymap(orig) {
+            .Ok(id) => id,
+            .Err(_) => {
+                assert false
+                0u32
+            },
+        }
+
+        // Mutating nested prefix bindings on the copy MUST NOT mutate `orig`!
+        assert pool.define_key(cp, k_f, 101) is .Ok(())
+        assert pool.define_key(cp, k_b, ui.keymap.BINDING_NIL) is .Ok(())
+        assert pool.define_key(cp, k_k, 300) is .Ok(())
+
+        assert pool.lookup_key(orig, k_f) == .Found(100)
+        assert pool.lookup_key(orig, k_b) == .Found(200)
+        assert pool.lookup_key(orig, k_k) == .Unbound
+        assert pool.lookup_key(cp, k_f) == .Found(101)
+        assert pool.lookup_key(cp, k_b) == .Unbound
+        assert pool.lookup_key(cp, k_k) == .Found(300)
+    }
+}
+
+test "happy: make-keymap (dense ASCII) and make-sparse-keymap (lazy ASCII) + unbinding + tag disjointness" {
+    let pool = ui.keymap.KeymapPool.new()
+    let dense = pool.make_keymap("Global")
+    let sparse = pool.make_sparse_keymap("Sparse")
+    assert pool.len() == 2
+    assert pool.maps[dense.to_u64()].ascii.len() == ui.keymap.ASCII_TABLE_LEN
+    assert pool.maps[dense.to_u64()].prompt == "Global"
+    assert pool.maps[sparse.to_u64()].ascii.len() == 0
+    assert pool.maps[sparse.to_u64()].prompt == "Sparse"
+
+    // Binding non-ASCII / modified / special keys in sparse map keeps ascii table empty
+    let k_mx: [u32; 1] = [ui.keyboard.KeyEvent.meta('x').raw]
+    let k_f1: [u32; 1] = [ui.keyboard.KEY_F1]
+    let k_up: [u32; 1] = [ui.keyboard.KEY_UP]
+    let k_stab: [u32; 1] = [ui.keyboard.KEY_BACKTAB]
+    let k_utf8: [u32; 1] = [0x00E9u32] // 'é'
+    let k_cjk: [u32; 1] = [0x4E2Du32]  // '中'
+
+    assert pool.define_key(sparse, k_mx, 501) is .Ok(())
+    assert pool.define_key(sparse, k_f1, 502) is .Ok(())
+    assert pool.define_key(sparse, k_up, 503) is .Ok(())
+    assert pool.define_key(sparse, k_stab, 504) is .Ok(())
+    assert pool.define_key(sparse, k_utf8, 505) is .Ok(())
+    assert pool.define_key(sparse, k_cjk, 506) is .Ok(())
+    assert pool.maps[sparse.to_u64()].ascii.len() == 0
+
+    assert pool.lookup_key(sparse, k_mx) == .Found(501)
+    assert pool.lookup_key(sparse, k_f1) == .Found(502)
+    assert pool.lookup_key(sparse, k_up) == .Found(503)
+    assert pool.lookup_key(sparse, k_stab) == .Found(504)
+    assert pool.lookup_key(sparse, k_utf8) == .Found(505)
+    assert pool.lookup_key(sparse, k_cjk) == .Found(506)
+
+    // Binding ASCII in sparse map lazily allocates 128-entry table
+    let k_a: [u32; 1] = ['a']
+    assert pool.define_key(sparse, k_a, 601) is .Ok(())
+    assert pool.maps[sparse.to_u64()].ascii.len() == ui.keymap.ASCII_TABLE_LEN
+    assert pool.lookup_key(sparse, k_a) == .Found(601)
+
+    // Unbinding with BINDING_NIL (0) and BINDING_UNBOUND (16) clears both ASCII and extra
+    assert pool.define_key(sparse, k_a, ui.keymap.BINDING_NIL) is .Ok(())
+    assert pool.lookup_key(sparse, k_a) == .Unbound
+    assert pool.define_key(sparse, k_mx, ui.keymap.BINDING_UNBOUND) is .Ok(())
+    assert pool.lookup_key(sparse, k_mx) == .Unbound
+
+    // Explicit BINDING_NIL (0) shadows parent; remove_key (`remove=t`) deletes entry so parent shines through!
+    assert pool.define_key(dense, k_a, 700) is .Ok(())
+    assert pool.set_keymap_parent(sparse, .Some(dense)) is .Ok(())
+    assert pool.lookup_key(sparse, k_a) == .Unbound // still shadowed by prior BINDING_NIL
+    assert pool.remove_key(sparse, k_a) is .Ok(())
+    assert pool.lookup_key(sparse, k_a) == .Found(700)
+    assert pool.define_key(sparse, k_a, 701) is .Ok(())
+    assert pool.lookup_key(sparse, k_a) == .Found(701)
+    assert pool.define_key(sparse, k_a, ui.keymap.BINDING_NIL) is .Ok(())
+    assert pool.lookup_key(sparse, k_a) == .Unbound
+    assert pool.remove_key(sparse, k_a) is .Ok(())
+    assert pool.lookup_key(sparse, k_a) == .Found(700)
+
+    // Prefix encoding round-trip and disjointness from runtime.value tagged values
+    let p0 = ui.keymap.encode_prefix(0)
+    let p42 = ui.keymap.encode_prefix(42)
+    let pmax = ui.keymap.encode_prefix(1048575)
+    assert ui.keymap.is_prefix_binding(p0) && ui.keymap.decode_prefix(p0) == 0
+    assert ui.keymap.is_prefix_binding(p42) && ui.keymap.decode_prefix(p42) == 42
+    assert ui.keymap.is_prefix_binding(pmax) && ui.keymap.decode_prefix(pmax) == 1048575
+    assert !ui.keymap.is_prefix_binding(runtime.value.V_NIL)
+    assert !ui.keymap.is_prefix_binding(runtime.value.V_T)
+    assert !ui.keymap.is_prefix_binding(runtime.value.V_UNBOUND)
+    assert !ui.keymap.is_prefix_binding(runtime.value.mk_fix(0))
+    assert !ui.keymap.is_prefix_binding(runtime.value.mk_fix(-1))
+    assert !ui.keymap.is_prefix_binding(runtime.value.mk_subr(1))
+    assert ui.keymap.is_nil_binding(ui.keymap.BINDING_NIL)
+    assert !ui.keymap.is_unbound_binding(ui.keymap.BINDING_NIL)
+    assert ui.keymap.is_unbound_binding(ui.keymap.BINDING_UNBOUND)
+    assert !ui.keymap.is_unbound_binding(p0)
+}
+
+test "happy: multi-level prefix keymaps (C-x C-f, C-x 4 f, C-x 5 0, M-x), deep inheritance, and default binding" {
+    let pool = ui.keymap.KeymapPool.new()
+    let root = pool.make_keymap("root")
+    let grand = pool.make_sparse_keymap("grand")
+    let parent = pool.make_sparse_keymap("parent")
+    let child = pool.make_sparse_keymap("child")
+    assert pool.set_keymap_parent(grand, .Some(root)) is .Ok(())
+    assert pool.set_keymap_parent(parent, .Some(grand)) is .Ok(())
+    assert pool.set_keymap_parent(child, .Some(parent)) is .Ok(())
+
+    let cx = ui.keyboard.KeyEvent.ctrl('x').raw
+    let cf = ui.keyboard.KeyEvent.ctrl('f').raw
+    let cs = ui.keyboard.KeyEvent.ctrl('s').raw
+    let mx = ui.keyboard.KeyEvent.meta('x').raw
+
+    let k_cxf: [u32; 2] = [cx, cf]
+    let k_cxs: [u32; 2] = [cx, cs]
+    let k_cx4f: [u32; 3] = [cx, '4', 'f']
+    let k_cx4b: [u32; 3] = [cx, '4', 'b']
+    let k_cx50: [u32; 3] = [cx, '5', '0']
+    let k_mx: [u32; 1] = [mx]
+
+    assert pool.define_key(root, k_cxf, 1001) is .Ok(())
+    assert pool.define_key(root, k_cxs, 1002) is .Ok(())
+    assert pool.define_key(root, k_mx, 1003) is .Ok(())
+    assert pool.define_key(grand, k_cx4f, 2001) is .Ok(())
+    assert pool.define_key(parent, k_cx50, 3001) is .Ok(())
+    // Child defines its own C-x 4 b; C-x 4 f must still fall back to grand, C-x C-f to root!
+    assert pool.define_key(child, k_cx4b, 4001) is .Ok(())
+
+    assert pool.lookup_key(child, k_cx4b) == .Found(4001)
+    assert pool.lookup_key(child, k_cx4f) == .Found(2001)
+    assert pool.lookup_key(child, k_cx50) == .Found(3001)
+    assert pool.lookup_key(child, k_cxf) == .Found(1001)
+    assert pool.lookup_key(child, k_cxs) == .Found(1002)
+    assert pool.lookup_key(child, k_mx) == .Found(1003)
+
+    // Partial prefixes return .Prefix(sub_id)
+    let p_cx: [u32; 1] = [cx]
+    let p_cx4: [u32; 2] = [cx, '4']
+    assert pool.lookup_key(child, p_cx) is .Prefix(_)
+    assert pool.lookup_key(child, p_cx4) is .Prefix(_)
+
+    // Default binding acts as fallback ONLY when `accept_default = true` (Emacs 32 `lookup-key` 3rd arg)
+    let def_map = pool.make_sparse_keymap("def")
+    let k_z: [u32; 1] = ['z']
+    let k_q: [u32; 1] = ['q']
+    assert pool.define_key(def_map, k_z, 8888) is .Ok(())
+    assert pool.set_default_binding(def_map, .Some(9999)) is .Ok(())
+    assert pool.lookup_key(def_map, k_z) == .Found(8888)
+    assert pool.lookup_key(def_map, k_q) == .Unbound
+    assert ui.keymap.lookup_key_accept_default(pool, def_map, k_q) == .Found(9999)
+    assert pool.set_default_binding(def_map, .None) is .Ok(())
+    assert ui.keymap.lookup_key_accept_default(pool, def_map, k_q) == .Unbound
+}
+
+test "happy: command remapping ([remap old-cmd] -> new-cmd) across inheritance and active precedence (oracle parity)" {
+    provide { std.sys.Host } {
+        let em = run_emacs(r#"(with-temp-buffer (let ((old-g (current-global-map)) (g (make-sparse-keymap)) (p (make-sparse-keymap)) (l (make-sparse-keymap)) (m (make-sparse-keymap)) (ov (make-sparse-keymap))) (set-keymap-parent l p) (define-key g [remap cmd-a] 'g-a) (define-key p [remap cmd-b] 'p-b) (define-key l [remap cmd-c] 'l-c) (define-key m [remap cmd-c] 'm-c) (define-key m [remap cmd-d] 'm-d) (define-key ov [remap cmd-d] 'ov-d) (use-local-map l) (unwind-protect (progn (use-global-map g) (let ((minor-mode-map-alist (list (cons 't m))) (overriding-terminal-local-map ov)) (princ (list (command-remapping 'cmd-a) (command-remapping 'cmd-b) (command-remapping 'cmd-c) (command-remapping 'cmd-d) (command-remapping 'cmd-none))))) (use-global-map old-g))))"#)
+        assert em.code == 0
+        assert em.stdout == "(g-a p-b m-c ov-d nil)"
+
+        let pool = ui.keymap.KeymapPool.new()
+        let g = pool.make_sparse_keymap("g")
+        let p = pool.make_sparse_keymap("p")
+        let l = pool.make_sparse_keymap("l")
+        let m = pool.make_sparse_keymap("m")
+        let ov = pool.make_sparse_keymap("ov")
+        assert pool.set_keymap_parent(l, .Some(p)) is .Ok(())
+
+        let cmd_a: u64 = 100
+        let cmd_b: u64 = 200
+        let cmd_c: u64 = 300
+        let cmd_d: u64 = 400
+        let cmd_none: u64 = 500
+
+        assert pool.define_remap(g, cmd_a, 101) is .Ok(())
+        assert pool.define_remap(p, cmd_b, 201) is .Ok(())
+        assert pool.define_remap(l, cmd_c, 301) is .Ok(())
+        assert pool.define_remap(m, cmd_c, 302) is .Ok(())
+        assert pool.define_remap(m, cmd_d, 401) is .Ok(())
+        assert pool.define_remap(ov, cmd_d, 402) is .Ok(())
+
+        let active = ui.keymap.ActiveKeymaps.new(.Some(g))
+        active.local_map = .Some(l)
+        active.minor_maps.push(m)
+        active.overriding_terminal = .Some(ov)
+
+        assert pool.command_remapping(active, cmd_a) == 101
+        assert pool.command_remapping(active, cmd_b) == 201
+        assert pool.command_remapping(active, cmd_c) == 302
+        assert pool.command_remapping(active, cmd_d) == 402
+        assert pool.command_remapping(active, cmd_none) == cmd_none
+        assert pool.command_remapping_opt(active, cmd_none) is .None
+
+        // Explicit BINDING_NIL masks in `ov` (returns None for `ov`), falling through to next active map `m`!
+        assert pool.define_remap(ov, cmd_d, ui.keymap.BINDING_NIL) is .Ok(())
+        assert pool.command_remapping(active, cmd_d) == 401
+        assert pool.lookup_remap(ov, cmd_d) is .None
+    }
+}
+
+test "happy: free-function keymap wrappers with real runtime interned symbol bindings" {
+    let vm = runtime.gc.Vm.new(4096)
+    let sym_find_file = intern(mut vm, "find-file")
+    let sym_save_buf = intern(mut vm, "save-buffer")
+    let sym_exec_ext = intern(mut vm, "execute-extended-command")
+    let sym_kill_buf = intern(mut vm, "kill-buffer")
+
+    assert !ui.keymap.is_prefix_binding(sym_find_file)
+    assert !ui.keymap.is_unbound_binding(sym_find_file)
+
+    let pool = ui.keymap.KeymapPool.new()
+    let gm = ui.keymap.make_keymap(mut pool, "global")
+    let lm = ui.keymap.make_sparse_keymap(mut pool, "local")
+    assert ui.keymap.set_keymap_parent(mut pool, lm, .Some(gm)) is .Ok(())
+
+    let cx = ui.keyboard.KeyEvent.ctrl('x').raw
+    let cf = ui.keyboard.KeyEvent.ctrl('f').raw
+    let cs = ui.keyboard.KeyEvent.ctrl('s').raw
+    let mx = ui.keyboard.KeyEvent.meta('x').raw
+
+    let seq_ff: [u32; 2] = [cx, cf]
+    let seq_sb: [u32; 2] = [cx, cs]
+    let seq_mx: [u32; 1] = [mx]
+    let seq_kb: [u32; 2] = [cx, 'k']
+
+    assert ui.keymap.define_key(mut pool, gm, seq_ff, sym_find_file) is .Ok(())
+    assert ui.keymap.define_key(mut pool, gm, seq_sb, sym_save_buf) is .Ok(())
+    assert ui.keymap.define_key(mut pool, gm, seq_mx, sym_exec_ext) is .Ok(())
+    assert ui.keymap.define_key(mut pool, lm, seq_kb, sym_kill_buf) is .Ok(())
+
+    assert ui.keymap.lookup_key(pool, lm, seq_ff) == .Found(sym_find_file)
+    assert ui.keymap.lookup_key(pool, lm, seq_sb) == .Found(sym_save_buf)
+    assert ui.keymap.lookup_key(pool, lm, seq_mx) == .Found(sym_exec_ext)
+    assert ui.keymap.lookup_key(pool, lm, seq_kb) == .Found(sym_kill_buf)
+
+    let empty_minors: [u32; 0] = []
+    assert ui.keymap.key_binding_priority(pool, .None, empty_minors, .Some(lm), .Some(gm), seq_kb) == .Found(sym_kill_buf)
+}
+
+// =========================================================================
+// SECTION B: KEYBOARD, KEY EVENTS, `interactive`, PREFIX ARGS & COMMAND LOOP
+// =========================================================================
+
+test "bad: KeyEvent encodings and modifier predicates (C-x C-f, M-x, C-M-a, RET, TAB, ESC, S-TAB, F1, UTF-8) vs Emacs 32" {
+    provide { std.sys.Host } {
+        let em = run_emacs(r#"(princ (list (aref (read-kbd-macro "C-g" t) 0) (aref (read-kbd-macro "C-x" t) 0) (aref (read-kbd-macro "C-f" t) 0) (aref (read-kbd-macro "M-x" t) 0) (aref (read-kbd-macro "C-M-a" t) 0) (aref (read-kbd-macro "RET" t) 0) (aref (read-kbd-macro "TAB" t) 0) (aref (read-kbd-macro "ESC" t) 0)))"#)
+        assert em.code == 0
+
+        let cg = ui.keyboard.KeyEvent.ctrl('g')
+        let cx = ui.keyboard.KeyEvent.ctrl('x')
+        let cf = ui.keyboard.KeyEvent.ctrl('f')
+        let mx = ui.keyboard.KeyEvent.meta('x')
+        let cma = ui.keyboard.KeyEvent.ctrl('a').with_meta()
+        let ret = ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET)
+        let tab = ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_TAB)
+        let esc = ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_ESC)
+
+        let bm = "(${cg.raw} ${cx.raw} ${cf.raw} ${mx.raw} ${cma.raw} ${ret.raw} ${tab.raw} ${esc.raw})"
+        assert bm == em.stdout
+
+        // Modifier predicates
+        assert cg.has_ctrl() && !cg.has_meta() && !cg.has_shift() && !cg.is_special()
+        assert ui.keyboard.KeyEvent.ctrl('A').raw == 1
+        assert ui.keyboard.KeyEvent.ctrl('@').raw == 0
+        assert ui.keyboard.KeyEvent.ctrl(' ').raw == 0
+        assert ui.keyboard.KeyEvent.ctrl('[').raw == ui.keyboard.KEY_ESC
+        assert ui.keyboard.KeyEvent.ctrl('_').raw == 31
+        assert ui.keyboard.KeyEvent.ctrl('1').has_ctrl()
+        assert mx.has_meta() && !mx.has_ctrl() && mx.code() == 'x'
+
+        // Combined C-M-a MUST report both has_ctrl() == true AND has_meta() == true!
+        assert cma.has_meta()
+        assert cma.has_ctrl()
+
+        // S-TAB, backtab, navigation, and F1..F12
+        let stab = ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_TAB).with_shift()
+        assert stab.has_shift()
+        let up = ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_UP)
+        let f1 = ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_F1)
+        let f12 = ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_F12)
+        assert up.is_special() && f1.is_special() && f12.is_special()
+        assert ui.keyboard.KeyEvent.special(1).raw == ui.keyboard.KEY_UP
+
+        // UTF-8 / Unicode character keys
+        let ev_e = ui.keyboard.KeyEvent.from_char(0x00E9u32)   // 'é'
+        let ev_lam = ui.keyboard.KeyEvent.from_char(0x03BBu32) // 'λ'
+        let ev_cjk = ui.keyboard.KeyEvent.from_char(0x4E2Du32) // '中'
+        let ev_emo = ui.keyboard.KeyEvent.from_char(0x1F600u32) // '😀'
+        assert ev_e.code() == 0x00E9u32 && !ev_e.has_ctrl() && !ev_e.has_meta()
+        assert ev_lam.code() == 0x03BBu32
+        assert ev_cjk.code() == 0x4E2Du32
+        assert ev_emo.code() == 0x1F600u32
+        assert ev_e.with_meta().has_meta() && ev_e.with_meta().code() == 0x00E9u32
+    }
+}
+
+test "bad: C-g (quit) immediate abort at top-level, mid-prefix, deep-prefix, and MOD_CTRL|'g'" {
+    assert ui.keyboard.is_quit_raw(ui.keyboard.KEY_QUIT)
+    assert ui.keyboard.is_quit_raw(ui.keyboard.MOD_CTRL | 'g')
+    assert ui.keyboard.is_quit_raw(ui.keyboard.MOD_CTRL | 'G')
+    assert !ui.keyboard.is_quit_raw('g')
+    assert !ui.keyboard.is_quit_raw(ui.keyboard.KeyEvent.meta('g').raw)
+
+    let pool = ui.keymap.KeymapPool.new()
+    let gm = pool.make_keymap("global")
+    let cx = ui.keyboard.KeyEvent.ctrl('x').raw
+    let seq_cx4f: [u32; 3] = [cx, '4', 'f']
+    let seq_a: [u32; 1] = ['a']
+    assert pool.define_key(gm, seq_cx4f, 100) is .Ok(())
+    assert pool.define_key(gm, seq_a, 200) is .Ok(())
+    let active = ui.keymap.ActiveKeymaps.new(.Some(gm))
+
+    // 1. Immediate C-g leaves subsequent 'a' intact in queue
+    let q1 = ui.keyboard.EventQueue.new()
+    q1.push_event(ui.keyboard.KeyEvent.ctrl('g'))
+    q1.push_event(ui.keyboard.KeyEvent.from_char('a'))
+    assert ui.keyboard.read_key_sequence(pool, mut q1, active) == .Quit
+    assert ui.keyboard.read_key_sequence(pool, mut q1, active) == .Command(200)
+
+    // 2. Mid-prefix C-x C-g aborts cleanly; next key 'a' still dispatches
+    let q2 = ui.keyboard.EventQueue.new()
+    q2.push_event(ui.keyboard.KeyEvent.ctrl('x'))
+    q2.push_event(ui.keyboard.KeyEvent.ctrl('g'))
+    q2.push_event(ui.keyboard.KeyEvent.from_char('a'))
+    assert ui.keyboard.read_key_sequence(pool, mut q2, active) == .Quit
+    assert ui.keyboard.read_key_sequence(pool, mut q2, active) == .Command(200)
+
+    // 3. Deep mid-prefix C-x 4 (MOD_CTRL|'g') aborts immediately
+    let q3 = ui.keyboard.EventQueue.new()
+    q3.push_event(ui.keyboard.KeyEvent.ctrl('x'))
+    q3.push_event(ui.keyboard.KeyEvent.from_char('4'))
+    q3.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.MOD_CTRL | 'g'))
+    assert ui.keyboard.read_key_sequence(pool, mut q3, active) == .Quit
+
+    // 4. CommandLoopState.reset_on_quit clears transient fields while keeping last_command & recursion_depth
+    let st = ui.keyboard.CommandLoopState.new()
+    st.begin_command(555)
+    st.finish_command()
+    assert st.last_command == 555
+    let _ = st.enter_recursive_edit()
+    st.prefix_arg = .List(16)
+    st.begin_command(777)
+    st.quit_flag = true
+    st.reset_on_quit()
+    assert st.prefix_arg == .None
+    assert st.current_prefix_arg == .None
+    assert st.this_command == ui.keymap.BINDING_NIL
+    assert !st.quit_flag
+    assert st.last_command == 555
+    assert st.recursion_depth == 1
+}
+
+test "bad: read_key_sequence ESC x -> M-x translation both with and without ESC bound as prefix" {
+    // Case 1: ESC is bound as a prefix (ESC a -> 10), M-x -> 20 with remap 20 -> 21
+    let pool = ui.keymap.KeymapPool.new()
+    let gm = pool.make_sparse_keymap("global")
+    let seq_esca: [u32; 2] = [ui.keyboard.KEY_ESC, 'a']
+    let seq_mx: [u32; 1] = [ui.keyboard.KeyEvent.meta('x').raw]
+    let seq_mgg: [u32; 2] = [ui.keyboard.KeyEvent.meta('g').raw, 'g']
+    assert pool.define_key(gm, seq_esca, 10) is .Ok(())
+    assert pool.define_key(gm, seq_mx, 20) is .Ok(())
+    assert pool.define_remap(gm, 20, 21) is .Ok(())
+    assert pool.define_key(gm, seq_mgg, 30) is .Ok(())
+    let active = ui.keymap.ActiveKeymaps.new(.Some(gm))
+
+    let q = ui.keyboard.EventQueue.new()
+    q.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_ESC))
+    q.push_event(ui.keyboard.KeyEvent.from_char('x'))
+    assert ui.keyboard.read_key_sequence(pool, mut q, active) == .Command(21)
+
+    // ESC g g translates ESC g -> M-g (prefix), then consumes 'g' -> Command(30)
+    q.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_ESC))
+    q.push_event(ui.keyboard.KeyEvent.from_char('g'))
+    q.push_event(ui.keyboard.KeyEvent.from_char('g'))
+    assert ui.keyboard.read_key_sequence(pool, mut q, active) == .Command(30)
+
+    // EOF on empty queue -> .Eof; EOF after prefix ESC -> .Unbound([27])
+    assert ui.keyboard.read_key_sequence(pool, mut q, active) == .Eof
+    q.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_ESC))
+    let eof_partial = ui.keyboard.read_key_sequence(pool, mut q, active)
+    assert match move eof_partial {
+        .Unbound(v) => v.len() == 1 && v[0] == ui.keyboard.KEY_ESC,
+        _ => false,
+    }
+
+    // Case 2: M-x bound ONLY, WITHOUT explicitly pre-binding ESC as a prefix!
+    // In GNU Emacs 32, ESC x ALWAYS translates to M-x!
+    let pool2 = ui.keymap.KeymapPool.new()
+    let gm2 = pool2.make_sparse_keymap("global2")
+    assert pool2.define_key(gm2, seq_mx, 42) is .Ok(())
+    let active2 = ui.keymap.ActiveKeymaps.new(.Some(gm2))
+    let q2 = ui.keyboard.EventQueue.new()
+    q2.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_ESC))
+    q2.push_event(ui.keyboard.KeyEvent.from_char('x'))
+    assert ui.keyboard.read_key_sequence(pool2, mut q2, active2) == .Command(42)
+}
+
+test "bad: parse_interactive_spec rejects invalid codes/empty lines and parses all flags + 29 codes (oracle parity)" {
+    provide { std.sys.Host } {
+        let em = run_emacs(r#"(with-temp-buffer (insert "hello") (let ((transient-mark-mode nil) (current-prefix-arg '(16))) (set-mark 2) (goto-char 5) (princ (list (call-interactively (lambda (a b c d e f g) (interactive "p\nP\nr\nd\nm\ni") (list a b c d e f g))) (condition-case e (call-interactively (lambda (x) (interactive "q") x)) (error (car e)))))))"#)
+        assert em.code == 0
+        assert em.stdout == "((16 (16) 2 5 5 2 nil) error)"
+
+        // Invalid control letters and empty lines rejected
+        assert ui.keyboard.parse_interactive_spec("q") is .Err(_)
+        assert ui.keyboard.parse_interactive_spec("1") is .Err(_)
+        assert ui.keyboard.parse_interactive_spec("*9") is .Err(_)
+        assert ui.keyboard.parse_interactive_spec("\np") is .Err(_)
+        assert ui.keyboard.parse_interactive_spec("p\n\nsName: ") is .Err(_)
+
+        // Empty and flag-only specs
+        let empty = match ui.keyboard.parse_interactive_spec("") {
+            .Ok(s) => s,
+            .Err(_) => { assert false; ui.keyboard.InteractiveSpec { require_writable: false, select_event_window: false, handle_shift_selection: false, args: Vec.new() } },
+        }
+        assert !empty.require_writable && !empty.select_event_window && !empty.handle_shift_selection
+        assert empty.args.is_empty() && empty.arity() == 0
+
+        let flags = match ui.keyboard.parse_interactive_spec("^@*") {
+            .Ok(s) => s,
+            .Err(_) => { assert false; ui.keyboard.InteractiveSpec { require_writable: false, select_event_window: false, handle_shift_selection: false, args: Vec.new() } },
+        }
+        assert flags.require_writable && flags.select_event_window && flags.handle_shift_selection
+        assert flags.arity() == 0
+
+        // Multi-line spec matching the Emacs oracle: "p\nP\nr\nd\nm\ni" -> arity 7 (r produces 2 args!)
+        let multi = match ui.keyboard.parse_interactive_spec("*p\nP\nr\nsName: \nfOpen: \nbBuf: \nnCount: ") {
+            .Ok(s) => s,
+            .Err(_) => { assert false; ui.keyboard.InteractiveSpec { require_writable: false, select_event_window: false, handle_shift_selection: false, args: Vec.new() } },
+        }
+        assert multi.require_writable && !multi.select_event_window && !multi.handle_shift_selection
+        assert multi.args.len() == 7
+        assert multi.arity() == 8
+        assert multi.args[0] == .PrefixNum
+        assert multi.args[1] == .PrefixRaw
+        assert multi.args[2] == .Region
+        assert multi.args[3] == .String { prompt: "Name: " }
+        assert multi.args[4] == .ExistingFile { prompt: "Open: " }
+        assert multi.args[5] == .ExistingBuffer { prompt: "Buf: " }
+        assert multi.args[6] == .Number { prompt: "Count: " }
+
+        // All 29 GNU Emacs interactive control codes accepted
+        let all29 = "p\nP\nr\nsA\nfB\nFC\nDD\nbE\nBF\nnG\nNH\ncI\nCJ\nvK\nSL\naM\nkN\nKO\nxP\nXQ\nd\nm\ni\ne\nMR\nzS\nZT\nGU\nU"
+        let parsed29 = match ui.keyboard.parse_interactive_spec(all29) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; ui.keyboard.InteractiveSpec { require_writable: false, select_event_window: false, handle_shift_selection: false, args: Vec.new() } },
+        }
+        assert parsed29.args.len() == 29
+        assert parsed29.arity() == 30
+    }
+}
+
+test "happy: prefix arguments lifecycle (C-u, C-u C-u, C-u 42, M--, M-3) and prefix-numeric-value (oracle parity)" {
+    provide { std.sys.Host } {
+        let em = run_emacs(r#"(princ (mapcar #'prefix-numeric-value '(nil - (4) (16) (64) 42 -3 0 3)))"#)
+        assert em.code == 0
+
+        let v_nil = ui.keyboard.prefix_numeric_value(.None)
+        let v_min = ui.keyboard.prefix_numeric_value(.Minus)
+        let v_u1 = ui.keyboard.prefix_numeric_value(.List(4))
+        let v_u2 = ui.keyboard.prefix_numeric_value(.List(16))
+        let v_u3 = ui.keyboard.prefix_numeric_value(.List(64))
+        let v_42 = ui.keyboard.prefix_numeric_value(.Int(42))
+        let v_m3 = ui.keyboard.prefix_numeric_value(.Int(-3))
+        let v_0 = ui.keyboard.prefix_numeric_value(.Int(0))
+        let v_3 = ui.keyboard.prefix_numeric_value(.Int(3))
+        let bm = "(${v_nil} ${v_min} ${v_u1} ${v_u2} ${v_u3} ${v_42} ${v_m3} ${v_0} ${v_3})"
+        assert bm == em.stdout
+
+        // C-u -> (4), C-u C-u -> (16), C-u C-u C-u -> (64)
+        let st = ui.keyboard.CommandLoopState.new()
+        let cmd_cu: u64 = 10
+        let cmd_fwd: u64 = 20
+
+        // First C-u
+        st.begin_command(cmd_cu)
+        assert st.current_prefix_arg == .None
+        st.apply_universal_arg()
+        st.finish_command()
+        assert st.prefix_arg == .List(4)
+        assert st.current_prefix_arg == .None
+
+        // Second C-u (C-u C-u)
+        st.begin_command(cmd_cu)
+        assert st.current_prefix_arg == .List(4)
+        st.apply_universal_arg()
+        st.finish_command()
+        assert st.prefix_arg == .List(16)
+
+        // Third C-u (C-u C-u C-u)
+        st.begin_command(cmd_cu)
+        assert st.current_prefix_arg == .List(16)
+        st.apply_universal_arg()
+        st.finish_command()
+        assert st.prefix_arg == .List(64)
+
+        // Next non-prefix command consumes prefix_arg -> current_prefix_arg and leaves prefix_arg = .None
+        st.begin_command(cmd_fwd)
+        assert st.current_prefix_arg == .List(64)
+        assert st.prefix_arg == .None
+        assert ui.keyboard.prefix_numeric_value(st.current_prefix_arg) == 64
+        st.finish_command()
+        assert st.current_prefix_arg == .None
+        assert st.prefix_arg == .None
+
+        // Explicit C-u 42, M--, M-3 transfer cleanly through begin_command / finish_command
+        st.prefix_arg = .Int(42)
+        st.begin_command(cmd_fwd)
+        assert ui.keyboard.prefix_numeric_value(st.current_prefix_arg) == 42
+        st.finish_command()
+
+        st.prefix_arg = .Minus
+        st.begin_command(cmd_fwd)
+        assert ui.keyboard.prefix_numeric_value(st.current_prefix_arg) == -1
+        st.finish_command()
+
+        st.prefix_arg = .Int(3)
+        st.begin_command(cmd_fwd)
+        assert ui.keyboard.prefix_numeric_value(st.current_prefix_arg) == 3
+        st.finish_command()
+    }
+}
+
+test "happy: this-command, last-command, recursive-edit depth saturation, and scripted command-loop dispatch" {
+    let pool = ui.keymap.KeymapPool.new()
+    let gm = pool.make_keymap("global")
+
+    let cmd_cu: u64 = 100
+    let cmd_find: u64 = 200
+    let cmd_mx: u64 = 300
+    let cmd_self_a: u64 = 400
+
+    let k_cu: [u32; 1] = [ui.keyboard.KeyEvent.ctrl('u').raw]
+    let k_cxf: [u32; 2] = [ui.keyboard.KeyEvent.ctrl('x').raw, ui.keyboard.KeyEvent.ctrl('f').raw]
+    let k_mx: [u32; 1] = [ui.keyboard.KeyEvent.meta('x').raw]
+    let k_a: [u32; 1] = ['a']
+
+    assert pool.define_key(gm, k_cu, cmd_cu) is .Ok(())
+    assert pool.define_key(gm, k_cxf, cmd_find) is .Ok(())
+    assert pool.define_key(gm, k_mx, cmd_mx) is .Ok(())
+    assert pool.define_key(gm, k_a, cmd_self_a) is .Ok(())
+    let active = ui.keymap.ActiveKeymaps.new(.Some(gm))
+
+    let q = ui.keyboard.EventQueue.new()
+    let script: [u32; 6] = [
+        ui.keyboard.KeyEvent.ctrl('u').raw,
+        ui.keyboard.KeyEvent.ctrl('x').raw,
+        ui.keyboard.KeyEvent.ctrl('f').raw,
+        ui.keyboard.KeyEvent.meta('x').raw,
+        ui.keyboard.KEY_QUIT,
+        'a',
+    ]
+    q.push_raw_events(script)
+
+    let st = ui.keyboard.CommandLoopState.new()
+    let log: Vec<u64> = Vec.with_capacity(8)
+    log.reserve(8)
+    let seen_pargs: Vec<i64> = Vec.with_capacity(8)
+    seen_pargs.reserve(8)
+
+    while true {
+        let r = ui.keyboard.read_key_sequence(pool, mut q, active)
+        match move r {
+            .Command(cmd) => {
+                st.begin_command(cmd)
+                assert st.this_command == cmd
+                log.push(cmd)
+                seen_pargs.push(ui.keyboard.prefix_numeric_value(st.current_prefix_arg))
+                if cmd == cmd_cu {
+                    st.apply_universal_arg()
+                }
+                st.finish_command()
+                assert st.last_command == cmd
+                assert st.this_command == ui.keymap.BINDING_NIL
+            },
+            .Quit => {
+                st.reset_on_quit()
+                log.push(999)
+                seen_pargs.push(0)
+            },
+            .Unbound(_) => {
+                assert false
+            },
+            .Eof => break,
+        }
+    }
+
+    assert log.len() == 5
+    assert log[0] == cmd_cu && seen_pargs[0] == 1
+    assert log[1] == cmd_find && seen_pargs[1] == 4
+    assert log[2] == cmd_mx && seen_pargs[2] == 1
+    assert log[3] == 999 && seen_pargs[3] == 0
+    assert log[4] == cmd_self_a && seen_pargs[4] == 1
+    assert st.last_command == cmd_self_a
+
+    // Recursive edit depth tracking + saturating at 0 on underflow
+    assert st.recursion_depth == 0
+    assert st.enter_recursive_edit() == 1
+    assert st.enter_recursive_edit() == 2
+    assert st.enter_recursive_edit() == 3
+    assert st.exit_recursive_edit() == 2
+    assert st.exit_recursive_edit() == 1
+    assert st.exit_recursive_edit() == 0
+    assert st.exit_recursive_edit() == 0
+}
+
+test "happy: EventQueue priority (unread-command-events > kbd-macro > live queue) and compaction" {
+    let q = ui.keyboard.EventQueue.new()
+    assert q.is_empty() && q.pending_len() == 0 && q.peek_event() is .None
+
+    let l1 = ui.keyboard.KeyEvent.from_char('L')
+    let l2 = ui.keyboard.KeyEvent.from_char('2')
+    let m1 = ui.keyboard.KeyEvent.from_char('M')
+    let m2 = ui.keyboard.KeyEvent.from_char('3')
+    let u1 = ui.keyboard.KeyEvent.from_char('U')
+    let u2 = ui.keyboard.KeyEvent.from_char('V')
+
+    ui.keyboard.push_event(mut q, l1)
+    ui.keyboard.push_event(mut q, l2)
+    let mac: [ui.keyboard.KeyEvent; 2] = [m1, m2]
+    ui.keyboard.push_kbd_macro(mut q, mac)
+    ui.keyboard.unread_event(mut q, u1)
+    ui.keyboard.unread_event(mut q, u2)
+
+    assert !q.is_empty() && q.pending_len() == 6
+    assert q.peek_event() == .Some(u2)
+
+    // Unread pops LIFO, then macro FIFO, then live FIFO
+    assert ui.keyboard.read_event(mut q) == .Some(u2)
+    assert ui.keyboard.read_event(mut q) == .Some(u1)
+    assert q.peek_event() == .Some(m1)
+    assert ui.keyboard.read_event(mut q) == .Some(m1)
+    assert ui.keyboard.read_event(mut q) == .Some(m2)
+    assert q.peek_event() == .Some(l1)
+    assert ui.keyboard.read_event(mut q) == .Some(l1)
+    assert ui.keyboard.read_event(mut q) == .Some(l2)
+    assert ui.keyboard.read_event(mut q) is .None
+    assert q.is_empty()
+
+    // Exercise head compaction (>= 64 consumed with remaining tail) without losing events
+    let q2 = ui.keyboard.EventQueue.new()
+    q2.events.reserve(256)
+    for i in 0u32..200u32 {
+        q2.push_event(ui.keyboard.KeyEvent.from_raw(i + 100))
+    }
+    for i in 0u32..150u32 {
+        assert q2.read_event() == .Some(ui.keyboard.KeyEvent.from_raw(i + 100))
+    }
+    // Head compacted cleanly, remaining 50 items still in exact order
+    assert q2.pending_len() == 50
+    for i in 150u32..200u32 {
+        assert q2.read_event() == .Some(ui.keyboard.KeyEvent.from_raw(i + 100))
+    }
+    assert q2.is_empty()
+
+    // clear() empties all 3 queues
+    q2.push_event(l1)
+    q2.unread_event(u1)
+    q2.push_kbd_macro(mac)
+    assert q2.pending_len() == 4
+    q2.clear()
+    assert q2.is_empty() && q2.read_event() is .None
+}
+
+test "happy: keyboard macro recording and deterministic replay (start-kbd-macro / end-kbd-macro / replay)" {
+    let pool = ui.keymap.KeymapPool.new()
+    let gm = pool.make_keymap("global")
+    let k_ca: [u32; 1] = [ui.keyboard.KeyEvent.ctrl('a').raw]
+    let k_h: [u32; 1] = ['h']
+    let k_i: [u32; 1] = ['i']
+    let k_ce: [u32; 1] = [ui.keyboard.KeyEvent.ctrl('e').raw]
+    assert pool.define_key(gm, k_ca, 1) is .Ok(())
+    assert pool.define_key(gm, k_h, 2) is .Ok(())
+    assert pool.define_key(gm, k_i, 3) is .Ok(())
+    assert pool.define_key(gm, k_ce, 4) is .Ok(())
+    let active = ui.keymap.ActiveKeymaps.new(.Some(gm))
+
+    let q = ui.keyboard.EventQueue.new()
+    q.push_event(ui.keyboard.KeyEvent.ctrl('a'))
+    q.push_event(ui.keyboard.KeyEvent.from_char('h'))
+    q.push_event(ui.keyboard.KeyEvent.from_char('i'))
+    q.push_event(ui.keyboard.KeyEvent.ctrl('e'))
+    q.push_event(ui.keyboard.KeyEvent.from_char('z')) // after macro ends
+
+    q.start_kbd_macro()
+    // Unread event consumed during recording is NOT recorded as duplicate live input
+    q.unread_event(ui.keyboard.KeyEvent.from_char('h'))
+    assert ui.keyboard.read_key_sequence(pool, mut q, active) == .Command(2)
+    assert ui.keyboard.read_key_sequence(pool, mut q, active) == .Command(1)
+    assert ui.keyboard.read_key_sequence(pool, mut q, active) == .Command(2)
+    assert ui.keyboard.read_key_sequence(pool, mut q, active) == .Command(3)
+    assert ui.keyboard.read_key_sequence(pool, mut q, active) == .Command(4)
+    let recorded = q.end_kbd_macro()
+
+    // Consuming 'z' after end_kbd_macro must not alter recording
+    let _ = q.read_event()
+    assert recorded.len() == 4
+    assert recorded[0] == ui.keyboard.KeyEvent.ctrl('a')
+    assert recorded[1] == ui.keyboard.KeyEvent.from_char('h')
+    assert recorded[2] == ui.keyboard.KeyEvent.from_char('i')
+    assert recorded[3] == ui.keyboard.KeyEvent.ctrl('e')
+
+    // Replay macro twice via push_kbd_macro ahead of a live tail key 'h'
+    q.push_event(ui.keyboard.KeyEvent.from_char('h'))
+    q.push_kbd_macro(recorded)
+    q.push_kbd_macro(recorded)
+
+    let replayed: Vec<u64> = Vec.with_capacity(9)
+    replayed.reserve(9)
+    while true {
+        match ui.keyboard.read_key_sequence(pool, mut q, active) {
+            .Command(c) => replayed.push(c),
+            .Eof => break,
+            _ => assert false,
+        }
+    }
+    assert replayed.len() == 9
+    assert replayed[0] == 1 && replayed[1] == 2 && replayed[2] == 3 && replayed[3] == 4
+    assert replayed[4] == 1 && replayed[5] == 2 && replayed[6] == 3 && replayed[7] == 4
+    assert replayed[8] == 2
+}
+
+// =========================================================================
+// SECTION C: MINIBUFFER & COMPLETION (`ui.minibuf`)
+// =========================================================================
+
+test "bad: try-completion, all-completions, test-completion edge cases and UTF-8 boundaries (oracle parity)" {
+    provide { std.sys.Host } {
+        let em = run_emacs(r#"(let ((c1 '("abc" "abba" "def")) (c2 '("foo" "foobar")) (c3 '("foo" "foo")) (c4 '("café" "cafè"))) (princ (list (try-completion "a" c1) (try-completion "abc" c1) (try-completion "abcd" c1) (try-completion "foo" c2) (try-completion "foo" c3) (try-completion "ca" c4) (all-completions "a" c1) (test-completion "abc" c1) (test-completion "ab" c1) (let ((completion-ignore-case t)) (list (try-completion "FOO" '("Foo")) (try-completion "Foo" '("Foo")) (try-completion "FO" '("FooBar" "foobaz")) (test-completion "FOO" '("foo")))))))"#)
+        assert em.code == 0
+
+        let c1: [str; 3] = ["abc", "abba", "def"]
+        let c2: [str; 2] = ["foo", "foobar"]
+        let c3: [str; 2] = ["foo", "foo"]
+        let c4: [str; 2] = ["café", "cafè"]
+        let c5: [str; 1] = ["Foo"]
+        let c6: [str; 2] = ["FooBar", "foobaz"]
+        let c7: [str; 1] = ["foo"]
+
+        let r1 = format_completion_res(ui.minibuf.try_completion("a", c1, false))
+        let r2 = format_completion_res(ui.minibuf.try_completion("abc", c1, false))
+        let r3 = format_completion_res(ui.minibuf.try_completion("abcd", c1, false))
+        let r4 = format_completion_res(ui.minibuf.try_completion("foo", c2, false))
+        let r5 = format_completion_res(ui.minibuf.try_completion("foo", c3, false))
+        let r6 = format_completion_res(ui.minibuf.try_completion("ca", c4, false))
+        let r7 = ui.minibuf.all_completions("a", c1, false)
+        let r8 = if ui.minibuf.test_completion("abc", c1, false) { "t" } else { "nil" }
+        let r9 = if ui.minibuf.test_completion("ab", c1, false) { "t" } else { "nil" }
+        let r10 = format_completion_res(ui.minibuf.try_completion("FOO", c5, true))
+        let r10b = format_completion_res(ui.minibuf.try_completion("Foo", c5, true))
+        let r11 = format_completion_res(ui.minibuf.try_completion("FO", c6, true))
+        let r12 = if ui.minibuf.test_completion("FOO", c7, true) { "t" } else { "nil" }
+
+        assert r1 == "ab"
+        assert r2 == "t"
+        assert r3 == "nil"
+        assert r4 == "foo"
+        assert r5 == "t"
+        // UTF-8 boundary check: "café" (C3 A9) vs "cafè" (C3 A8) MUST floor to "caf" (never split 0xC3)!
+        assert r6 == "caf"
+        assert r7.len() == 2 && r7[0] == "abc" && r7[1] == "abba"
+        assert r8 == "t" && r9 == "nil"
+        // In GNU Emacs 32 `minibuf.c`, `try-completion` with `completion-ignore-case = t`
+        // returns `"Foo"` (NOT `t`) when `"FOO"` differs in case from `"Foo"`, and `t` only on case-exact match!
+        assert r10 == "Foo"
+        assert r10b == "t"
+        assert r11 == "FooBa"
+        assert r12 == "t"
+        assert !ui.minibuf.test_completion("FOO", c7, false)
+
+        let bm = "(${r1} ${r2} ${r3} ${r4} ${r5} ${r6} (abc abba) ${r8} ${r9} (${r10} ${r10b} ${r11} ${r12}))"
+        assert bm == em.stdout
+
+        // Empty candidate list and empty prefix edge cases
+        let empty_cands: [str; 0] = []
+        assert ui.minibuf.try_completion("", empty_cands, false) == .NoMatch
+        assert ui.minibuf.all_completions("", empty_cands, false).is_empty()
+        assert !ui.minibuf.test_completion("", empty_cands, false)
+
+        let all_empty = ui.minibuf.all_completions("", c1, false)
+        assert all_empty.len() == 3
+        let with_empty: [str; 2] = ["", "abc"]
+        assert ui.minibuf.test_completion("", with_empty, false)
+        assert ui.minibuf.test_completion("", with_empty, true)
+    }
+}
+
+test "bad: completing-read with require-match rejects non-matches, auto-completes unique/prefix, handles EOF" {
+    let mb = ui.minibuf.MinibufferState.new()
+    let cands: [str; 3] = ["barista", "foo", "foobar"]
+
+    // 1. require_match = true: "zz" RET (rejected) -> DEL DEL -> "fo" RET (expands to "foo") -> RET (accepted!)
+    let q1 = ui.keyboard.EventQueue.new()
+    push_ascii(mut q1, "zz")
+    q1.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    q1.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_DEL))
+    q1.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_DEL))
+    push_ascii(mut q1, "fo")
+    q1.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    q1.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    let o_req = ui.minibuf.CompletingOpts { require_match: true, ignore_case: false }
+    let o_any = ui.minibuf.CompletingOpts { require_match: false, ignore_case: false }
+    let o_ci = ui.minibuf.CompletingOpts { require_match: true, ignore_case: true }
+    let res1 = ui.minibuf.completing_read(mut mb, "Pick: ", cands, o_req, "", mut q1)
+    assert res1 == .Ok("foo")
+    assert ui.minibuf.minibuffer_depth(mb) == 0
+
+    // 2. require_match = true with unique prefix "ba" + RET auto-completes to "barista"
+    let q2 = ui.keyboard.EventQueue.new()
+    push_ascii(mut q2, "ba")
+    q2.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    let res2 = ui.minibuf.completing_read(mut mb, "Pick: ", cands, o_req, "", mut q2)
+    assert res2 == .Ok("barista")
+    assert ui.minibuf.minibuffer_depth(mb) == 0
+
+    // 3. require_match = false allows arbitrary text
+    let q3 = ui.keyboard.EventQueue.new()
+    push_ascii(mut q3, "custom-entry")
+    q3.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    let res3 = ui.minibuf.completing_read(mut mb, "Any: ", cands, o_any, "", mut q3)
+    assert res3 == .Ok("custom-entry")
+
+    // 4. ignore_case = true completes case-insensitively on TAB + RET
+    let q4 = ui.keyboard.EventQueue.new()
+    push_ascii(mut q4, "BAR")
+    q4.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_TAB))
+    q4.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    let res4 = ui.minibuf.completing_read(mut mb, "CI: ", cands, o_ci, "", mut q4)
+    assert res4 == .Ok("barista")
+
+    // 5. EOF mid-read returns .Err(.Eof) and restores depth to 0
+    let q5 = ui.keyboard.EventQueue.new()
+    push_ascii(mut q5, "fo")
+    let res5 = ui.minibuf.completing_read(mut mb, "EOF: ", cands, o_req, "", mut q5)
+    assert res5 == .Err(.Eof)
+    assert ui.minibuf.minibuffer_depth(mb) == 0
+}
+
+test "bad: recursive minibuffer C-g abort & error unwind restore depth, outer prompt/input/point, buffer, and window" {
+    // Set up editor buffer + window tree state to verify clean restoration across minibuffer C-g abort
+    let table = editor.buffer.BufferTable.new()
+    let main_buf = table.get_buffer_create("main.el")
+    assert table.set_buffer(main_buf) is .Ok(())
+    assert table.insert_str("abcdef") is .Ok(())
+    let _ = table.goto_char(4)
+    let saved_buf = table.current_buffer()
+    let saved_pt = table.point()
+
+    let wtree = ui.window.WindowTree.new(80, 24)
+    let saved_win = wtree.selected_window
+    assert saved_win == wtree.root_id && saved_win != wtree.minibuf_id
+
+    let mb = ui.minibuf.MinibufferState.new()
+    ui.minibuf.history_push(mut mb, "hist-one")
+    assert ui.minibuf.minibuffer_depth(mb) == 0
+
+    // Enter outer minibuffer (depth 1), edit point to 1 inside "abc"
+    let outer_frame = ui.minibuf.enter_minibuf(mut mb, "Outer: ", "abc")
+    ui.minibuf.move_point(mut mb, -2)
+    assert ui.minibuf.minibuffer_depth(mb) == 1
+    assert mb.prompt == "Outer: "
+    assert ui.minibuf.minibuffer_contents(mb) == "abc"
+    assert mb.point == 1
+    let outer_hist_idx = mb.hist_idx
+
+    // Switch selected window to minibuffer window while active
+    wtree.selected_window = wtree.minibuf_id
+
+    // Enter recursive inner completing_read (depth 2) and abort with C-g
+    let cands: [str; 2] = ["alpha", "alpine"]
+    let q_inner = ui.keyboard.EventQueue.new()
+    push_ascii(mut q_inner, "al")
+    q_inner.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_TAB))
+    q_inner.push_event(ui.keyboard.KeyEvent.ctrl('g'))
+
+    let inner_res = ui.minibuf.completing_read(mut mb, "Inner: ", cands, ui.minibuf.CompletingOpts { require_match: true, ignore_case: false }, "pre", mut q_inner)
+    assert inner_res == .Err(.Quit)
+
+    // Outer minibuffer state MUST be 100% intact at depth 1!
+    assert ui.minibuf.minibuffer_depth(mb) == 1
+    assert mb.prompt == "Outer: "
+    assert ui.minibuf.minibuffer_contents(mb) == "abc"
+    assert mb.point == 1
+    assert mb.hist_idx == outer_hist_idx
+
+    // Abort outer minibuffer (C-g) and restore window/buffer state
+    ui.minibuf.abort_minibuf(mut mb, move outer_frame)
+    wtree.selected_window = saved_win
+    assert ui.minibuf.minibuffer_depth(mb) == 0
+    assert mb.prompt == ""
+    assert ui.minibuf.minibuffer_contents(mb) == ""
+    assert table.current_buffer() == saved_buf && table.point() == saved_pt
+    assert wtree.selected_window == saved_win
+
+    // Structured error unwind through 3 nested `with_minibuf` levels restores depth to 0 via `defer`
+    let caught = try {
+        let _ = ui.minibuf.with_minibuf(mut mb, "L1: ", "outer1") { mut m1 =>
+            assert ui.minibuf.minibuffer_depth(m1) == 1
+            recursive_minibuf_fail_inner(mut m1, 3)?
+        }?
+        0u32
+    } catch {
+        SimMinibufFail { code } => code,
+    }
+    assert caught == 99
+    assert ui.minibuf.minibuffer_depth(mb) == 0
+    assert mb.prompt == ""
+    assert ui.minibuf.minibuffer_contents(mb) == ""
+}
+
+test "bad: minibuffer editing boundaries — empty delete, UTF-8 char movement/delete, C-k, C-a/C-e, C-d, i64.MIN" {
+    let mb = ui.minibuf.MinibufferState.new()
+    assert !ui.minibuf.delete_backward_char(mut mb)
+    assert !ui.minibuf.delete_forward_char(mut mb)
+
+    // UTF-8 multi-byte editing: "Aé中😀B" (1 + 2 + 3 + 4 + 1 = 11 bytes)
+    ui.minibuf.insert_str(mut mb, "A")
+    ui.minibuf.insert_char(mut mb, 0x00E9u32)    // 'é'
+    ui.minibuf.insert_char(mut mb, 0x4E2Du32)    // '中'
+    ui.minibuf.insert_char(mut mb, 0x1F600u32)   // '😀'
+    ui.minibuf.insert_str(mut mb, "B")
+    assert ui.minibuf.minibuffer_contents(mb) == "Aé中😀B"
+    assert mb.point == 11
+
+    // Step backward 1 char ('B'), then delete backward ('😀' -> 4 bytes removed!)
+    ui.minibuf.move_point(mut mb, -1)
+    assert mb.point == 10
+    assert ui.minibuf.delete_backward_char(mut mb)
+    assert ui.minibuf.minibuffer_contents(mb) == "Aé中B"
+    assert mb.point == 6
+
+    // Step to beginning via std.i64.MIN (must not overflow!), move right 1 char ('A'), delete forward ('é')
+    ui.minibuf.move_point(mut mb, std.i64.MIN)
+    assert mb.point == 0
+    ui.minibuf.move_point(mut mb, 1)
+    assert mb.point == 1
+    assert ui.minibuf.delete_forward_char(mut mb)
+    assert ui.minibuf.minibuffer_contents(mb) == "A中B"
+
+    // Interactive edit keys inside read_from_minibuffer: C-a, C-f, C-d, C-e, C-b, C-k, BS, RET
+    let q = ui.keyboard.EventQueue.new()
+    push_utf8_chars(mut q, "héllo")
+    q.push_event(ui.keyboard.KeyEvent.ctrl('a')) // point -> 0
+    q.push_event(ui.keyboard.KeyEvent.ctrl('f')) // past 'h'
+    q.push_event(ui.keyboard.KeyEvent.ctrl('d')) // delete 'é' -> "hllo"
+    q.push_event(ui.keyboard.KeyEvent.from_char('e')) // insert 'e' -> "hello"
+    q.push_event(ui.keyboard.KeyEvent.ctrl('e')) // end of line
+    push_ascii(mut q, "XYZ")                     // "helloXYZ"
+    q.push_event(ui.keyboard.KeyEvent.ctrl('b')) // before Z
+    q.push_event(ui.keyboard.KeyEvent.ctrl('b')) // before Y
+    q.push_event(ui.keyboard.KeyEvent.ctrl('k')) // kill "YZ" -> "helloX"
+    q.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_DEL)) // delete 'X' -> "hello"
+    q.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+
+    let mb2 = ui.minibuf.MinibufferState.new()
+    let got = ui.minibuf.read_from_minibuffer(mut mb2, "Edit: ", "", mut q)
+    assert got == .Ok("hello")
+}
+
+test "bad: minibuffer history navigation with M-p and M-n (GNU Emacs 32 parity)" {
+    let mb = ui.minibuf.MinibufferState.new()
+    ui.minibuf.history_push(mut mb, "first")
+    ui.minibuf.history_push(mut mb, "second")
+    ui.minibuf.history_push(mut mb, "third")
+
+    // In GNU Emacs 32 `minibuffer-local-map`, M-p is `previous-history-element`
+    // and M-n is `next-history-element`.
+    let q = ui.keyboard.EventQueue.new()
+    q.push_event(ui.keyboard.KeyEvent.meta('p')) // -> "third"
+    q.push_event(ui.keyboard.KeyEvent.meta('p')) // -> "second"
+    q.push_event(ui.keyboard.KeyEvent.meta('n')) // -> "third"
+    q.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+
+    let got = ui.minibuf.read_from_minibuffer(mut mb, "Cmd: ", "", mut q)
+    assert got == .Ok("third")
+}
+
+test "happy: read-from-minibuffer initial contents, history deduplication, C-p/C-n/Up/Down, read-string, and y-or-n-p/yes-or-no-p" {
+    let mb = ui.minibuf.MinibufferState.new()
+
+    // History deduplication: consecutive duplicates ignored, empty ignored, non-consecutive kept
+    ui.minibuf.history_push(mut mb, "")
+    assert mb.history.is_empty()
+    ui.minibuf.history_push(mut mb, "alpha")
+    ui.minibuf.history_push(mut mb, "alpha")
+    ui.minibuf.history_push(mut mb, "beta")
+    ui.minibuf.history_push(mut mb, "alpha")
+    assert mb.history.len() == 3
+    assert mb.history[0] == "alpha" && mb.history[1] == "beta" && mb.history[2] == "alpha"
+
+    // C-p / Up / C-n / Down navigation inside read_from_minibuffer
+    let q1 = ui.keyboard.EventQueue.new()
+    q1.push_event(ui.keyboard.KeyEvent.ctrl('p'))          // "alpha" (idx 2)
+    q1.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_UP)) // "beta" (idx 1)
+    q1.push_event(ui.keyboard.KeyEvent.ctrl('p'))          // "alpha" (idx 0)
+    q1.push_event(ui.keyboard.KeyEvent.ctrl('p'))          // clamped at idx 0
+    q1.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_DOWN)) // "beta" (idx 1)
+    q1.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    assert ui.minibuf.read_from_minibuffer(mut mb, "H: ", "", mut q1) == .Ok("beta")
+
+    // Initial contents preserved and editable
+    let q2 = ui.keyboard.EventQueue.new()
+    push_ascii(mut q2, ".el")
+    q2.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    assert ui.minibuf.read_from_minibuffer(mut mb, "File: ", "init", mut q2) == .Ok("init.el")
+
+    // Empty read-string behavior (returns "" on immediate RET, does not push empty to history)
+    let hist_before = mb.history.len()
+    let q3 = ui.keyboard.EventQueue.new()
+    q3.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    assert ui.minibuf.read_from_minibuffer(mut mb, "Str: ", "", mut q3) == .Ok("")
+    assert mb.history.len() == hist_before
+
+    // y-or-n-p: skips invalid keys, accepts y/SPC -> true, n/DEL -> false, C-g -> Quit
+    let q4 = ui.keyboard.EventQueue.new()
+    push_ascii(mut q4, "qxy")
+    assert sim_y_or_n_p(mut q4) == .Ok(true)
+
+    let q5 = ui.keyboard.EventQueue.new()
+    q5.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_DEL))
+    assert sim_y_or_n_p(mut q5) == .Ok(false)
+
+    let q6 = ui.keyboard.EventQueue.new()
+    q6.push_event(ui.keyboard.KeyEvent.ctrl('g'))
+    assert sim_y_or_n_p(mut q6) == .Err(.Quit)
+
+    // yes-or-no-p: re-prompts on "maybe", accepts "yes"/"no", aborts on C-g
+    let mb_yn = ui.minibuf.MinibufferState.new()
+    let q7 = ui.keyboard.EventQueue.new()
+    push_ascii(mut q7, "maybe")
+    q7.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    push_ascii(mut q7, "yes")
+    q7.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    assert sim_yes_or_no_p(mut mb_yn, "Sure? (yes or no) ", mut q7) == .Ok(true)
+
+    let q8 = ui.keyboard.EventQueue.new()
+    push_ascii(mut q8, "no")
+    q8.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    assert sim_yes_or_no_p(mut mb_yn, "Sure? (yes or no) ", mut q8) == .Ok(false)
+
+    let q9 = ui.keyboard.EventQueue.new()
+    push_ascii(mut q9, "ye")
+    q9.push_event(ui.keyboard.KeyEvent.ctrl('g'))
+    assert sim_yes_or_no_p(mut mb_yn, "Sure? (yes or no) ", mut q9) == .Err(.Quit)
+    assert ui.minibuf.minibuffer_depth(mb_yn) == 0
+}
+
+test "happy: completing-read multi-step TAB workflow (common prefix -> longer prefix -> unique -> RET)" {
+    let mb = ui.minibuf.MinibufferState.new()
+    let cands: [str; 4] = [
+        "find-file",
+        "find-file-other-window",
+        "find-function",
+        "forward-char",
+    ]
+    let q = ui.keyboard.EventQueue.new()
+    push_ascii(mut q, "fi")
+    q.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_TAB)) // -> "find-f"
+    push_ascii(mut q, "i")
+    q.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_TAB)) // -> "find-file"
+    push_ascii(mut q, "-")
+    q.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_TAB)) // -> "find-file-other-window"
+    q.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+
+    let res = ui.minibuf.completing_read(mut mb, "M-x ", cands, ui.minibuf.CompletingOpts { require_match: true, ignore_case: false }, "", mut q)
+    assert res == .Ok("find-file-other-window")
+    assert ui.minibuf.minibuffer_depth(mb) == 0
+    assert mb.history.len() == 1 && mb.history[0] == "find-file-other-window"
+}
+
+test "happy: large-scale completion and keymap stress parity vs GNU Emacs 32" {
+    provide { std.sys.Host } {
+        // Build 120 deterministic symbol-like completion candidates
+        let cands: Vec<str> = Vec.with_capacity(120)
+        cands.reserve(120)
+        for i in 0u64..40u64 {
+            cands.push("buffer-mode-${i}")
+        }
+        for i in 0u64..40u64 {
+            cands.push("buffer-mark-${i}")
+        }
+        for i in 0u64..40u64 {
+            cands.push("window-split-${i}")
+        }
+
+        let got_try = format_completion_res(ui.minibuf.try_completion("buffer-m", cands, false))
+        let got_all = ui.minibuf.all_completions("buffer-mode-1", cands, false)
+        assert got_try == "buffer-m"
+        assert got_all.len() == 11 // 1 and 10..19
+        assert ui.minibuf.test_completion("buffer-mode-19", cands, false)
+        assert !ui.minibuf.test_completion("buffer-mode-99", cands, false)
+
+        // Verify exact match against GNU Emacs 32 on the same generated list
+        let elisp_cands = format_str_list(cands)
+        let expr = "(let ((cs '${elisp_cands})) (princ (list (try-completion \"buffer-m\" cs) (length (all-completions \"buffer-mode-1\" cs)) (test-completion \"buffer-mode-19\" cs) (test-completion \"buffer-mode-99\" cs))))"
+        let em = run_emacs(expr)
+        assert em.code == 0
+        assert em.stdout == "(buffer-m 11 t nil)"
+
+        // 1,000-iteration keymap lookup stress across ASCII, Meta, and 3-key prefix chains
+        let pool = ui.keymap.KeymapPool.new()
+        let gm = pool.make_keymap("stress-global")
+        let lm = pool.make_sparse_keymap("stress-local")
+        assert pool.set_keymap_parent(lm, .Some(gm)) is .Ok(())
+        let cx = ui.keyboard.KeyEvent.ctrl('x').raw
+        let k_ascii: [u32; 1] = ['k']
+        let k_meta: [u32; 1] = [ui.keyboard.KeyEvent.meta('x').raw]
+        let k_deep: [u32; 3] = [cx, '4', 'f']
+        assert pool.define_key(gm, k_ascii, 111) is .Ok(())
+        assert pool.define_key(gm, k_meta, 222) is .Ok(())
+        assert pool.define_key(lm, k_deep, 333) is .Ok(())
+
+        for _ in 0u64..1000u64 {
+            assert pool.lookup_key(lm, k_ascii) == .Found(111)
+            assert pool.lookup_key(lm, k_meta) == .Found(222)
+            assert pool.lookup_key(lm, k_deep) == .Found(333)
+        }
+    }
+}
+
+// =========================================================================
+// SECTION D: TASK 17 REVIEW AUDIT REGRESSIONS (C1-C4, M2-M6, MINOR #1-#4)
+// =========================================================================
+
+test "parity: keymap C2/C3 edge cases (mid-seq TooLong, deferred default, child prefix vs parent cmd, overriding-local-map, prefix merging)" {
+    let pool = ui.keymap.KeymapPool.new()
+    let cx = ui.keyboard.KeyEvent.ctrl('x').raw
+    let cz = ui.keyboard.KeyEvent.ctrl('z').raw
+
+    // 1. Mid-sequence unbound returns `.TooLong(idx)` matching GNU Emacs 32 `keymap.c:1278-1284`
+    let m = pool.make_sparse_keymap("m")
+    let k_cxa: [u32; 2] = [cx, 'a']
+    let k_cx4: [u32; 2] = [cx, '4']
+    let k_cx4f: [u32; 3] = [cx, '4', 'f']
+    let k_cz4f: [u32; 3] = [cz, '4', 'f']
+    assert pool.define_key(m, k_cxa, 10) is .Ok(())
+    assert pool.lookup_key(m, k_cx4) == .Unbound
+    assert pool.lookup_key(m, k_cx4f) == .TooLong(2)
+    assert pool.lookup_key(m, k_cz4f) == .TooLong(1)
+
+    // 2. Child `[t]` default_binding MUST NOT shadow parent specific binding (even when accept_default=true)
+    let p = pool.make_sparse_keymap("p")
+    let c = pool.make_sparse_keymap("c")
+    assert pool.set_keymap_parent(c, .Some(p)) is .Ok(())
+    let k_a: [u32; 1] = ['a']
+    let k_q: [u32; 1] = ['q']
+    assert pool.define_key(p, k_a, 100) is .Ok(())
+    assert pool.set_default_binding(c, .Some(999)) is .Ok(())
+    assert pool.lookup_key(c, k_q) == .Unbound
+    assert ui.keymap.lookup_key_accept_default(pool, c, k_a) == .Found(100)
+    assert ui.keymap.lookup_key_accept_default(pool, c, k_q) == .Found(999)
+
+    // 3. Child prefix `C-x` + parent non-prefix `C-x` -> `.Unbound` for `C-x b`, `.TooLong(2)` for `C-x b c`
+    let p2 = pool.make_sparse_keymap("p2")
+    let c2 = pool.make_sparse_keymap("c2")
+    assert pool.set_keymap_parent(c2, .Some(p2)) is .Ok(())
+    let k_cx: [u32; 1] = [cx]
+    let k_cxb: [u32; 2] = [cx, 'b']
+    let k_cxbc: [u32; 3] = [cx, 'b', 'c']
+    assert pool.define_key(p2, k_cx, 50) is .Ok(())
+    assert pool.define_key(c2, k_cxa, 60) is .Ok(())
+    assert pool.lookup_key(c2, k_cxb) == .Unbound
+    assert pool.lookup_key(c2, k_cxbc) == .TooLong(2)
+
+    // 4. `overriding-local-map` suppresses minor & local maps (falls through only to global)
+    //    AND step-by-step prefix merging merges minor `C-x a` with global `C-x 4 f`!
+    let gm = pool.make_sparse_keymap("gm")
+    let lm = pool.make_sparse_keymap("lm")
+    let mm = pool.make_sparse_keymap("mm")
+    let ovl = pool.make_sparse_keymap("ovl")
+    let k_b: [u32; 1] = ['b']
+    let k_c: [u32; 1] = ['c']
+    assert pool.define_key(gm, k_a, 1) is .Ok(())
+    assert pool.define_key(gm, k_cx4f, 444) is .Ok(())
+    assert pool.define_key(lm, k_b, 2) is .Ok(())
+    assert pool.define_key(mm, k_c, 3) is .Ok(())
+    assert pool.define_key(mm, k_cxa, 333) is .Ok(())
+    assert pool.define_key(ovl, k_b, 99) is .Ok(())
+
+    // Normal active maps: minor merges C-x prefix with global!
+    let act1 = ui.keymap.ActiveKeymaps.new(.Some(gm))
+    act1.local_map = .Some(lm)
+    act1.minor_maps.push(mm)
+    assert ui.keymap.key_binding_active(pool, act1, k_cxa) == .Found(333)
+    assert ui.keymap.key_binding_active(pool, act1, k_cx4f) == .Found(444)
+
+    // With overriding-local-map set: minor (`k_c`) is suppressed, `ovl` (`k_b`) & `gm` (`k_a`) work!
+    act1.overriding = .Some(ovl)
+    assert ui.keymap.key_binding_active(pool, act1, k_a) == .Found(1)
+    assert ui.keymap.key_binding_active(pool, act1, k_b) == .Found(99)
+    assert ui.keymap.key_binding_active(pool, act1, k_c) == .Unbound
+}
+
+test "parity: command_loop_step, safe_run_hooks recovery, and call_interactively (C1, M2, M3, M4)" {
+    // 1. M3: KeyEvent.with_ctrl canonicalization matches KeyEvent.ctrl
+    assert ui.keyboard.KeyEvent.from_char('x').with_ctrl() == ui.keyboard.KeyEvent.ctrl('x')
+    assert ui.keyboard.KeyEvent.meta('a').with_ctrl() == ui.keyboard.KeyEvent.ctrl('a').with_meta()
+
+    // 2. M2: parse_interactive_spec accepts 'R' (arity 2) and leading '-' (ignored)
+    let .Ok(sp_r) = ui.keyboard.parse_interactive_spec("-R\np") else { assert false; return }
+    assert sp_r.arity() == 3
+    assert sp_r.args[0] == .ActiveRegion
+    assert sp_r.args[1] == .PrefixNum
+
+    // 3. M4: read_key_sequence translates `C-x ESC :` (`C-x M-:`) and `ESC <up>` (`M-<up>`)
+    let pool = ui.keymap.KeymapPool.new()
+    let gm = pool.make_sparse_keymap("gm")
+    let cx = ui.keyboard.KeyEvent.ctrl('x').raw
+    let seq_cx_mcolon: [u32; 2] = [cx, ui.keyboard.KeyEvent.meta(':').raw]
+    let seq_mup: [u32; 1] = [ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_UP).with_meta().raw]
+    assert pool.define_key(gm, seq_cx_mcolon, 701) is .Ok(())
+    assert pool.define_key(gm, seq_mup, 702) is .Ok(())
+    let active = ui.keymap.ActiveKeymaps.new(.Some(gm))
+
+    let q_esc = ui.keyboard.EventQueue.new()
+    q_esc.push_event(ui.keyboard.KeyEvent.ctrl('x'))
+    q_esc.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_ESC))
+    q_esc.push_event(ui.keyboard.KeyEvent.from_char(':'))
+    q_esc.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_ESC))
+    q_esc.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_UP))
+    assert ui.keyboard.read_key_sequence(pool, mut q_esc, active) == .Command(701)
+    assert ui.keyboard.read_key_sequence(pool, mut q_esc, active) == .Command(702)
+
+    // 4. C1: safe_run_hooks removes erring hook & command_loop_step always runs post-command-hook on error/quit
+    let k_ok: [u32; 1] = ['a']
+    let k_err: [u32; 1] = ['b']
+    assert pool.define_key(gm, k_ok, 10) is .Ok(())
+    assert pool.define_key(gm, k_err, 20) is .Ok(())
+
+    let pre_hooks: Vec<u64> = Vec.new()
+    pre_hooks.push(1) // bad hook -> errors and MUST be removed!
+    pre_hooks.push(2) // good hook -> MUST still run!
+    let post_hooks: Vec<u64> = Vec.new()
+    post_hooks.push(3) // post hook -> MUST run even when command errors!
+
+    let good_pre_runs: u64 = 0
+    let post_runs: u64 = 0
+    let st = ui.keyboard.CommandLoopState.new()
+    let q_loop = ui.keyboard.EventQueue.new()
+    q_loop.push_event(ui.keyboard.KeyEvent.from_char('b')) // errors, triggers bad pre hook removal + post hook
+    q_loop.push_event(ui.keyboard.KeyEvent.from_char('a')) // succeeds cleanly with bad hook gone!
+
+    let s1 = ui.keyboard.command_loop_step(
+        pool, active, mut q_loop, mut st, mut pre_hooks, mut post_hooks,
+        { hid =>
+            if hid == 1 { return .Err("hook-boom") }
+            if hid == 2 { good_pre_runs += 1 }
+            if hid == 3 { post_runs += 1 }
+            .Ok(())
+        },
+        { cmd, mut _s => if cmd == 20 { .Err("cmd-boom") } else { .Ok(()) } },
+    )
+    assert s1 == .Error("cmd-boom")
+    assert pre_hooks.len() == 1 && pre_hooks[0] == 2 // failing hook 1 was removed!
+    assert good_pre_runs == 1 && post_runs == 1
+
+    let s2 = ui.keyboard.command_loop_step(
+        pool, active, mut q_loop, mut st, mut pre_hooks, mut post_hooks,
+        { hid =>
+            if hid == 1 { return .Err("should-not-run") }
+            if hid == 2 { good_pre_runs += 1 }
+            if hid == 3 { post_runs += 1 }
+            .Ok(())
+        },
+        { _cmd, mut _s => .Ok(()) },
+    )
+    assert s2 == .Executed(10)
+    assert good_pre_runs == 2 && post_runs == 2 && st.last_command == 10
+
+    // 5. C1: call_interactively resolves "p"/"P"/"r"/"R"/"s"/"f"/"b" and preserves current_prefix_arg
+    let ctx = ui.keyboard.InteractiveContext.new()
+    ctx.point = 12
+    ctx.mark = .Some(4)
+    ctx.region_active = false
+    ctx.files.push("alpha.el")
+    ctx.buffers.push("*scratch*")
+    ctx.buffers.push("*Messages*")
+
+    let mb = ui.minibuf.MinibufferState.new()
+    let q_ci = ui.keyboard.EventQueue.new()
+    push_ascii(mut q_ci, "hello")
+    q_ci.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    push_ascii(mut q_ci, "alp")
+    q_ci.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_TAB))
+    q_ci.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    q_ci.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET)) // default buffer
+
+    let st_ci = ui.keyboard.CommandLoopState.new()
+    st_ci.current_prefix_arg = .List(4)
+    let .Ok(spec_all) = ui.keyboard.parse_interactive_spec("p\nP\nr\nR\nsName: \nfFile: \nbBuf: ") else {
+        assert false
+        return
+    }
+    let .Ok(vals) = ui.keyboard.call_interactively(spec_all, ctx, mut mb, mut q_ci, mut st_ci) else {
+        assert false
+        return
+    }
+    assert vals.len() == 9
+    assert vals[0] == .Int(4)
+    assert vals[1] == .Prefix(.List(4))
+    assert vals[2] == .Int(4) && vals[3] == .Int(12)
+    assert vals[4] == .Nil && vals[5] == .Nil
+    assert vals[6] == .Str("hello")
+    assert vals[7] == .Str("alpha.el")
+    assert vals[8] == .Str("*scratch*")
+    assert st_ci.current_prefix_arg == .List(4)
+    assert ui.minibuf.minibuffer_depth(mb) == 0
+
+    // Expression interactive spec preserves current_prefix_arg too
+    let .Ok(ev_vals) = ui.keyboard.call_interactively_expr(mut st_ci, { p =>
+        let v: Vec<ui.keyboard.InteractiveVal> = Vec.new()
+        v.push(.Int(ui.keyboard.prefix_numeric_value(p) * 10))
+        .Ok(v)
+    }) else {
+        assert false
+        return
+    }
+    assert ev_vals.len() == 1 && ev_vals[0] == .Int(40)
+    assert st_ci.current_prefix_arg == .List(4)
+}
+
+test "parity: minibuf C4/M5/M6/Minor (ignore_case oracle cases, Unicode folding, empty RET, ESC p/n, draft restore, surrogates)" {
+    // 1. C4: all 5 GNU Emacs 32 `try-completion` `completion-ignore-case = t` oracle cases
+    let c1: [str; 2] = ["Foo", "foo"]
+    assert ui.minibuf.try_completion("foo", c1, true) == .CommonPrefix("foo")
+    assert ui.minibuf.try_completion("Foo", c1, true) == .CommonPrefix("Foo")
+    let c2: [str; 2] = ["FOOBAR", "foo"]
+    assert ui.minibuf.try_completion("foo", c2, true) == .CommonPrefix("foo")
+    let c3: [str; 2] = ["FOObar", "foobar"]
+    assert ui.minibuf.try_completion("foo", c3, true) == .CommonPrefix("foobar")
+    let c4: [str; 1] = ["Éclair"]
+    assert ui.minibuf.try_completion("é", c4, true) == .Unique("Éclair")
+    assert ui.minibuf.all_completions("é", c4, true).len() == 1
+    assert ui.minibuf.test_completion("éclair", c4, true)
+
+    // 2. M5: completing_read empty RET exits immediately returning "" even when require_match=true
+    let mb = ui.minibuf.MinibufferState.new()
+    let c_one: [str; 1] = ["alpha"]
+    let q_empty = ui.keyboard.EventQueue.new()
+    q_empty.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    let o_req = ui.minibuf.CompletingOpts { require_match: true, ignore_case: false }
+    assert ui.minibuf.completing_read(mut mb, "P: ", c_one, o_req, "", mut q_empty) == .Ok("")
+
+    // 3. M6 + Minor #2: TTY `ESC p` / `ESC n` navigate history AND restore unsaved draft!
+    ui.minibuf.history_push(mut mb, "old-cmd")
+    let q_hist = ui.keyboard.EventQueue.new()
+    push_ascii(mut q_hist, "draft")
+    // ESC p -> recalls "old-cmd"
+    q_hist.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_ESC))
+    q_hist.push_event(ui.keyboard.KeyEvent.from_char('p'))
+    // ESC n -> restores "draft"
+    q_hist.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_ESC))
+    q_hist.push_event(ui.keyboard.KeyEvent.from_char('n'))
+    q_hist.push_event(ui.keyboard.KeyEvent.from_raw(ui.keyboard.KEY_RET))
+    assert ui.minibuf.read_from_minibuffer(mut mb, "H: ", "", mut q_hist) == .Ok("draft")
+
+    // 4. Minor #1: insert_char rejects UTF-16 surrogates (0xD800..0xDFFF)
+    let mb_s = ui.minibuf.MinibufferState.new()
+    ui.minibuf.insert_char(mut mb_s, 'A')
+    ui.minibuf.insert_char(mut mb_s, 0xD800u32)
+    ui.minibuf.insert_char(mut mb_s, 0xDFFFu32)
+    ui.minibuf.insert_char(mut mb_s, 'B')
+    assert ui.minibuf.minibuffer_contents(mb_s) == "AB"
+}

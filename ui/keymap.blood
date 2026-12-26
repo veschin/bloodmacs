@@ -1,0 +1,714 @@
+namespace ui.keymap
+
+// Fast GNU Emacs 32-compatible keymap pool:
+// - Flat 128-entry ASCII lookup table (`Vec<u64>`) for O(1) zero-alloc dispatch.
+// - Compact `Map<u32, u64>` for modified/special/non-ASCII keys (Ctrl/Meta/Shift/Arrows/F1..F12).
+// - Strict parent-chain cycle detection matching GNU Emacs 32 ("Cyclic keymap inheritance").
+// - Exact active-keymap precedence: overriding -> minor -> local -> global.
+// - Command remapping (`[remap old-cmd] -> new-cmd`) with parent/priority inheritance.
+
+pub const ASCII_TABLE_LEN: u64 = 128
+pub const MAX_KEYMAP_DEPTH: u32 = 1024
+pub const MAX_COPY_KEYMAP_DEPTH: u32 = 100
+
+/// Unbound sentinel matching `runtime.value.V_UNBOUND` (no entry -> falls through to parent).
+pub const BINDING_UNBOUND: u64 = 16
+/// Nil sentinel matching `runtime.value.V_NIL` (explicitly shadows parent in `define-key` when `remove=false`).
+pub const BINDING_NIL: u64 = 0
+
+/// Prefix sub-keymap encoding: bit 63 set, low 3 bits zero, bits 3..34 carry `km_id: u32`.
+/// Disjoint from all tagged Emacs values (fixnums have low 2 bits == 2; subrs have bit 63 == 0).
+const PREFIX_TAG_BIT: u64 = 9223372036854775808
+const PREFIX_TAG_MASK: u64 = 18446744039349813255 // 0xFFFF_FFF8_0000_0007
+
+@inline(always)
+@overflow(wrap)
+pub fn encode_prefix(km_id: u32) -> u64 {
+    PREFIX_TAG_BIT | (km_id.to_u64() << 3)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn is_prefix_binding(b: u64) -> bool {
+    (b & PREFIX_TAG_MASK) == PREFIX_TAG_BIT
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn decode_prefix(b: u64) -> u32 {
+    ((b ^ PREFIX_TAG_BIT) >> 3).to_u32()
+}
+
+@inline(always)
+pub fn is_unbound_binding(b: u64) -> bool {
+    b == BINDING_UNBOUND
+}
+
+@inline(always)
+pub fn is_nil_binding(b: u64) -> bool {
+    b == BINDING_NIL
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyLookupResult {
+    Found(u64)
+    Prefix(u32)
+    Unbound
+    TooLong(u64)
+}
+
+pub struct Keymap {
+    pub ascii: Vec<u64>
+    pub extra: Map<u32, u64>
+    pub parent: Option<u32>
+    pub prompt: str
+    pub default_binding: Option<u64>
+    pub remaps: Map<u64, u64>
+}
+
+pub struct ActiveKeymaps {
+    pub overriding_terminal: Option<u32>
+    pub overriding: Option<u32>
+    pub minor_maps: Vec<u32>
+    pub local_map: Option<u32>
+    pub global_map: Option<u32>
+}
+
+pub fn ActiveKeymaps.new(global_map: Option<u32>) -> ActiveKeymaps {
+    ActiveKeymaps {
+        overriding_terminal: .None,
+        overriding: .None,
+        minor_maps: Vec.new(),
+        local_map: .None,
+        global_map: global_map,
+    }
+}
+
+pub struct KeymapPool {
+    pub maps: Vec<Keymap>
+}
+
+pub fn KeymapPool.new() -> KeymapPool {
+    KeymapPool { maps: Vec.with_capacity(16) }
+}
+
+pub fn KeymapPool.len(pool: KeymapPool) -> u64 {
+    pool.maps.len()
+}
+
+pub fn KeymapPool.make_keymap(mut pool: KeymapPool, prompt: str) -> u32 {
+    let id = pool.maps.len().to_u32()
+    pool.maps.push(Keymap {
+        ascii: Vec.filled(ASCII_TABLE_LEN, BINDING_UNBOUND),
+        extra: Map.new(),
+        parent: .None,
+        prompt: prompt.clone(),
+        default_binding: .None,
+        remaps: Map.new(),
+    })
+    id
+}
+
+pub fn KeymapPool.make_sparse_keymap(mut pool: KeymapPool, prompt: str) -> u32 {
+    let id = pool.maps.len().to_u32()
+    pool.maps.push(Keymap {
+        ascii: Vec.new(),
+        extra: Map.new(),
+        parent: .None,
+        prompt: prompt.clone(),
+        default_binding: .None,
+        remaps: Map.new(),
+    })
+    id
+}
+
+pub fn KeymapPool.keymap_parent(pool: KeymapPool, km_id: u32) -> Option<u32> {
+    let idx = km_id.to_u64()
+    if idx >= pool.maps.len() { return .None }
+    pool.maps[idx].parent
+}
+
+/// Strict Emacs 32 cycle detection (`Fset_keymap_parent`):
+/// rejects self-cycles (`A -> A`) and arbitrary ancestor cycles (`A -> B -> ... -> A`)
+/// with `.Err("Cyclic keymap inheritance")`.
+pub fn KeymapPool.set_keymap_parent(mut pool: KeymapPool, km_id: u32, parent_id: Option<u32>) -> Result<(), str> {
+    let idx = km_id.to_u64()
+    if idx >= pool.maps.len() {
+        return .Err("Invalid keymap id")
+    }
+    let .Some(pid) = parent_id else {
+        pool.maps[idx].parent = .None
+        return .Ok(())
+    }
+    if pid.to_u64() >= pool.maps.len() {
+        return .Err("Invalid parent keymap id")
+    }
+    let max_steps = pool.maps.len()
+    let cur = pid
+    let steps: u64 = 0
+    while steps <= max_steps {
+        if cur == km_id {
+            return .Err("Cyclic keymap inheritance")
+        }
+        let cidx = cur.to_u64()
+        if cidx >= pool.maps.len() {
+            return .Err("Invalid parent keymap id")
+        }
+        match pool.maps[cidx].parent {
+            .Some(next_p) => {
+                cur = next_p
+                steps += 1
+            },
+            .None => break,
+        }
+    }
+    if steps > max_steps {
+        return .Err("Cyclic keymap inheritance")
+    }
+    pool.maps[idx].parent = .Some(pid)
+    .Ok(())
+}
+
+@inline(always)
+priv fn lookup_single_direct(km: Keymap, key: u32) -> u64 {
+    if key < 128 {
+        let idx = key.to_u64()
+        if idx < km.ascii.len() {
+            return km.ascii[idx]
+        }
+        return BINDING_UNBOUND
+    }
+    km.extra.get(key) ?? BINDING_UNBOUND
+}
+
+priv fn set_single_direct(mut km: Keymap, key: u32, binding: u64, remove: bool) {
+    if remove || is_unbound_binding(binding) {
+        if key < 128 {
+            let idx = key.to_u64()
+            if idx < km.ascii.len() {
+                km.ascii[idx] = BINDING_UNBOUND
+            }
+        } else {
+            let _ = km.extra.remove(key)
+        }
+        return
+    }
+    if key < 128 {
+        if km.ascii.len() < ASCII_TABLE_LEN {
+            km.ascii = Vec.filled(ASCII_TABLE_LEN, BINDING_UNBOUND)
+        }
+        km.ascii[key.to_u64()] = binding
+    } else {
+        km.extra.insert(key, binding)
+    }
+}
+
+/// Bind `keys` to `binding` in `km_id`, automatically creating sparse prefix sub-keymaps
+/// for intermediate keys.
+/// - `remove == false` + `BINDING_NIL` (0): explicitly stores `nil` so it shadows parent keymaps (Emacs `(define-key map key nil)`).
+/// - `remove == true` or `BINDING_UNBOUND` (16): deletes the entry so parent bindings shine through (Emacs `(define-key map key nil t)`).
+pub fn KeymapPool.define_key_with_remove(
+    mut pool: KeymapPool,
+    km_id: u32,
+    keys: [u32],
+    binding: u64,
+    remove: bool,
+) -> Result<(), str> {
+    if km_id.to_u64() >= pool.maps.len() {
+        return .Err("Invalid keymap id")
+    }
+    if keys.len() == 0 {
+        return .Ok(())
+    }
+    let cur_km = km_id
+    let last = keys.len() - 1
+    for i in 0..last {
+        let k = keys[i]
+        let cur_idx = cur_km.to_u64()
+        let existing = lookup_single_direct(pool.maps[cur_idx], k)
+        if is_unbound_binding(existing) || is_nil_binding(existing) {
+            let sub_id = pool.make_sparse_keymap("")
+            set_single_direct(mut pool.maps[cur_idx], k, encode_prefix(sub_id), false)
+            cur_km = sub_id
+        } else if is_prefix_binding(existing) {
+            cur_km = decode_prefix(existing)
+            if cur_km.to_u64() >= pool.maps.len() {
+                return .Err("Invalid prefix keymap id")
+            }
+        } else {
+            return .Err("Key sequence starts with non-prefix key")
+        }
+    }
+    let final_idx = cur_km.to_u64()
+    set_single_direct(mut pool.maps[final_idx], keys[last], binding, remove)
+    .Ok(())
+}
+
+pub fn KeymapPool.define_key(mut pool: KeymapPool, km_id: u32, keys: [u32], binding: u64) -> Result<(), str> {
+    pool.define_key_with_remove(km_id, keys, binding, false)
+}
+
+pub fn KeymapPool.remove_key(mut pool: KeymapPool, km_id: u32, keys: [u32]) -> Result<(), str> {
+    pool.define_key_with_remove(km_id, keys, BINDING_UNBOUND, true)
+}
+
+pub fn KeymapPool.set_default_binding(mut pool: KeymapPool, km_id: u32, binding: Option<u64>) -> Result<(), str> {
+    let idx = km_id.to_u64()
+    if idx >= pool.maps.len() {
+        return .Err("Invalid keymap id")
+    }
+    pool.maps[idx].default_binding = binding
+    .Ok(())
+}
+
+pub fn KeymapPool.define_remap(mut pool: KeymapPool, km_id: u32, old_cmd: u64, new_cmd: u64) -> Result<(), str> {
+    let idx = km_id.to_u64()
+    if idx >= pool.maps.len() {
+        return .Err("Invalid keymap id")
+    }
+    if is_unbound_binding(new_cmd) {
+        let _ = pool.maps[idx].remaps.remove(old_cmd)
+    } else {
+        // Explicit `BINDING_NIL` (0) masks any parent remap!
+        pool.maps[idx].remaps.insert(old_cmd, new_cmd)
+    }
+    .Ok(())
+}
+
+pub fn KeymapPool.lookup_remap(pool: KeymapPool, km_id: u32, cmd: u64) -> Option<u64> {
+    let cur = km_id
+    let steps: u32 = 0
+    while steps < MAX_KEYMAP_DEPTH {
+        let idx = cur.to_u64()
+        if idx >= pool.maps.len() { return .None }
+        let remapped = pool.maps[idx].remaps.get(cmd) ?? BINDING_UNBOUND
+        if is_nil_binding(remapped) {
+            // Explicit nil in child masks parent remap
+            return .None
+        }
+        if !is_unbound_binding(remapped) {
+            return .Some(remapped)
+        }
+        match pool.maps[idx].parent {
+            .Some(p) => {
+                cur = p
+                steps += 1
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+/// Resolve `[remap cmd]` across active keymaps in exact Emacs 32 precedence,
+/// returning `.Some(new_cmd)` if remapped or `.None` if not remapped (`Fcommand_remapping`).
+pub fn KeymapPool.command_remapping_opt(pool: KeymapPool, active: ActiveKeymaps, cmd: u64) -> Option<u64> {
+    if active.overriding_terminal is .Some(ot) {
+        if pool.lookup_remap(ot, cmd) is .Some(r) { return .Some(r) }
+    }
+    if active.overriding is .Some(ov) {
+        if pool.lookup_remap(ov, cmd) is .Some(r) { return .Some(r) }
+        if active.global_map is .Some(gm) {
+            if pool.lookup_remap(gm, cmd) is .Some(r) { return .Some(r) }
+        }
+        return .None
+    }
+    for i in 0..active.minor_maps.len() {
+        if pool.lookup_remap(active.minor_maps[i], cmd) is .Some(r) { return .Some(r) }
+    }
+    if active.local_map is .Some(lm) {
+        if pool.lookup_remap(lm, cmd) is .Some(r) { return .Some(r) }
+    }
+    if active.global_map is .Some(gm) {
+        if pool.lookup_remap(gm, cmd) is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+/// Convenience wrapper returning the remapped command or original `cmd` if unremapped.
+pub fn KeymapPool.command_remapping(pool: KeymapPool, active: ActiveKeymaps, cmd: u64) -> u64 {
+    match pool.command_remapping_opt(active, cmd) {
+        .Some(r) => r,
+        .None => cmd,
+    }
+}
+
+priv fn copy_keymap_inner(mut pool: KeymapPool, km_id: u32, depth: u32) -> Result<u32, str> {
+    if depth >= MAX_COPY_KEYMAP_DEPTH {
+        return .Err("Cyclic keymap inheritance")
+    }
+    let idx = km_id.to_u64()
+    if idx >= pool.maps.len() {
+        return .Err("Invalid keymap id")
+    }
+    let ascii = pool.maps[idx].ascii.clone()
+    let extra = pool.maps[idx].extra.clone()
+    let parent = pool.maps[idx].parent
+    let prompt = pool.maps[idx].prompt.clone()
+    let default_binding = pool.maps[idx].default_binding
+    let remaps = pool.maps[idx].remaps.clone()
+
+    for i in 0..ascii.len() {
+        let b = ascii[i]
+        if is_prefix_binding(b) {
+            let sub_copy = copy_keymap_inner(mut pool, decode_prefix(b), depth + 1)?
+            ascii[i] = encode_prefix(sub_copy)
+        }
+    }
+    let extra_keys = extra.keys()
+    for i in 0..extra_keys.len() {
+        let k = extra_keys[i]
+        let b = extra.get(k) ?? BINDING_UNBOUND
+        if is_prefix_binding(b) {
+            let sub_copy = copy_keymap_inner(mut pool, decode_prefix(b), depth + 1)?
+            extra.insert(k, encode_prefix(sub_copy))
+        }
+    }
+    if default_binding is .Some(db) {
+        if is_prefix_binding(db) {
+            let sub_copy = copy_keymap_inner(mut pool, decode_prefix(db), depth + 1)?
+            default_binding = .Some(encode_prefix(sub_copy))
+        }
+    }
+    let copied = Keymap {
+        ascii: ascii,
+        extra: extra,
+        parent: parent,
+        prompt: prompt,
+        default_binding: default_binding,
+        remaps: remaps,
+    }
+    let new_id = pool.maps.len().to_u32()
+    pool.maps.push(move copied)
+    .Ok(new_id)
+}
+
+pub fn KeymapPool.copy_keymap(mut pool: KeymapPool, km_id: u32) -> Result<u32, str> {
+    let orig_len = pool.maps.len()
+    match copy_keymap_inner(mut pool, km_id, 0) {
+        .Ok(id) => .Ok(id),
+        .Err(e) => {
+            pool.maps.truncate(orig_len)
+            .Err(e)
+        },
+    }
+}
+
+/// Exact GNU Emacs 32 `lookup-key` recursive lookup (`keymap.c:420-480, 1270-1310`):
+/// - `BINDING_NIL` explicitly shadows parent keymaps (stops parent walk).
+/// - Specific bindings across the entire parent chain beat any `[t]` `default_binding` in a child.
+/// - `default_binding` is consulted ONLY when `accept_default == true`.
+/// - When `child` has a prefix for `k`, a parent non-prefix for `k` does NOT return `.TooLong(offset + 1)`.
+/// - When `offset + 1 < keys.len()` and `k` has no prefix binding, returns `.TooLong(offset + 1)`.
+priv fn lookup_key_at(
+    pool: KeymapPool,
+    km_id: u32,
+    keys: [u32],
+    offset: u64,
+    depth: u32,
+    accept_default: bool,
+) -> KeyLookupResult {
+    if depth >= MAX_KEYMAP_DEPTH {
+        return .Unbound
+    }
+    let k = keys[offset]
+    let is_last = (offset + 1) == keys.len()
+    let cur = km_id
+    let steps: u32 = 0
+    let first_default: Option<u64> = .None
+    let saw_prefix = false
+    let prefix_toolong: u64 = 0
+
+    while steps < MAX_KEYMAP_DEPTH {
+        let idx = cur.to_u64()
+        if idx >= pool.maps.len() {
+            break
+        }
+        let b = lookup_single_direct(pool.maps[idx], k)
+        if is_nil_binding(b) {
+            // Explicit `nil` entry shadows parent bindings and defaults!
+            if saw_prefix {
+                if prefix_toolong > 0 { return .TooLong(prefix_toolong) }
+                return .Unbound
+            }
+            if is_last { return .Unbound }
+            return .TooLong(offset + 1)
+        }
+        if !is_unbound_binding(b) {
+            if is_prefix_binding(b) {
+                let sub_id = decode_prefix(b)
+                if is_last {
+                    return .Prefix(sub_id)
+                }
+                saw_prefix = true
+                let sub_res = lookup_key_at(pool, sub_id, keys, offset + 1, depth + 1, accept_default)
+                match sub_res {
+                    .Unbound => (),
+                    .TooLong(tl) => {
+                        if prefix_toolong == 0 { prefix_toolong = tl }
+                    },
+                    other => return other,
+                }
+            } else {
+                // Non-prefix command binding: ignored if a child already defined `k` as a prefix!
+                if !saw_prefix {
+                    if is_last {
+                        return .Found(b)
+                    }
+                    return .TooLong(offset + 1)
+                }
+            }
+        }
+        if accept_default && first_default is .None {
+            if pool.maps[idx].default_binding is .Some(db) {
+                if !is_unbound_binding(db) {
+                    first_default = .Some(db)
+                }
+            }
+        }
+        match pool.maps[idx].parent {
+            .Some(p) => {
+                cur = p
+                steps += 1
+            },
+            .None => break,
+        }
+    }
+
+    if saw_prefix {
+        if prefix_toolong > 0 { return .TooLong(prefix_toolong) }
+        return .Unbound
+    }
+
+    // Consult deferred `[t]` default_binding only after exhausting specific bindings across all parents
+    if accept_default {
+        if first_default is .Some(db) {
+            if is_nil_binding(db) {
+                if is_last { return .Unbound }
+                return .TooLong(offset + 1)
+            }
+            if is_prefix_binding(db) {
+                let sub_id = decode_prefix(db)
+                if is_last { return .Prefix(sub_id) }
+                return lookup_key_at(pool, sub_id, keys, offset + 1, depth + 1, accept_default)
+            }
+            if is_last { return .Found(db) }
+            return .TooLong(offset + 1)
+        }
+    }
+
+    if is_last { .Unbound } else { .TooLong(offset + 1) }
+}
+
+/// Fast O(1) hot-path single-key lookup + exact Emacs 32 multi-key prefix/parent lookup.
+pub fn KeymapPool.lookup_key_opts(
+    pool: KeymapPool,
+    km_id: u32,
+    keys: [u32],
+    accept_default: bool,
+) -> KeyLookupResult {
+    if km_id.to_u64() >= pool.maps.len() {
+        return .Unbound
+    }
+    let n = keys.len()
+    if n == 0 {
+        return .Prefix(km_id)
+    }
+    if n == 1 && !accept_default {
+        let k = keys[0]
+        let cur = km_id
+        let steps: u32 = 0
+        while steps < MAX_KEYMAP_DEPTH {
+            let idx = cur.to_u64()
+            if idx >= pool.maps.len() {
+                return .Unbound
+            }
+            let b = lookup_single_direct(pool.maps[idx], k)
+            if is_nil_binding(b) {
+                return .Unbound
+            }
+            if !is_unbound_binding(b) {
+                if is_prefix_binding(b) {
+                    return .Prefix(decode_prefix(b))
+                }
+                return .Found(b)
+            }
+            match pool.maps[idx].parent {
+                .Some(p) => {
+                    cur = p
+                    steps += 1
+                },
+                .None => return .Unbound,
+            }
+        }
+        return .Unbound
+    }
+    lookup_key_at(pool, km_id, keys, 0, 0, accept_default)
+}
+
+/// GNU Emacs `(lookup-key KEYMAP KEY)` (`accept_default = false`).
+pub fn KeymapPool.lookup_key(pool: KeymapPool, km_id: u32, keys: [u32]) -> KeyLookupResult {
+    pool.lookup_key_opts(km_id, keys, false)
+}
+
+// =========================================================================
+// Free-function API matching Emacs 32 naming & Task 17 contract
+// =========================================================================
+
+pub fn make_keymap(mut pool: KeymapPool, prompt: str) -> u32 {
+    pool.make_keymap(prompt)
+}
+
+pub fn make_sparse_keymap(mut pool: KeymapPool, prompt: str) -> u32 {
+    pool.make_sparse_keymap(prompt)
+}
+
+pub fn define_key(mut pool: KeymapPool, km_id: u32, keys: [u32], binding: u64) -> Result<(), str> {
+    pool.define_key(km_id, keys, binding)
+}
+
+pub fn remove_key(mut pool: KeymapPool, km_id: u32, keys: [u32]) -> Result<(), str> {
+    pool.remove_key(km_id, keys)
+}
+
+pub fn set_keymap_parent(mut pool: KeymapPool, km_id: u32, parent_id: Option<u32>) -> Result<(), str> {
+    pool.set_keymap_parent(km_id, parent_id)
+}
+
+pub fn lookup_key(pool: KeymapPool, km_id: u32, keys: [u32]) -> KeyLookupResult {
+    pool.lookup_key(km_id, keys)
+}
+
+pub fn lookup_key_accept_default(pool: KeymapPool, km_id: u32, keys: [u32]) -> KeyLookupResult {
+    pool.lookup_key_opts(km_id, keys, true)
+}
+
+/// Collect single-key lookup across a keymap's parent chain (for step-by-step active-keymap merging).
+priv fn lookup_single_in_chain(
+    pool: KeymapPool,
+    km_id: u32,
+    key: u32,
+    accept_default: bool,
+    mut out_prefixes: Vec<u32>,
+) -> Option<u64> {
+    let cur = km_id
+    let steps: u32 = 0
+    let first_default: Option<u64> = .None
+    let saw_prefix = false
+    while steps < MAX_KEYMAP_DEPTH {
+        let idx = cur.to_u64()
+        if idx >= pool.maps.len() { break }
+        let b = lookup_single_direct(pool.maps[idx], key)
+        if is_nil_binding(b) {
+            return .None
+        }
+        if !is_unbound_binding(b) {
+            if is_prefix_binding(b) {
+                saw_prefix = true
+                out_prefixes.push(decode_prefix(b))
+            } else if !saw_prefix {
+                return .Some(b)
+            }
+        }
+        if accept_default && first_default is .None {
+            if pool.maps[idx].default_binding is .Some(db) {
+                if !is_unbound_binding(db) {
+                    first_default = .Some(db)
+                }
+            }
+        }
+        match pool.maps[idx].parent {
+            .Some(p) => { cur = p; steps += 1 },
+            .None => break,
+        }
+    }
+    if !saw_prefix && accept_default {
+        if first_default is .Some(db) {
+            if is_nil_binding(db) { return .None }
+            if is_prefix_binding(db) {
+                out_prefixes.push(decode_prefix(db))
+                return .None
+            }
+            return .Some(db)
+        }
+    }
+    .None
+}
+
+/// Step-by-step active-keymap lookup matching GNU Emacs `Fkey_binding` (`keymap.c:1710-1830`):
+/// merges prefix sub-keymaps across active maps at every step (so minor binding `C-x a` merges
+/// with global binding `C-x 4 f` -> `g-cx4f`), while a higher-precedence non-prefix command
+/// shadows lower maps (returning `.Unbound` for `C-x b` when minor binds `C-x` to a command).
+priv fn key_binding_step(
+    pool: KeymapPool,
+    cur_maps: [u32],
+    keys: [u32],
+    offset: u64,
+    accept_default: bool,
+) -> KeyLookupResult {
+    if cur_maps.len() == 0 { return .Unbound }
+    if offset >= keys.len() { return .Prefix(cur_maps[0]) }
+    let k = keys[offset]
+    let is_last = (offset + 1) == keys.len()
+    let next_maps: Vec<u32> = Vec.with_capacity(cur_maps.len())
+
+    for i in 0..cur_maps.len() {
+        let km_id = cur_maps[i]
+        let found = lookup_single_in_chain(pool, km_id, k, accept_default, mut next_maps)
+        if found is .Some(cmd) {
+            // Higher-precedence non-prefix command: shadows lower maps ONLY if no higher prefix was seen
+            if next_maps.is_empty() {
+                if is_last { return .Found(cmd) }
+                return .Unbound
+            }
+        }
+    }
+
+    if next_maps.is_empty() {
+        return .Unbound
+    }
+    if is_last {
+        return .Prefix(next_maps[0])
+    }
+    key_binding_step(pool, next_maps, keys, offset + 1, accept_default)
+}
+
+/// Exact GNU Emacs 32 keymap priority lookup (`Fkey_binding`):
+/// - If `overriding` (`overriding-local-map`) is set, suppresses `minor_maps` and `local_map` -> `overriding -> global`.
+/// - Otherwise: `minor_maps (in order) -> local_map -> global_map`.
+/// - `overriding_terminal` (via `ActiveKeymaps`) always prepends above everything.
+pub fn key_binding_priority(
+    pool: KeymapPool,
+    overriding: Option<u32>,
+    minor_maps: [u32],
+    local_map: Option<u32>,
+    global_map: Option<u32>,
+    keys: [u32],
+) -> KeyLookupResult {
+    let active: Vec<u32> = Vec.with_capacity(minor_maps.len() + 3)
+    if overriding is .Some(ov) {
+        active.push(ov)
+        if global_map is .Some(gm) { active.push(gm) }
+    } else {
+        for i in 0..minor_maps.len() { active.push(minor_maps[i]) }
+        if local_map is .Some(lm) { active.push(lm) }
+        if global_map is .Some(gm) { active.push(gm) }
+    }
+    key_binding_step(pool, active, keys, 0, true)
+}
+
+pub fn key_binding_active(pool: KeymapPool, maps: ActiveKeymaps, keys: [u32]) -> KeyLookupResult {
+    let active: Vec<u32> = Vec.with_capacity(maps.minor_maps.len() + 4)
+    if maps.overriding_terminal is .Some(ot) {
+        active.push(ot)
+    }
+    if maps.overriding is .Some(ov) {
+        active.push(ov)
+        if maps.global_map is .Some(gm) { active.push(gm) }
+    } else {
+        for i in 0..maps.minor_maps.len() { active.push(maps.minor_maps[i]) }
+        if maps.local_map is .Some(lm) { active.push(lm) }
+        if maps.global_map is .Some(gm) { active.push(gm) }
+    }
+    key_binding_step(pool, active, keys, 0, true)
+}

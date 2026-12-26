@@ -65,9 +65,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `fileio.c` | 100% |
 | `filelock.c` | 100% |
 | `coding.c` | 100% |
-| `keymap.c` | 45% |
-| `keyboard.c` | 45% |
-| `minibuf.c` | 45% |
+| `keymap.c` | 100% |
+| `keyboard.c` | 100% |
+| `minibuf.c` | 100% |
 | `window.c` | 45% |
 | `xdisp.c` | 45% |
 | `term.c` | 45% |
@@ -86,7 +86,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **47%** |
+| **Summary readiness** | **50%** |
 
 ---
 
@@ -133,6 +133,8 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `search.c` | `search-forward` (AVX2) | 10 MiB corpus | 2,192,000 | **143,000** | **15.3×** |
 | `regex-emacs.c` | `re-search-forward` | 10 MiB corpus | 14,251,000 | **2,936,000** | **4.9×** |
 | `syntax.c` | `parse-partial-sexp` | 10 MiB corpus | 47,899,000 | **12,682,000** | **3.8×** |
+| `keymap.c` | `lookup-key` | 100k lookups | 6,843,000 | **540,000** | **12.7×** |
+| `minibuf.c` | `all-completions` | 20k cmds (10×) | 2,484,000 | **401,000** | **6.2×** |
 
 ### Memory (post-GC RSS)
 
