@@ -1,0 +1,535 @@
+namespace bootstrap.loadup
+
+// Ordered Emacs Lisp bootstrap (`loadup.el`) and safe user `init.el` loader:
+// - Resolves ordered bootstrap files across `load_paths` (`.el` suffix preference matching Emacs).
+// - Detects circular load chains and bounds recursion depth cleanly (`MAX_LOAD_DEPTH`).
+// - Respects file-local `-*- lexical-binding: t/nil -*-` cookies on line 1 (or line 2 after `#!`).
+// - Never panics on missing files, malformed Elisp syntax, or runtime signals in `init.el`.
+
+pub const MAX_LOAD_DEPTH: u64 = 64
+
+priv const VAR_BOOTSTRAP_DEPTH: str = "--bloodmacs-bootstrap-load-depth--"
+priv const VAR_LOADING_FILES: str = "--bloodmacs-loading-files--"
+
+@derive(Eq, Show)
+pub struct LoadFileReport {
+    pub requested: str
+    pub resolved_path: str
+    pub forms_evaluated: u64
+}
+
+@derive(Eq, Show)
+pub struct BootstrapResult {
+    pub loaded_files: Vec<LoadFileReport>
+    pub total_forms: u64
+    pub warnings: Vec<str>
+    pub error: Option<str>
+}
+
+pub fn BootstrapResult.empty() -> BootstrapResult {
+    BootstrapResult {
+        loaded_files: Vec.new(),
+        total_forms: 0,
+        warnings: Vec.new(),
+        error: .None,
+    }
+}
+
+priv fn join_dir_file(dir: str, file: str) -> str {
+    let dlen = dir.len()
+    if dlen == 0 {
+        return file.clone()
+    }
+    if dir.byte(dlen - 1) == '/' {
+        return "${dir}${file}"
+    }
+    "${dir}/${file}"
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    // Follow symlinks per AGENTS.md §2.6 and require a regular file (never match a directory!).
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind is .Symlink {
+            let resolved = std.sys.Fs.resolve(path)?
+            let st2 = std.sys.Fs.stat(resolved)?
+            return st2.kind is .File
+        }
+        st.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Resolves `name` against `load_paths` using GNU Emacs `load` `.el` lookup semantics.
+pub fn resolve_load_file(load_paths: [str], name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() {
+        return .None
+    }
+    let has_el = name.ends_with(".el")
+    if name.byte(0) == '/' {
+        if !has_el {
+            let with_el = "${name}.el"
+            if path_exists(with_el) { return .Some(with_el) }
+        }
+        if path_exists(name) { return .Some(name.clone()) }
+        return .None
+    }
+    for dir in load_paths {
+        let base = join_dir_file(dir, name)
+        if !has_el {
+            let with_el = "${base}.el"
+            if path_exists(with_el) { return .Some(with_el) }
+        }
+        if path_exists(base) { return .Some(base) }
+    }
+    if load_paths.len() == 0 {
+        if !has_el {
+            let with_el = "${name}.el"
+            if path_exists(with_el) { return .Some(with_el) }
+        }
+        if path_exists(name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+// =========================================================================
+// Whitespace / Comment Skipping & `-*- lexical-binding -*-` Cookie Parsing
+// =========================================================================
+
+@inline(always)
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+@inline(always)
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Advances `pos` past Emacs Lisp whitespace, NBSP, `;...\n`, `#!...\n`, and `#@N` skip-comments.
+priv fn skip_ws_and_comments(src: [u8], start: u64) -> Result<u64, str> {
+    let n = src.len()
+    let pos = start
+    while pos < n {
+        let b = src[pos]
+        if is_ws(b) {
+            pos += 1
+            continue
+        }
+        if b == 194 && pos + 1 < n && src[pos + 1] == 160 {
+            pos += 2
+            continue
+        }
+        if b == ';' {
+            pos += 1
+            pos = std.bytes.find_byte(src, pos, n, '\n')
+            if pos < n { pos += 1 }
+            continue
+        }
+        if b == '#' && pos + 1 < n {
+            let nxt = src[pos + 1]
+            if nxt == '!' {
+                pos += 2
+                pos = std.bytes.find_byte(src, pos, n, '\n')
+                if pos < n { pos += 1 }
+                continue
+            }
+            if nxt == '@' {
+                pos += 2
+                if pos >= n || !is_digit(src[pos]) {
+                    return .Err("invalid #@ comment syntax")
+                }
+                let skip_n: u64 = 0
+                let sat = false
+                let dstart = pos
+                while pos < n && is_digit(src[pos]) {
+                    let d = (src[pos] - '0').to_u64()
+                    if !sat {
+                        if skip_n > (std.u64.MAX - d) / 10 {
+                            sat = true
+                        } else {
+                            skip_n = skip_n * 10 + d
+                        }
+                    }
+                    pos += 1
+                }
+                // `#@00` skips the remainder of the file (GNU Emacs bytecomp convention)
+                if !sat && skip_n == 0 && (pos - dstart) >= 2 {
+                    return .Ok(n)
+                }
+                if sat || skip_n > n - pos {
+                    return .Ok(n)
+                }
+                pos += skip_n
+                continue
+            }
+        }
+        break
+    }
+    .Ok(pos)
+}
+
+priv fn bytes_match_at(src: [u8], pos: u64, needle: [u8]) -> bool {
+    let nlen = needle.len()
+    if pos > src.len() || nlen > src.len() - pos { return false }
+    for i in 0..nlen {
+        if src[pos + i] != needle[i] { return false }
+    }
+    true
+}
+
+priv fn find_subslice(src: [u8], from: u64, to: u64, needle: [u8]) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0 || to < from || to - from < nlen { return .None }
+    let lim = to - nlen
+    for i in from..=lim {
+        if bytes_match_at(src, i, needle) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Detects Emacs file-local `-*- ... lexical-binding: t/nil -*-` cookie on the header line.
+priv fn detect_lexical_cookie(src: [u8]) -> Option<bool> {
+    let n = src.len()
+    if n == 0 { return .None }
+    let line_start: u64 = 0
+    if n >= 2 && src[0] == '#' && src[1] == '!' {
+        let nl = std.bytes.find_byte(src, 0, n, '\n')
+        if nl >= n { return .None }
+        line_start = nl + 1
+    }
+    let line_end = std.bytes.find_byte(src, line_start, n, '\n')
+    let marker: [u8; 3] = b"-*-"
+    let .Some(open) = find_subslice(src, line_start, line_end, marker) else {
+        return .None
+    }
+    let body_start = open + 3
+    let .Some(close) = find_subslice(src, body_start, line_end, marker) else {
+        return .None
+    }
+    let key: [u8; 16] = b"lexical-binding:"
+    let scan = body_start
+    while scan < close {
+        let .Some(kpos) = find_subslice(src, scan, close, key) else {
+            return .None
+        }
+        // Require word boundary before `lexical-binding:` (so `not-lexical-binding: t` is ignored!)
+        let boundary_ok = if kpos == body_start {
+            true
+        } else {
+            let prev = src[kpos - 1]
+            !(prev >= 'a' && prev <= 'z')
+                && !(prev >= 'A' && prev <= 'Z')
+                && !(prev >= '0' && prev <= '9')
+                && prev != '-'
+                && prev != '_'
+        }
+        if !boundary_ok {
+            scan = kpos + 1
+            continue
+        }
+        let vpos = kpos + 16
+        while vpos < close && (src[vpos] == ' ' || src[vpos] == '\t') {
+            vpos += 1
+        }
+        if vpos >= close { return .None }
+        let vend = vpos
+        while vend < close && src[vend] != ';' && src[vend] != ' ' && src[vend] != '\t' {
+            vend += 1
+        }
+        if vend == vpos { return .None }
+        if vend - vpos == 3 && bytes_match_at(src, vpos, b"nil") {
+            return .Some(false)
+        }
+        // In GNU Emacs 32, any non-nil value enables lexical binding.
+        return .Some(true)
+    }
+    .None
+}
+
+priv fn get_sym_id(vm: runtime.gc.Vm, name: str) -> Option<u32> {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
+        return runtime.symbol.sym_id_of(sv)
+    }
+    .None
+}
+
+priv fn get_var_val(vm: runtime.gc.Vm, name: str) -> u64 {
+    if get_sym_id(vm, name) is .Some(sid) {
+        let i = sid.to_u64()
+        if i < vm.syms.len() && (vm.syms[i].flags & runtime.symbol.SYM_BOUND) != 0 {
+            return vm.syms[i].val
+        }
+    }
+    runtime.value.V_NIL
+}
+
+priv fn specbind_named(mut vm: runtime.gc.Vm, name: str, val: u64) {
+    if get_sym_id(vm, name) is .Some(sid) {
+        runtime.specpdl.specpdl_bind(mut vm, sid, val)
+        return
+    }
+    if runtime.obarray.intern_str(mut vm, name) is .Ok(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let i = sid.to_u64()
+            vm.syms[i].flags = vm.syms[i].flags | runtime.symbol.SYM_SPECIAL
+            runtime.specpdl.specpdl_bind(mut vm, sid, val)
+        }
+    }
+}
+
+priv fn current_load_depth(vm: runtime.gc.Vm) -> u64 {
+    let v = get_var_val(vm, VAR_BOOTSTRAP_DEPTH)
+    if runtime.value.is_fix(v) {
+        let d = runtime.value.as_fix(v)
+        if d > 0 { return d.to_u64() }
+    }
+    0
+}
+
+priv fn format_control_error(vm: runtime.gc.Vm, ctrl: runtime.control.Control, filename: str, form_idx: u64) -> str {
+    match ctrl {
+        .Ok(_) => "",
+        .Signal { sym, data } => {
+            let sym_name = match runtime.obarray.symbol_name(vm, runtime.symbol.sym_val_of(sym)) {
+                .Ok(s) => s,
+                .Err(_) => "error",
+            }
+            let data_str = runtime.printer.prin1_to_str(vm, data)
+            "load error in '${filename}' (form #${form_idx}): (${sym_name} ${data_str})"
+        },
+        .Throw { tag, val } => {
+            let tag_str = runtime.printer.prin1_to_str(vm, tag)
+            let val_str = runtime.printer.prin1_to_str(vm, val)
+            "uncaught throw in '${filename}' (form #${form_idx}): tag=${tag_str} val=${val_str}"
+        },
+        .Quit => "quit while loading '${filename}' (form #${form_idx})",
+        .Exit(code) => "exit(${code}) while loading '${filename}' (form #${form_idx})",
+    }
+}
+
+priv fn format_heap_error(he: runtime.pool.HeapError, filename: str, form_idx: u64) -> str {
+    let cond = he.condition()
+    match he {
+        .InvalidReadSyntax { detail } => "read error in '${filename}' (form #${form_idx}): ${cond} (${detail})",
+        .EndOfFile => "read error in '${filename}' (form #${form_idx}): unexpected end-of-file",
+        _ => "read error in '${filename}' (form #${form_idx}): ${cond}",
+    }
+}
+
+/// Reads and evaluates every top-level Emacs Lisp form in raw bytes `src`.
+/// Tracks true nested load recursion depth (`MAX_LOAD_DEPTH`), dynamically specbinds
+/// `load-file-name`, `load-in-progress`, and `lexical-binding`, and unwinds cleanly on every exit.
+pub fn eval_elisp_bytes(mut vm: runtime.gc.Vm, src: [u8], filename: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let cur_depth = current_load_depth(vm)
+    if cur_depth >= MAX_LOAD_DEPTH {
+        return .Err("bootstrap loadup exceeded MAX_LOAD_DEPTH (${MAX_LOAD_DEPTH}) while loading '${filename}'")
+    }
+
+    let n = src.len()
+    let pos: u64 = 0
+    let forms: u64 = 0
+    let lex_idx = runtime.symbol.SYM_LEXICAL_BINDING.to_u64()
+    let is_lex = match detect_lexical_cookie(src) {
+        .Some(b) => b,
+        .None => if lex_idx < vm.syms.len() {
+            vm.syms[lex_idx].val != runtime.value.V_NIL
+        } else {
+            true
+        },
+    }
+
+    let fname_val = if filename.is_empty() {
+        runtime.value.V_NIL
+    } else {
+        let fbs: [u8] = filename
+        match vm.alloc_bytes(fbs, true) {
+            .Ok(v) => v,
+            .Err(he) => return .Err(format_heap_error(he, filename, 0)),
+        }
+    }
+
+    let active_files = get_var_val(vm, VAR_LOADING_FILES)
+    if fname_val != runtime.value.V_NIL {
+        let scan_a = active_files
+        let a_steps: u64 = 0
+        while runtime.value.is_cons(scan_a) && a_steps < MAX_LOAD_DEPTH + 16 {
+            let item = vm.car_fast(scan_a)
+            if runtime.value.is_str(item) {
+                let si = runtime.value.as_idx(item)
+                if si < vm.strings.len() && vm.strings[si].alive {
+                    if std.text.from_utf8_lossy(vm.strings[si].bytes.view_of()) == filename {
+                        return .Err("circular loadup detected for '${filename}'")
+                    }
+                }
+            }
+            scan_a = vm.cdr_fast(scan_a)
+            a_steps += 1
+        }
+    }
+    let next_active = if fname_val != runtime.value.V_NIL {
+        match vm.alloc_cons(fname_val, active_files) {
+            .Ok(c) => c,
+            .Err(he) => return .Err(format_heap_error(he, filename, 0)),
+        }
+    } else {
+        active_files
+    }
+
+    let spec_mark = vm.specpdl.len().to_u32()
+    specbind_named(mut vm, VAR_BOOTSTRAP_DEPTH, runtime.value.mk_fix((cur_depth + 1).to_i64()))
+    specbind_named(mut vm, "load-file-name", fname_val)
+    specbind_named(mut vm, "load-in-progress", runtime.value.V_T)
+    if fname_val != runtime.value.V_NIL {
+        specbind_named(mut vm, VAR_LOADING_FILES, next_active)
+    }
+    if lex_idx < vm.syms.len() {
+        let lex_v = if is_lex { runtime.value.V_T } else { runtime.value.V_NIL }
+        runtime.specpdl.specpdl_bind(mut vm, runtime.symbol.SYM_LEXICAL_BINDING, lex_v)
+    }
+
+    let err_msg: Option<str> = .None
+    while pos < n {
+        pos = match skip_ws_and_comments(src, pos) {
+            .Ok(next) => next,
+            .Err(detail) => {
+                err_msg = .Some("read error in '${filename}' (form #${forms + 1}): ${detail}")
+                break
+            },
+        }
+        if pos >= n {
+            break
+        }
+        let read_res = match runtime.reader.read_from_bytes(mut vm, src, pos) {
+            .Ok(pair) => pair,
+            .Err(he) => {
+                err_msg = .Some(format_heap_error(he, filename, forms + 1))
+                break
+            },
+        }
+        let form = read_res.0
+        let next_pos = read_res.1
+        if next_pos <= pos {
+            err_msg = .Some("read error in '${filename}' (form #${forms + 1}): reader stalled")
+            break
+        }
+        pos = next_pos
+
+        vm.root_push(.Stack, form)
+        let ctrl = runtime.eval.eval_with_lexical(mut vm, form, is_lex)
+        let _ = vm.root_pop(.Stack)
+        match ctrl {
+            .Ok(_) => {
+                forms += 1
+            },
+            .Signal { .. } | .Throw { .. } | .Quit | .Exit(_) => {
+                err_msg = .Some(format_control_error(vm, ctrl, filename, forms + 1))
+                break
+            },
+        }
+    }
+
+    runtime.specpdl.specpdl_unwind_to(mut vm, spec_mark)
+    match move err_msg {
+        .Some(msg) => .Err(msg),
+        .None => .Ok(forms),
+    }
+}
+
+/// Loads an ordered list of Emacs Lisp bootstrap files from `load_paths`, enforcing cycle
+/// detection and true nested recursion depth limits (never capping sequential file count),
+/// and returns a full `BootstrapResult` report (never panics).
+pub fn run_loadup_detailed(mut vm: runtime.gc.Vm, load_paths: [str], files: [str]) -> BootstrapResult needs { std.sys.Fs } {
+    let res = BootstrapResult.empty()
+    if current_load_depth(vm) >= MAX_LOAD_DEPTH {
+        res.error = .Some("bootstrap loadup exceeded MAX_LOAD_DEPTH (${MAX_LOAD_DEPTH})")
+        return res
+    }
+    let seen: Set<str> = Set.new()
+    res.loaded_files.reserve(files.len())
+    for req in files {
+        let .Some(resolved) = resolve_load_file(load_paths, req) else {
+            res.error = .Some("cannot find bootstrap file '${req}'")
+            return res
+        }
+        if !seen.insert(resolved.clone()) {
+            res.error = .Some("circular loadup detected for '${resolved}'")
+            return res
+        }
+        let raw = match try std.sys.Fs.read(resolved) {
+            .Ok(bs) => bs,
+            .Err(std.sys.IoError { path: p, .. }) => {
+                let disp = if p.is_empty() { resolved } else { p }
+                res.error = .Some("failed to read bootstrap file '${disp}'")
+                return res
+            },
+        }
+        match eval_elisp_bytes(mut vm, raw.view_of(), resolved) {
+            .Ok(count) => {
+                res.total_forms += count
+                res.loaded_files.push(LoadFileReport {
+                    requested: req.clone(),
+                    resolved_path: resolved,
+                    forms_evaluated: count,
+                })
+            },
+            .Err(msg) => {
+                res.error = .Some(msg)
+                return res
+            },
+        }
+    }
+    res
+}
+
+/// Locates and loads ordered Elisp bootstrap files cleanly, returning the total count of
+/// evaluated forms or a clean diagnostic error string (never panics on missing/broken files).
+pub fn run_loadup_files(mut vm: runtime.gc.Vm, load_paths: [str], files: [str]) -> Result<u64, str> needs { std.sys.Fs } {
+    let report = run_loadup_detailed(mut vm, load_paths, files)
+    let total = report.total_forms
+    match move report.error {
+        .Some(err) => .Err(err),
+        .None => .Ok(total),
+    }
+}
+
+/// Loads a user `init.el` safely without crashing the editor session:
+/// - Missing `init.el` returns an empty result with no error (standard Emacs startup behavior).
+/// - Broken `init.el` records a clear diagnostic in `BootstrapResult.error` and leaves `vm` usable.
+pub fn load_init_file_safe(mut vm: runtime.gc.Vm, path: str, debug_init: bool) -> BootstrapResult needs { std.sys.Fs } {
+    let res = BootstrapResult.empty()
+    if path.is_empty() || !path_exists(path) {
+        return res
+    }
+    let raw = match try std.sys.Fs.read(path) {
+        .Ok(bs) => bs,
+        .Err(std.sys.IoError { path: p, .. }) => {
+            let disp = if p.is_empty() { path.clone() } else { p }
+            res.error = .Some("init file read error ('${disp}')")
+            return res
+        },
+    }
+    match eval_elisp_bytes(mut vm, raw.view_of(), path) {
+        .Ok(count) => {
+            res.total_forms = count
+            res.loaded_files.push(LoadFileReport {
+                requested: path.clone(),
+                resolved_path: path.clone(),
+                forms_evaluated: count,
+            })
+            res
+        },
+        .Err(msg) => {
+            if debug_init {
+                res.warnings.push("debug-init: ${msg}")
+            } else {
+                res.warnings.push("Warning (initialization): ${msg}")
+            }
+            res.error = .Some(msg)
+            res
+        },
+    }
+}

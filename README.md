@@ -76,8 +76,8 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `byte-opt.el` | 100% |
 | `macroexp.el` | 100% |
 | `backquote.el` | 100% |
-| `pdumper.c` | 30% |
-| `loadup.el` | 20% |
+| `pdumper.c` | 100% |
+| `loadup.el` | 100% |
 | `process.c` | 0% |
 | `json.c` | 0% |
 | `sqlite.c` | 0% |
@@ -86,7 +86,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **61%** |
+| **Summary readiness** | **65%** |
 
 ---
 
@@ -145,6 +145,8 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `bytecomp.el` | `byte-compile-file` (end-to-end) | 5k lines -> `.elc` | 53,987,000 | **2,614,000** | **20.7×** |
 | `byte-opt.el` | self-compiled `.elc` execution | loop 1M + fib + clos | 11,308,000 | **7,248,000** | **1.6×** |
 | `bytecomp.el` | CLI `-f batch-byte-compile` | 3 stdlib `.el` modules | 24,591,000 | **997,000** | **24.7×** |
+| `pdumper.c` | `.bdmp` `mmap` + SHA-256 load | 3 stdlib `.el` dumped | 13,678,000 | **218,000** | **62.7×** |
+| `loadup.el` | CLI `--dump-file` cold start | end-to-end eval | 13,678,000 | **534,000** | **25.6×** |
 
 ### Memory (post-GC RSS)
 
