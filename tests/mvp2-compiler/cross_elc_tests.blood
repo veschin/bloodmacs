@@ -1,0 +1,1186 @@
+namespace mvp2_compiler_tests
+
+// TDD Bad-Paths-First + Happy-Path Bidirectional `.elc` Gate Suite for Task 12
+// (`tasks/12-compiler-cross-elc-mvp2-gate.md`, `scenarios/12-compiler-cross-elc-mvp2-gate.feature`):
+//   - Bad paths:
+//     * `byte-compile-error-on-warn` (`nil` vs `t`) diagnostics for free variables,
+//       unused lexical variables, constant assignment, undefined/obsolete functions,
+//       and malformed forms — checked 1:1 against frozen GNU Emacs 32.0.50.
+//     * Corrupt and truncated `.elc` payloads rejected cleanly by `vm.elc_loader`
+//       with zero panics and zero partial symbol installation.
+//     * Bidirectional `.elc` parity edge cases (dynamic binding, optional/rest args,
+//       capturing closures, multi-clause `condition-case`, `unwind-protect`, >64 consts).
+//   - Happy paths:
+//     * Bidirectional `.elc` Gate (`Blood -> GNU Emacs 32.0.50` AND `GNU Emacs 32.0.50 -> Blood`)
+//       over rich pure-Elisp fixtures AND real zero-buffer modules from `emacs/lisp/emacs-lisp/`
+//       (`range.el`, `backquote.el`, `compat.el`).
+//   - All temporary artifacts live strictly in isolated `/tmp/bloodmacs-t12-*` directories
+//     cleaned up with `defer` — NEVER writes inside `emacs/`.
+
+priv const EM_BIN: str = "artifacts/oracle/install/bin/emacs"
+priv const RANGE_EL: str = "emacs/lisp/emacs-lisp/range.el"
+priv const BACKQUOTE_EL: str = "emacs/lisp/emacs-lisp/backquote.el"
+priv const COMPAT_EL: str = "emacs/lisp/emacs-lisp/compat.el"
+
+priv struct RunRes {
+    code: i32
+    stdout: str
+    stderr: str
+}
+
+priv struct BloodCompileOutcome {
+    exit_code: i32
+    emitted_elc: bool
+    warnings: Vec<compiler.ir.CompileWarning>
+    formatted_warnings: Vec<str>
+    diag_report: str
+    fatal_error: bool
+}
+
+priv fn run_emacs(args: [str]) -> RunRes needs { std.sys.Process } {
+    let cmd = std.sys.command(EM_BIN)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        RunRes { code: 0, stdout: out.stdout, stderr: out.stderr }
+    } catch {
+        std.sys.Nonzero { output } => {
+            let c: i32 = match output.status {
+                .Code { code } => code.to_i32(),
+                _ => -1,
+            }
+            RunRes { code: c, stdout: output.stdout, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => RunRes { code: -2, stdout: "", stderr: "io-error" },
+    }
+}
+
+priv fn emacs_batch_compile(el_path: str, error_on_warn: bool) -> RunRes needs { std.sys.Process } {
+    let eow_expr = if error_on_warn {
+        "(setq byte-compile-error-on-warn t)"
+    } else {
+        "(setq byte-compile-error-on-warn nil)"
+    }
+    run_emacs(["-Q", "--batch", "--eval", eow_expr, "-f", "batch-byte-compile", el_path.clone()])
+}
+
+priv fn write_str_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: [u8] = text
+    let buf: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw {
+        buf.push(b)
+    }
+    std.sys.Fs.write(path, buf)?
+}
+
+priv fn write_bytes_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data {
+        buf.push(b)
+    }
+    std.sys.Fs.write(path, buf)?
+}
+
+priv fn copy_el_to_tmp(src_path: str, dst_path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(src_path)?
+    write_bytes_file(dst_path, data.view_of())?
+    data
+}
+
+priv fn is_sym_fbound(vm: runtime.gc.Vm, name: str) -> bool {
+    let .Some(sv) = runtime.obarray.intern_soft_str(vm, name) else { return false }
+    (runtime.obarray.symbol_flags(vm, sv) & runtime.symbol.SYM_FBOUND) != 0
+}
+
+priv fn has_warning_kind(warnings: [compiler.ir.CompileWarning], kind: compiler.ir.CompileWarningKind) -> bool {
+    for i in 0..warnings.len() {
+        if warnings[i].kind == kind { return true }
+    }
+    false
+}
+
+priv fn has_warning_for_sym(
+    vm: runtime.gc.Vm,
+    warnings: [compiler.ir.CompileWarning],
+    kind: compiler.ir.CompileWarningKind,
+    sym_name: str
+) -> bool {
+    let .Some(sv) = runtime.obarray.intern_soft_str(vm, sym_name) else { return false }
+    let .Some(sid) = runtime.symbol.sym_id_of(sv) else { return false }
+    for i in 0..warnings.len() {
+        if warnings[i].kind == kind && warnings[i].sym_id == sid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_formatted_substr(msgs: [str], needle: str) -> bool {
+    for m in msgs {
+        if m.contains(needle) { return true }
+    }
+    false
+}
+
+/// Runs Bloodmacs' native `compiler.diag.compile_source_with_diag` pipeline under `byte-compile-error-on-warn`.
+priv fn blood_compile_to_elc(
+    mut vm: runtime.gc.Vm,
+    src_bytes: [u8],
+    dest_elc_path: str,
+    error_on_warn: bool
+) -> BloodCompileOutcome needs { std.sys.Fs } {
+    let opts = compiler.diag.CompileFileOptions {
+        dest_path: .Some(dest_elc_path.clone()),
+        optimize: true,
+        error_on_warn: .Some(error_on_warn),
+    }
+    let res = compiler.diag.compile_source_with_diag(mut vm, "test.el", src_bytes, dest_elc_path, opts)
+    let fmt_warns: Vec<str> = Vec.with_capacity(res.diagnostics.len())
+    for i in 0..res.diagnostics.len() {
+        fmt_warns.push(res.diagnostics[i].message.clone())
+    }
+    let diag_report = compiler.diag.format_diag_report(res.diagnostics.view_of())
+    let fatal = !res.ok && res.warnings.is_empty()
+    BloodCompileOutcome {
+        exit_code: res.exit_code.to_i32(),
+        emitted_elc: res.emitted_elc,
+        warnings: res.warnings,
+        formatted_warnings: fmt_warns,
+        diag_report: diag_report,
+        fatal_error: fatal,
+    }
+}
+
+/// Compiles and runs an Elisp probe expression inside `vm.bytecode` so it can invoke
+/// byte-compiled functions already loaded into `vm` via `vm.elc_loader.load_elc`.
+priv fn exec_probe_in_vm(mut rt: runtime.gc.Vm, probe_src: str) -> Result<str, str> needs { std.sys.Fs } {
+    let ir_mod = match compiler.frontend.compile_str_to_ir(mut rt, probe_src) {
+        .Ok(m) => m,
+        .Err(_) => return .Err("probe-frontend-error"),
+    }
+    let compiled = match compiler.codegen.compile_ir_toplevel(mut rt, ir_mod, true) {
+        .Ok(c) => c,
+        .Err(_) => return .Err("probe-codegen-error"),
+    }
+    let qcode = match vm.bytecode.decode_bytecode(
+        compiled.code.view_of(),
+        compiled.constants.view_of(),
+        compiled.maxdepth
+    ) {
+        .Ok(q) => q,
+        .Err(_) => return .Err("probe-decode-error"),
+    }
+    match vm.bytecode.exec_bytecode(mut rt, qcode, []) {
+        .Ok(v) => .Ok(runtime.printer.prin1_to_str(rt, v)),
+        .Signal { sym, .. } => {
+            let sname = if sym.to_u64() < rt.syms.len() { rt.syms[sym.to_u64()].name.clone() } else { "signal" }
+            .Err("probe-signal:${sname}")
+        },
+        .Throw { .. } => .Err("probe-throw"),
+        .Quit => .Err("probe-quit"),
+        .Exit(_) => .Err("probe-exit"),
+    }
+}
+
+priv fn call_elc_fn_prin1(mut rt: runtime.gc.Vm, name: str, args: [u64]) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(sym_v) = runtime.obarray.intern_soft_str(rt, name) else {
+        return .Err("symbol-not-interned:${name}")
+    }
+    let fn_val = match runtime.obarray.symbol_function(rt, sym_v) {
+        .Ok(f) => f,
+        .Err(_) => return .Err("symbol-function-failed:${name}"),
+    }
+    if !vm.bytecode.is_bytecode_closure(rt, fn_val) {
+        return .Err("not-bytecode-closure:${name}")
+    }
+    match vm.bytecode.exec_closure(mut rt, fn_val, args) {
+        .Ok(v) => .Ok(runtime.printer.prin1_to_str(rt, v)),
+        .Signal { sym, .. } => {
+            let sname = if sym.to_u64() < rt.syms.len() { rt.syms[sym.to_u64()].name.clone() } else { "signal" }
+            .Err("closure-signal:${sname}")
+        },
+        .Throw { .. } => .Err("closure-throw"),
+        .Quit => .Err("closure-quit"),
+        .Exit(_) => .Err("closure-exit"),
+    }
+}
+
+/// Checks that a source file has zero buffer-editing dependencies.
+priv fn has_no_buffer_deps(src: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(src) ?? ""
+    !text.contains("with-temp-buffer")
+        && !text.contains("current-buffer")
+        && !text.contains("set-buffer")
+        && !text.contains("buffer-substring")
+        && !text.contains("goto-char")
+}
+
+// =========================================================================
+// BAD PATHS: Diagnostics (`byte-compile-error-on-warn`), Malformed Forms,
+// Corrupt/Truncated `.elc`, and Cross-Emacs Edge Cases
+// =========================================================================
+
+test "bad: byte-compile-error-on-warn (nil vs t) parity for free vars, unused lexicals & constant assignment vs GNU Emacs 32" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodmacs-t12-warn-vars-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dp = dir.path()
+
+        let warn_src = r##";;; -*- lexical-binding: t; -*-
+(defun t12-warn-vars (used unused-arg _ignored-arg)
+  (let ((unused-local 123)
+        (_ignored-local 456))
+    (setq t12-free-target (+ used t12-free-source))
+    t12-free-target))
+"##
+        let em_el_nil = "${dp}/em_nil.el"
+        let em_elc_nil = "${dp}/em_nil.elc"
+        let em_el_t = "${dp}/em_t.el"
+        let em_elc_t = "${dp}/em_t.elc"
+        let bm_elc_nil = "${dp}/bm_nil.elc"
+        let bm_elc_t = "${dp}/bm_t.elc"
+        write_str_file(em_el_nil, warn_src)?
+        write_str_file(em_el_t, warn_src)?
+
+        // 1. GNU Emacs 32 oracle with `byte-compile-error-on-warn = nil`: exit 0, emits `.elc`, prints warnings
+        let em_nil = emacs_batch_compile(em_el_nil, false)
+        assert em_nil.code == 0
+        assert (std.sys.Fs.exists(em_elc_nil) ?? false)
+        assert em_nil.stderr.contains("Unused lexical")
+        assert em_nil.stderr.contains("reference to free variable")
+        assert em_nil.stderr.contains("assignment to free variable")
+
+        // 2. GNU Emacs 32 oracle with `byte-compile-error-on-warn = t`: exit != 0, NO `.elc` written
+        let em_t = emacs_batch_compile(em_el_t, true)
+        assert em_t.code != 0
+        assert !(std.sys.Fs.exists(em_elc_t) ?? false)
+
+        // 3. Bloodmacs with `error_on_warn = false`: matches Emacs exit 0, warnings & `_` suppression, writes valid `.elc`
+        let vm_nil = runtime.gc.Vm.new(65536)
+        let bm_nil = blood_compile_to_elc(mut vm_nil, warn_src, bm_elc_nil, false)
+        assert bm_nil.exit_code == em_nil.code
+        assert bm_nil.emitted_elc
+        assert !bm_nil.fatal_error
+        assert (std.sys.Fs.exists(bm_elc_nil) ?? false)
+        assert has_warning_for_sym(vm_nil, bm_nil.warnings.view_of(), .UnusedLexicalArg, "unused-arg")
+        assert has_warning_for_sym(vm_nil, bm_nil.warnings.view_of(), .UnusedLexicalVar, "unused-local")
+        assert !has_warning_for_sym(vm_nil, bm_nil.warnings.view_of(), .UnusedLexicalArg, "_ignored-arg")
+        assert !has_warning_for_sym(vm_nil, bm_nil.warnings.view_of(), .UnusedLexicalVar, "_ignored-local")
+        assert !has_warning_for_sym(vm_nil, bm_nil.warnings.view_of(), .UnusedLexicalArg, "used")
+        assert has_warning_for_sym(vm_nil, bm_nil.warnings.view_of(), .FreeVarRef, "t12-free-source")
+        assert has_warning_for_sym(vm_nil, bm_nil.warnings.view_of(), .FreeVarAssign, "t12-free-target")
+        assert has_formatted_substr(bm_nil.formatted_warnings.view_of(), "Unused lexical variable")
+        assert has_formatted_substr(bm_nil.formatted_warnings.view_of(), "reference to free variable")
+        assert has_formatted_substr(bm_nil.formatted_warnings.view_of(), "assignment to free variable")
+        assert bm_nil.diag_report.contains("In t12-warn-vars:\n")
+        assert bm_nil.diag_report.contains("test.el:")
+        assert bm_nil.diag_report.contains(": Warning: ")
+
+        // 4. Bloodmacs with `error_on_warn = true`: matches Emacs non-zero exit code & emits NO `.elc`!
+        let vm_t = runtime.gc.Vm.new(65536)
+        let bm_t = blood_compile_to_elc(mut vm_t, warn_src, bm_elc_t, true)
+        assert bm_t.exit_code == 1
+        assert !bm_t.emitted_elc
+        assert !(std.sys.Fs.exists(bm_elc_t) ?? false)
+
+        // 5. Setting constant (`(setq nil 1)` / `(setq t 2)`) triggers `SettingConstant` warning & fails on error-on-warn
+        let const_src = ";;; -*- lexical-binding: t; -*-\n(defun t12-set-const () (setq nil 1) (setq t 2))\n"
+        let em_const_el = "${dp}/em_const.el"
+        write_str_file(em_const_el, const_src)?
+        let em_const_t = emacs_batch_compile(em_const_el, true)
+        assert em_const_t.code != 0
+
+        let vm_c = runtime.gc.Vm.new(65536)
+        let bm_c = blood_compile_to_elc(mut vm_c, const_src, "${dp}/bm_const.elc", true)
+        assert bm_c.exit_code == 1
+        assert !bm_c.emitted_elc
+        assert has_warning_kind(bm_c.warnings.view_of(), .SettingConstant)
+        assert has_formatted_substr(bm_c.formatted_warnings.view_of(), "Attempt to set constant symbol")
+    }
+}
+
+test "bad: byte-compile-error-on-warn (nil vs t) parity for undefined/obsolete functions and malformed forms vs GNU Emacs 32" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodmacs-t12-warn-fns-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dp = dir.path()
+
+        // 1. Undefined function call + `declare-function` suppression
+        let undef_src = r##";;; -*- lexical-binding: t; -*-
+(declare-function t12-declared-ext "ext-file")
+(defun t12-call-undef (x)
+  (list (t12-declared-ext x)
+        (t12-totally-undefined-fn x)))
+"##
+        let em_undef_nil_el = "${dp}/undef_nil.el"
+        let em_undef_t_el = "${dp}/undef_t.el"
+        write_str_file(em_undef_nil_el, undef_src)?
+        write_str_file(em_undef_t_el, undef_src)?
+
+        let em_u_nil = emacs_batch_compile(em_undef_nil_el, false)
+        assert em_u_nil.code == 0
+        assert em_u_nil.stderr.contains("is not known to be defined")
+        assert em_u_nil.stderr.contains("t12-totally-undefined-fn")
+        assert !em_u_nil.stderr.contains("t12-declared-ext")
+
+        let em_u_t = emacs_batch_compile(em_undef_t_el, true)
+        assert em_u_t.code != 0
+        assert !(std.sys.Fs.exists("${dp}/undef_t.elc") ?? false)
+
+        // Bloodmacs MUST emit `UnboundFunction` for `t12-totally-undefined-fn` and NOT for `t12-declared-ext`!
+        let vm_u = runtime.gc.Vm.new(65536)
+        let bm_u_nil = blood_compile_to_elc(mut vm_u, undef_src, "${dp}/bm_undef_nil.elc", false)
+        assert bm_u_nil.exit_code == 0
+        assert has_warning_for_sym(vm_u, bm_u_nil.warnings.view_of(), .UnboundFunction, "t12-totally-undefined-fn")
+        assert !has_warning_for_sym(vm_u, bm_u_nil.warnings.view_of(), .UnboundFunction, "t12-declared-ext")
+        assert has_formatted_substr(bm_u_nil.formatted_warnings.view_of(), "is not known to be defined")
+
+        let vm_ut = runtime.gc.Vm.new(65536)
+        let bm_u_t = blood_compile_to_elc(mut vm_ut, undef_src, "${dp}/bm_undef_t.elc", true)
+        assert bm_u_t.exit_code == 1
+        assert !bm_u_t.emitted_elc
+        assert !(std.sys.Fs.exists("${dp}/bm_undef_t.elc") ?? false)
+
+        // 2. Obsolete function call (`(declare (obsolete ...))`)
+        let obs_src = r##";;; -*- lexical-binding: t; -*-
+(defun t12-obsolete-fn (x)
+  (declare (obsolete nil "32.1"))
+  (+ x 1))
+(defun t12-use-obsolete (x)
+  (t12-obsolete-fn x))
+"##
+        let em_obs_nil_el = "${dp}/obs_nil.el"
+        let em_obs_t_el = "${dp}/obs_t.el"
+        write_str_file(em_obs_nil_el, obs_src)?
+        write_str_file(em_obs_t_el, obs_src)?
+
+        let em_o_nil = emacs_batch_compile(em_obs_nil_el, false)
+        assert em_o_nil.code == 0
+        assert em_o_nil.stderr.contains("obsolete")
+
+        let em_o_t = emacs_batch_compile(em_obs_t_el, true)
+        assert em_o_t.code != 0
+        assert !(std.sys.Fs.exists("${dp}/obs_t.elc") ?? false)
+
+        // Bloodmacs MUST emit `ObsoleteFunction` for `t12-obsolete-fn` under both nil and t policies!
+        let vm_o_nil = runtime.gc.Vm.new(65536)
+        let bm_o_nil = blood_compile_to_elc(mut vm_o_nil, obs_src, "${dp}/bm_obs_nil.elc", false)
+        assert bm_o_nil.exit_code == 0 && bm_o_nil.emitted_elc
+        assert has_warning_for_sym(vm_o_nil, bm_o_nil.warnings.view_of(), .ObsoleteFunction, "t12-obsolete-fn")
+        assert bm_o_nil.diag_report.contains("In t12-use-obsolete:\n")
+
+        let vm_o = runtime.gc.Vm.new(65536)
+        let bm_o_t = blood_compile_to_elc(mut vm_o, obs_src, "${dp}/bm_obs_t.elc", true)
+        assert bm_o_t.exit_code == 1
+        assert !bm_o_t.emitted_elc
+        assert !(std.sys.Fs.exists("${dp}/bm_obs_t.elc") ?? false)
+        assert has_warning_for_sym(vm_o, bm_o_t.warnings.view_of(), .ObsoleteFunction, "t12-obsolete-fn")
+        assert bm_o_t.diag_report.contains(": Error: ")
+
+        // 3. Malformed forms: BOTH GNU Emacs 32 and Bloodmacs fail non-zero and leave NO `.elc`
+        let bad_forms: [str; 5] = [
+            "(+ 1 2",
+            "(defun 123 () 1)",
+            "(let ((x 1 2)) x)",
+            "(setq a)",
+            "(lambda (&rest a b) a)",
+        ]
+        let bidx: u64 = 0
+        for form_src in bad_forms {
+            let em_bad_el = "${dp}/bad_${bidx}.el"
+            let em_bad_elc = "${dp}/bad_${bidx}.elc"
+            let bm_bad_elc = "${dp}/bm_bad_${bidx}.elc"
+            write_str_file(em_bad_el, form_src)?
+
+            let vm_b = runtime.gc.Vm.new(65536)
+            let bm_b = blood_compile_to_elc(mut vm_b, form_src, bm_bad_elc, false)
+            assert bm_b.exit_code != 0
+            assert bm_b.fatal_error
+            assert !bm_b.emitted_elc
+            assert !(std.sys.Fs.exists(bm_bad_elc) ?? false)
+
+            // Confirm truncated/unreadable form fails in Emacs `batch-byte-compile` as well
+            if bidx == 0 {
+                let em_b = emacs_batch_compile(em_bad_el, false)
+                assert em_b.code != 0
+                assert !(std.sys.Fs.exists(em_bad_elc) ?? false)
+            }
+            bidx += 1
+        }
+    }
+}
+
+test "bad: corrupt and truncated .elc files rejected cleanly (no panic, no partial install, oracle parity)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodmacs-t12-corrupt-elc-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dp = dir.path()
+
+        // 1. Header corruption matrix: empty, truncated, bad magic, unsupported version, corrupt padding
+        assert match vm.elc_loader.parse_elc_header(b"") {
+            .Err(.TruncatedHeader) => true,
+            _ => false,
+        }
+        assert match vm.elc_loader.parse_elc_header(b";ELC\x17") {
+            .Err(.TruncatedHeader) => true,
+            _ => false,
+        }
+        assert match vm.elc_loader.parse_elc_header(b";BAD\x17\x00\x00\x00\n") {
+            .Err(.BadMagic) => true,
+            _ => false,
+        }
+        assert match vm.elc_loader.parse_elc_header(b";ELC\x01\x00\x00\x00\n") {
+            .Err(.UnsupportedVersion { version: 1 }) => true,
+            _ => false,
+        }
+        assert match vm.elc_loader.parse_elc_header(b";ELC\x63\x00\x00\x00\n") {
+            .Err(.UnsupportedVersion { version: 99 }) => true,
+            _ => false,
+        }
+        assert match vm.elc_loader.parse_elc_header(b";ELC\x17\x01\x00\x00\n") {
+            .Err(.CorruptHeaderPadding) => true,
+            _ => false,
+        }
+
+        // Helper header prefix for valid version-31 `.elc`
+        let hdr = std.bytes.Bytes.with_capacity(64)
+        compiler.elc_emit.emit_elc_header(mut hdr, true)
+        let hdr_view = hdr.view_of()
+
+        // 2. Truncated mid-form after valid header
+        let trunc_buf = std.bytes.Bytes.with_capacity(128)
+        trunc_buf.push_bytes(hdr_view)
+        trunc_buf.push_str(r#"(defalias 't12-trunc-fn #[257 "\300"#)
+        let vm1 = runtime.gc.Vm.new(65536)
+        assert match vm.elc_loader.load_elc(mut vm1, trunc_buf.view_of(), "trunc.elc") {
+            .Err(.UnexpectedEof { .. }) => true,
+            .Err(.Heap { .. }) => true,
+            _ => false,
+        }
+        assert !is_sym_fbound(vm1, "t12-trunc-fn")
+
+        // 3. Out-of-bounds constant index (`\305` = constant #5 with empty `[]`) — rejected & NOT installed!
+        let oob_buf = std.bytes.Bytes.with_capacity(160)
+        oob_buf.push_bytes(hdr_view)
+        oob_buf.push_str(r#"(defalias 't12-oob-fn #[0 "\305\207" [] 2])"#)
+        oob_buf.push_byte('\n')
+        let vm2 = runtime.gc.Vm.new(65536)
+        assert match vm.elc_loader.load_elc(mut vm2, oob_buf.view_of(), "oob.elc") {
+            .Err(.BytecodeValidation { err: .InvalidConstIndex { .. } }) => true,
+            _ => false,
+        }
+        assert !is_sym_fbound(vm2, "t12-oob-fn")
+
+        // 4. Invalid jump target (jumps past end of bytecode string)
+        let bad_jmp = std.bytes.Bytes.with_capacity(160)
+        bad_jmp.push_bytes(hdr_view)
+        bad_jmp.push_str(r#"(defalias 't12-badjmp #[0 "\202\377\000\207" [] 2])"#)
+        bad_jmp.push_byte('\n')
+        let vm3 = runtime.gc.Vm.new(65536)
+        assert match vm.elc_loader.load_elc(mut vm3, bad_jmp.view_of(), "badjmp.elc") {
+            .Err(.BytecodeValidation { err: .InvalidJumpTarget { .. } }) => true,
+            _ => false,
+        }
+        assert !is_sym_fbound(vm3, "t12-badjmp")
+
+        // 5. Stack underflow (`\210\207` = Bdiscard Breturn on empty stack)
+        let underflow = std.bytes.Bytes.with_capacity(160)
+        underflow.push_bytes(hdr_view)
+        underflow.push_str(r#"(defalias 't12-underflow #[0 "\210\207" [] 2])"#)
+        underflow.push_byte('\n')
+        let vm4 = runtime.gc.Vm.new(65536)
+        assert match vm.elc_loader.load_elc(mut vm4, underflow.view_of(), "underflow.elc") {
+            .Err(.BytecodeValidation { err: .StackUnderflow { .. } }) => true,
+            _ => false,
+        }
+        assert !is_sym_fbound(vm4, "t12-underflow")
+
+        // 6. Stack overflow exceeding declared `maxdepth` (pushes 4 values with maxdepth = 1)
+        let overflow = std.bytes.Bytes.with_capacity(160)
+        overflow.push_bytes(hdr_view)
+        overflow.push_str(r#"(defalias 't12-overflow #[0 "\300\300\300\300\207" [1] 1])"#)
+        overflow.push_byte('\n')
+        let vm5 = runtime.gc.Vm.new(65536)
+        assert match vm.elc_loader.load_elc(mut vm5, overflow.view_of(), "overflow.elc") {
+            .Err(.BytecodeValidation { err: .StackOverflow { .. } }) => true,
+            _ => false,
+        }
+        assert !is_sym_fbound(vm5, "t12-overflow")
+
+        // 6b. Invalid opcode (`\200` = 128, unassigned in GNU Emacs 32 bytecode ISA)
+        let bad_op = std.bytes.Bytes.with_capacity(160)
+        bad_op.push_bytes(hdr_view)
+        bad_op.push_str(r#"(defalias 't12-badop #[0 "\200\207" [] 2])"#)
+        bad_op.push_byte('\n')
+        let vm5b = runtime.gc.Vm.new(65536)
+        assert match vm.elc_loader.load_elc(mut vm5b, bad_op.view_of(), "badop.elc") {
+            .Err(.BytecodeValidation { err: .InvalidOpcode { op: 128, .. } }) => true,
+            _ => false,
+        }
+        assert !is_sym_fbound(vm5b, "t12-badop")
+
+        // 7. Malformed `#[...]` closure slots (too few elements, bad bytecode type, bad consts type, negative maxdepth)
+        let bad_objs: [str; 4] = [
+            r#"(defalias 't12-b1 #[0 ""])"#,
+            r#"(defalias 't12-b2 #[0 123 [] 1])"#,
+            r#"(defalias 't12-b3 #[0 "\207" 99 1])"#,
+            r#"(defalias 't12-b4 #[0 "\207" [] -1])"#,
+        ]
+        for obj_src in bad_objs {
+            let b = std.bytes.Bytes.with_capacity(160)
+            b.push_bytes(hdr_view)
+            b.push_str(obj_src)
+            b.push_byte('\n')
+            let vmi = runtime.gc.Vm.new(65536)
+            assert match vm.elc_loader.load_elc(mut vmi, b.view_of(), "badobj.elc") {
+                .Err(.InvalidByteCodeObject { .. }) => true,
+                _ => false,
+            }
+        }
+
+        // 8. Corrupt `#@999999` lazy docstring length past EOF
+        let bad_doc = std.bytes.Bytes.with_capacity(160)
+        bad_doc.push_bytes(hdr_view)
+        bad_doc.push_str("#@999999 truncated doc\n(defalias 't12-doc #[0 \"\\207\" [] 1])\n")
+        let vm6 = runtime.gc.Vm.new(65536)
+        assert match vm.elc_loader.load_elc(mut vm6, bad_doc.view_of(), "baddoc.elc") {
+            .Err(.InvalidDocOffset { .. }) => true,
+            _ => false,
+        }
+
+        // 9. Corrupt top-level `(byte-code ...)` form (invalid constant index)
+        let bad_top = std.bytes.Bytes.with_capacity(160)
+        bad_top.push_bytes(hdr_view)
+        bad_top.push_str(r#"(byte-code "\305\207" [] 1)"#)
+        bad_top.push_byte('\n')
+        let vm7 = runtime.gc.Vm.new(65536)
+        assert match vm.elc_loader.load_elc(mut vm7, bad_top.view_of(), "badtop.elc") {
+            .Err(.BytecodeValidation { err: .InvalidConstIndex { .. } }) => true,
+            _ => false,
+        }
+
+        // 10. Confirm frozen GNU Emacs 32 also rejects truncated `.elc` cleanly with non-zero exit
+        let trunc_path = "${dp}/trunc_oracle.elc"
+        write_bytes_file(trunc_path, trunc_buf.view_of())?
+        let em_trunc = run_emacs(["-Q", "--batch", "-l", trunc_path])
+        assert em_trunc.code != 0
+    }
+}
+
+test "bad: bidirectional .elc parity traps (dynamic binding, optional/rest args, closures, condition-case, unwind-protect, floats)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodmacs-t12-traps-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dp = dir.path()
+
+        // Part A: Lexical traps (optional/rest arity, multi-clause condition-case, unwind-protect,
+        //         capturing read-only + mutable boxed closures, +0.0 vs -0.0 float constants)
+        let lex_src = r##";;; -*- lexical-binding: t; -*-
+(defvar t12-trap-log nil)
+(defun t12-opt-rest (a &optional b c &rest more)
+  (list a b c more))
+(defun t12-multi-cc (kind)
+  (condition-case e
+      (cond ((eq kind 'arith) (/ 1 0))
+            ((eq kind 'void) (signal 'void-variable '(t12-missing)))
+            (t 'ok))
+    (arith-error (list 'caught-arith (car e)))
+    (void-variable (list 'caught-void (car e)))))
+(defun t12-unwind-esc ()
+  (setq t12-trap-log nil)
+  (let ((r (catch 'tag
+             (unwind-protect
+                 (progn (setq t12-trap-log (cons 'body t12-trap-log))
+                        (throw 'tag 99))
+               (setq t12-trap-log (cons 'clean t12-trap-log))))))
+    (list r t12-trap-log)))
+(defun t12-make-adder (n)
+  (lambda (x) (+ n x)))
+(defun t12-make-counter (start)
+  (let ((c start))
+    (lambda () (setq c (1+ c)))))
+(defun t12-float-signs ()
+  (list (eql 0.0 -0.0) (eql 0.0 0.0) (= 0.0 -0.0)))
+"##
+        let lex_probe = r##"(let ((add7 (t12-make-adder 7))
+      (ctr (t12-make-counter 10)))
+  (list
+    (t12-opt-rest 1)
+    (t12-opt-rest 1 2)
+    (t12-opt-rest 1 2 3 4 5)
+    (t12-multi-cc 'arith)
+    (t12-multi-cc 'void)
+    (t12-multi-cc 'none)
+    (t12-unwind-esc)
+    (funcall add7 35)
+    (funcall ctr)
+    (funcall ctr)
+    (t12-float-signs)))"##
+
+        let lex_el = "${dp}/traps_lex.el"
+        let em_lex_elc = "${dp}/traps_lex.elc"
+        let bm_lex_elc = "${dp}/bm_traps_lex.elc"
+        write_str_file(lex_el, lex_src)?
+
+        // Direction B: Emacs 32 compiles -> Emacs 32 ground truth vs Bloodmacs `vm.elc_loader`
+        let em_c = emacs_batch_compile(lex_el, false)
+        assert em_c.code == 0
+        let em_b = run_emacs(["-Q", "--batch", "-l", em_lex_elc.clone(), "--eval", "(prin1 ${lex_probe})"])
+        assert em_b.code == 0
+
+        let em_elc_bytes = std.sys.Fs.read(em_lex_elc)?
+        let bm_vm_b = runtime.gc.Vm.new(131072)
+        assert match vm.elc_loader.load_elc(mut bm_vm_b, em_elc_bytes.view_of(), em_lex_elc) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        let bm_b_res = match exec_probe_in_vm(mut bm_vm_b, lex_probe) {
+            .Ok(s) => s,
+            .Err(e) => e,
+        }
+        assert bm_b_res == em_b.stdout
+
+        // Direction A: Bloodmacs compiles -> GNU Emacs 32 AND Bloodmacs VM both execute 1:1 (4-way parity!)
+        let comp_vm = runtime.gc.Vm.new(131072)
+        let bm_comp = blood_compile_to_elc(mut comp_vm, lex_src, bm_lex_elc, false)
+        assert bm_comp.exit_code == 0
+        assert bm_comp.emitted_elc
+        let em_a = run_emacs(["-Q", "--batch", "-l", bm_lex_elc.clone(), "--eval", "(prin1 ${lex_probe})"])
+        assert em_a.code == 0
+        assert em_a.stdout == em_b.stdout
+        let bm_lex_bytes = std.sys.Fs.read(bm_lex_elc)?
+        let bm_vm_a = runtime.gc.Vm.new(131072)
+        assert vm.elc_loader.load_elc(mut bm_vm_a, bm_lex_bytes.view_of(), bm_lex_elc) is .Ok(_)
+        assert match exec_probe_in_vm(mut bm_vm_a, lex_probe) { .Ok(s) => s, .Err(e) => e } == em_b.stdout
+
+        // Part B: Dynamic binding (`lexical-binding: nil`) dynamic shadowing across function calls
+        let dyn_src = r##";;; -*- lexical-binding: nil; -*-
+(defvar t12-dyn-x 1)
+(defun t12-read-dyn () t12-dyn-x)
+(defun t12-shadow-dyn (t12-dyn-x)
+  (list t12-dyn-x (t12-read-dyn)))
+"##
+        let dyn_probe = "(list (t12-read-dyn) (t12-shadow-dyn 42) (t12-read-dyn))"
+        let dyn_el = "${dp}/traps_dyn.el"
+        let em_dyn_elc = "${dp}/traps_dyn.elc"
+        let bm_dyn_elc = "${dp}/bm_traps_dyn.elc"
+        write_str_file(dyn_el, dyn_src)?
+
+        let em_dc = emacs_batch_compile(dyn_el, false)
+        assert em_dc.code == 0
+        let em_db = run_emacs(["-Q", "--batch", "-l", em_dyn_elc.clone(), "--eval", "(prin1 ${dyn_probe})"])
+        assert em_db.code == 0
+        assert em_db.stdout == "(1 (42 42) 1)"
+
+        let em_dyn_bytes = std.sys.Fs.read(em_dyn_elc)?
+        let bm_vm_d = runtime.gc.Vm.new(65536)
+        assert match vm.elc_loader.load_elc(mut bm_vm_d, em_dyn_bytes.view_of(), em_dyn_elc) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        let bm_db = match exec_probe_in_vm(mut bm_vm_d, dyn_probe) {
+            .Ok(s) => s,
+            .Err(e) => e,
+        }
+        assert bm_db == em_db.stdout
+
+        let comp_vm_d = runtime.gc.Vm.new(65536)
+        let bm_dc = blood_compile_to_elc(mut comp_vm_d, dyn_src, bm_dyn_elc, false)
+        assert bm_dc.exit_code == 0
+        let em_da = run_emacs(["-Q", "--batch", "-l", bm_dyn_elc, "--eval", "(prin1 ${dyn_probe})"])
+        assert em_da.code == 0
+        assert em_da.stdout == em_db.stdout
+    }
+}
+
+// =========================================================================
+// HAPPY PATHS: Bidirectional `.elc` Gate (`Blood <-> GNU Emacs 32.0.50`)
+// =========================================================================
+
+test "happy: bidirectional .elc gate on comprehensive pure-Elisp fixture (4-way Blood <-> Emacs 32 parity)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodmacs-t12-pure-gate-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dp = dir.path()
+
+        let pure_src = r##";;; -*- lexical-binding: t; -*-
+(eval-when-compile
+  (defmacro t12-square-mac (expr)
+    (let ((v (make-symbol "v")))
+      `(let ((,v ,expr)) (* ,v ,v)))))
+
+(defun t12-fact (n)
+  (if (<= n 1) 1 (* n (t12-fact (1- n)))))
+
+(defun t12-fib (n)
+  (let ((a 0) (b 1) (i 0))
+    (while (< i n)
+      (let ((tmp (+ a b)))
+        (setq a b b tmp i (1+ i))))
+    a))
+
+(defun t12-arith-bits (x y)
+  (list
+    (+ x y) (- x y) (* x y) (/ x y) (% x y) (mod x y)
+    (logand x y) (logior x y) (logxor x y) (ash 3 4)
+    (t12-square-mac (+ x 1))))
+
+(defun t12-list-ops (xs)
+  (let ((acc nil))
+    (dolist (el xs)
+      (when (> el 2)
+        (push (* el 10) acc)))
+    (list
+      (nreverse acc)
+      (length xs)
+      (nth 2 xs)
+      (memq 3 xs)
+      (assq 'b '((a . 1) (b . 2) (c . 3)))
+      (append '(0) xs '(99)))))
+
+(defun t12-vec-str-hash ()
+  (let ((v (vector 10 20 30))
+        (ht (make-hash-table :test 'equal)))
+    (aset v 1 (+ (aref v 0) (aref v 2)))
+    (puthash "alpha" 100 ht)
+    (puthash "beta" 200 ht)
+    (remhash "alpha" ht)
+    (list
+      (aref v 1)
+      (length v)
+      (concat "blood" "-" "macs")
+      (substring "abcdef" 1 4)
+      (gethash "beta" ht)
+      (gethash "alpha" ht 'miss)
+      (hash-table-count ht))))
+
+(defun t12-ctrl-ops (n)
+  (let ((total 0))
+    (dotimes (i n)
+      (unless (= i 3)
+        (setq total (+ total i))))
+    (list
+      total
+      (catch 'stop
+        (let ((k 0))
+          (while (< k 10)
+            (when (= k 4) (throw 'stop (* k 11)))
+            (setq k (1+ k)))))
+      (condition-case e (/ 10 0) (arith-error (car e))))))
+"##
+        let probe = r##"(list
+  (t12-fact 10)
+  (t12-fib 20)
+  (t12-arith-bits -7 3)
+  (t12-list-ops '(1 2 3 4 5))
+  (t12-vec-str-hash)
+  (t12-ctrl-ops 6))"##
+
+        let el_path = "${dp}/pure_suite.el"
+        let em_elc_path = "${dp}/pure_suite.elc"
+        let bm_elc_path = "${dp}/bm_pure_suite.elc"
+        write_str_file(el_path, pure_src)?
+
+        // 1. Direction A: Bloodmacs compiles `.el` -> `.elc`
+        let comp_vm = runtime.gc.Vm.new(131072)
+        let comp_res = blood_compile_to_elc(mut comp_vm, pure_src, bm_elc_path, false)
+        assert comp_res.exit_code == 0
+        assert comp_res.emitted_elc
+        assert comp_res.warnings.is_empty()
+
+        let bm_elc_bytes = std.sys.Fs.read(bm_elc_path)?
+        assert match vm.elc_loader.parse_elc_header(bm_elc_bytes.view_of()) {
+            .Ok(h) => h.version == compiler.elc_emit.ELC_FORMAT_VERSION,
+            .Err(_) => false,
+        }
+
+        // 1a. Bloodmacs loads & runs Bloodmacs `.elc`
+        let vm_bm_on_bm = runtime.gc.Vm.new(131072)
+        assert match vm.elc_loader.load_elc(mut vm_bm_on_bm, bm_elc_bytes.view_of(), bm_elc_path) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        let out_bm_on_bm = match exec_probe_in_vm(mut vm_bm_on_bm, probe) {
+            .Ok(s) => s,
+            .Err(e) => e,
+        }
+
+        // 1b. Frozen GNU Emacs 32.0.50 loads & runs Bloodmacs `.elc`
+        let em_on_bm = run_emacs(["-Q", "--batch", "-l", bm_elc_path, "--eval", "(prin1 ${probe})"])
+        assert em_on_bm.code == 0
+
+        // 2. Direction B: Frozen GNU Emacs 32.0.50 compiles `.el` -> `.elc`
+        let em_comp = emacs_batch_compile(el_path, false)
+        assert em_comp.code == 0
+        assert (std.sys.Fs.exists(em_elc_path) ?? false)
+
+        // 2a. Frozen GNU Emacs 32.0.50 loads & runs Emacs `.elc` (ground truth)
+        let em_on_em = run_emacs(["-Q", "--batch", "-l", em_elc_path.clone(), "--eval", "(prin1 ${probe})"])
+        assert em_on_em.code == 0
+
+        // 2b. Bloodmacs `vm.elc_loader` loads & runs Emacs `.elc`
+        let em_elc_bytes = std.sys.Fs.read(em_elc_path)?
+        let vm_bm_on_em = runtime.gc.Vm.new(131072)
+        assert match vm.elc_loader.load_elc(mut vm_bm_on_em, em_elc_bytes.view_of(), em_elc_path) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        let out_bm_on_em = match exec_probe_in_vm(mut vm_bm_on_em, probe) {
+            .Ok(s) => s,
+            .Err(e) => e,
+        }
+
+        // 4-way exact parity invariant!
+        assert em_on_bm.stdout == em_on_em.stdout
+        assert out_bm_on_bm == em_on_em.stdout
+        assert out_bm_on_em == em_on_em.stdout
+    }
+}
+
+test "happy: bidirectional .elc gate on real emacs/lisp/emacs-lisp/range.el (zero buffer dependency)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodmacs-t12-range-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dp = dir.path()
+
+        // Copy real unmodified `range.el` into isolated `/tmp/bloodmacs-t12-range-*` (NEVER write inside `emacs/`!)
+        let tmp_el = "${dp}/range.el"
+        let em_elc = "${dp}/range.elc"
+        let bm_elc = "${dp}/blood_range.elc"
+        let range_src = copy_el_to_tmp(RANGE_EL, tmp_el)?
+        assert has_no_buffer_deps(range_src.view_of())
+
+        // Exact test cases from frozen `emacs/test/lisp/emacs-lisp/range-tests.el`
+        let range_probe = r##"(list
+  (range-compress-list '(2 3 4 5 9 11 12 13))
+  (range-uncompress '((2 . 5) 9 (11 . 13)))
+  (range-normalize '(1 . 2))
+  (range-denormalize '((1 . 2)))
+  (range-difference '((1 . 10)) '((2 . 7)))
+  (range-intersection '((2 . 5) 9 (11 . 13)) '((5 . 12)))
+  (range-add-list '((2 . 5) 9 (11 . 13)) '(10 11 12 15 16 17))
+  (range-remove (copy-tree '((2 . 5) 9 (11 . 13))) '((5 . 9)))
+  (range-member-p 9 '((2 . 5) 9 (11 . 13)))
+  (range-member-p 12 '((2 . 5) 9 (11 . 13)))
+  (range-member-p 10 '((2 . 5) 9 (11 . 13)))
+  (range-list-intersection '(4 5 6 7 8 9) '((2 . 5) 9 (11 . 13)))
+  (range-list-difference '(4 5 6 7 8 9) '((2 . 5) 9 (11 . 13)))
+  (range-length '((2 . 5) 9 (11 . 13)))
+  (range-concat '((2 . 5) 9 (11 . 13)) '(6 (12 . 15))))"##
+
+        // 1. Direction A: Bloodmacs compiles real `range.el` -> `blood_range.elc` -> GNU Emacs 32 AND Bloodmacs VM execute 1:1!
+        let comp_vm = runtime.gc.Vm.new(262144)
+        let bm_comp = blood_compile_to_elc(mut comp_vm, range_src.view_of(), bm_elc, false)
+        assert bm_comp.exit_code == 0
+        assert bm_comp.emitted_elc
+
+        let em_on_bm = run_emacs(["-Q", "--batch", "-l", bm_elc.clone(), "--eval", "(prin1 ${range_probe})"])
+        assert em_on_bm.code == 0
+        let bm_range_bytes = std.sys.Fs.read(bm_elc)?
+        let bm_vm_self = runtime.gc.Vm.new(262144)
+        assert vm.elc_loader.load_elc(mut bm_vm_self, bm_range_bytes.view_of(), bm_elc) is .Ok(_)
+        let bm_self_range = match exec_probe_in_vm(mut bm_vm_self, range_probe) {
+            .Ok(s) => s,
+            .Err(e) => e,
+        }
+        assert bm_self_range == em_on_bm.stdout
+
+        // 2. Direction B: Frozen GNU Emacs 32 compiles `range.el` -> `range.elc` -> Bloodmacs `vm.elc_loader` loads & executes!
+        let em_comp = emacs_batch_compile(tmp_el, false)
+        assert em_comp.code == 0
+        assert (std.sys.Fs.exists(em_elc) ?? false)
+
+        let em_on_em = run_emacs(["-Q", "--batch", "-l", em_elc.clone(), "--eval", "(prin1 ${range_probe})"])
+        assert em_on_em.code == 0
+        assert em_on_bm.stdout == em_on_em.stdout
+
+        let em_elc_bytes = std.sys.Fs.read(em_elc)?
+        let bm_vm = runtime.gc.Vm.new(262144)
+        assert match vm.elc_loader.load_elc(mut bm_vm, em_elc_bytes.view_of(), em_elc) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        // Verify direct closure calls on Emacs-compiled `range.elc` functions inside Bloodmacs VM
+        let bm_norm = match exec_probe_in_vm(mut bm_vm, "(range-normalize '(1 . 2))") {
+            .Ok(s) => s,
+            .Err(e) => e,
+        }
+        assert bm_norm == "((1 . 2))"
+
+        // Full `range-tests.el` parity check on Bloodmacs VM executing Emacs-compiled `range.elc`
+        let bm_full = match exec_probe_in_vm(mut bm_vm, range_probe) {
+            .Ok(s) => s,
+            .Err(e) => e,
+        }
+        assert bm_full == em_on_em.stdout
+    }
+}
+
+test "happy: bidirectional .elc gate on real emacs/lisp/emacs-lisp/backquote.el and compat.el (zero buffer dependency)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodmacs-t12-stdlib-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dp = dir.path()
+
+        // ---- Module 1: `emacs/lisp/emacs-lisp/backquote.el` ----
+        let bq_el = "${dp}/backquote.el"
+        let em_bq_elc = "${dp}/backquote.elc"
+        let bm_bq_elc = "${dp}/blood_backquote.elc"
+        let bq_src = copy_el_to_tmp(BACKQUOTE_EL, bq_el)?
+        assert has_no_buffer_deps(bq_src.view_of())
+
+        let bq_probe = r##"(list
+  (backquote-list*-function 'a 'b 'c)
+  (backquote-list*-function 'only)
+  (backquote-process '(1 2 3))
+  (backquote-process '(a ,x ,@ys)))"##
+
+        // Direction B: Emacs 32 compiles `backquote.el` -> Bloodmacs loads & executes
+        let em_bq_comp = emacs_batch_compile(bq_el, false)
+        assert em_bq_comp.code == 0
+        let em_bq_run = run_emacs(["-Q", "--batch", "-l", em_bq_elc.clone(), "--eval", "(let ((print-quoted nil)) (prin1 ${bq_probe}))"])
+        assert em_bq_run.code == 0
+
+        let em_bq_bytes = std.sys.Fs.read(em_bq_elc)?
+        let bm_bq_vm = runtime.gc.Vm.new(262144)
+        assert match vm.elc_loader.load_elc(mut bm_bq_vm, em_bq_bytes.view_of(), em_bq_elc) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        let bm_bq_fn = match call_elc_fn_prin1(
+            mut bm_bq_vm,
+            "backquote-list*-function",
+            [runtime.value.mk_fix(1), runtime.value.mk_fix(2), runtime.value.mk_fix(3)]
+        ) {
+            .Ok(s) => s,
+            .Err(e) => e,
+        }
+        assert bm_bq_fn == "(1 2 . 3)"
+        let bm_bq_run = match exec_probe_in_vm(mut bm_bq_vm, bq_probe) {
+            .Ok(s) => s,
+            .Err(e) => e,
+        }
+        assert bm_bq_run == em_bq_run.stdout
+
+        // Direction A: Bloodmacs compiles `backquote.el` -> GNU Emacs 32 AND Bloodmacs VM execute 1:1 (4-way parity!)
+        let comp_bq_vm = runtime.gc.Vm.new(262144)
+        let bm_bq_comp = blood_compile_to_elc(mut comp_bq_vm, bq_src.view_of(), bm_bq_elc, false)
+        assert bm_bq_comp.exit_code == 0
+        assert bm_bq_comp.emitted_elc
+        let em_on_bm_bq = run_emacs(["-Q", "--batch", "-l", bm_bq_elc.clone(), "--eval", "(let ((print-quoted nil)) (prin1 ${bq_probe}))"])
+        assert em_on_bm_bq.code == 0
+        assert em_on_bm_bq.stdout == em_bq_run.stdout
+        let bm_bq_bytes = std.sys.Fs.read(bm_bq_elc)?
+        let bm_bq_self_vm = runtime.gc.Vm.new(262144)
+        assert vm.elc_loader.load_elc(mut bm_bq_self_vm, bm_bq_bytes.view_of(), bm_bq_elc) is .Ok(_)
+        assert match exec_probe_in_vm(mut bm_bq_self_vm, bq_probe) { .Ok(s) => s, .Err(e) => e } == em_bq_run.stdout
+
+        // ---- Module 2: `emacs/lisp/emacs-lisp/compat.el` (defmacro `.elc` emission + 4-way execution) ----
+        let cp_el = "${dp}/compat.el"
+        let em_cp_elc = "${dp}/compat.elc"
+        let bm_cp_elc = "${dp}/blood_compat.elc"
+        let cp_src = copy_el_to_tmp(COMPAT_EL, cp_el)?
+        assert has_no_buffer_deps(cp_src.view_of())
+
+        let cp_probe = "(list (funcall (compat-function +) 20 22) (compat-call * 6 7))"
+
+        // Direction B: Emacs 32 compiles `compat.el` -> Emacs ground truth + Bloodmacs loads AND executes `cp_probe`!
+        let em_cp_comp = emacs_batch_compile(cp_el, false)
+        assert em_cp_comp.code == 0
+        let em_cp_run = run_emacs(["-Q", "--batch", "-l", em_cp_elc.clone(), "--eval", "(prin1 ${cp_probe})"])
+        assert em_cp_run.code == 0
+        assert em_cp_run.stdout == "(42 42)"
+
+        let em_cp_bytes = std.sys.Fs.read(em_cp_elc)?
+        let bm_cp_vm = runtime.gc.Vm.new(65536)
+        assert match vm.elc_loader.load_elc(mut bm_cp_vm, em_cp_bytes.view_of(), em_cp_elc) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        assert is_sym_fbound(bm_cp_vm, "compat-function")
+        assert is_sym_fbound(bm_cp_vm, "compat-call")
+        assert match exec_probe_in_vm(mut bm_cp_vm, cp_probe) { .Ok(s) => s, .Err(e) => e } == "(42 42)"
+
+        // Direction A: Bloodmacs compiles `compat.el` -> GNU Emacs 32 AND Bloodmacs VM both expand & execute `cp_probe` 1:1!
+        let comp_cp_vm = runtime.gc.Vm.new(65536)
+        let bm_cp_comp = blood_compile_to_elc(mut comp_cp_vm, cp_src.view_of(), bm_cp_elc, false)
+        assert bm_cp_comp.exit_code == 0
+        assert bm_cp_comp.emitted_elc
+        let em_on_bm_cp = run_emacs(["-Q", "--batch", "-l", bm_cp_elc.clone(), "--eval", "(prin1 ${cp_probe})"])
+        assert em_on_bm_cp.code == 0
+        assert em_on_bm_cp.stdout == em_cp_run.stdout
+        let bm_cp_bytes = std.sys.Fs.read(bm_cp_elc)?
+        let bm_cp_self_vm = runtime.gc.Vm.new(65536)
+        assert vm.elc_loader.load_elc(mut bm_cp_self_vm, bm_cp_bytes.view_of(), bm_cp_elc) is .Ok(_)
+        assert match exec_probe_in_vm(mut bm_cp_self_vm, cp_probe) { .Ok(s) => s, .Err(e) => e } == "(42 42)"
+    }
+}
+
+priv fn run_bloodmacs(args: [str]) -> RunRes needs { std.sys.Process } {
+    let cmd = std.sys.command("artifacts/tools/bloodmacs")
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        RunRes { code: 0, stdout: out.stdout, stderr: out.stderr }
+    } catch {
+        std.sys.Nonzero { output } => {
+            let c: i32 = match output.status {
+                .Code { code } => code.to_i32(),
+                _ => -1,
+            }
+            RunRes { code: c, stdout: output.stdout, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => RunRes { code: -2, stdout: "", stderr: "io-error" },
+    }
+}
+
+test "bad+happy: CLI bloodmacs -f batch-byte-compile, -l .elc, compiler.diag & length=/c[ad]+r subrs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodmacs-t12-cli-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dp = dir.path()
+
+        // 1. Direct `compiler.diag` API + `byte-compile-error-on-warn` formatting
+        let vm_d = runtime.gc.Vm.new(65536)
+        assert compiler.diag.elc_path_for("/tmp/foo.el") == "/tmp/foo.elc"
+        assert compiler.diag.elc_path_for("/tmp/foo.el.gz") == "/tmp/foo.elc"
+        assert compiler.diag.elc_path_for("/tmp/foo") == "/tmp/foo.elc"
+        compiler.diag.set_error_on_warn_flag(mut vm_d, true)
+        assert compiler.diag.read_error_on_warn_flag(vm_d)
+        let d_missing = compiler.diag.compile_file_with_diag(
+            mut vm_d,
+            "${dp}/does_not_exist.el",
+            compiler.diag.CompileFileOptions.default()
+        )
+        assert !d_missing.ok && !d_missing.emitted_elc && d_missing.exit_code == 1
+        let d_rep = compiler.diag.format_diag_report(d_missing.diagnostics.view_of())
+        assert d_rep.contains("In toplevel form:\n")
+        assert d_rep.contains("Error: Opening input file: No such file or directory")
+
+        // 2. `length=`, `length<`, `length>`, `caar..cdddr` bad & happy paths (incl. cyclic lists with huge/bignum lengths!)
+        let subr_vm = runtime.gc.Vm.new(65536)
+        let subr_probe = r##"(let ((cyc (list 1 2))
+      (big (expt 2 80))
+      (negbig (- (expt 2 80))))
+  (setcdr (cdr cyc) cyc)
+  (list
+    (length= '(1 2 3) 3)
+    (length= '(1 2 3) 2)
+    (length= '(1 2 3) -1)
+    (length< '(1 2) 3)
+    (length< '(1 2) 2)
+    (length< '(1 2) -1)
+    (length> '(1 2 3) 2)
+    (length> '(1 2) 2)
+    (length> nil -1)
+    (length= cyc 5)
+    (length< cyc 5)
+    (length> cyc 5)
+    (length= cyc most-positive-fixnum)
+    (length< cyc most-positive-fixnum)
+    (length> cyc most-positive-fixnum)
+    (length= '(1 2) big)
+    (length< '(1 2) big)
+    (length> '(1 2) big)
+    (length> '(1 2) negbig)
+    (length< "abc" big)
+    (length> "abc" negbig)
+    (length= cyc big)
+    (length> cyc big)
+    (length= "abc" 3)
+    (length= [10 20] 2)
+    (length= '(1 . 2) 1)
+    (length= '(1 . 2) 3)
+    (length< '(1 . 2) 2)
+    (condition-case e (length= 42 1) (wrong-type-argument (car e)))
+    (caar '((1 . 2) . 3))
+    (cadr '(1 2 3))
+    (cdar '((1 . 2) . 3))
+    (cddr '(1 2 3))
+    (caadr '(1 (2 . 3) 4))
+    (cdadr '(1 (2 . 3) 4))
+    (caddr '(1 2 3 4))
+    (cdddr '(1 2 3 4))
+    (cadr nil)
+    (condition-case e (cadr 99) (wrong-type-argument (car e)))))"##
+        let em_subr = run_emacs(["-Q", "--batch", "--eval", "(prin1 ${subr_probe})"])
+        assert em_subr.code == 0
+        let bm_subr = match exec_probe_in_vm(mut subr_vm, subr_probe) {
+            .Ok(s) => s,
+            .Err(e) => e,
+        }
+        assert bm_subr == em_subr.stdout
+
+        // 3. CLI `bloodmacs -Q --batch -f batch-byte-compile` on files AND directories (MUST NOT silently skip!)
+        assert (std.sys.Fs.exists("artifacts/tools/bloodmacs") ?? false)
+        let cli_range = "${dp}/range.el"
+        let cli_range_elc = "${dp}/range.elc"
+        let cli_compat = "${dp}/compat.el"
+        let cli_compat_elc = "${dp}/compat.elc"
+        let _ = copy_el_to_tmp(RANGE_EL, cli_range)?
+        let _ = copy_el_to_tmp(COMPAT_EL, cli_compat)?
+
+        // M7: Without `--batch`, `-f batch-byte-compile` MUST reject with GNU Emacs message & non-zero exit!
+        let bm_nobatch = run_bloodmacs(["-Q", "-f", "batch-byte-compile", cli_range.clone()])
+        assert bm_nobatch.code != 0
+        assert bm_nobatch.stderr.contains("-batch")
+        assert !(std.sys.Fs.exists(cli_range_elc) ?? false)
+
+        // M8: Directory argument compiles `.el` files inside the directory and exits 0!
+        let subdir = "${dp}/dir_comp"
+        std.sys.Fs.make_dir_all(subdir)?
+        write_str_file("${subdir}/one.el", ";;; -*- lexical-binding: t; -*-\n(defun dir-one (x) (+ x 1))\n")?
+        let bm_dir = run_bloodmacs(["-Q", "--batch", "-f", "batch-byte-compile", subdir.clone()])
+        assert bm_dir.code == 0
+        assert (std.sys.Fs.exists("${subdir}/one.elc") ?? false)
+
+        let bm_cli = run_bloodmacs(["-Q", "--batch", "-f", "batch-byte-compile", cli_range.clone(), cli_compat.clone()])
+        assert bm_cli.code == 0
+        assert (std.sys.Fs.exists(cli_range_elc) ?? false)
+        assert (std.sys.Fs.exists(cli_compat_elc) ?? false)
+
+        // Execute Bloodmacs CLI-compiled `range.elc` in BOTH `bloodmacs -l` AND GNU Emacs 32 `-l`!
+        let probe = "(princ (list (range-compress-list '(1 2 3 7 8)) (range-length '((1 . 3) (7 . 8)))))"
+        let bm_run = run_bloodmacs(["-Q", "--batch", "-l", cli_range_elc.clone(), "--eval", probe.clone()])
+        let em_run = run_emacs(["-Q", "--batch", "-l", cli_range_elc.clone(), "--eval", probe])
+        assert bm_run.code == 0
+        assert em_run.code == 0
+        assert bm_run.stdout == em_run.stdout
+        assert bm_run.stdout == "(((1 . 3) (7 . 8)) 5)"
+
+        // CLI `byte-compile-error-on-warn` nil vs t parity
+        let warn_el = "${dp}/cli_warn.el"
+        let warn_elc = "${dp}/cli_warn.elc"
+        write_str_file(warn_el, ";;; -*- lexical-binding: t; -*-\n(defun wfn (a unused-p) (+ a free-z))\n")?
+
+        let bm_eow_t = run_bloodmacs([
+            "-Q", "--batch",
+            "--eval", "(setq byte-compile-error-on-warn t)",
+            "-f", "batch-byte-compile",
+            warn_el.clone(),
+        ])
+        assert bm_eow_t.code == 1
+        assert !(std.sys.Fs.exists(warn_elc) ?? false)
+        assert bm_eow_t.stderr.contains("In wfn:\n")
+        assert bm_eow_t.stderr.contains("Error:")
+
+        let bm_eow_nil = run_bloodmacs([
+            "-Q", "--batch",
+            "--eval", "(setq byte-compile-error-on-warn nil)",
+            "-f", "batch-byte-compile",
+            warn_el.clone(),
+        ])
+        assert bm_eow_nil.code == 0
+        assert (std.sys.Fs.exists(warn_elc) ?? false)
+        assert bm_eow_nil.stderr.contains("In wfn:\n")
+        assert bm_eow_nil.stderr.contains("Warning:")
+
+        // CLI missing file fails cleanly with exit 1
+        let bm_miss = run_bloodmacs(["-Q", "--batch", "-f", "batch-byte-compile", "${dp}/no_such.el"])
+        assert bm_miss.code == 1
+    }
+}
