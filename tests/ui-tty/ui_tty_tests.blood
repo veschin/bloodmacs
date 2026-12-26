@@ -1,0 +1,1319 @@
+namespace ui_tty_tests
+
+// TDD Bad-Paths-First + Happy-Path + Differential Oracle Test Suite for Task 18
+// (`tasks/18-tty-terminal-redisplay.md`, `scenarios/18-tty-terminal-redisplay.feature`)
+// Covers `ui.window`, `ui.frame`, `ui.redisplay`, `ui.tty`, and integration with `editor` & `runtime`.
+
+priv const EM_BIN: str = "artifacts/oracle/install/bin/emacs"
+
+priv struct EmacsRes {
+    code: i32
+    stdout: str
+    stderr: str
+}
+
+priv fn run_emacs(expr: str) -> EmacsRes needs { std.sys.Process } {
+    let cmd = std.sys.command(EM_BIN)
+    cmd.args.push("-Q")
+    cmd.args.push("--batch")
+    cmd.args.push("--eval")
+    cmd.args.push(expr.clone())
+    try {
+        let out = std.sys.Process.run(cmd)?
+        EmacsRes { code: 0, stdout: out.stdout, stderr: out.stderr }
+    } catch {
+        std.sys.Nonzero { output } => {
+            let c: i32 = match output.status {
+                .Code { code } => code.to_i32(),
+                _ => -1,
+            }
+            EmacsRes { code: c, stdout: output.stdout, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => EmacsRes { code: -2, stdout: "", stderr: "io-error" },
+    }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len() + 1
+    for i in 0..limit {
+        let matched = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn bytes_starts_with(hay: [u8], prefix: [u8]) -> bool {
+    if prefix.len() > hay.len() { return false }
+    for i in 0..prefix.len() {
+        if hay[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_ends_with(hay: [u8], suffix: [u8]) -> bool {
+    if suffix.len() > hay.len() { return false }
+    let off = hay.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if hay[off + i] != suffix[i] { return false }
+    }
+    true
+}
+
+priv fn count_occurrences(hay: [u8], needle: [u8]) -> u64 {
+    if needle.len() == 0 || needle.len() > hay.len() { return 0 }
+    let count: u64 = 0
+    let limit = hay.len() - needle.len() + 1
+    let i: u64 = 0
+    while i < limit {
+        let matched = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            count += 1
+            i += needle.len()
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
+priv fn expect_window(tree: ui.window.WindowTree, id: u32) -> ui.window.Window {
+    match tree.get_window(id) {
+        .Some(w) => w,
+        .None => {
+            assert false
+            ui.window.Window {
+                id: 0,
+                buf_id: 0,
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+                window_start: 0,
+                window_point: 0,
+                hscroll: 0,
+                alive: false,
+                is_minibuf: false,
+            }
+        },
+    }
+}
+
+priv fn intern(mut vm: runtime.gc.Vm, name: str) -> u64 {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            runtime.value.V_NIL
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_steady_frame(
+    mut eng: ui.redisplay.DisplayEngine,
+    text: [u8],
+    point_byte: u64,
+    truncate_lines: bool,
+    mode_line: [u8],
+    echo: [u8],
+) -> u64 {
+    let cols = eng.desired.cols
+    let rows = eng.desired.rows
+    let main_h: u16 = if rows >= 2 { rows - 1 } else { 1 }
+    let (cx, cy) = ui.redisplay.layout_text_into_desired(
+        mut eng,
+        0,
+        0,
+        cols,
+        main_h,
+        text,
+        point_byte,
+        8,
+        truncate_lines,
+        mode_line,
+    )
+    if rows >= 2 {
+        ui.redisplay.layout_echo_area(mut eng, rows - 1, cols, echo)
+    }
+    ui.redisplay.diff_to_ansi(mut eng, cx, cy)
+    eng.out_buf.len()
+}
+
+priv fn simulated_tty_failure(mut sess: ui.tty.TtySession) -> Result<(), str> needs { std.sys.Stdio } {
+    assert sess.enter_alt_screen() is .Ok(_)
+    defer sess.leave_alt_screen_quiet()
+    let (cx, cy) = ui.redisplay.layout_text_into_desired(
+        mut sess.eng,
+        0,
+        0,
+        sess.eng.desired.cols,
+        sess.eng.desired.rows - 1,
+        b"about to fail",
+        0,
+        8,
+        false,
+        b"*scratch*",
+    )
+    assert ui.tty.flush_frame(mut sess, cx, cy) is .Ok(_)
+    .Err("simulated-error-exit")
+}
+
+// =========================================================================
+// 1. WINDOWS: BAD PATHS & HAPPY PATHS (`ui.window`)
+// =========================================================================
+
+test "bad: window minimum size rejection, sole-window deletion refusal, and invalid IDs never corrupt tree" {
+    // 1. Sole window cannot be deleted; minibuf and invalid IDs cannot be deleted or split.
+    let tree = ui.window.WindowTree.new(80, 24)
+    assert tree.check_invariants()
+    assert tree.live_leaf_count() == 1
+    assert !tree.delete_window(0)
+    assert !tree.delete_window(tree.minibuf_id)
+    assert !tree.delete_window(999)
+    assert !tree.delete_window(ui.window.NO_NODE)
+    assert tree.split_window(tree.minibuf_id, true) is .Err(_)
+    assert tree.split_window(tree.minibuf_id, false) is .Err(_)
+    assert tree.split_window(999, true) is .Err(_)
+    assert tree.split_window(ui.window.NO_NODE, false) is .Err(_)
+    assert !tree.delete_other_windows(tree.minibuf_id)
+    assert !tree.delete_other_windows(999)
+    assert !tree.select_window(999)
+    assert tree.check_invariants()
+
+    // 2. Minimum size enforcement on small frame (4x4 -> main area 4x3):
+    //    height 3 < MIN_WINDOW_HEIGHT * 2 (4) -> vertical split MUST fail cleanly!
+    //    width 4 >= MIN_WINDOW_WIDTH * 2 (4) -> horizontal split succeeds (2x3 + 2x3),
+    //    then any further split of either 2x3 leaf MUST fail without corrupting geometry.
+    let small = ui.window.WindowTree.new(4, 4)
+    assert small.check_invariants()
+    assert small.split_window(0, true) is .Err(_)
+    assert small.live_leaf_count() == 1
+    let w0_before = expect_window(small, 0)
+    assert w0_before.width == 4 && w0_before.height == 3
+
+    let right_id = match small.split_window(0, false) {
+        .Ok(id) => id,
+        .Err(_) => {
+            assert false
+            0u32
+        },
+    }
+    assert small.check_invariants()
+    assert small.live_leaf_count() == 2
+    let w_left = expect_window(small, 0)
+    let w_right = expect_window(small, right_id)
+    assert w_left.left == 0 && w_left.width == 2 && w_left.height == 3
+    assert w_right.left == 2 && w_right.width == 2 && w_right.height == 3
+
+    // Splitting 2x3 leaf in either direction must fail cleanly; coordinates unchanged.
+    assert small.split_window(0, false) is .Err(_)
+    assert small.split_window(0, true) is .Err(_)
+    assert small.split_window(right_id, false) is .Err(_)
+    assert small.split_window(right_id, true) is .Err(_)
+    // Internal split parent node cannot be split, deleted, or selected.
+    let parent_id = w_left.parent
+    assert parent_id != ui.window.NO_NODE
+    assert small.split_window(parent_id, true) is .Err(_)
+    assert !small.delete_window(parent_id)
+    assert !small.delete_other_windows(parent_id)
+    assert !small.select_window(parent_id)
+    assert small.check_invariants()
+
+    // Delete right_id, then verify operations on dead right_id all fail cleanly.
+    assert small.delete_window(right_id)
+    assert !small.delete_window(right_id)
+    assert small.split_window(right_id, true) is .Err(_)
+    assert !small.select_window(right_id)
+    assert !small.delete_other_windows(right_id)
+    assert small.live_leaf_count() == 1
+    assert small.check_invariants()
+
+    // 3. Tiny 1x1 and 0x0 frames safely clamp to 1x1, refuse splits, and uphold invariants.
+    let tiny0 = ui.window.WindowTree.new(0, 0)
+    assert tiny0.cols == 1 && tiny0.rows == 1
+    assert tiny0.check_invariants()
+    assert tiny0.split_window(0, true) is .Err(_)
+    assert tiny0.split_window(0, false) is .Err(_)
+    assert !tiny0.delete_window(0)
+    assert tiny0.check_invariants()
+
+    let tiny1 = ui.window.WindowTree.new(1, 1)
+    assert tiny1.cols == 1 && tiny1.rows == 1
+    let mb1 = expect_window(tiny1, tiny1.minibuf_id)
+    assert mb1.is_minibuf && mb1.height == 0
+    assert tiny1.check_invariants()
+}
+
+test "happy: binary split tree (split-below / split-right), window edges, other-window order, delete-window, and delete-other-windows" {
+    let tree = ui.window.WindowTree.new(80, 24)
+    assert tree.cols == 80 && tree.rows == 24
+    assert tree.selected_window == 0
+    let mb = expect_window(tree, tree.minibuf_id)
+    assert mb.is_minibuf && mb.left == 0 && mb.top == 23 && mb.width == 80 && mb.height == 1
+
+    // split-window-below (vertical): 0 gets top 11 rows, w1 gets bottom 12 rows; focus stays on 0.
+    let w1 = match tree.split_window(0, true) { .Ok(id) => id, .Err(_) => 0u32 }
+    assert w1 != 0
+    assert tree.selected_window == 0
+    assert tree.check_invariants()
+
+    // split-window-right (horizontal) on top window 0: 0=(0,0,40,11), w2=(40,0,40,11).
+    let w2 = match tree.split_window(0, false) { .Ok(id) => id, .Err(_) => 0u32 }
+    assert w2 != 0 && w2 != w1
+    // split-window-right (horizontal) on bottom window w1: w1=(0,11,40,12), w3=(40,11,40,12).
+    let w3 = match tree.split_window(w1, false) { .Ok(id) => id, .Err(_) => 0u32 }
+    assert w3 != 0 && w3 != w2 && w3 != w1
+    assert tree.check_invariants()
+    assert tree.live_leaf_count() == 4
+
+    // Exact window-edges (left, top, right, bottom) for all 4 quadrants.
+    let g0 = expect_window(tree, 0)
+    let g2 = expect_window(tree, w2)
+    let g1 = expect_window(tree, w1)
+    let g3 = expect_window(tree, w3)
+    assert g0.left == 0 && g0.top == 0 && g0.left + g0.width == 40 && g0.top + g0.height == 11
+    assert g2.left == 40 && g2.top == 0 && g2.left + g2.width == 80 && g2.top + g2.height == 11
+    assert g1.left == 0 && g1.top == 11 && g1.left + g1.width == 40 && g1.top + g1.height == 23
+    assert g3.left == 40 && g3.top == 11 && g3.left + g3.width == 80 && g3.top + g3.height == 23
+
+    // Emacs `other-window` / `next-window` cyclic visual order: 0 -> w2 -> w1 -> w3 -> 0.
+    let leaves = tree.live_leaf_ids()
+    assert leaves.len() == 4
+    assert leaves[0] == 0 && leaves[1] == w2 && leaves[2] == w1 && leaves[3] == w3
+    assert tree.next_window(0) == w2
+    assert tree.next_window(w2) == w1
+    assert tree.next_window(w1) == w3
+    assert tree.next_window(w3) == 0
+    // Unknown/dead from_id falls back cleanly to first live leaf.
+    assert tree.next_window(999) == 0
+
+    // Select w2, then delete w2: selected_window must move to live sibling 0, and 0 expands to 80x11.
+    assert tree.select_window(w2)
+    assert tree.selected_window == w2
+    assert tree.delete_window(w2)
+    assert tree.check_invariants()
+    assert tree.selected_window == 0
+    assert tree.live_leaf_count() == 3
+    let g0_after = expect_window(tree, 0)
+    assert g0_after.left == 0 && g0_after.top == 0 && g0_after.width == 80 && g0_after.height == 11
+    assert !expect_window(tree, w2).alive
+
+    // delete-other-windows keeping w3: collapses tree to sole root leaf w3 spanning 80x23.
+    assert tree.delete_other_windows(w3)
+    assert tree.check_invariants()
+    assert tree.live_leaf_count() == 1
+    assert tree.root_id == w3
+    assert tree.selected_window == w3
+    let g3_full = expect_window(tree, w3)
+    assert g3_full.alive && g3_full.left == 0 && g3_full.top == 0 && g3_full.width == 80 && g3_full.height == 23
+    assert !expect_window(tree, 0).alive
+    assert !expect_window(tree, w1).alive
+    assert tree.next_window(w3) == w3
+}
+
+test "happy: independent window-buffer, window-start, window-point, and recenter on shared buffer" {
+    let bufs = editor.buffer.BufferTable.new()
+    let buf_a = bufs.get_buffer_create("*shared-a*")
+    let buf_b = bufs.get_buffer_create("*other-b*")
+    assert bufs.set_buffer(buf_a) is .Ok(_)
+    let line_starts: Vec<u64> = Vec.with_capacity(40)
+    let offset: u64 = 0
+    for i in 0..40u64 {
+        line_starts.push(offset)
+        let line = "line-${i}\n"
+        assert bufs.insert_str(line) is .Ok(_)
+        offset += line.len()
+    }
+
+    let tree = ui.window.WindowTree.new(80, 24)
+    tree.set_window_buffer(0, buf_a)
+    tree.set_window_start(0, line_starts[2])
+    tree.set_window_point(0, line_starts[5])
+
+    // Split inherits buf_id, window_start, window_point from original window (Emacs parity).
+    let w1 = match tree.split_window(0, true) { .Ok(id) => id, .Err(_) => 0u32 }
+    assert w1 != 0
+    let s0 = expect_window(tree, 0)
+    let s1 = expect_window(tree, w1)
+    assert s1.buf_id == buf_a
+    assert s1.window_start == line_starts[2]
+    assert s1.window_point == line_starts[5]
+
+    // Mutate window_start and window_point independently on w0 vs w1 while showing the SAME buffer!
+    tree.set_window_start(0, line_starts[1])
+    tree.set_window_point(0, line_starts[3])
+    tree.set_window_start(w1, line_starts[20])
+    tree.set_window_point(w1, line_starts[25])
+
+    let a0 = expect_window(tree, 0)
+    let a1 = expect_window(tree, w1)
+    assert a0.buf_id == buf_a && a1.buf_id == buf_a
+    assert a0.window_start == line_starts[1] && a0.window_point == line_starts[3]
+    assert a1.window_start == line_starts[20] && a1.window_point == line_starts[25]
+    assert s0.height == 11 && a1.height == 12
+
+    // Recenter w0 (height 11 -> text_h 10): negative target_row centers point_line at row 5.
+    tree.recenter(0, line_starts.view_of(), 20, -1)
+    assert expect_window(tree, 0).window_start == line_starts[15]
+    // Top recenter (target_row == 0) puts point_line at row 0.
+    tree.recenter(0, line_starts.view_of(), 20, 0)
+    assert expect_window(tree, 0).window_start == line_starts[20]
+    // Large target_row clamps to text_h - 1 (row 9 -> start_line = 20 - 9 = 11).
+    tree.recenter(0, line_starts.view_of(), 20, 999)
+    assert expect_window(tree, 0).window_start == line_starts[11]
+    // Near top of buffer clamps start_line cleanly to 0 without underflow.
+    tree.recenter(0, line_starts.view_of(), 2, -1)
+    assert expect_window(tree, 0).window_start == line_starts[0]
+    // w1 must remain completely untouched by recentering w0.
+    assert expect_window(tree, w1).window_start == line_starts[20]
+
+    // Switch w1 to buf_b; w0 still shows buf_a.
+    tree.set_window_buffer(w1, buf_b)
+    assert expect_window(tree, 0).buf_id == buf_a
+    assert expect_window(tree, w1).buf_id == buf_b
+}
+
+// =========================================================================
+// 2. FRAMES & SIGWINCH / RESIZE PROPAGATION (`ui.frame`)
+// =========================================================================
+
+test "bad: frame resize stress (200x60 -> 80x24 -> 4x4 -> 2x2 -> 1x1 -> 0x0 -> 300x100) never panics and preserves selected window" {
+    // Frame.new(0, 0) and Frame.with_id clamp cleanly to 1x1.
+    let f0 = ui.frame.Frame.new(0, 0)
+    assert f0.id == 0 && f0.cols == 1 && f0.rows == 1
+    assert f0.windows.check_invariants()
+
+    let f = ui.frame.Frame.with_id(7, 200, 60)
+    assert f.id == 7 && f.cols == 200 && f.rows == 60
+    assert f.cursor_visible
+    assert f.selected_window_id() == 0
+
+    // Create a deep 4-window split tree and select a nested child window!
+    let w1 = match f.windows.split_window(0, true) { .Ok(id) => id, .Err(_) => 0u32 }
+    let _w2 = match f.windows.split_window(0, false) { .Ok(id) => id, .Err(_) => 0u32 }
+    let w3 = match f.windows.split_window(w1, false) { .Ok(id) => id, .Err(_) => 0u32 }
+    assert f.windows.select_window(w3)
+    assert f.selected_window_id() == w3
+    assert f.windows.check_invariants()
+
+    f.set_echo("Resizing frame...")
+    assert f.echo_area == "Resizing frame..."
+    f.set_cursor(999, 999)
+    assert f.cursor_x == 199 && f.cursor_y == 59
+
+    // Simulate rapid SIGWINCH resizes from desktop down to 1x1/0x0 and back up to 300x100.
+    let sizes_c: [u16; 9] = [80, 20, 6, 4, 2, 1, 0, 300, 80]
+    let sizes_r: [u16; 9] = [24, 10, 5, 4, 2, 1, 0, 100, 24]
+    for i in 0..9u64 {
+        f.resize(sizes_c[i], sizes_r[i])
+        let exp_c: u16 = if sizes_c[i] == 0 { 1 } else { sizes_c[i] }
+        let exp_r: u16 = if sizes_r[i] == 0 { 1 } else { sizes_r[i] }
+        assert f.cols == exp_c && f.rows == exp_r
+        assert f.cursor_x < f.cols && f.cursor_y < f.rows
+        assert f.windows.check_invariants()
+        // The selected window (w3) MUST survive collapse when shrinking down to 1x1!
+        assert f.selected_window_id() == w3
+        let sw = expect_window(f.windows, w3)
+        assert sw.alive && sw.width > 0 && sw.height > 0
+    }
+
+    // After shrinking through 1x1 (collapsing siblings) and expanding to 80x24, w3 owns the full 80x23 main area.
+    assert f.windows.live_leaf_count() == 1
+    let sw_final = expect_window(f.windows, w3)
+    assert sw_final.left == 0 && sw_final.top == 0 && sw_final.width == 80 && sw_final.height == 23
+    f.clear_echo()
+    assert f.echo_area == ""
+}
+
+// =========================================================================
+// 3. REDISPLAY: GLYPH MATRIX, DIFFING, COLORS, UNICODE, 500K+ LINES (`ui.redisplay`)
+// =========================================================================
+
+test "bad: 1x1 and tiny-window redisplay with CJK, combining, tabs, control chars, CRLF, and out-of-bounds safety" {
+    // Contract: GlyphCell is strictly 16 bytes (4 cells per 64B cache line).
+    assert std.mem.size_of<ui.redisplay.GlyphCell>() == 16
+
+    // 1x1 DisplayEngine with CJK ('中'), emoji ('😀'), 'e' + combining acute (U+0301), TAB, C-a, DEL, CRLF, 'Z'.
+    let eng = ui.redisplay.DisplayEngine.new(1, 1)
+    assert eng.desired.cols == 1 && eng.desired.rows == 1
+    let tricky: [u8; 16] = [
+        0xE4, 0xB8, 0xAD,
+        0xF0, 0x9F, 0x98, 0x80,
+        0x65,
+        0xCC, 0x81,
+        0x09, 0x01, 0x7F, 0x0D, 0x0A,
+        0x5A,
+    ]
+    let (cx1, cy1) = ui.redisplay.layout_text_into_desired(
+        mut eng,
+        0,
+        0,
+        1,
+        1,
+        tricky,
+        0,
+        8,
+        false,
+        b"mode",
+    )
+    assert cx1 == 0 && cy1 == 0
+    // Wide char in 1-col window falls back cleanly to '?' without panic/infinite loop.
+    let q_cp: u32 = '?'
+    assert eng.desired.get_cell(0, 0).ch == q_cp
+    ui.redisplay.diff_to_ansi(mut eng, cx1, cy1)
+    assert eng.out_buf.len() > 0
+
+    // Same 1x1 with truncate_lines = true.
+    let (cx2, cy2) = ui.redisplay.layout_text_into_desired(
+        mut eng,
+        0,
+        0,
+        1,
+        1,
+        tricky,
+        3,
+        4,
+        true,
+        b"mode",
+    )
+    assert cx2 == 0 && cy2 == 0
+    ui.redisplay.diff_to_ansi(mut eng, cx2, cy2)
+
+    // Out-of-bounds matrix and layout calls must never panic.
+    let blank = ui.redisplay.GlyphCell.blank()
+    assert eng.desired.get_cell(99, 99) == blank
+    eng.desired.set_cell(99, 99, blank)
+    eng.desired.clear_rect(10, 10, 5, 5, blank)
+    let (ox, oy) = ui.redisplay.layout_text_into_desired(mut eng, 5, 5, 0, 0, b"hi", 0, 8, false, b"")
+    assert ox == 0 && oy == 0
+    ui.redisplay.layout_echo_area(mut eng, 99, 10, b"ignored")
+
+    // Resize cycle 1x1 -> 200x60 -> 0x0 -> 40x12 never panics and invalidates cleanly.
+    eng.resize(200, 60)
+    assert eng.dirty_full && !eng.cursor_valid
+    assert eng.desired.cols == 200 && eng.desired.rows == 60
+    eng.resize(0, 0)
+    assert eng.desired.cols == 1 && eng.desired.rows == 1
+    eng.resize(40, 12)
+    assert eng.desired.cols == 40 && eng.desired.rows == 12
+    let (cx3, cy3) = ui.redisplay.layout_text_into_desired(mut eng, 0, 0, 40, 11, b"ok", 2, 8, false, b"*ok*")
+    assert cx3 == 2 && cy3 == 0
+    ui.redisplay.diff_to_ansi(mut eng, cx3, cy3)
+    assert bytes_contains(eng.out_buf.view_of(), b"ok")
+}
+
+test "happy: glyph matrix diffing emits minimal ANSI deltas, 0 bytes on unchanged frame, and 0 heap allocs on steady frames" {
+    let eng = ui.redisplay.DisplayEngine.new(80, 24)
+    let text = b"Hello Bloodmacs\nSecond line here\nThird line"
+    let ml = b"-UUU:**--F1  *scratch*   All L1"
+    let echo = b"Ready"
+
+    // Frame 1: full draw (dirty_full == true -> starts with \x1b[0m).
+    let (cx, cy) = ui.redisplay.layout_text_into_desired(mut eng, 0, 0, 80, 23, text, 6, 8, false, ml)
+    ui.redisplay.layout_echo_area(mut eng, 23, 80, echo)
+    assert cx == 6 && cy == 0
+    ui.redisplay.diff_to_ansi(mut eng, cx, cy)
+    let first_len = eng.out_buf.len()
+    assert first_len > 40
+    assert bytes_contains(eng.out_buf.view_of(), b"\x1b[0m")
+    assert bytes_contains(eng.out_buf.view_of(), b"Hello Bloodmacs")
+    assert bytes_contains(eng.out_buf.view_of(), b"Ready")
+    assert !eng.dirty_full
+
+    // Frame 2: completely identical screen & cursor -> EXACTLY 0 bytes emitted!
+    ui.redisplay.diff_to_ansi(mut eng, cx, cy)
+    assert eng.out_buf.len() == 0
+
+    // Frame 3: cursor-only move from (6, 0) to (10, 2) -> emits ONLY CUP \x1b[3;11H!
+    ui.redisplay.diff_to_ansi(mut eng, 10, 2)
+    assert bytes_eq(eng.out_buf.view_of(), b"\x1b[3;11H")
+
+    // Frame 4: mutate ONLY a single cell at (12, 1) -> minimal CUP + 1 char (no untouched lines re-emitted!).
+    let z_cp: u32 = 'Z'
+    eng.desired.set_cell(12, 1, ui.redisplay.GlyphCell {
+        ch: z_cp,
+        fg: ui.redisplay.COLOR_DEFAULT,
+        bg: ui.redisplay.COLOR_DEFAULT,
+        attrs: ui.redisplay.ATTR_NONE,
+        width: 1,
+    })
+    ui.redisplay.diff_to_ansi(mut eng, 13, 1)
+    assert eng.out_buf.len() < 24
+    assert bytes_contains(eng.out_buf.view_of(), b"\x1b[2;13H")
+    assert bytes_contains(eng.out_buf.view_of(), b"Z")
+    assert !bytes_contains(eng.out_buf.view_of(), b"Hello")
+    assert !bytes_contains(eng.out_buf.view_of(), b"Ready")
+
+    // Frame 5: invalidate() forces a full redraw again.
+    eng.invalidate()
+    assert eng.dirty_full
+    ui.redisplay.diff_to_ansi(mut eng, 13, 1)
+    assert eng.out_buf.len() >= first_len
+    assert bytes_contains(eng.out_buf.view_of(), b"\x1b[0m")
+
+    // Frame 6+: steady-state layout + diff under @budget(max_heap_allocs: 0) on both 80x24 and 200x60!
+    let zero_out1 = check_zero_alloc_steady_frame(mut eng, text, 6, false, ml, echo)
+    assert zero_out1 > 0 // re-laid out original text over mutated 'Z'
+    let zero_out2 = check_zero_alloc_steady_frame(mut eng, text, 6, false, ml, echo)
+    assert zero_out2 == 0 // completely stable frame: 0 bytes, 0 heap allocs!
+
+    let big_eng = ui.redisplay.DisplayEngine.new(200, 60)
+    let _ = check_zero_alloc_steady_frame(mut big_eng, text, 0, false, ml, echo)
+    assert check_zero_alloc_steady_frame(mut big_eng, text, 0, false, ml, echo) == 0
+}
+
+test "happy: mode-line inverse fill, echo-area truncation, and 16/256/24-bit TrueColor + SGR attribute transitions" {
+    let eng = ui.redisplay.DisplayEngine.new(30, 6)
+    let _ = ui.redisplay.layout_text_into_desired(
+        mut eng,
+        0,
+        0,
+        30,
+        5,
+        b"alpha\nbeta",
+        0,
+        8,
+        false,
+        b"ML: *buf*",
+    )
+    ui.redisplay.layout_echo_area(mut eng, 5, 30, b"Saved ok\nignored second line")
+
+    // Mode-line occupies row 4 (top 0 + height 5 - 1) with ATTR_INVERSE across full width 30.
+    let m_cp: u32 = 'M'
+    let sp_cp: u32 = ' '
+    assert eng.desired.get_cell(0, 4).ch == m_cp
+    assert eng.desired.get_cell(0, 4).attrs == ui.redisplay.ATTR_INVERSE
+    assert eng.desired.get_cell(29, 4).ch == sp_cp
+    assert eng.desired.get_cell(29, 4).attrs == ui.redisplay.ATTR_INVERSE
+
+    // Echo area occupies row 5 with ATTR_NONE and stops at newline.
+    let s_cp: u32 = 'S'
+    assert eng.desired.get_cell(0, 5).ch == s_cp
+    assert eng.desired.get_cell(0, 5).attrs == ui.redisplay.ATTR_NONE
+    assert eng.desired.get_cell(8, 5).ch == sp_cp
+
+    // Exercise 16-color (base & bright), 256-color, 24-bit TrueColor RGB, and all 6 SGR attributes on row 2.
+    let c0: u32 = 'A'
+    let c1: u32 = 'B'
+    let c2: u32 = 'C'
+    let c3: u32 = 'D'
+    let c4: u32 = 'E'
+    let c5: u32 = 'F'
+
+    // Cell 0: standard 16-color fg red (1 -> 31), bg blue (4 -> 44), BOLD + UNDERLINE
+    eng.desired.set_cell(0, 2, ui.redisplay.GlyphCell {
+        ch: c0,
+        fg: ui.redisplay.color_indexed(1),
+        bg: ui.redisplay.color_indexed(4),
+        attrs: ui.redisplay.ATTR_BOLD | ui.redisplay.ATTR_UNDERLINE,
+        width: 1,
+    })
+    // Cell 1: bright 16-color fg bright-red (9 -> 91), bg bright-blue (12 -> 104), BOLD only (clearing UNDERLINE forces reset!)
+    eng.desired.set_cell(1, 2, ui.redisplay.GlyphCell {
+        ch: c1,
+        fg: ui.redisplay.color_indexed(9),
+        bg: ui.redisplay.color_indexed(12),
+        attrs: ui.redisplay.ATTR_BOLD,
+        width: 1,
+    })
+    // Cell 2: 256-color indexed fg 196 (38;5;196), bg 235 (48;5;235), ITALIC + DIM
+    eng.desired.set_cell(2, 2, ui.redisplay.GlyphCell {
+        ch: c2,
+        fg: ui.redisplay.color_indexed(196),
+        bg: ui.redisplay.color_indexed(235),
+        attrs: ui.redisplay.ATTR_ITALIC | ui.redisplay.ATTR_DIM,
+        width: 1,
+    })
+    // Cell 3: 24-bit TrueColor RGB fg (255, 128, 64), bg (10, 20, 30), STRIKE + INVERSE
+    eng.desired.set_cell(3, 2, ui.redisplay.GlyphCell {
+        ch: c3,
+        fg: ui.redisplay.color_rgb(255, 128, 64),
+        bg: ui.redisplay.color_rgb(10, 20, 30),
+        attrs: ui.redisplay.ATTR_STRIKE | ui.redisplay.ATTR_INVERSE,
+        width: 1,
+    })
+    // Cell 4: same RGB + attributes as Cell 3 -> must NOT emit duplicate SGR!
+    eng.desired.set_cell(4, 2, ui.redisplay.GlyphCell {
+        ch: c4,
+        fg: ui.redisplay.color_rgb(255, 128, 64),
+        bg: ui.redisplay.color_rgb(10, 20, 30),
+        attrs: ui.redisplay.ATTR_STRIKE | ui.redisplay.ATTR_INVERSE,
+        width: 1,
+    })
+    // Cell 5: back to default colors & ATTR_NONE
+    eng.desired.set_cell(5, 2, ui.redisplay.GlyphCell {
+        ch: c5,
+        fg: ui.redisplay.color_default(),
+        bg: ui.redisplay.color_default(),
+        attrs: ui.redisplay.ATTR_NONE,
+        width: 1,
+    })
+
+    ui.redisplay.diff_to_ansi(mut eng, 0, 0)
+    let out = eng.out_buf.view_of()
+    assert bytes_contains(out, b"31")
+    assert bytes_contains(out, b"44")
+    assert bytes_contains(out, b"91")
+    assert bytes_contains(out, b"104")
+    assert bytes_contains(out, b"38;5;196")
+    assert bytes_contains(out, b"48;5;235")
+    assert bytes_contains(out, b"38;2;255;128;64")
+    assert bytes_contains(out, b"48;2;10;20;30")
+    // TrueColor pair emitted ONCE for consecutive identical cells D and E!
+    assert count_occurrences(out, b"38;2;255;128;64") == 1
+    assert bytes_contains(out, b"DE")
+    assert bytes_contains(out, b"ML: *buf*")
+    assert bytes_contains(out, b"Saved ok")
+}
+
+test "happy: wide Unicode/CJK/emoji, combining marks, tab stops, control chars, truncation marker, wrap, and wide-char overwrite diff" {
+    // 1. char_display_width checks
+    assert ui.redisplay.char_display_width(65) == 1      // 'A'
+    assert ui.redisplay.char_display_width(10) == 0      // LF
+    assert ui.redisplay.char_display_width(13) == 0      // CR
+    assert ui.redisplay.char_display_width(9) == 8       // TAB
+    assert ui.redisplay.char_display_width(1) == 2       // C-a (^A)
+    assert ui.redisplay.char_display_width(127) == 2     // DEL (^?)
+    assert ui.redisplay.char_display_width(0x0301) == 0  // Combining acute
+    assert ui.redisplay.char_display_width(0x200B) == 0  // ZWSP
+    assert ui.redisplay.char_display_width(0xFE0F) == 0  // Variation Selector-16
+    assert ui.redisplay.char_display_width(0x0416) == 1  // Cyrillic 'Ж'
+    assert ui.redisplay.char_display_width(0x4E2D) == 2  // CJK '中'
+    assert ui.redisplay.char_display_width(0xD55C) == 2  // Hangul '한'
+    assert ui.redisplay.char_display_width(0xFF21) == 2  // Fullwidth 'Ａ'
+    assert ui.redisplay.char_display_width(0x1F600) == 2 // Emoji '😀'
+
+    // 2. Wide CJK + combining mark cursor alignment: "A中e" + U+0301 + "B"
+    //    bytes: A(0), 中(1..4), e(4), U+0301(5..7), B(7)
+    //    cols:  A(0), 中(1,2), e(3), B(4) -> cursor at B (byte 7) MUST be col 4!
+    let eng = ui.redisplay.DisplayEngine.new(20, 6)
+    let mix: [u8; 8] = [0x41, 0xE4, 0xB8, 0xAD, 0x65, 0xCC, 0x81, 0x42]
+    let (cx_b, cy_b) = ui.redisplay.layout_text_into_desired(mut eng, 0, 0, 20, 5, mix, 7, 8, false, b"")
+    assert cx_b == 4 && cy_b == 0
+    assert eng.desired.get_cell(0, 0).ch == 65 && eng.desired.get_cell(0, 0).width == 1
+    assert eng.desired.get_cell(1, 0).ch == 0x4E2D && eng.desired.get_cell(1, 0).width == 2
+    assert eng.desired.get_cell(2, 0).ch == 0 && eng.desired.get_cell(2, 0).width == 0
+    let e_cp: u32 = 'e'
+    let b_cp: u32 = 'B'
+    assert eng.desired.get_cell(3, 0).ch == e_cp && eng.desired.get_cell(3, 0).width == 1
+    assert eng.desired.get_cell(4, 0).ch == b_cp && eng.desired.get_cell(4, 0).width == 1
+
+    // 3. Overwriting wide CJK with narrow ASCII across diff frames clears BOTH cells cleanly!
+    ui.redisplay.diff_to_ansi(mut eng, cx_b, cy_b)
+    let (cx_n, cy_n) = ui.redisplay.layout_text_into_desired(mut eng, 0, 0, 20, 5, b"A1234", 5, 8, false, b"")
+    ui.redisplay.diff_to_ansi(mut eng, cx_n, cy_n)
+    assert bytes_contains(eng.out_buf.view_of(), b"12")
+    assert eng.current.get_cell(1, 0).width == 1
+    assert eng.current.get_cell(2, 0).width == 1
+
+    // 4. Tab stops (tab_width = 4 and tab_width = 8) + control chars (^A^?) + CRLF vs bare CR (^M).
+    let (cx_t, cy_t) = ui.redisplay.layout_text_into_desired(
+        mut eng,
+        0,
+        0,
+        20,
+        5,
+        b"a\tb\n\x01\x7f\r\nX\rY",
+        2,
+        4,
+        false,
+        b"",
+    )
+    assert cx_t == 4 && cy_t == 0 // 'b' after "a\t" with tab_width=4 starts at col 4!
+    let ch_b: u32 = 'b'
+    let ch_hat: u32 = '^'
+    let ch_a: u32 = 'A'
+    let ch_q: u32 = '?'
+    let ch_m: u32 = 'M'
+    let ch_x: u32 = 'X'
+    let ch_y: u32 = 'Y'
+    assert eng.desired.get_cell(4, 0).ch == ch_b
+    // Row 1: ^A^? (CRLF does not produce ^M)
+    assert eng.desired.get_cell(0, 1).ch == ch_hat
+    assert eng.desired.get_cell(1, 1).ch == ch_a
+    assert eng.desired.get_cell(2, 1).ch == ch_hat
+    assert eng.desired.get_cell(3, 1).ch == ch_q
+    // Row 2: X^MY (bare CR renders as ^M)
+    assert eng.desired.get_cell(0, 2).ch == ch_x
+    assert eng.desired.get_cell(1, 2).ch == ch_hat
+    assert eng.desired.get_cell(2, 2).ch == ch_m
+    assert eng.desired.get_cell(3, 2).ch == ch_y
+
+    // 5. Truncation marker '$' vs exact width vs wrap on narrow width = 4.
+    let narrow = ui.redisplay.DisplayEngine.new(4, 4)
+    let dollar_cp: u32 = '$'
+    // Exact width 4: NO '$' marker!
+    let _ = ui.redisplay.layout_text_into_desired(mut narrow, 0, 0, 4, 4, b"abcd", 0, 8, true, b"")
+    let ch_d: u32 = 'd'
+    assert narrow.desired.get_cell(3, 0).ch == ch_d
+
+    // Overflow width 5 with truncate_lines = true: col 3 becomes '$', cursor on truncated char clamps to col 3.
+    let (cx_tr, cy_tr) = ui.redisplay.layout_text_into_desired(mut narrow, 0, 0, 4, 4, b"abcde", 4, 8, true, b"")
+    assert narrow.desired.get_cell(0, 0).ch == 97
+    assert narrow.desired.get_cell(2, 0).ch == 99
+    assert narrow.desired.get_cell(3, 0).ch == dollar_cp
+    assert cx_tr == 3 && cy_tr == 0
+
+    // Wide CJK at col 3 of width 4:
+    //   truncate_lines = true  -> col 3 gets '$'
+    //   truncate_lines = false -> wraps cleanly to row 1 col 0!
+    let w_edge: [u8; 6] = [0x61, 0x62, 0x63, 0xE4, 0xB8, 0xAD]
+    let _ = ui.redisplay.layout_text_into_desired(mut narrow, 0, 0, 4, 4, w_edge, 0, 8, true, b"")
+    assert narrow.desired.get_cell(3, 0).ch == dollar_cp
+
+    let _ = ui.redisplay.layout_text_into_desired(mut narrow, 0, 0, 4, 4, w_edge, 0, 8, false, b"")
+    assert narrow.desired.get_cell(3, 0).ch == 32 // blank padding before wrapped wide char
+    assert narrow.desired.get_cell(0, 1).ch == 0x4E2D && narrow.desired.get_cell(0, 1).width == 2
+    assert narrow.desired.get_cell(1, 1).width == 0
+}
+
+test "happy: huge 524,288-char single-line buffer redisplay in wrap & truncate modes with 0 heap allocs" {
+    // Build a 524,288-byte (> 500,000 chars) single line + a second line after it.
+    let line_len: u64 = 524288
+    let big: Vec<u8> = Vec.with_capacity(line_len + 16)
+    let a_byte: u8 = 'a'
+    let b_byte: u8 = 'b'
+    let c_byte: u8 = 'c'
+    for i in 0..line_len {
+        let ch: u8 = if i == 0 {
+            a_byte
+        } else if i == 79 {
+            b_byte
+        } else {
+            c_byte
+        }
+        big.push(ch)
+    }
+
+    let eng = ui.redisplay.DisplayEngine.new(80, 24)
+    let ml = b"-UUU:**--F1  *huge-line*   Top L1"
+    let echo = b""
+
+    // 1. Wrap mode (truncate_lines = false): stops strictly after O(viewport) = 80 * 22 = 1760 chars!
+    let (cx_w, cy_w) = ui.redisplay.layout_text_into_desired(
+        mut eng,
+        0,
+        0,
+        80,
+        23,
+        big.view_of(),
+        79,
+        8,
+        false,
+        ml,
+    )
+    assert cx_w == 79 && cy_w == 0
+    assert eng.desired.get_cell(0, 0).ch == 97   // 'a'
+    assert eng.desired.get_cell(79, 0).ch == 98  // 'b'
+    assert eng.desired.get_cell(0, 1).ch == 99   // 'c' wrapped onto row 1
+    assert eng.desired.get_cell(0, 22).attrs == ui.redisplay.ATTR_INVERSE
+    ui.redisplay.diff_to_ansi(mut eng, cx_w, cy_w)
+    assert eng.out_buf.len() > 0
+
+    // Verify 0 heap allocations on steady-state huge-line frame!
+    assert check_zero_alloc_steady_frame(mut eng, big.view_of(), 79, false, ml, echo) == 0
+
+    // 2. Truncate mode (truncate_lines = true) with second line appended after 524,288 bytes.
+    big.push(10) // '\n'
+    let l2 = b"SECOND"
+    for j in 0..l2.len() {
+        big.push(l2[j])
+    }
+    let (cx_t, cy_t) = ui.redisplay.layout_text_into_desired(
+        mut eng,
+        0,
+        0,
+        80,
+        23,
+        big.view_of(),
+        500000,
+        8,
+        true,
+        ml,
+    )
+    let dollar_cp: u32 = '$'
+    let s_cp: u32 = 'S'
+    let d_cp: u32 = 'D'
+    assert eng.desired.get_cell(0, 0).ch == 97
+    assert eng.desired.get_cell(79, 0).ch == dollar_cp
+    assert cx_t == 79 && cy_t == 0 // offscreen point clamps to truncation column
+    assert eng.desired.get_cell(0, 1).ch == s_cp
+    assert eng.desired.get_cell(5, 1).ch == d_cp
+    ui.redisplay.diff_to_ansi(mut eng, cx_t, cy_t)
+    assert bytes_contains(eng.out_buf.view_of(), b"SECOND")
+    assert check_zero_alloc_steady_frame(mut eng, big.view_of(), 500000, true, ml, echo) == 0
+}
+
+test "happy: integration of buffer text-properties and overlays mapped to GlyphMatrix faces and minimal ANSI diff" {
+    let vm = runtime.gc.Vm.new(32768)
+    let sym_face = intern(mut vm, "face")
+    let sym_kw = intern(mut vm, "font-lock-keyword-face")
+    let sym_hi = intern(mut vm, "highlight")
+
+    let bufs = editor.buffer.BufferTable.new()
+    assert bufs.insert_str("let x = 42") is .Ok(_)
+    let raw = match bufs.buffer_substring_vec(bufs.point_min(), bufs.point_max()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new(),
+    }
+
+    // Text-property face on [1, 4) ("let") and higher-priority overlay face on [5, 11) ("x = 42").
+    let itree = editor.intervals.IntervalTree.with_len(10)
+    editor.intervals.put_text_property(mut vm, mut itree, 1, 4, sym_face, sym_kw)
+    let otree = editor.overlay.OverlayTree.new()
+    let ov_id = editor.overlay.make_overlay(mut otree, 5, 11, editor.overlay.AdvanceFlags {
+        front_advance: false,
+        rear_advance: false,
+    })
+    editor.overlay.overlay_put(mut vm, mut otree, ov_id, sym_face, sym_hi)
+
+    let eng = ui.redisplay.DisplayEngine.new(20, 4)
+    let (cx, cy) = ui.redisplay.layout_text_into_desired(mut eng, 0, 0, 20, 3, raw.view_of(), 0, 8, false, b"*code*")
+
+    // Apply face resolution (overlay takes precedence over text-property, matching GNU Emacs).
+    let ov_hits: Vec<u32> = Vec.with_capacity(8)
+    for col in 0..10u16 {
+        let pos = col.to_u64() + 1
+        let tp_face = editor.intervals.get_text_property(vm, itree, pos, sym_face)
+        editor.overlay.overlays_in(otree, pos, pos + 1, mut ov_hits)
+        let eff_face = tp_face
+        for oi in 0..ov_hits.len() {
+            let oface = editor.overlay.overlay_get(vm, otree, ov_hits[oi], sym_face)
+            if oface != runtime.value.V_NIL {
+                eff_face = oface
+            }
+        }
+        let cell = eng.desired.get_cell(col, 0)
+        if eff_face == sym_kw {
+            eng.desired.set_cell(col, 0, ui.redisplay.GlyphCell {
+                ch: cell.ch,
+                fg: ui.redisplay.color_indexed(4),
+                bg: ui.redisplay.COLOR_DEFAULT,
+                attrs: ui.redisplay.ATTR_BOLD,
+                width: cell.width,
+            })
+        } else if eff_face == sym_hi {
+            eng.desired.set_cell(col, 0, ui.redisplay.GlyphCell {
+                ch: cell.ch,
+                fg: ui.redisplay.COLOR_DEFAULT,
+                bg: ui.redisplay.color_rgb(240, 220, 90),
+                attrs: ui.redisplay.ATTR_INVERSE,
+                width: cell.width,
+            })
+        }
+    }
+
+    ui.redisplay.diff_to_ansi(mut eng, cx, cy)
+    let out1 = eng.out_buf.view_of()
+    assert bytes_contains(out1, b"34")
+    assert bytes_contains(out1, b"48;2;240;220;90")
+    assert eng.current.get_cell(0, 0).attrs == ui.redisplay.ATTR_BOLD
+    assert eng.current.get_cell(4, 0).attrs == ui.redisplay.ATTR_INVERSE
+
+    // Delete overlay -> re-render clears highlight face on [5, 11) cleanly on minimal diff!
+    editor.overlay.delete_overlay(mut otree, ov_id)
+    editor.overlay.overlays_in(otree, 5, 11, mut ov_hits)
+    assert ov_hits.is_empty()
+    for col in 4..10u16 {
+        let cell = eng.desired.get_cell(col, 0)
+        eng.desired.set_cell(col, 0, ui.redisplay.GlyphCell {
+            ch: cell.ch,
+            fg: ui.redisplay.COLOR_DEFAULT,
+            bg: ui.redisplay.COLOR_DEFAULT,
+            attrs: ui.redisplay.ATTR_NONE,
+            width: cell.width,
+        })
+    }
+    ui.redisplay.diff_to_ansi(mut eng, cx, cy)
+    assert eng.current.get_cell(0, 0).attrs == ui.redisplay.ATTR_BOLD
+    assert eng.current.get_cell(4, 0).attrs == ui.redisplay.ATTR_NONE
+    assert eng.current.get_cell(4, 0).bg == ui.redisplay.COLOR_DEFAULT
+}
+
+// =========================================================================
+// 4. TTY INPUT DECODER & OUTPUT / ALT-SCREEN SESSION (`ui.tty`)
+// =========================================================================
+
+test "bad: partial/truncated/malformed escape sequences, SGR mouse, bracketed paste, and broken UTF-8 never panic or hang" {
+    let evs: Vec<u32> = Vec.with_capacity(64)
+
+    // 1. Empty input -> 0 events.
+    assert ui.tty.decode_tty_bytes(b"", mut evs) == 0
+    assert evs.is_empty()
+
+    // 2. Standalone ESC -> KEY_ESC.
+    evs.clear()
+    assert ui.tty.decode_tty_bytes(b"\x1b", mut evs) == 1
+    assert evs[0] == ui.tty.KEY_ESC
+
+    // 3. Truncated CSI sequences never panic or hang (fallback emits KEY_ESC + remaining bytes).
+    evs.clear()
+    assert ui.tty.decode_tty_bytes(b"\x1b[", mut evs) == 2
+    assert evs[0] == ui.tty.KEY_ESC
+    let lb_cp: u32 = '['
+    assert evs[1] == lb_cp
+
+    evs.clear()
+    let c_trunc = ui.tty.decode_tty_bytes(b"\x1b[1;5", mut evs)
+    assert c_trunc == 5 && evs[0] == ui.tty.KEY_ESC
+
+    // 4. Huge CSI numeric parameters do not overflow u32.
+    evs.clear()
+    let c_huge = ui.tty.decode_tty_bytes(b"\x1b[99999999999999999999A", mut evs)
+    assert c_huge == 1 && evs[0] == ui.tty.KEY_UP
+
+    // 5. Truncated SS3 ("ESC O") disambiguates safely as M-O without panic.
+    evs.clear()
+    assert ui.tty.decode_tty_bytes(b"\x1bO", mut evs) == 1
+    let o_cp: u32 = 'O'
+    assert evs[0] == ui.tty.key_meta(o_cp)
+
+    // 6. Unknown CSI tilde code is cleanly consumed (0 events, no hang).
+    evs.clear()
+    assert ui.tty.decode_tty_bytes(b"\x1b[99~", mut evs) == 0
+
+    // 7. SGR mouse sequence does not panic or hang.
+    evs.clear()
+    let c_mouse = ui.tty.decode_tty_bytes(b"\x1b[<0;10;20M", mut evs)
+    assert c_mouse > 0
+
+    // 8. Bracketed paste delimiters do not crash and inner text arrives cleanly.
+    evs.clear()
+    let c_paste = ui.tty.decode_tty_bytes(b"\x1b[200~hello\x1b[201~", mut evs)
+    assert c_paste == 5
+    let h_cp: u32 = 'h'
+    let o_lo: u32 = 'o'
+    assert evs[0] == h_cp && evs[4] == o_lo
+
+    // 9. Truncated / invalid / overlong UTF-8 bytes decode safely without panic or infinite loop.
+    evs.clear()
+    let bad_utf8: [u8; 9] = [0xC3, 0xE4, 0xB8, 0xF0, 0x9F, 0x98, 0xFF, 0xC0, 0xAF]
+    let c_bad = ui.tty.decode_tty_bytes(bad_utf8, mut evs)
+    assert c_bad == 9
+    for i in 0..evs.len() {
+        assert evs[i] == 65533
+    }
+}
+
+test "happy: TTY input decoder — ASCII, Ctrl, Meta, ESC disambiguation, CSI/SS3 arrows/nav/F1-F4, modifiers, UTF-8, and read_keys" {
+    let evs: Vec<u32> = Vec.with_capacity(64)
+
+    // 1. ASCII, Tab, Ret, Backspace, Ctrl keys (C-@, C-a, C-g, C-x, C-z, C-\..C-_).
+    let ctrl_in: [u8; 11] = [65, 9, 13, 127, 0, 1, 7, 24, 26, 28, 31]
+    assert ui.tty.decode_tty_bytes(ctrl_in, mut evs) == 11
+    let cp_a: u32 = 'a'
+    let cp_g: u32 = 'g'
+    let cp_x: u32 = 'x'
+    let cp_z: u32 = 'z'
+    let cp_at: u32 = '@'
+    let cp_bs: u32 = '\\'
+    let cp_us: u32 = '_'
+    assert evs[0] == 65
+    assert evs[1] == ui.tty.KEY_TAB
+    assert evs[2] == ui.tty.KEY_RET
+    assert evs[3] == ui.tty.KEY_BACKSPACE
+    assert evs[4] == ui.tty.key_ctrl(cp_at)
+    assert evs[5] == ui.tty.key_ctrl(cp_a)
+    assert evs[6] == ui.tty.key_ctrl(cp_g)
+    assert evs[7] == ui.tty.key_ctrl(cp_x)
+    assert evs[8] == ui.tty.key_ctrl(cp_z)
+    assert evs[9] == ui.tty.key_ctrl(cp_bs)
+    assert evs[10] == ui.tty.key_ctrl(cp_us)
+
+    // 2. Meta & ESC disambiguation: M-x, C-M-f, M-é, M-ESC, standalone trailing ESC.
+    evs.clear()
+    let meta_in: [u8; 10] = [27, 120, 27, 6, 27, 0xC3, 0xA9, 27, 27, 27]
+    assert ui.tty.decode_tty_bytes(meta_in, mut evs) == 5
+    let cp_f: u32 = 'f'
+    assert evs[0] == ui.tty.key_meta(cp_x)
+    assert evs[1] == ui.tty.key_ctrl_meta(cp_f)
+    assert evs[2] == ui.tty.key_meta(0xE9)
+    assert evs[3] == ui.tty.key_meta(ui.tty.KEY_ESC)
+    assert evs[4] == ui.tty.KEY_ESC
+
+    // 3. CSI arrows, Home/End, Insert/Delete, PgUp/PgDn, Backtab, and xterm modifier codes.
+    evs.clear()
+    let csi_seq = b"\x1b[A\x1b[B\x1b[C\x1b[D\x1b[H\x1b[F\x1b[Z\x1b[1~\x1b[2~\x1b[3~\x1b[4~\x1b[5~\x1b[6~\x1b[7~\x1b[8~"
+    assert ui.tty.decode_tty_bytes(csi_seq, mut evs) == 15
+    assert evs[0] == ui.tty.KEY_UP
+    assert evs[1] == ui.tty.KEY_DOWN
+    assert evs[2] == ui.tty.KEY_RIGHT
+    assert evs[3] == ui.tty.KEY_LEFT
+    assert evs[4] == ui.tty.KEY_HOME
+    assert evs[5] == ui.tty.KEY_END
+    assert evs[6] == ui.tty.KEY_BACKTAB
+    assert evs[7] == ui.tty.KEY_HOME
+    assert evs[8] == ui.tty.KEY_INSERT
+    assert evs[9] == ui.tty.KEY_DELETE
+    assert evs[10] == ui.tty.KEY_END
+    assert evs[11] == ui.tty.KEY_PGUP
+    assert evs[12] == ui.tty.KEY_PGDN
+    assert evs[13] == ui.tty.KEY_HOME
+    assert evs[14] == ui.tty.KEY_END
+
+    // CSI modified arrows & nav (Shift=2, Meta=3, Ctrl=5, Ctrl+Shift=6, Ctrl+Meta=7, Ctrl+Meta+Shift=8).
+    evs.clear()
+    let mod_seq = b"\x1b[1;2A\x1b[1;3B\x1b[1;5C\x1b[1;6D\x1b[1;7H\x1b[1;8F"
+    assert ui.tty.decode_tty_bytes(mod_seq, mut evs) == 6
+    assert evs[0] == (ui.tty.MOD_SHIFT | ui.tty.KEY_UP)
+    assert evs[1] == (ui.tty.MOD_META | ui.tty.KEY_DOWN)
+    assert evs[2] == (ui.tty.MOD_CTRL | ui.tty.KEY_RIGHT)
+    assert evs[3] == (ui.tty.MOD_CTRL | ui.tty.MOD_SHIFT | ui.tty.KEY_LEFT)
+    assert evs[4] == (ui.tty.MOD_CTRL | ui.tty.MOD_META | ui.tty.KEY_HOME)
+    assert evs[5] == (ui.tty.MOD_CTRL | ui.tty.MOD_META | ui.tty.MOD_SHIFT | ui.tty.KEY_END)
+
+    // 4. SS3 arrows, Home/End, and F1..F4.
+    evs.clear()
+    let ss3_seq = b"\x1bOA\x1bOB\x1bOC\x1bOD\x1bOH\x1bOF\x1bOP\x1bOQ\x1bOR\x1bOS"
+    assert ui.tty.decode_tty_bytes(ss3_seq, mut evs) == 10
+    assert evs[0] == ui.tty.KEY_UP
+    assert evs[1] == ui.tty.KEY_DOWN
+    assert evs[2] == ui.tty.KEY_RIGHT
+    assert evs[3] == ui.tty.KEY_LEFT
+    assert evs[4] == ui.tty.KEY_HOME
+    assert evs[5] == ui.tty.KEY_END
+    assert evs[6] == ui.tty.KEY_F1
+    assert evs[7] == ui.tty.KEY_F2
+    assert evs[8] == ui.tty.KEY_F3
+    assert evs[9] == ui.tty.KEY_F4
+
+    // 5. UTF-8 2/3/4-byte multibyte key stream ("é中😀Z").
+    evs.clear()
+    let utf_keys: [u8; 10] = [0xC3, 0xA9, 0xE4, 0xB8, 0xAD, 0xF0, 0x9F, 0x98, 0x80, 0x5A]
+    assert ui.tty.decode_tty_bytes(utf_keys, mut evs) == 4
+    assert evs[0] == 0xE9
+    assert evs[1] == 0x4E2D
+    assert evs[2] == 0x1F600
+    assert evs[3] == 90
+
+    // 6. End-to-end read_keys under std.sys.Stdio.Capture (including clean EOF -> 0).
+    provide { std.sys.Stdio.Capture } {
+        let feed = std.bytes.Bytes.with_capacity(16)
+        feed.push_bytes(b"a\x1b[A")
+        feed.push_str("中")
+        std.sys.Stdio.Capture.feed_text(feed.to_str()?)
+        let raw_buf = std.bytes.Bytes.with_capacity(64)
+        evs.clear()
+        let n1 = match ui.tty.read_keys(mut raw_buf, mut evs) { .Ok(n) => n, .Err(_) => 999u64 }
+        assert n1 == 3
+        assert evs[0] == 97 && evs[1] == ui.tty.KEY_UP && evs[2] == 0x4E2D
+        // Second read at EOF returns .Ok(0).
+        let n2 = match ui.tty.read_keys(mut raw_buf, mut evs) { .Ok(n) => n, .Err(_) => 999u64 }
+        assert n2 == 0
+    }
+}
+
+test "happy & bad: TtySession alt-screen enter/leave, defer cleanup on error, BrokenPipe safety, and 1-write flush_frame" {
+    // 1. Normal lifecycle under Stdio.Capture: enter -> flush -> no-op flush -> leave -> idempotent leave.
+    provide { std.sys.Stdio.Capture } {
+        let sess = ui.tty.TtySession.new(40, 8)
+        assert !sess.raw_active
+
+        let enter_n = match sess.enter_alt_screen() { .Ok(n) => n, .Err(_) => 0u64 }
+        assert enter_n == 14
+        assert sess.raw_active
+        assert sess.eng.dirty_full
+        let out_enter = std.sys.Stdio.Capture.stdout_text()?
+        assert bytes_eq(out_enter, b"\x1b[?1049h\x1b[?25h")
+
+        let (cx, cy) = ui.redisplay.layout_text_into_desired(
+            mut sess.eng,
+            0,
+            0,
+            40,
+            7,
+            b"TTY hello",
+            9,
+            8,
+            false,
+            b"*tty*",
+        )
+        let f1_n = match ui.tty.flush_frame(mut sess, cx, cy) { .Ok(n) => n, .Err(_) => 0u64 }
+        assert f1_n > 0
+        assert f1_n == sess.eng.out_buf.len()
+
+        // Unchanged second frame MUST emit 0 bytes (0 writes).
+        let out_before_noop = std.sys.Stdio.Capture.stdout_text()?
+        let f2_n = match ui.tty.flush_frame(mut sess, cx, cy) { .Ok(n) => n, .Err(_) => 999u64 }
+        assert f2_n == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == out_before_noop
+
+        // Resize session and flush again cleanly.
+        sess.resize(20, 5)
+        assert sess.eng.dirty_full
+        assert ui.tty.flush_frame(mut sess, 0, 0) is .Ok(_)
+
+        // Leave alt screen restores SGR + cursor + exits alt screen; second leave is idempotent (.Ok(0)).
+        let leave_n = match sess.leave_alt_screen() { .Ok(n) => n, .Err(_) => 0u64 }
+        assert leave_n == 18
+        assert !sess.raw_active
+        let out_after_leave = std.sys.Stdio.Capture.stdout_text()?
+        assert bytes_ends_with(out_after_leave, b"\x1b[0m\x1b[?25h\x1b[?1049l")
+        let leave_again = match sess.leave_alt_screen() { .Ok(n) => n, .Err(_) => 999u64 }
+        assert leave_again == 0
+    }
+
+    // 2. Bad path: error exit inside helper STILL runs `defer sess.leave_alt_screen_quiet()`!
+    provide { std.sys.Stdio.Capture } {
+        let sess = ui.tty.TtySession.new(20, 5)
+        let err_res = simulated_tty_failure(mut sess)
+        assert err_res is .Err(_)
+        assert !sess.raw_active
+        let captured = std.sys.Stdio.Capture.stdout_text()?
+        assert bytes_starts_with(captured, b"\x1b[?1049h\x1b[?25h")
+        assert bytes_ends_with(captured, b"\x1b[0m\x1b[?25h\x1b[?1049l")
+    }
+
+    // 3. Bad path: BrokenPipe on stdout returns .Err cleanly (never panics), and quiet teardown succeeds.
+    provide { std.sys.Stdio.BrokenPipe } {
+        let sess = ui.tty.TtySession.new(20, 5)
+        assert sess.enter_alt_screen() is .Err(_)
+        assert ui.tty.flush_frame(mut sess, 0, 0) is .Err(_)
+        sess.leave_alt_screen_quiet()
+        assert !sess.raw_active
+    }
+}
+
+// =========================================================================
+// 5. GNU EMACS 32.0.50 DIFFERENTIAL ORACLE PARITY
+// =========================================================================
+
+test "parity: GNU Emacs 32.0.50 oracle check for window tree splits/next-window/delete-other-windows and char-width" {
+    provide { std.sys.Host } {
+        // 1. Oracle verification of display widths (string-width / char-width) vs ui.redisplay.char_display_width.
+        let em_w = run_emacs(
+            "(princ (list (string-width (char-to-string 65)) (string-width (char-to-string #x4e2d)) (string-width (char-to-string #xd55c)) (string-width (char-to-string #xff21)) (string-width (char-to-string #x1f600)) (char-width #x0301) (string-width (char-to-string 9)) (string-width (char-to-string 1)) (string-width (char-to-string 127))))",
+        )
+        assert em_w.code == 0
+        let bm_w = "(${ui.redisplay.char_display_width(65)} ${ui.redisplay.char_display_width(0x4E2D)} ${ui.redisplay.char_display_width(0xD55C)} ${ui.redisplay.char_display_width(0xFF21)} ${ui.redisplay.char_display_width(0x1F600)} ${ui.redisplay.char_display_width(0x0301)} ${ui.redisplay.char_display_width(9)} ${ui.redisplay.char_display_width(1)} ${ui.redisplay.char_display_width(127)})"
+        assert bm_w == em_w.stdout
+
+        // 2. Oracle verification of split-window-below + split-window-right + next-window cyclic order + delete-other-windows.
+        let em_win = run_emacs(
+            "(let ((window-min-height 1) (window-min-width 1)) (let* ((w0 (selected-window)) (w1 (split-window-below)) (w2 (split-window-right))) (princ (list (length (window-list nil 'no-minibuf)) (eq (selected-window) w0) (eq (next-window w0 'no-minibuf) w2) (eq (next-window w2 'no-minibuf) w1) (eq (next-window w1 'no-minibuf) w0) (progn (delete-other-windows w1) (length (window-list nil 'no-minibuf))) (eq (selected-window) w1)))))",
+        )
+        assert em_win.code == 0
+
+        let tree = ui.window.WindowTree.new(80, 24)
+        let w0: u32 = 0
+        let w1 = match tree.split_window(w0, true) { .Ok(id) => id, .Err(_) => 0u32 }
+        let w2 = match tree.split_window(w0, false) { .Ok(id) => id, .Err(_) => 0u32 }
+        let n_before = tree.live_leaf_count()
+        let keep_sel = tree.selected_window == w0
+        let nxt0 = tree.next_window(w0) == w2
+        let nxt2 = tree.next_window(w2) == w1
+        let nxt1 = tree.next_window(w1) == w0
+        let _ = tree.delete_other_windows(w1)
+        let n_after = tree.live_leaf_count()
+        let sel_after = tree.selected_window == w1
+        let s_keep = if keep_sel { "t" } else { "nil" }
+        let s_n0 = if nxt0 { "t" } else { "nil" }
+        let s_n2 = if nxt2 { "t" } else { "nil" }
+        let s_n1 = if nxt1 { "t" } else { "nil" }
+        let s_sa = if sel_after { "t" } else { "nil" }
+        let bm_win = "(${n_before} ${s_keep} ${s_n0} ${s_n2} ${s_n1} ${n_after} ${s_sa})"
+        assert bm_win == em_win.stdout
+    }
+}
+
+test "parity: Task 18 fixes (select_window rejects minibuf, F5-F12, SGR mouse, raw-byte octal display, tty->keyboard bridge)" {
+    // 1. select_window MUST reject minibuf_id so check_invariants() never breaks
+    let tree = ui.window.WindowTree.new(80, 24)
+    assert !tree.select_window(tree.minibuf_id)
+    assert tree.selected_window == 0
+    assert tree.check_invariants()
+
+    // 2. F5..F12 & SGR mouse decode cleanly
+    let evs: Vec<u32> = Vec.with_capacity(32)
+    let fseq = b"\x1b[15~\x1b[17~\x1b[18~\x1b[19~\x1b[20~\x1b[21~\x1b[23~\x1b[24~\x1b[<0;12;5M"
+    assert ui.tty.decode_tty_bytes(fseq, mut evs) == 9
+    assert evs[0] == ui.tty.KEY_F5
+    assert evs[1] == ui.tty.KEY_F6
+    assert evs[2] == ui.tty.KEY_F7
+    assert evs[3] == ui.tty.KEY_F8
+    assert evs[4] == ui.tty.KEY_F9
+    assert evs[5] == ui.tty.KEY_F10
+    assert evs[6] == ui.tty.KEY_F11
+    assert evs[7] == ui.tty.KEY_F12
+    assert evs[8] == ui.tty.KEY_MOUSE
+
+    // 3. Canonical tty -> keyboard KeyEvent bridge
+    assert ui.tty.tty_key_to_keyboard_event(ui.tty.key_ctrl('x')) == ui.keyboard.KeyEvent.ctrl('x')
+    assert ui.tty.tty_key_to_keyboard_event(ui.tty.key_ctrl_meta('a')) == ui.keyboard.KeyEvent.ctrl('a').with_meta()
+    assert ui.tty.tty_key_to_keyboard_event(ui.tty.KEY_UP).raw == ui.keyboard.KEY_UP
+    assert ui.tty.tty_key_to_keyboard_event(ui.tty.KEY_F12).raw == ui.keyboard.KEY_F12
+
+    // 4. Raw invalid bytes 0xFF render as Emacs 4-column octal escape `\377` (NEVER U+FFFD!)
+    let eng = ui.redisplay.DisplayEngine.new(20, 4)
+    let raw_in: [u8; 3] = ['A', 0xFF, 'B']
+    let _ = ui.redisplay.layout_text_into_desired(mut eng, 0, 0, 20, 3, raw_in, 0, 8, false, b"")
+    let bs_cp: u32 = '\\'
+    let d3: u32 = '3'
+    let d7: u32 = '7'
+    let b_cp: u32 = 'B'
+    assert eng.desired.get_cell(0, 0).ch == 65
+    assert eng.desired.get_cell(1, 0).ch == bs_cp
+    assert eng.desired.get_cell(2, 0).ch == d3
+    assert eng.desired.get_cell(3, 0).ch == d7
+    assert eng.desired.get_cell(4, 0).ch == d7
+    assert eng.desired.get_cell(5, 0).ch == b_cp
+
+    // 5. Major #1 regression: Frame 1 "ab中" -> Frame 2 "abc中" on w=4 truncate_lines=true MUST keep 'c' ("abc$", NOT "ab $")!
+    let eng_tr = ui.redisplay.DisplayEngine.new(4, 2)
+    let f1_ab: [u8; 5] = [0x61, 0x62, 0xE4, 0xB8, 0xAD] // "ab中"
+    let f2_abc: [u8; 6] = [0x61, 0x62, 0x63, 0xE4, 0xB8, 0xAD] // "abc中"
+    let _ = ui.redisplay.layout_text_into_desired(mut eng_tr, 0, 0, 4, 2, f1_ab, 0, 8, true, b"")
+    let _ = ui.redisplay.layout_text_into_desired(mut eng_tr, 0, 0, 4, 2, f2_abc, 0, 8, true, b"")
+    let ch_c: u32 = 'c'
+    let ch_dlr: u32 = '$'
+    assert eng_tr.desired.get_cell(0, 0).ch == 97
+    assert eng_tr.desired.get_cell(1, 0).ch == 98
+    assert eng_tr.desired.get_cell(2, 0).ch == ch_c
+    assert eng_tr.desired.get_cell(3, 0).ch == ch_dlr
+
+    // 6. Major #2 regression: ESC / C0 / DEL in mode-line & echo-area are sanitized to width-1 space (zero raw ESC injection!)
+    let eng_san = ui.redisplay.DisplayEngine.new(20, 4)
+    let _ = ui.redisplay.layout_text_into_desired(mut eng_san, 0, 0, 20, 3, b"hi", 0, 8, false, b"M\x1b[31m\x01\x7fX")
+    ui.redisplay.layout_echo_area(mut eng_san, 3, 20, b"E\x1b[32m\x01\x7fY")
+    let sp_cp: u32 = ' '
+    // Mode-line row 2: col 1 (ESC) must be sanitized to space with width 1 (NOT raw 27 width 2!)
+    assert eng_san.desired.get_cell(1, 2).ch == sp_cp && eng_san.desired.get_cell(1, 2).width == 1
+    assert eng_san.desired.get_cell(1, 3).ch == sp_cp && eng_san.desired.get_cell(1, 3).width == 1
+    ui.redisplay.diff_to_ansi(mut eng_san, 0, 0)
+    assert !bytes_contains(eng_san.out_buf.view_of(), b"\x1b[31m")
+    assert !bytes_contains(eng_san.out_buf.view_of(), b"\x1b[32m")
+
+    // 7. Major #3 regression: KEY_MOUSE maps to MOD_SPECIAL ui.keyboard.KEY_MOUSE (never self-inserts ^X!)
+    let m_ev = ui.tty.tty_key_to_keyboard_event(ui.tty.KEY_MOUSE)
+    assert m_ev.raw == ui.keyboard.KEY_MOUSE && m_ev.is_special()
+
+    // 8. Minor #10 regression: modified CSI F1..F4 (`\x1b[1;5P`..`S`) & vt220 `\x1b[11~`..`14~`
+    evs.clear()
+    assert ui.tty.decode_tty_bytes(b"\x1b[1;5P\x1b[1;2Q\x1b[11~\x1b[14~", mut evs) == 4
+    assert evs[0] == (ui.tty.MOD_CTRL | ui.tty.KEY_F1)
+    assert evs[1] == (ui.tty.MOD_SHIFT | ui.tty.KEY_F2)
+    assert evs[2] == ui.tty.KEY_F1
+    assert evs[3] == ui.tty.KEY_F4
+}

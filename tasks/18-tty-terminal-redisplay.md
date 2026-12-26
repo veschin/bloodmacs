@@ -2,7 +2,7 @@
 id: "18"
 title: "Терминальный бэкенд (`pkg/terminal`), окна/фреймы и 1-`write` дифф-redisplay"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G17"]
 gate_out: "G18"
 tz: ["FR-06", "NFR-01", "NFR-03", "NFR-04", "NFR-09", "NFR-10"]
@@ -37,4 +37,11 @@ G18: `window`/`xdisp` ERT + PTY-сессии зелёные, `bench-gate` < 1,0x
 
 ## Verification evidence
 
-- pending
+
+- `blood check && blood lint ui && blood lint cli && blood lint tests/ui-tty && blood test` -> `ok: check`, `0 lint findings`, `179/179 PASS` (15 Task 18 tests incl. `@budget(max_heap_allocs: 0)` steady frames, `1x1..300x100` resize stress, wide CJK/emoji/combining/octal raw-byte `\200..\377`/C1/ESC sanitization, stale continuation cell regression, F1–F12/SGR mouse/bracketed paste, `defer` teardown on error & `BrokenPipe`, and live GNU Emacs 32.0.50 differential oracle checks).
+- Live PTY E2E test of `./artifacts/tools/bloodmacs -nw <file>`: enters POSIX raw mode + alt-screen, types UTF-8 text, safely ignores SGR mouse `\x1b[<0;5;5M`, splits windows (`C-x 2`), switches windows (`C-x o`) preserving `window_point`, atomically saves (`C-x C-s`), and exits cleanly (`C-x C-c`) restoring termios & alt-screen (`rc=0`).
+- `./artifacts/tools/bench_gate` -> `GATE: PASS` (`46/46` workloads strictly `< 1.0x` vs byte-compiled GNU Emacs 32.0.50 C `xdisp.c`): `tty_frame_200x60 = 14,049 us vs 24,716 us (56%, 1.8x)`, `tty_longline_500k = 459 us vs 794 us (57%, 1.7x, O(viewport))`, `tty_scroll_10k = 998 us vs 1,516 us (65%, 1.5x, 10k-line AVX2 advance inside timer)`, `post_gc_rss = 47.4 vs 117.9 MiB`; `--planted-slow` exits `2`.
+- `RETRO-8`: `blood profile bench_gate.main --prove` -> `480 proved, 54 checked (100.0% loop-proved)`, `IPC = 4.94`, `fe = 12.5%`, `--alloc` `copy = 0` on all 15 static alloc relocs; added `@overflow(wrap)` on `layout_text_into_desired` eliminating 58 overflow traps.
+- Independent adversarial RDD review (`78e85302`): 5 Major + 4 Minor defects fixed and re-audited -> `VERDICT: ACCEPT`; 2 consecutive clean passes verified; `.agents/skills/emacs-parity/SKILL.md` Section 9 updated.
+- blood check && blood lint ui && blood lint cli && blood lint tests/ui-tty && blood test && ./artifacts/tools/bench_gate | 179/179 PASS, 0 lint, live PTY E2E PASS, 46/46 bench_gate PASS (200x60 57%, 500k 58%, scroll 66%, RSS 46.7 vs 114.6 MiB), RETRO-8 100% loop-proved IPC 4.94 | Live interactive ./artifacts/tools/bloodmacs -nw TTY MVP ready
+
