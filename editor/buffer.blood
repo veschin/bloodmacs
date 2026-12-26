@@ -1,0 +1,698 @@
+namespace editor.buffer
+
+/// Sentinel buffer ID when no buffer is selected.
+pub const BUF_NONE: u32 = 4294967295
+
+@derive(Eq, Show)
+pub enum BufferError {
+    NoBuffer
+    DeadBuffer { id: u32 }
+    ReadOnly { name: str }
+    ArgsOutOfRange { pos: u64, min: u64, max: u64 }
+}
+
+pub fn BufferError.condition(e: BufferError) -> str {
+    match e {
+        .NoBuffer => "error",
+        .DeadBuffer { .. } => "error",
+        .ReadOnly { .. } => "buffer-read-only",
+        .ArgsOutOfRange { .. } => "args-out-of-range",
+    }
+}
+
+/// Saved state for GNU Emacs `save-excursion` (uses an internal marker so point tracks edits
+/// and safely detects if the saved buffer was killed before restore, even across signal/throw!).
+@derive(Copy, Eq, Show)
+pub struct SaveExcursionState {
+    pub marker_id: u32
+    pub saved_buf: u32
+}
+
+/// Live Emacs text buffer holding gap storage, point, narrowing bounds (`begv`/`zv`), and mark.
+pub struct Buffer {
+    pub id: u32
+    pub name: str
+    pub gap: editor.gap.GapBuf
+    pub pt_char: u64
+    pub pt_byte: u64
+    pub begv_char: u64
+    pub begv_byte: u64
+    pub zv_char: u64
+    pub zv_byte: u64
+    pub modified: bool
+    pub read_only: bool
+    pub alive: bool
+    pub mark_id: u32
+}
+
+/// Registry of all buffers, current buffer selection, and the unified `MarkerPool`.
+pub struct BufferTable {
+    pub bufs: Vec<Buffer>
+    pub name_to_id: Map<str, u32>
+    pub current_buf: u32
+    pub markers: editor.marker.MarkerPool
+}
+
+/// Creates a `BufferTable` initialized with the default `"*scratch*"` buffer (matching GNU Emacs).
+pub fn BufferTable.new() -> BufferTable {
+    let t = BufferTable {
+        bufs: Vec.with_capacity(16),
+        name_to_id: Map.new(),
+        current_buf: BUF_NONE,
+        markers: editor.marker.MarkerPool.new(),
+    }
+    let id = t.get_buffer_create("*scratch*")
+    t.current_buf = id
+    t
+}
+
+/// Creates an empty `BufferTable` with no initial buffer (`current_buf == BUF_NONE`).
+pub fn BufferTable.empty() -> BufferTable {
+    BufferTable {
+        bufs: Vec.with_capacity(16),
+        name_to_id: Map.new(),
+        current_buf: BUF_NONE,
+        markers: editor.marker.MarkerPool.new(),
+    }
+}
+
+@inline(always)
+priv fn has_live_current(table: BufferTable) -> bool {
+    let cur = table.current_buf
+    cur != BUF_NONE && cur.to_u64() < table.bufs.len() && table.bufs[cur.to_u64()].alive
+}
+
+priv fn resync_buffer_markers(mut table: BufferTable, buf_id: u32) {
+    let bi = buf_id.to_u64()
+    let cur = table.markers.first_for_buffer(buf_id)
+    while cur != editor.marker.MARKER_NONE {
+        let mb = table.markers.bytepos(cur)
+        let al = table.bufs[bi].gap.advance_to_char_boundary(mb)
+        table.markers.set_char_and_byte(cur, al.0, al.1)
+        cur = table.markers.next_marker(cur)
+    }
+}
+
+// =========================================================================
+// Buffer Lifecycle: get-buffer-create, get-buffer, set-buffer, kill-buffer
+// =========================================================================
+
+/// Returns existing live buffer named `name`, or creates a new multibyte buffer with that name.
+/// Does not change `current_buf` if a live current buffer is already selected (1:1 with Emacs).
+pub fn BufferTable.get_buffer_create(mut table: BufferTable, name: str) -> u32 {
+    table.get_buffer_create_with_multibyte(name, true)
+}
+
+/// Same as `get_buffer_create`, with explicit `multibyte` mode for newly created buffers.
+pub fn BufferTable.get_buffer_create_with_multibyte(mut table: BufferTable, name: str, multibyte: bool) -> u32 {
+    if table.name_to_id.lookup(name) is .Some(existing) {
+        let ei = existing.to_u64()
+        if ei < table.bufs.len() && table.bufs[ei].alive {
+            return existing
+        }
+    }
+    let id = table.bufs.len().to_u32()
+    let mark_id = table.markers.alloc_empty()
+    let b = Buffer {
+        id: id,
+        name: name.clone(),
+        gap: editor.gap.GapBuf.new(multibyte),
+        pt_char: 1,
+        pt_byte: 0,
+        begv_char: 1,
+        begv_byte: 0,
+        zv_char: 1,
+        zv_byte: 0,
+        modified: false,
+        read_only: false,
+        alive: true,
+        mark_id: mark_id,
+    }
+    table.bufs.push(move b)
+    let key = name.clone()
+    table.name_to_id.insert(move key, id)
+    if !has_live_current(table) {
+        table.current_buf = id
+    }
+    id
+}
+
+/// Looks up a live buffer by name (1:1 with Emacs `get-buffer`).
+pub fn BufferTable.get_buffer(table: BufferTable, name: str) -> Option<u32> {
+    if table.name_to_id.lookup(name) is .Some(id) {
+        let idx = id.to_u64()
+        if idx < table.bufs.len() && table.bufs[idx].alive {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Selects `id` as the current buffer (1:1 with Emacs `set-buffer`).
+pub fn BufferTable.set_buffer(mut table: BufferTable, id: u32) -> Result<(), BufferError> {
+    let idx = id.to_u64()
+    if idx >= table.bufs.len() || !table.bufs[idx].alive {
+        return .Err(.DeadBuffer { id: id })
+    }
+    table.current_buf = id
+    .Ok(())
+}
+
+/// Kills buffer `id`, detaching all its markers (`buf_id = MARKER_NO_BUF`), releasing its gap
+/// storage, and switching `current_buf` to another live buffer if `id` was current.
+/// Returns `true` if the buffer was killed, `false` if already dead or invalid.
+pub fn BufferTable.kill_buffer(mut table: BufferTable, id: u32) -> bool {
+    let idx = id.to_u64()
+    if idx >= table.bufs.len() || !table.bufs[idx].alive {
+        return false
+    }
+    let bname = table.bufs[idx].name.clone()
+    let _ = table.name_to_id.remove(bname)
+    table.markers.on_kill_buffer(id)
+    let mid = table.bufs[idx].mark_id
+    if mid != editor.marker.MARKER_NONE {
+        table.markers.free(mid)
+        table.bufs[idx].mark_id = editor.marker.MARKER_NONE
+    }
+    table.bufs[idx].alive = false
+    table.bufs[idx].modified = false
+    table.bufs[idx].name = ""
+    table.bufs[idx].gap = editor.gap.GapBuf.with_capacity(0, true)
+    table.bufs[idx].pt_char = 1
+    table.bufs[idx].pt_byte = 0
+    table.bufs[idx].begv_char = 1
+    table.bufs[idx].begv_byte = 0
+    table.bufs[idx].zv_char = 1
+    table.bufs[idx].zv_byte = 0
+
+    if table.current_buf == id {
+        let next_live = BUF_NONE
+        for i in 0..table.bufs.len() {
+            if table.bufs[i].alive {
+                next_live = i.to_u32()
+                break
+            }
+        }
+        table.current_buf = next_live
+    }
+    true
+}
+
+@inline(always)
+pub fn BufferTable.current_buffer(table: BufferTable) -> u32 {
+    table.current_buf
+}
+
+@inline(always)
+pub fn BufferTable.is_alive(table: BufferTable, id: u32) -> bool {
+    let idx = id.to_u64()
+    idx < table.bufs.len() && table.bufs[idx].alive
+}
+
+pub fn BufferTable.buffer_name(table: BufferTable, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < table.bufs.len() && table.bufs[idx].alive {
+        .Some(table.bufs[idx].name.clone())
+    } else {
+        .None
+    }
+}
+
+// =========================================================================
+// Point, Bounds & Navigation
+// =========================================================================
+
+@inline(always)
+pub fn BufferTable.point(table: BufferTable) -> u64 {
+    if !has_live_current(table) { return 1 }
+    table.bufs[table.current_buf.to_u64()].pt_char
+}
+
+@inline(always)
+pub fn BufferTable.point_byte(table: BufferTable) -> u64 {
+    if !has_live_current(table) { return 0 }
+    table.bufs[table.current_buf.to_u64()].pt_byte
+}
+
+@inline(always)
+pub fn BufferTable.point_min(table: BufferTable) -> u64 {
+    if !has_live_current(table) { return 1 }
+    table.bufs[table.current_buf.to_u64()].begv_char
+}
+
+@inline(always)
+pub fn BufferTable.point_max(table: BufferTable) -> u64 {
+    if !has_live_current(table) { return 1 }
+    table.bufs[table.current_buf.to_u64()].zv_char
+}
+
+@inline(always)
+pub fn BufferTable.buffer_size(table: BufferTable) -> u64 {
+    if !has_live_current(table) { return 0 }
+    table.bufs[table.current_buf.to_u64()].gap.len_chars()
+}
+
+/// Moves point to `charpos`, clamped to `[point_min, point_max]` (`[begv, zv]`), and returns new point.
+pub fn BufferTable.goto_char(mut table: BufferTable, charpos: u64) -> u64 {
+    if !has_live_current(table) { return 1 }
+    let ci = table.current_buf.to_u64()
+    let begv = table.bufs[ci].begv_char
+    let zv = table.bufs[ci].zv_char
+    let pos = if charpos < begv {
+        begv
+    } else if charpos > zv {
+        zv
+    } else {
+        charpos
+    }
+    if pos == table.bufs[ci].pt_char {
+        return pos
+    }
+    let b = if pos == begv {
+        table.bufs[ci].begv_byte
+    } else if pos == zv {
+        table.bufs[ci].zv_byte
+    } else {
+        table.bufs[ci].gap.charpos_to_bytepos_cached(pos)
+    }
+    table.bufs[ci].pt_char = pos
+    table.bufs[ci].pt_byte = b
+    pos
+}
+
+/// Moves point forward `n` lines (backward if `n < 0`) within `[begv, zv]`,
+/// returning remaining unmoved lines (1:1 with GNU Emacs 32.0.50 `forward-line`).
+@overflow(wrap)
+pub fn BufferTable.forward_line(mut table: BufferTable, n: i64) -> i64 {
+    if !has_live_current(table) { return n }
+    let ci = table.current_buf.to_u64()
+    let from_b = table.bufs[ci].pt_byte
+    let beg_b = table.bufs[ci].begv_byte
+    let end_b = table.bufs[ci].zv_byte
+    let res = table.bufs[ci].gap.forward_line_cached(from_b, n, beg_b, end_b)
+    let new_b = res.0
+    let rem = res.1
+    table.bufs[ci].pt_byte = new_b
+    if !table.bufs[ci].gap.multibyte || table.bufs[ci].gap.len_chars() == table.bufs[ci].gap.len_bytes() {
+        table.bufs[ci].pt_char = new_b + 1
+    } else if new_b == beg_b {
+        table.bufs[ci].pt_char = table.bufs[ci].begv_char
+    } else if new_b == end_b {
+        table.bufs[ci].pt_char = table.bufs[ci].zv_char
+    } else {
+        table.bufs[ci].pt_char = table.bufs[ci].gap.bytepos_to_charpos_cached(new_b)
+    }
+    rem
+}
+
+// =========================================================================
+// Editing: insert, delete_region, buffer_substring
+// =========================================================================
+
+@overflow(wrap)
+priv fn insert_impl(mut table: BufferTable, src: [u8], before_markers: bool) -> Result<(), BufferError> {
+    if !has_live_current(table) {
+        return .Err(.NoBuffer)
+    }
+    let cur = table.current_buf
+    let ci = cur.to_u64()
+    // 1:1 GNU Emacs 32: `(insert "")` succeeds even in a read-only buffer!
+    if src.len() == 0 {
+        return .Ok(())
+    }
+    if table.bufs[ci].read_only {
+        return .Err(.ReadOnly { name: table.bufs[ci].name.clone() })
+    }
+
+    let old_pt_byte = table.bufs[ci].pt_byte
+    let old_chars = table.bufs[ci].gap.len_chars()
+    let old_bytes = table.bufs[ci].gap.len_bytes()
+    let may_merge = table.bufs[ci].gap.multibyte && (
+        (old_pt_byte > 0 && (src[0] & 0xC0u8) == 0x80u8 && table.bufs[ci].gap.byte_at(old_pt_byte - 1) >= 128u8)
+        || (old_pt_byte < old_bytes && (table.bufs[ci].gap.byte_at(old_pt_byte) & 0xC0u8) == 0x80u8 && src[src.len() - 1] >= 128u8)
+    )
+
+    table.bufs[ci].gap.insert_bytes(old_pt_byte, src)
+
+    let new_bytes = table.bufs[ci].gap.len_bytes()
+    let new_chars = table.bufs[ci].gap.len_chars()
+    let delta_bytes = new_bytes - old_bytes
+
+    if !may_merge && new_chars >= old_chars {
+        let delta_chars = new_chars - old_chars
+        table.bufs[ci].pt_byte = old_pt_byte + delta_bytes
+        table.bufs[ci].pt_char += delta_chars
+        table.bufs[ci].zv_byte += delta_bytes
+        table.bufs[ci].zv_char += delta_chars
+        if before_markers {
+            table.markers.on_insert_before_markers(cur, old_pt_byte, delta_bytes, delta_chars)
+        } else {
+            table.markers.on_insert(cur, old_pt_byte, delta_bytes, delta_chars)
+        }
+    } else {
+        // Raw-byte boundary merge: align BOTH bytepos and charpos for begv, pt, zv, and all markers.
+        let new_pt_b = old_pt_byte + delta_bytes
+        let new_zv_b = table.bufs[ci].zv_byte + delta_bytes
+        let beg_b = table.bufs[ci].begv_byte
+        let beg_al = table.bufs[ci].gap.advance_to_char_boundary(beg_b)
+        let pt_al = table.bufs[ci].gap.advance_to_char_boundary(new_pt_b)
+        let zv_al = table.bufs[ci].gap.advance_to_char_boundary(new_zv_b)
+        table.bufs[ci].begv_char = beg_al.0
+        table.bufs[ci].begv_byte = beg_al.1
+        table.bufs[ci].pt_char = pt_al.0
+        table.bufs[ci].pt_byte = pt_al.1
+        table.bufs[ci].zv_char = zv_al.0
+        table.bufs[ci].zv_byte = zv_al.1
+        if before_markers {
+            table.markers.on_insert_before_markers(cur, old_pt_byte, delta_bytes, 0)
+        } else {
+            table.markers.on_insert(cur, old_pt_byte, delta_bytes, 0)
+        }
+        resync_buffer_markers(mut table, cur)
+    }
+
+    table.bufs[ci].modified = true
+    .Ok(())
+}
+
+/// Inserts raw bytes `src` at point in the current buffer, advancing point and adjusting markers.
+pub fn BufferTable.insert(mut table: BufferTable, src: [u8]) -> Result<(), BufferError> {
+    insert_impl(mut table, src, false)
+}
+
+/// Inserts raw bytes `src` at point, advancing even `insertion_type == false` markers at point.
+pub fn BufferTable.insert_before_markers(mut table: BufferTable, src: [u8]) -> Result<(), BufferError> {
+    insert_impl(mut table, src, true)
+}
+
+/// Convenience helper to insert UTF-8 `str` at point.
+pub fn BufferTable.insert_str(mut table: BufferTable, s: str) -> Result<(), BufferError> {
+    insert_impl(mut table, s, false)
+}
+
+/// Deletes text between `start_char` and `end_char` (in either order) within `[begv, zv]`.
+@overflow(wrap)
+pub fn BufferTable.delete_region(mut table: BufferTable, start_char: u64, end_char: u64) -> Result<(), BufferError> {
+    if !has_live_current(table) {
+        return .Err(.NoBuffer)
+    }
+    let cur = table.current_buf
+    let ci = cur.to_u64()
+
+    // 1:1 GNU Emacs 32: validate `[begv, zv]` bounds & empty region BEFORE `read_only`!
+    let a = if start_char <= end_char { start_char } else { end_char }
+    let b = if start_char <= end_char { end_char } else { start_char }
+    let begv = table.bufs[ci].begv_char
+    let zv = table.bufs[ci].zv_char
+    if a < begv {
+        return .Err(.ArgsOutOfRange { pos: a, min: begv, max: zv })
+    }
+    if b > zv {
+        return .Err(.ArgsOutOfRange { pos: b, min: begv, max: zv })
+    }
+    if a == b {
+        return .Ok(())
+    }
+    if table.bufs[ci].read_only {
+        return .Err(.ReadOnly { name: table.bufs[ci].name.clone() })
+    }
+
+    let b_from = if a == table.bufs[ci].pt_char {
+        table.bufs[ci].pt_byte
+    } else if a == begv {
+        table.bufs[ci].begv_byte
+    } else {
+        table.bufs[ci].gap.charpos_to_bytepos_cached(a)
+    }
+    let b_to = if b == table.bufs[ci].pt_char {
+        table.bufs[ci].pt_byte
+    } else if b == zv {
+        table.bufs[ci].zv_byte
+    } else {
+        table.bufs[ci].gap.charpos_to_bytepos_cached(b)
+    }
+
+    let old_chars = table.bufs[ci].gap.len_chars()
+    table.bufs[ci].gap.delete_range(b_from, b_to)
+    let del_bytes = b_to - b_from
+    let new_chars = table.bufs[ci].gap.len_chars()
+    let expected_del_chars = b - a
+
+    if old_chars >= new_chars && (old_chars - new_chars) == expected_del_chars {
+        if table.bufs[ci].pt_byte > b_to {
+            table.bufs[ci].pt_byte -= del_bytes
+            table.bufs[ci].pt_char -= expected_del_chars
+        } else if table.bufs[ci].pt_byte > b_from {
+            table.bufs[ci].pt_byte = b_from
+            table.bufs[ci].pt_char = a
+        }
+        table.bufs[ci].zv_byte -= del_bytes
+        table.bufs[ci].zv_char -= expected_del_chars
+        table.markers.on_delete(cur, b_from, b_to, a, b)
+    } else {
+        if table.bufs[ci].pt_byte > b_to {
+            table.bufs[ci].pt_byte -= del_bytes
+        } else if table.bufs[ci].pt_byte > b_from {
+            table.bufs[ci].pt_byte = b_from
+        }
+        table.bufs[ci].zv_byte -= del_bytes
+        let beg_b = table.bufs[ci].begv_byte
+        let pt_b = table.bufs[ci].pt_byte
+        let zv_b = table.bufs[ci].zv_byte
+        let beg_al = table.bufs[ci].gap.advance_to_char_boundary(beg_b)
+        let pt_al = table.bufs[ci].gap.advance_to_char_boundary(pt_b)
+        let zv_al = table.bufs[ci].gap.advance_to_char_boundary(zv_b)
+        table.bufs[ci].begv_char = beg_al.0
+        table.bufs[ci].begv_byte = beg_al.1
+        table.bufs[ci].pt_char = pt_al.0
+        table.bufs[ci].pt_byte = pt_al.1
+        table.bufs[ci].zv_char = zv_al.0
+        table.bufs[ci].zv_byte = zv_al.1
+        table.markers.on_delete(cur, b_from, b_to, a, b)
+        resync_buffer_markers(mut table, cur)
+    }
+
+    table.bufs[ci].modified = true
+    .Ok(())
+}
+
+/// Appends the raw bytes between `start_char` and `end_char` (in either order, within `[begv, zv]`)
+/// into `out` without corrupting invalid UTF-8 or raw bytes.
+pub fn BufferTable.buffer_substring(table: BufferTable, start_char: u64, end_char: u64, mut out: std.bytes.Bytes) -> Result<(), BufferError> {
+    if !has_live_current(table) {
+        return .Err(.NoBuffer)
+    }
+    let ci = table.current_buf.to_u64()
+    let a = if start_char <= end_char { start_char } else { end_char }
+    let b = if start_char <= end_char { end_char } else { start_char }
+    let begv = table.bufs[ci].begv_char
+    let zv = table.bufs[ci].zv_char
+    if a < begv {
+        return .Err(.ArgsOutOfRange { pos: a, min: begv, max: zv })
+    }
+    if b > zv {
+        return .Err(.ArgsOutOfRange { pos: b, min: begv, max: zv })
+    }
+    if a == b {
+        return .Ok(())
+    }
+
+    let b_from = if a == begv {
+        table.bufs[ci].begv_byte
+    } else if a == table.bufs[ci].pt_char {
+        table.bufs[ci].pt_byte
+    } else {
+        table.bufs[ci].gap.charpos_to_bytepos(a)
+    }
+    let b_to = if b == zv {
+        table.bufs[ci].zv_byte
+    } else if b == table.bufs[ci].pt_char {
+        table.bufs[ci].pt_byte
+    } else {
+        table.bufs[ci].gap.charpos_to_bytepos(b)
+    }
+    table.bufs[ci].gap.copy_range(b_from, b_to, mut out)
+    .Ok(())
+}
+
+/// Convenience wrapper returning an owned `Vec<u8>` of the substring in `[start_char, end_char)`.
+pub fn BufferTable.buffer_substring_vec(table: BufferTable, start_char: u64, end_char: u64) -> Result<Vec<u8>, BufferError> {
+    let out = std.bytes.Bytes.new()
+    table.buffer_substring(start_char, end_char, mut out)?
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+// =========================================================================
+// save-excursion (marker-backed, signal/throw & kill-buffer safe!)
+// =========================================================================
+
+/// Saves current buffer and point as a marker (1:1 with GNU Emacs `save_excursion_save`).
+/// Must be paired with `save_excursion_restore` (e.g. via `defer` or unwind handler).
+pub fn BufferTable.save_excursion_save(mut table: BufferTable) -> SaveExcursionState {
+    if !has_live_current(table) {
+        return SaveExcursionState {
+            marker_id: editor.marker.MARKER_NONE,
+            saved_buf: BUF_NONE,
+        }
+    }
+    let cur = table.current_buf
+    let ci = cur.to_u64()
+    let pt_c = table.bufs[ci].pt_char
+    let pt_b = table.bufs[ci].pt_byte
+    let mid = table.markers.alloc(cur, pt_c, pt_b, false)
+    SaveExcursionState {
+        marker_id: mid,
+        saved_buf: cur,
+    }
+}
+
+/// Restores saved current buffer and point (clamped to current `[begv, zv]`), and frees the
+/// excursion marker. Safely does nothing if the saved buffer was killed (1:1 with GNU Emacs).
+pub fn BufferTable.save_excursion_restore(mut table: BufferTable, state: SaveExcursionState) {
+    if state.marker_id == editor.marker.MARKER_NONE {
+        return
+    }
+    let m = table.markers.get(state.marker_id)
+    table.markers.free(state.marker_id)
+    if !m.alive || m.buf_id == editor.marker.MARKER_NO_BUF {
+        return
+    }
+    let bi = m.buf_id.to_u64()
+    if bi >= table.bufs.len() || !table.bufs[bi].alive {
+        return
+    }
+    table.current_buf = m.buf_id
+    if m.charpos < table.bufs[bi].begv_char {
+        table.bufs[bi].pt_char = table.bufs[bi].begv_char
+        table.bufs[bi].pt_byte = table.bufs[bi].begv_byte
+    } else if m.charpos > table.bufs[bi].zv_char {
+        table.bufs[bi].pt_char = table.bufs[bi].zv_char
+        table.bufs[bi].pt_byte = table.bufs[bi].zv_byte
+    } else {
+        table.bufs[bi].pt_char = m.charpos
+        table.bufs[bi].pt_byte = m.bytepos
+    }
+}
+
+// =========================================================================
+// Narrowing & Buffer Properties / Marker Helpers
+// =========================================================================
+
+/// Restricts accessible portion of current buffer to `[start_char, end_char]` within `[1, Z]`,
+/// clamping point into the new region (1:1 with GNU Emacs `narrow-to-region`).
+pub fn BufferTable.narrow_to_region(mut table: BufferTable, start_char: u64, end_char: u64) -> Result<(), BufferError> {
+    if !has_live_current(table) {
+        return .Err(.NoBuffer)
+    }
+    let ci = table.current_buf.to_u64()
+    let a = if start_char <= end_char { start_char } else { end_char }
+    let b = if start_char <= end_char { end_char } else { start_char }
+    let max_c = table.bufs[ci].gap.len_chars() + 1
+    if a < 1 {
+        return .Err(.ArgsOutOfRange { pos: a, min: 1, max: max_c })
+    }
+    if b > max_c {
+        return .Err(.ArgsOutOfRange { pos: b, min: 1, max: max_c })
+    }
+
+    let b_beg = table.bufs[ci].gap.charpos_to_bytepos_cached(a)
+    let b_end = table.bufs[ci].gap.charpos_to_bytepos_cached(b)
+    table.bufs[ci].begv_char = a
+    table.bufs[ci].begv_byte = b_beg
+    table.bufs[ci].zv_char = b
+    table.bufs[ci].zv_byte = b_end
+
+    if table.bufs[ci].pt_char < a {
+        table.bufs[ci].pt_char = a
+        table.bufs[ci].pt_byte = b_beg
+    } else if table.bufs[ci].pt_char > b {
+        table.bufs[ci].pt_char = b
+        table.bufs[ci].pt_byte = b_end
+    }
+    .Ok(())
+}
+
+/// Removes narrowing restrictions from the current buffer (1:1 with GNU Emacs `widen`).
+pub fn BufferTable.widen(mut table: BufferTable) {
+    if !has_live_current(table) { return }
+    let ci = table.current_buf.to_u64()
+    table.bufs[ci].begv_char = 1
+    table.bufs[ci].begv_byte = 0
+    table.bufs[ci].zv_char = table.bufs[ci].gap.len_chars() + 1
+    table.bufs[ci].zv_byte = table.bufs[ci].gap.len_bytes()
+}
+
+/// Switches multibyte/unibyte mode on the current buffer without losing raw bytes,
+/// aligning BOTH `bytepos` and `charpos` for `begv`, `pt`, `zv`, and all attached markers
+/// (matching GNU Emacs `buffer.c` `advance_to_char_boundary`).
+pub fn BufferTable.set_buffer_multibyte(mut table: BufferTable, multibyte: bool) {
+    if !has_live_current(table) { return }
+    let cur = table.current_buf
+    let ci = cur.to_u64()
+    if table.bufs[ci].gap.multibyte == multibyte { return }
+    table.bufs[ci].gap.set_multibyte(multibyte)
+    let beg_b = table.bufs[ci].begv_byte
+    let pt_b = table.bufs[ci].pt_byte
+    let zv_b = table.bufs[ci].zv_byte
+    let beg_al = table.bufs[ci].gap.advance_to_char_boundary(beg_b)
+    let pt_al = table.bufs[ci].gap.advance_to_char_boundary(pt_b)
+    let zv_al = table.bufs[ci].gap.advance_to_char_boundary(zv_b)
+    table.bufs[ci].begv_char = beg_al.0
+    table.bufs[ci].begv_byte = beg_al.1
+    table.bufs[ci].pt_char = pt_al.0
+    table.bufs[ci].pt_byte = pt_al.1
+    table.bufs[ci].zv_char = zv_al.0
+    table.bufs[ci].zv_byte = zv_al.1
+    resync_buffer_markers(mut table, cur)
+}
+
+pub fn BufferTable.set_read_only(mut table: BufferTable, read_only: bool) {
+    if !has_live_current(table) { return }
+    table.bufs[table.current_buf.to_u64()].read_only = read_only
+}
+
+pub fn BufferTable.set_modified(mut table: BufferTable, modified: bool) {
+    if !has_live_current(table) { return }
+    table.bufs[table.current_buf.to_u64()].modified = modified
+}
+
+/// Creates a marker at current point in the current buffer (`insertion_type = false`).
+pub fn BufferTable.point_marker(mut table: BufferTable) -> u32 {
+    if !has_live_current(table) {
+        return table.markers.alloc_empty()
+    }
+    let cur = table.current_buf
+    let ci = cur.to_u64()
+    let pt_c = table.bufs[ci].pt_char
+    let pt_b = table.bufs[ci].pt_byte
+    table.markers.alloc(cur, pt_c, pt_b, false)
+}
+
+/// Creates a marker in `buf_id` at `charpos` (clamped to `[1, Z]`) with given `insertion_type`.
+pub fn BufferTable.create_marker(mut table: BufferTable, buf_id: u32, charpos: u64, insertion_type: bool) -> Result<u32, BufferError> {
+    let bi = buf_id.to_u64()
+    if bi >= table.bufs.len() || !table.bufs[bi].alive {
+        return .Err(.DeadBuffer { id: buf_id })
+    }
+    let max_c = table.bufs[bi].gap.len_chars() + 1
+    let c = if charpos < 1 { 1 } else if charpos > max_c { max_c } else { charpos }
+    let b = table.bufs[bi].gap.charpos_to_bytepos_cached(c)
+    .Ok(table.markers.alloc(buf_id, c, b, insertion_type))
+}
+
+/// Moves marker `marker_id` to `buf_id` at `charpos` (clamped to `[1, Z]`), or detaches if `buf_id == MARKER_NO_BUF`.
+pub fn BufferTable.set_marker(mut table: BufferTable, marker_id: u32, buf_id: u32, charpos: u64) -> Result<(), BufferError> {
+    if buf_id == editor.marker.MARKER_NO_BUF {
+        table.markers.set_pos(marker_id, editor.marker.MARKER_NO_BUF, 0, 0)
+        return .Ok(())
+    }
+    let bi = buf_id.to_u64()
+    if bi >= table.bufs.len() || !table.bufs[bi].alive {
+        return .Err(.DeadBuffer { id: buf_id })
+    }
+    let max_c = table.bufs[bi].gap.len_chars() + 1
+    let c = if charpos < 1 { 1 } else if charpos > max_c { max_c } else { charpos }
+    let b = table.bufs[bi].gap.charpos_to_bytepos_cached(c)
+    table.markers.set_pos(marker_id, buf_id, c, b)
+    .Ok(())
+}

@@ -1,0 +1,372 @@
+namespace editor.marker
+
+/// Sentinel `buf_id` for a detached marker (`marker-buffer` == `nil` in GNU Emacs).
+pub const MARKER_NO_BUF: u32 = 4294967295
+/// Sentinel `marker_id` for empty linked-list pointers and null marker handles.
+pub const MARKER_NONE: u32 = 4294967295
+
+/// Compact `@derive(Copy)` marker record matching GNU Emacs 32.0.50 `Lisp_Marker`.
+/// - `insertion_type == false` (`nil`): marker stays BEFORE text inserted at its exact position.
+/// - `insertion_type == true` (`t`): marker advances AFTER text inserted at its exact position.
+@derive(Copy, Eq, Show)
+pub struct Marker {
+    pub buf_id: u32
+    pub charpos: u64
+    pub bytepos: u64
+    pub insertion_type: bool
+    pub alive: bool
+}
+
+/// Dense marker slab (`Vec<Marker>` + `Vec<u32>` freelist) with O(1) per-buffer
+/// intrusive index chains so `on_insert`, `on_delete`, and `on_kill_buffer` touch
+/// ONLY markers attached to the affected buffer (0 work when a buffer has 0 markers).
+pub struct MarkerPool {
+    pub markers: Vec<Marker>
+    freelist: Vec<u32>
+    buf_head: Vec<u32>
+    prev: Vec<u32>
+    next: Vec<u32>
+}
+
+pub fn MarkerPool.new() -> MarkerPool {
+    MarkerPool.with_capacity(64)
+}
+
+pub fn MarkerPool.with_capacity(cap: u64) -> MarkerPool {
+    MarkerPool {
+        markers: Vec.with_capacity(cap),
+        freelist: Vec.new(),
+        buf_head: Vec.with_capacity(16),
+        prev: Vec.with_capacity(cap),
+        next: Vec.with_capacity(cap),
+    }
+}
+
+priv fn ensure_buf_head(mut p: MarkerPool, buf_id: u32) {
+    let bi = buf_id.to_u64()
+    if bi >= p.buf_head.len() {
+        let add = bi + 1 - p.buf_head.len()
+        p.buf_head.reserve(add)
+        for _ in 0..add {
+            p.buf_head.push(MARKER_NONE)
+        }
+    }
+}
+
+priv fn link_marker(mut p: MarkerPool, id: u32, buf_id: u32) {
+    if buf_id == MARKER_NO_BUF { return }
+    ensure_buf_head(mut p, buf_id)
+    let bi = buf_id.to_u64()
+    let mi = id.to_u64()
+    let head = p.buf_head[bi]
+    p.prev[mi] = MARKER_NONE
+    p.next[mi] = head
+    if head != MARKER_NONE {
+        p.prev[head.to_u64()] = id
+    }
+    p.buf_head[bi] = id
+}
+
+priv fn unlink_marker(mut p: MarkerPool, id: u32) {
+    let mi = id.to_u64()
+    let old_buf = p.markers[mi].buf_id
+    if old_buf == MARKER_NO_BUF { return }
+    let bi = old_buf.to_u64()
+    let pr = p.prev[mi]
+    let nx = p.next[mi]
+    if pr != MARKER_NONE {
+        p.next[pr.to_u64()] = nx
+    } else if bi < p.buf_head.len() && p.buf_head[bi] == id {
+        p.buf_head[bi] = nx
+    }
+    if nx != MARKER_NONE {
+        p.prev[nx.to_u64()] = pr
+    }
+    p.prev[mi] = MARKER_NONE
+    p.next[mi] = MARKER_NONE
+}
+
+/// Allocates a new live marker. If `buf_id == MARKER_NO_BUF`, allocates a detached marker.
+pub fn MarkerPool.alloc(mut p: MarkerPool, buf_id: u32, charpos: u64, bytepos: u64, insertion_type: bool) -> u32 {
+    let c = if buf_id == MARKER_NO_BUF { 0 } else { charpos }
+    let b = if buf_id == MARKER_NO_BUF { 0 } else { bytepos }
+    let m = Marker {
+        buf_id: buf_id,
+        charpos: c,
+        bytepos: b,
+        insertion_type: insertion_type,
+        alive: true,
+    }
+    let id = if !p.freelist.is_empty() {
+        let slot = p.freelist.pop() ?? 0
+        let si = slot.to_u64()
+        p.markers[si] = m
+        p.prev[si] = MARKER_NONE
+        p.next[si] = MARKER_NONE
+        slot
+    } else {
+        let slot = p.markers.len().to_u32()
+        p.markers.push(m)
+        p.prev.push(MARKER_NONE)
+        p.next.push(MARKER_NONE)
+        slot
+    }
+    if buf_id != MARKER_NO_BUF {
+        link_marker(mut p, id, buf_id)
+    }
+    id
+}
+
+/// Allocates an empty detached marker (matching Emacs `(make-marker)`).
+pub fn MarkerPool.alloc_empty(mut p: MarkerPool) -> u32 {
+    p.alloc(MARKER_NO_BUF, 0, 0, false)
+}
+
+/// Frees a marker slot and unlinks it from any buffer chain.
+pub fn MarkerPool.free(mut p: MarkerPool, id: u32) {
+    let mi = id.to_u64()
+    if mi >= p.markers.len() || !p.markers[mi].alive { return }
+    unlink_marker(mut p, id)
+    p.markers[mi] = Marker {
+        buf_id: MARKER_NO_BUF,
+        charpos: 0,
+        bytepos: 0,
+        insertion_type: false,
+        alive: false,
+    }
+    p.freelist.push(id)
+}
+
+/// Returns a copy of `Marker` at `id` (or a dead detached sentinel if out of range).
+@inline(always)
+pub fn MarkerPool.get(p: MarkerPool, id: u32) -> Marker {
+    let mi = id.to_u64()
+    if mi >= p.markers.len() {
+        return Marker {
+            buf_id: MARKER_NO_BUF,
+            charpos: 0,
+            bytepos: 0,
+            insertion_type: false,
+            alive: false,
+        }
+    }
+    p.markers[mi]
+}
+
+/// Relocates marker `id` to `(buf_id, charpos, bytepos)` or detaches if `buf_id == MARKER_NO_BUF`.
+pub fn MarkerPool.set_pos(mut p: MarkerPool, id: u32, buf_id: u32, charpos: u64, bytepos: u64) {
+    let mi = id.to_u64()
+    if mi >= p.markers.len() || !p.markers[mi].alive { return }
+    let old_buf = p.markers[mi].buf_id
+    if old_buf != buf_id {
+        unlink_marker(mut p, id)
+        p.markers[mi].buf_id = buf_id
+        if buf_id != MARKER_NO_BUF {
+            link_marker(mut p, id, buf_id)
+        }
+    }
+    if buf_id == MARKER_NO_BUF {
+        p.markers[mi].charpos = 0
+        p.markers[mi].bytepos = 0
+    } else {
+        p.markers[mi].charpos = charpos
+        p.markers[mi].bytepos = bytepos
+    }
+}
+
+pub fn MarkerPool.set_insertion_type(mut p: MarkerPool, id: u32, insertion_type: bool) {
+    let mi = id.to_u64()
+    if mi < p.markers.len() && p.markers[mi].alive {
+        p.markers[mi].insertion_type = insertion_type
+    }
+}
+
+@inline(always)
+pub fn MarkerPool.insertion_type(p: MarkerPool, id: u32) -> bool {
+    let mi = id.to_u64()
+    if mi < p.markers.len() && p.markers[mi].alive {
+        p.markers[mi].insertion_type
+    } else {
+        false
+    }
+}
+
+@inline(always)
+pub fn MarkerPool.is_attached(p: MarkerPool, id: u32) -> bool {
+    let mi = id.to_u64()
+    mi < p.markers.len() && p.markers[mi].alive && p.markers[mi].buf_id != MARKER_NO_BUF
+}
+
+@inline(always)
+pub fn MarkerPool.buf_id(p: MarkerPool, id: u32) -> u32 {
+    let mi = id.to_u64()
+    if mi < p.markers.len() && p.markers[mi].alive {
+        p.markers[mi].buf_id
+    } else {
+        MARKER_NO_BUF
+    }
+}
+
+@inline(always)
+pub fn MarkerPool.charpos(p: MarkerPool, id: u32) -> u64 {
+    let mi = id.to_u64()
+    if mi < p.markers.len() && p.markers[mi].alive {
+        p.markers[mi].charpos
+    } else {
+        0
+    }
+}
+
+@inline(always)
+pub fn MarkerPool.bytepos(p: MarkerPool, id: u32) -> u64 {
+    let mi = id.to_u64()
+    if mi < p.markers.len() && p.markers[mi].alive {
+        p.markers[mi].bytepos
+    } else {
+        0
+    }
+}
+
+/// 1:1 GNU Emacs `adjust_markers_for_insert` (see `emacs/src/insdel.c`).
+/// - Markers strictly after `byte_pos` always advance by `(n_bytes, n_chars)`.
+/// - Markers at exact `byte_pos` advance iff `insertion_type == true` or `before_markers == true`.
+@overflow(wrap)
+priv fn on_insert_impl(mut p: MarkerPool, buf_id: u32, byte_pos: u64, n_bytes: u64, n_chars: u64, before_markers: bool) {
+    let bi = buf_id.to_u64()
+    if bi >= p.buf_head.len() { return }
+    let cur = p.buf_head[bi]
+    while cur != MARKER_NONE {
+        let mi = cur.to_u64()
+        let mb = p.markers[mi].bytepos
+        if mb == byte_pos {
+            if p.markers[mi].insertion_type || before_markers {
+                p.markers[mi].bytepos = mb + n_bytes
+                p.markers[mi].charpos += n_chars
+            }
+        } else if mb > byte_pos {
+            p.markers[mi].bytepos = mb + n_bytes
+            p.markers[mi].charpos += n_chars
+        }
+        cur = p.next[mi]
+    }
+}
+
+/// Adjusts markers in `buf_id` after inserting `(n_bytes, n_chars)` at `byte_pos`.
+@inline(always)
+pub fn MarkerPool.on_insert(mut p: MarkerPool, buf_id: u32, byte_pos: u64, n_bytes: u64, n_chars: u64) {
+    on_insert_impl(mut p, buf_id, byte_pos, n_bytes, n_chars, false)
+}
+
+/// Adjusts markers in `buf_id` for `insert-before-markers` (advances even `insertion_type == false` markers at `byte_pos`).
+@inline(always)
+pub fn MarkerPool.on_insert_before_markers(mut p: MarkerPool, buf_id: u32, byte_pos: u64, n_bytes: u64, n_chars: u64) {
+    on_insert_impl(mut p, buf_id, byte_pos, n_bytes, n_chars, true)
+}
+
+/// 1:1 GNU Emacs `adjust_markers_for_delete` (see `emacs/src/insdel.c`).
+/// - Markers strictly after `b_to` shift left by `(b_to - b_from, c_to - c_from)`.
+/// - Markers in `(b_from, b_to]` collapse to `(b_from, c_from)`.
+/// - Markers at or before `b_from` stay unchanged.
+@overflow(wrap)
+pub fn MarkerPool.on_delete(mut p: MarkerPool, buf_id: u32, b_from: u64, b_to: u64, c_from: u64, c_to: u64) {
+    let bi = buf_id.to_u64()
+    if bi >= p.buf_head.len() { return }
+    let del_bytes = b_to - b_from
+    let del_chars = c_to - c_from
+    let cur = p.buf_head[bi]
+    while cur != MARKER_NONE {
+        let mi = cur.to_u64()
+        let mb = p.markers[mi].bytepos
+        if mb > b_to {
+            p.markers[mi].bytepos = mb - del_bytes
+            p.markers[mi].charpos -= del_chars
+        } else if mb > b_from {
+            p.markers[mi].bytepos = b_from
+            p.markers[mi].charpos = c_from
+        }
+        cur = p.next[mi]
+    }
+}
+
+/// Detaches all markers belonging to killed buffer `buf_id` (`buf_id = MARKER_NO_BUF`),
+/// leaving marker handles alive-but-detached 1:1 with GNU Emacs `kill-buffer`.
+pub fn MarkerPool.on_kill_buffer(mut p: MarkerPool, buf_id: u32) {
+    let bi = buf_id.to_u64()
+    if bi >= p.buf_head.len() { return }
+    let cur = p.buf_head[bi]
+    p.buf_head[bi] = MARKER_NONE
+    while cur != MARKER_NONE {
+        let mi = cur.to_u64()
+        let nxt = p.next[mi]
+        p.markers[mi].buf_id = MARKER_NO_BUF
+        p.markers[mi].charpos = 0
+        p.markers[mi].bytepos = 0
+        p.prev[mi] = MARKER_NONE
+        p.next[mi] = MARKER_NONE
+        cur = nxt
+    }
+}
+
+/// Recomputes and aligns both `charpos` and `bytepos` for all markers attached to `buf_id`
+/// (used after `set-buffer-multibyte` or rare raw-byte boundary merges/splits).
+pub fn MarkerPool.resync_charpos(mut p: MarkerPool, buf_id: u32, gap: editor.gap.GapBuf) {
+    let bi = buf_id.to_u64()
+    if bi >= p.buf_head.len() { return }
+    let cur = p.buf_head[bi]
+    while cur != MARKER_NONE {
+        let mi = cur.to_u64()
+        let mb = p.markers[mi].bytepos
+        let al = gap.advance_to_char_boundary(mb)
+        p.markers[mi].charpos = al.0
+        p.markers[mi].bytepos = al.1
+        cur = p.next[mi]
+    }
+}
+
+/// Returns the first marker ID attached to `buf_id`, or `MARKER_NONE`.
+@inline(always)
+pub fn MarkerPool.first_for_buffer(p: MarkerPool, buf_id: u32) -> u32 {
+    let bi = buf_id.to_u64()
+    if bi >= p.buf_head.len() { return MARKER_NONE }
+    p.buf_head[bi]
+}
+
+/// Returns the next marker ID in the same buffer chain after `id`, or `MARKER_NONE`.
+@inline(always)
+pub fn MarkerPool.next_marker(p: MarkerPool, id: u32) -> u32 {
+    let mi = id.to_u64()
+    if mi >= p.next.len() { return MARKER_NONE }
+    p.next[mi]
+}
+
+/// Updates only `charpos` for a live marker (used when resyncing charpos from bytepos).
+@inline(always)
+pub fn MarkerPool.set_charpos(mut p: MarkerPool, id: u32, charpos: u64) {
+    let mi = id.to_u64()
+    if mi < p.markers.len() && p.markers[mi].alive {
+        p.markers[mi].charpos = charpos
+    }
+}
+
+/// Updates both `charpos` and `bytepos` for a live marker (character-boundary alignment).
+@inline(always)
+pub fn MarkerPool.set_char_and_byte(mut p: MarkerPool, id: u32, charpos: u64, bytepos: u64) {
+    let mi = id.to_u64()
+    if mi < p.markers.len() && p.markers[mi].alive {
+        p.markers[mi].charpos = charpos
+        p.markers[mi].bytepos = bytepos
+    }
+}
+
+/// Counts live markers currently attached to `buf_id`.
+pub fn MarkerPool.buffer_marker_count(p: MarkerPool, buf_id: u32) -> u64 {
+    let bi = buf_id.to_u64()
+    if bi >= p.buf_head.len() { return 0 }
+    let cur = p.buf_head[bi]
+    let cnt: u64 = 0
+    while cur != MARKER_NONE {
+        cnt += 1
+        cur = p.next[cur.to_u64()]
+    }
+    cnt
+}

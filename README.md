@@ -52,10 +52,10 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `fns.c` | 100% |
 | `floatfns.c` | 100% |
 | `bignum.c` | 100% |
-| `editfns.c` | 60% |
+| `editfns.c` | 85% |
 | `ert.el` | 100% |
-| `buffer.c` | 50% |
-| `marker.c` | 50% |
+| `buffer.c` | 100% |
+| `marker.c` | 100% |
 | `intervals.c` | 50% |
 | `itree.c` | 50% |
 | `undo.c` | 50% |
@@ -86,7 +86,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **31%** |
+| **Summary readiness** | **35%** |
 
 ---
 
@@ -121,6 +121,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `lread.c` | `load range.el` (468 loc) | 50 loads (per op) | 319,000 | **36,000** | **8.8×** |
 | `emacs.c` | `--batch` cold start | 1 run | 14,957,000 | **278,000** | **53.8×** |
 | `ert.el` | `floatfns-tests.el` (29 ERT) | full run | 36,840,000 | **1,324,000** | **27.8×** |
+| `buffer.c` | `insert` + `delete-region` | 1M bytes + 100k del | 37,712,000 | **3,186,000** | **11.8×** |
+| `buffer.c` | `forward-line` + `goto-char` | 200k lines | 12,423,000 | **1,314,000** | **9.5×** |
+| `editfns.c` | `save-excursion` | 100k ops | 2,743,000 | **1,098,000** | **2.5×** |
 
 ### Memory (post-GC RSS)
 
