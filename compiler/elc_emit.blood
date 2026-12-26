@@ -1,0 +1,699 @@
+namespace compiler.elc_emit
+
+// GNU Emacs 32.0.50 `.elc` File Formatter & Atomic Writer:
+// - Emits 100% valid GNU Emacs 32.0.50 `.elc` headers (`;ELC\x17\x00\x00\x00\n`,
+//   `;;; Compiled by Bloodmacs`, `;;; in Emacs version 32.0.50` matching Emacs `lread.c`
+//   `Vbytecomp_version_regexp`), unibyte bytecode strings, `(byte-code ...)` forms,
+//   `#[arglist bytecode constants maxdepth ...]` closures, and `#@N` lazy docstrings.
+// - `write_elc_atomic`: writes to sibling `.BASENAME.tmp`, fsyncs with `SyncMode.Stable`,
+//   closes via linear `Fd`, and atomically renames over `dest_path`. On any error, removes
+//   `.tmp` via `errdefer` and NEVER corrupts an existing `.elc`.
+
+/// Standard modern Emacs `.elc` format version byte (`23` = `0x17`, `>= 22` UTF-8 format).
+pub const ELC_FORMAT_VERSION: u8 = 23u8
+
+// =========================================================================
+// Header & Bytecode String Formatting (1:1 GNU Emacs 32.0.50 lread.c)
+// =========================================================================
+
+/// Emits the standard GNU Emacs 32.0.50 `.elc` header into `out`.
+/// Includes `;;; in Emacs version 32.0.50` so GNU Emacs 32 `safe_to_load_version`
+/// (`Vbytecomp_version_regexp`) accepts the file natively without warnings or errors.
+pub fn emit_elc_header(mut out: std.bytes.Bytes, optimized: bool) {
+    out.push_str(";ELC")
+    out.push_byte(ELC_FORMAT_VERSION)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte('\n')
+    out.push_str(";;; Compiled by Bloodmacs\n")
+    out.push_str(";;; in Emacs version 32.0.50\n")
+    if optimized {
+        out.push_str(";;; with all optimizations.\n\n")
+    } else {
+        out.push_str(";;; without optimization.\n\n")
+    }
+}
+
+@overflow(wrap)
+priv fn push_octal3(mut out: std.bytes.Bytes, b: u8) {
+    let z: u8 = '0'
+    out.push_byte('\\')
+    out.push_byte(z + ((b >> 6) & 7u8))
+    out.push_byte(z + ((b >> 3) & 7u8))
+    out.push_byte(z + (b & 7u8))
+}
+
+/// Emits a raw unibyte bytecode string literal `"..."` readable 1:1 by GNU Emacs 32 and Bloodmacs.
+/// Escapes `"` and `\` directly, emits printable ASCII `32..=126` verbatim, and 3-digit octal-escapes
+/// all control bytes `< 32`, DEL (`127`), and high bytes `>= 128` so unibyte bytes are preserved
+/// losslessly with zero ambiguity against adjacent ASCII digits.
+pub fn emit_bytecode_string(code: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let n = code.len()
+    for i in 0..n {
+        let b = code[i]
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b >= 32u8 && b <= 126u8 {
+            out.push_byte(b)
+        } else {
+            push_octal3(mut out, b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn elc_print_opts() -> runtime.printer.PrintOpts {
+    runtime.printer.PrintOpts {
+        escape: true,
+        circle: true,
+        level: -1,
+        length: -1,
+    }
+}
+
+priv fn valid_utf8_len_elc(bs: [u8], pos: u64) -> u64 {
+    let n = bs.len()
+    let b0 = bs[pos]
+    if b0 < 128u8 { return 1 }
+    if b0 >= 194u8 && b0 <= 223u8 && pos + 1 < n {
+        if (bs[pos + 1] & 192u8) == 128u8 { return 2 }
+    } else if b0 >= 224u8 && b0 <= 239u8 && pos + 2 < n {
+        let b1 = bs[pos + 1]
+        let b2 = bs[pos + 2]
+        if (b1 & 192u8) == 128u8 && (b2 & 192u8) == 128u8 {
+            if !(b0 == 224u8 && b1 < 160u8) && !(b0 == 237u8 && b1 >= 160u8) { return 3 }
+        }
+    } else if b0 >= 240u8 && b0 <= 244u8 && pos + 3 < n {
+        let b1 = bs[pos + 1]
+        let b2 = bs[pos + 2]
+        let b3 = bs[pos + 3]
+        if (b1 & 192u8) == 128u8 && (b2 & 192u8) == 128u8 && (b3 & 192u8) == 128u8 {
+            if !(b0 == 240u8 && b1 < 144u8) && !(b0 == 244u8 && b1 >= 144u8) { return 4 }
+        }
+    }
+    0
+}
+
+/// Emits a multibyte string literal suitable for UTF-8 `.elc` v23 output:
+/// escapes `"` and `\`, 3-digit octal-escapes all control bytes `< 32`, DEL (`127`),
+/// and raw/invalid Emacs bytes `>= 128`, while preserving valid UTF-8 characters verbatim.
+@overflow(wrap)
+priv fn emit_elc_multibyte_string(bs: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        let c = bs[i]
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+            i += 1
+        } else if c < 32u8 || c == 127u8 {
+            push_octal3(mut out, c)
+            i += 1
+        } else if c >= 128u8 {
+            // Decode Emacs internal overlong raw-byte representation (`0xC0/0xC1 + 0x80..0xBF`)
+            if (c == 192u8 || c == 193u8) && i + 1 < n {
+                let b1 = bs[i + 1]
+                if (b1 & 192u8) == 128u8 {
+                    let raw = (128u32 | ((c & 1u8).to_u32() << 6) | (b1 & 63u8).to_u32()).to_u8()
+                    push_octal3(mut out, raw)
+                    i += 2
+                    continue
+                }
+            }
+            let ulen = valid_utf8_len_elc(bs, i)
+            if ulen > 0 {
+                out.push_bytes(bs[i..(i + ulen)])
+                i += ulen
+            } else {
+                push_octal3(mut out, c)
+                i += 1
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.push_byte('"')
+}
+
+priv const ELC_TASK_VAL: u8 = 0
+priv const ELC_TASK_LIST_TAIL: u8 = 1
+priv const ELC_TASK_SEQ_NEXT: u8 = 2
+priv const ELC_TASK_EMIT_BYTE: u8 = 3
+
+@derive(Copy)
+priv struct ElcPrintTask {
+    kind: u8
+    extra: u8
+    is_closure: bool
+    v: u64
+    idx: u64
+}
+
+@inline(always)
+priv fn elc_is_container(vm: runtime.gc.Vm, v: u64) -> bool {
+    if runtime.value.is_cons(v) {
+        return runtime.value.as_cons_idx(v) < vm.cons.len()
+    }
+    if runtime.value.is_veclike(v) {
+        let i = runtime.value.as_idx(v)
+        if i < vm.veclikes.len() {
+            let k = runtime.pool.veclike_kind(vm.veclikes[i])
+            return k == .Vector || k == .Record || k == .Closure
+        }
+    }
+    false
+}
+
+@inline(always)
+priv fn elc_seq_len(vm: runtime.gc.Vm, v: u64) -> u64 {
+    let idx = runtime.value.as_idx(v)
+    if idx >= vm.veclikes.len() { return 0 }
+    match vm.veclikes[idx] {
+        .Vector(elems) => elems.len(),
+        .Record(elems) => elems.len(),
+        .Closure(elems) => elems.len(),
+        _ => 0,
+    }
+}
+
+@inline(always)
+priv fn elc_seq_elem(vm: runtime.gc.Vm, v: u64, pos: u64) -> u64 {
+    let idx = runtime.value.as_idx(v)
+    if idx >= vm.veclikes.len() { return runtime.value.V_NIL }
+    match vm.veclikes[idx] {
+        .Vector(elems) => if pos < elems.len() { elems[pos] } else { runtime.value.V_NIL },
+        .Record(elems) => if pos < elems.len() { elems[pos] } else { runtime.value.V_NIL },
+        .Closure(elems) => if pos < elems.len() { elems[pos] } else { runtime.value.V_NIL },
+        _ => runtime.value.V_NIL,
+    }
+}
+
+/// Prints any non-container Lisp value in strict GNU Emacs 32 `.elc` syntax, ensuring
+/// unibyte strings (and forced bytecode strings) octal-escape all `< 32`, `127`, and `>= 128` bytes.
+priv fn try_emit_elc_leaf(
+    vm: runtime.gc.Vm,
+    v: u64,
+    force_bytecode_str: bool,
+    mut out: std.bytes.Bytes
+) -> bool {
+    if elc_is_container(vm, v) {
+        return false
+    }
+    if runtime.value.is_str(v) {
+        let idx = runtime.value.as_idx(v)
+        if idx < vm.strings.len() && vm.strings[idx].alive {
+            if force_bytecode_str || !vm.strings[idx].multibyte {
+                emit_bytecode_string(vm.strings[idx].bytes.view_of(), mut out)
+            } else {
+                emit_elc_multibyte_string(vm.strings[idx].bytes.view_of(), mut out)
+            }
+        } else {
+            out.push_str("#<dead-string>")
+        }
+        return true
+    }
+    runtime.printer.print_into(vm, v, elc_print_opts(), mut out)
+    true
+}
+
+priv fn collect_elc_circles(vm: runtime.gc.Vm, root: u64) -> Map<u64, u32> {
+    let seen: Map<u64, u32> = Map.new()
+    if !elc_is_container(vm, root) { return seen }
+    let work: Vec<u64> = Vec.with_capacity(64)
+    work.push(root)
+    while !work.is_empty() {
+        let v = work.pop() ?? break
+        if seen.lookup(v) is .Some(cnt) {
+            if cnt == 1 {
+                seen.insert(v, 2)
+            }
+            continue
+        }
+        seen.insert(v, 1)
+        if runtime.value.is_cons(v) {
+            let cur = v
+            while true {
+                let ci = runtime.value.as_cons_idx(cur)
+                if ci >= vm.cons.len() { break }
+                let cell = vm.cons[ci]
+                if elc_is_container(vm, cell.car) {
+                    work.reserve(1)
+                    work.push(cell.car)
+                }
+                let next = cell.cdr
+                if runtime.value.is_cons(next) {
+                    if runtime.value.as_cons_idx(next) >= vm.cons.len() { break }
+                    if seen.lookup(next) is .Some(cnt) {
+                        if cnt == 1 { seen.insert(next, 2) }
+                        break
+                    }
+                    seen.insert(next, 1)
+                    cur = next
+                    continue
+                }
+                if elc_is_container(vm, next) {
+                    work.reserve(1)
+                    work.push(next)
+                }
+                break
+            }
+        } else {
+            let len = elc_seq_len(vm, v)
+            let i = len
+            while i > 0 {
+                i -= 1
+                let elem = elc_seq_elem(vm, v, i)
+                if elc_is_container(vm, elem) {
+                    work.reserve(1)
+                    work.push(elem)
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// Emits a printed Lisp value suitable for `.elc` output (with `prin1` escaping, circle sharing,
+/// and strict octal-escaping of control bytes `< 32` and bytes `>= 128` inside nested `#[...]`
+/// bytecode strings and unibyte string constants — 100% valid GNU Emacs 32 `.elc` syntax!).
+pub fn emit_elc_value(vm: runtime.gc.Vm, v: u64, mut out: std.bytes.Bytes) {
+    if try_emit_elc_leaf(vm, v, false, mut out) {
+        return
+    }
+    let seen = collect_elc_circles(vm, v)
+    let emitted: Map<u64, u32> = Map.new()
+    let next_id: u32 = 1
+    let stack: Vec<ElcPrintTask> = Vec.with_capacity(64)
+    stack.push(ElcPrintTask { kind: ELC_TASK_VAL, extra: 0, is_closure: false, v: v, idx: 0 })
+
+    while !stack.is_empty() {
+        let task = stack.pop() ?? break
+        if task.kind == ELC_TASK_EMIT_BYTE {
+            out.push_byte(task.extra)
+            continue
+        }
+        if task.kind == ELC_TASK_SEQ_NEXT {
+            let len = elc_seq_len(vm, task.v)
+            let pos = task.idx
+            if pos >= len {
+                out.push_byte(task.extra)
+                continue
+            }
+            if pos > 0 { out.push_byte(' ') }
+            let elem = elc_seq_elem(vm, task.v, pos)
+            if pos + 1 < len {
+                stack.reserve(1)
+                stack.push(ElcPrintTask {
+                    kind: ELC_TASK_SEQ_NEXT,
+                    extra: task.extra,
+                    is_closure: task.is_closure,
+                    v: task.v,
+                    idx: pos + 1,
+                })
+            } else {
+                stack.reserve(1)
+                stack.push(ElcPrintTask {
+                    kind: ELC_TASK_EMIT_BYTE,
+                    extra: task.extra,
+                    is_closure: false,
+                    v: 0,
+                    idx: 0,
+                })
+            }
+            // Slot 1 of any `#[...]` closure is ALWAYS a unibyte bytecode string!
+            let force_bc = task.is_closure && pos == 1
+            if !try_emit_elc_leaf(vm, elem, force_bc, mut out) {
+                stack.reserve(1)
+                stack.push(ElcPrintTask { kind: ELC_TASK_VAL, extra: 0, is_closure: false, v: elem, idx: 0 })
+            }
+            continue
+        }
+        if task.kind == ELC_TASK_LIST_TAIL {
+            let cdr = task.v
+            if cdr == runtime.value.V_NIL {
+                out.push_byte(')')
+                continue
+            }
+            if runtime.value.is_cons(cdr) {
+                let ci = runtime.value.as_cons_idx(cdr)
+                if ci >= vm.cons.len() {
+                    out.push_str(" . #<dead-cons>)")
+                    continue
+                }
+                let is_shared = match seen.lookup(cdr) {
+                    .Some(cnt) => cnt >= 2,
+                    .None => false,
+                }
+                if is_shared {
+                    out.push_str(" . ")
+                    stack.reserve(2)
+                    stack.push(ElcPrintTask { kind: ELC_TASK_EMIT_BYTE, extra: ')', is_closure: false, v: 0, idx: 0 })
+                    stack.push(ElcPrintTask { kind: ELC_TASK_VAL, extra: 0, is_closure: false, v: cdr, idx: 0 })
+                    continue
+                }
+                let cell = vm.cons[ci]
+                out.push_byte(' ')
+                let next_cdr = cell.cdr
+                if next_cdr == runtime.value.V_NIL {
+                    stack.reserve(1)
+                    stack.push(ElcPrintTask { kind: ELC_TASK_EMIT_BYTE, extra: ')', is_closure: false, v: 0, idx: 0 })
+                } else {
+                    stack.reserve(1)
+                    stack.push(ElcPrintTask { kind: ELC_TASK_LIST_TAIL, extra: 0, is_closure: false, v: next_cdr, idx: 0 })
+                }
+                if !try_emit_elc_leaf(vm, cell.car, false, mut out) {
+                    stack.reserve(1)
+                    stack.push(ElcPrintTask { kind: ELC_TASK_VAL, extra: 0, is_closure: false, v: cell.car, idx: 0 })
+                }
+                continue
+            }
+            out.push_str(" . ")
+            stack.reserve(1)
+            stack.push(ElcPrintTask { kind: ELC_TASK_EMIT_BYTE, extra: ')', is_closure: false, v: 0, idx: 0 })
+            if !try_emit_elc_leaf(vm, cdr, false, mut out) {
+                stack.reserve(1)
+                stack.push(ElcPrintTask { kind: ELC_TASK_VAL, extra: 0, is_closure: false, v: cdr, idx: 0 })
+            }
+            continue
+        }
+
+        // ELC_TASK_VAL
+        let cur = task.v
+        while true {
+            if try_emit_elc_leaf(vm, cur, false, mut out) {
+                break
+            }
+            let is_shared = match seen.lookup(cur) {
+                .Some(cnt) => cnt >= 2,
+                .None => false,
+            }
+            if is_shared {
+                if emitted.lookup(cur) is .Some(id) {
+                    out.push_byte('#')
+                    out.push_u64(id.to_u64())
+                    out.push_byte('#')
+                    break
+                }
+                let id = next_id
+                next_id += 1
+                emitted.insert(cur, id)
+                out.push_byte('#')
+                out.push_u64(id.to_u64())
+                out.push_byte('=')
+            }
+            if runtime.value.is_cons(cur) {
+                let ci = runtime.value.as_cons_idx(cur)
+                let cell = vm.cons[ci]
+                out.push_byte('(')
+                let next_cdr = cell.cdr
+                if next_cdr == runtime.value.V_NIL {
+                    stack.reserve(1)
+                    stack.push(ElcPrintTask { kind: ELC_TASK_EMIT_BYTE, extra: ')', is_closure: false, v: 0, idx: 0 })
+                } else {
+                    stack.reserve(1)
+                    stack.push(ElcPrintTask { kind: ELC_TASK_LIST_TAIL, extra: 0, is_closure: false, v: next_cdr, idx: 0 })
+                }
+                cur = cell.car
+                continue
+            }
+            let vi = runtime.value.as_idx(cur)
+            let kind = runtime.pool.veclike_kind(vm.veclikes[vi])
+            let close_ch: u8 = ']'
+            let is_cl = false
+            if kind == .Vector {
+                out.push_byte('[')
+            } else if kind == .Record {
+                out.push_str("#s(")
+                close_ch = ')'
+            } else {
+                out.push_str("#[")
+                is_cl = true
+            }
+            let len = elc_seq_len(vm, cur)
+            if len == 0 {
+                out.push_byte(close_ch)
+                break
+            }
+            if len > 1 {
+                stack.reserve(1)
+                stack.push(ElcPrintTask {
+                    kind: ELC_TASK_SEQ_NEXT,
+                    extra: close_ch,
+                    is_closure: is_cl,
+                    v: cur,
+                    idx: 1,
+                })
+            } else {
+                stack.reserve(1)
+                stack.push(ElcPrintTask {
+                    kind: ELC_TASK_EMIT_BYTE,
+                    extra: close_ch,
+                    is_closure: false,
+                    v: 0,
+                    idx: 0,
+                })
+            }
+            cur = elc_seq_elem(vm, cur, 0)
+        }
+    }
+}
+
+/// Emits a constants vector `[c0 c1 ...]` for a `(byte-code ...)` form or `#[...]` closure literal.
+pub fn emit_constants_vector(vm: runtime.gc.Vm, constants: [u64], mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    let n = constants.len()
+    for i in 0..n {
+        if i > 0 { out.push_byte(' ') }
+        emit_elc_value(vm, constants[i], mut out)
+    }
+    out.push_byte(']')
+}
+
+/// Emits a top-level `(byte-code "..." [...] maxdepth)\n` form into `out`.
+pub fn emit_byte_code_form(
+    vm: runtime.gc.Vm,
+    compiled: compiler.codegen.CompiledBytecode,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("(byte-code ")
+    emit_bytecode_string(compiled.code.view_of(), mut out)
+    out.push_byte(' ')
+    emit_constants_vector(vm, compiled.constants.view_of(), mut out)
+    out.push_byte(' ')
+    out.push_u64(compiled.maxdepth.to_u64())
+    out.push_str(")\n")
+}
+
+/// Emits a GNU Emacs 32 compiled closure literal `#[arglist bytecode constants maxdepth [doc [interactive]]]`.
+pub fn emit_closure_literal(
+    vm: runtime.gc.Vm,
+    argspec: u64,
+    compiled: compiler.codegen.CompiledBytecode,
+    doc: Option<u64>,
+    interactive: Option<u64>,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("#[")
+    emit_elc_value(vm, argspec, mut out)
+    out.push_byte(' ')
+    emit_bytecode_string(compiled.code.view_of(), mut out)
+    out.push_byte(' ')
+    emit_constants_vector(vm, compiled.constants.view_of(), mut out)
+    out.push_byte(' ')
+    out.push_u64(compiled.maxdepth.to_u64())
+    if interactive is .Some(inter_val) {
+        out.push_byte(' ')
+        emit_elc_value(vm, doc ?? runtime.value.V_NIL, mut out)
+        out.push_byte(' ')
+        emit_elc_value(vm, inter_val, mut out)
+    } else if doc is .Some(doc_val) {
+        out.push_byte(' ')
+        emit_elc_value(vm, doc_val, mut out)
+    }
+    out.push_byte(']')
+}
+
+/// Emits a top-level `(defalias 'fn #[...])\n` form for a byte-compiled function definition.
+pub fn emit_defalias_form(
+    vm: runtime.gc.Vm,
+    fn_sym: u64,
+    argspec: u64,
+    compiled: compiler.codegen.CompiledBytecode,
+    doc: Option<u64>,
+    interactive: Option<u64>,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("(defalias '")
+    emit_elc_value(vm, fn_sym, mut out)
+    out.push_byte(' ')
+    emit_closure_literal(vm, argspec, compiled, doc, interactive, mut out)
+    out.push_str(")\n")
+}
+
+/// Emits an arbitrary top-level Elisp form followed by newline (e.g., `(provide 'foo)`).
+pub fn emit_raw_form(vm: runtime.gc.Vm, form: u64, mut out: std.bytes.Bytes) {
+    emit_elc_value(vm, form, mut out)
+    out.push_byte('\n')
+}
+
+/// Emits a GNU Emacs `#@LEN <escaped-doc>\x1f\n` lazy docstring comment into `out`.
+/// Escapes `\x01` -> `\x01\x01`, `\x00` -> `\x010`, `\x1f` -> `\x01_` (1:1 `doc.c` `get_doc_string`).
+/// Returns the byte offset of the docstring payload inside the `.elc` stream for `(#$ . OFFSET)`.
+pub fn emit_lazy_docstring_comment(doc: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let escaped = std.bytes.Bytes.with_capacity(doc.len() + 8)
+    for i in 0..doc.len() {
+        let b = doc[i]
+        if b == 1u8 {
+            escaped.push_byte(1u8)
+            escaped.push_byte(1u8)
+        } else if b == 0u8 {
+            escaped.push_byte(1u8)
+            escaped.push_byte('0')
+        } else if b == 31u8 {
+            escaped.push_byte(1u8)
+            escaped.push_byte('_')
+        } else {
+            escaped.push_byte(b)
+        }
+    }
+    let esc_view = escaped.view_of()
+    // Length covers: leading ' ' (1) + escaped bytes + trailing '\x1f' (1).
+    let skip_len = esc_view.len() + 2
+    out.push_str("#@")
+    out.push_u64(skip_len)
+    out.push_byte(' ')
+    let doc_offset = out.len()
+    out.push_bytes(esc_view)
+    out.push_byte(31u8)
+    out.push_byte('\n')
+    doc_offset
+}
+
+/// Emits a lazy docstring reference `(#$ . OFFSET)` into `out`.
+pub fn emit_lazy_docstring_ref(offset: u64, mut out: std.bytes.Bytes) {
+    out.push_str("(#$$ . ")
+    out.push_u64(offset)
+    out.push_byte(')')
+}
+
+// =========================================================================
+// High-Level `.elc` Stream Builder
+// =========================================================================
+
+pub struct ElcEmitter {
+    buf: std.bytes.Bytes
+}
+
+pub fn ElcEmitter.new(optimized: bool) -> ElcEmitter {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    emit_elc_header(mut buf, optimized)
+    ElcEmitter { buf: buf }
+}
+
+pub fn ElcEmitter.add_byte_code(
+    mut em: ElcEmitter,
+    vm: runtime.gc.Vm,
+    compiled: compiler.codegen.CompiledBytecode,
+) {
+    emit_byte_code_form(vm, compiled, mut em.buf)
+}
+
+pub fn ElcEmitter.add_defalias(
+    mut em: ElcEmitter,
+    vm: runtime.gc.Vm,
+    fn_sym: u64,
+    argspec: u64,
+    compiled: compiler.codegen.CompiledBytecode,
+    doc: Option<u64>,
+    interactive: Option<u64>,
+) {
+    emit_defalias_form(vm, fn_sym, argspec, compiled, doc, interactive, mut em.buf)
+}
+
+pub fn ElcEmitter.add_raw_form(mut em: ElcEmitter, vm: runtime.gc.Vm, form: u64) {
+    emit_raw_form(vm, form, mut em.buf)
+}
+
+pub fn ElcEmitter.add_lazy_docstring(mut em: ElcEmitter, doc: [u8]) -> u64 {
+    emit_lazy_docstring_comment(doc, mut em.buf)
+}
+
+pub fn ElcEmitter.bytes_view(em: ElcEmitter) -> [u8] {
+    em.buf.view_of()
+}
+
+pub fn ElcEmitter.finish(move em: ElcEmitter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move em.buf)
+}
+
+/// Convenience helper: formats a complete `.elc` file containing a single `(byte-code ...)` form.
+pub fn format_single_bytecode_elc(
+    vm: runtime.gc.Vm,
+    compiled: compiler.codegen.CompiledBytecode,
+    optimized: bool,
+) -> Vec<u8> {
+    let em = ElcEmitter.new(optimized)
+    em.add_byte_code(vm, compiled)
+    ElcEmitter.finish(move em)
+}
+
+// =========================================================================
+// Atomic `.elc` File Writer (`tmp + fsync + rename`, errdefer cleanup)
+// =========================================================================
+
+/// Computes a sibling temporary path `.BASENAME.tmp` in the exact same directory as `dest_path`
+/// so POSIX `rename(2)` is guaranteed atomic on the same filesystem.
+priv fn sibling_tmp_path(dest_path: str) -> str {
+    let raw: [u8] = dest_path
+    let n = raw.len()
+    let last_slash: i64 = -1
+    for i in 0..n {
+        if raw[i] == '/' {
+            last_slash = i.to_i64()
+        }
+    }
+    if last_slash >= 0 {
+        let split = (last_slash + 1).to_u64()
+        let dir: view str = dest_path[0..split]
+        let base: view str = dest_path[split..n]
+        "${dir}.${base}.tmp"
+    } else {
+        ".${dest_path}.tmp"
+    }
+}
+
+/// Best-effort removal of a temporary file during error unwinding.
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+/// Writes `data` completely to open linear `fd`, syncs durably, and closes `fd` cleanly.
+priv fn write_sync_and_close(move fd: std.os.Fd, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+priv fn write_elc_atomic_inner(dest_path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = sibling_tmp_path(dest_path)
+    let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.Truncate)?
+    errdefer remove_quiet(tmp)
+    write_sync_and_close(move fd, data)?
+    std.sys.Fs.rename(tmp, dest_path)?
+}
+
+/// Atomically writes `.elc` bytes to `dest_path` via a sibling `.tmp` file, durable sync,
+/// and atomic rename. On any I/O failure (read-only directory, ENOSPC, permission error),
+/// removes `.tmp` and guarantees any existing `dest_path` remains untouched and uncorrupted.
+pub fn write_elc_atomic(dest_path: str, data: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    try write_elc_atomic_inner(dest_path, data)
+}

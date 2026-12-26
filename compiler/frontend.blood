@@ -1,0 +1,2143 @@
+namespace compiler.frontend
+
+// Native Elisp compiler frontend (ZERO buffer dependency — reads `.el` directly from `[u8]` via `runtime.reader`!):
+// - Detects `-*- lexical-binding: t -*-` header cookie on line 1 (or line 2 after `#!`) and file-local trailer.
+// - Compile-time `macroexpand` with strict recursion depth guard (`MAX_MACROEXPAND_DEPTH = 200`).
+// - Handles `defvar` / `defconst` (special registration), `declare-function`, `eval-when-compile`
+//   (compile-time-only scope with automatic rollback so compile-time macros NEVER leak to runtime!),
+//   `eval-and-compile`, `defmacro`, `define-inline`, backquote expansion, and all Emacs Lisp special forms.
+// - Lowers directly into flat arena `compiler.ir.IrModule` and invokes `compiler.cconv.run_cconv`.
+
+pub const MAX_MACROEXPAND_DEPTH: u32 = 200
+priv const MAX_LIST_STEPS: u64 = 1048576
+priv const MAX_LOWER_DEPTH: u32 = 512
+
+priv struct FrontendCtx {
+    is_lexical: bool
+    temp_counter: u32
+    cur_line: u32
+    cur_col: u32
+    in_fn_depth: u32
+    // Pre-interned compiler-only special form symbol IDs
+    sym_eval_when_compile: u32
+    sym_eval_and_compile: u32
+    sym_declare_function: u32
+    sym_declare: u32
+    sym_interactive: u32
+    sym_boundp: u32
+    sym_with_no_warnings: u32
+    sym_with_suppressed_warnings: u32
+    sym_internal_with_suppressed_warnings: u32
+    sym_make_obsolete: u32
+    sym_make_obsolete_variable: u32
+    sym_define_obsolete_function_alias: u32
+    sym_define_obsolete_variable_alias: u32
+    sym_defalias: u32
+    sym_autoload: u32
+    sym_macro: u32
+    // O(1) special/declared lookup sets (M8) + function-local special stack (M7)
+    special_set: Set<u32>
+    declared_set: Set<u32>
+    local_specials: Vec<u32>
+    // Single immutable pre-compilation snapshot for zero-leak isolation & rollback (C1)
+    snap_active: bool
+    snap_len: u64
+    snap_func: Vec<u64>
+    snap_val: Vec<u64>
+    snap_flags: Vec<u32>
+}
+
+// =========================================================================
+// Line-1 `-*- lexical-binding: t -*-` Cookie Detection (Zero-Alloc `[u8]`)
+// =========================================================================
+
+@inline(always)
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn trim_bytes_range(src: [u8], start: u64, end: u64) -> (u64, u64) {
+    let lo = start
+    let hi = end
+    while lo < hi && is_ascii_ws(src[lo]) {
+        lo += 1
+    }
+    while hi > lo && is_ascii_ws(src[hi - 1]) {
+        hi -= 1
+    }
+    (lo, hi)
+}
+
+priv fn bytes_eq_lit(src: [u8], start: u64, end: u64, lit: [u8]) -> bool {
+    if end - start != lit.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if src[start + i] != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_subseq(src: [u8], start: u64, end: u64, pat: [u8]) -> Option<u64> {
+    let plen = pat.len()
+    if plen == 0 || end < start || end - start < plen {
+        return .None
+    }
+    let last = end - plen
+    let i = start
+    while i <= last {
+        let ok = for j in 0..plen {
+            if src[i + j] != pat[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_lex_cookie_span(src: [u8], start: u64, end: u64) -> Option<bool> {
+    let key_lex: [u8; 15] = b"lexical-binding"
+    let val_nil: [u8; 3] = b"nil"
+    let pos = start
+    while pos < end {
+        let semi = pos
+        while semi < end && src[semi] != ';' {
+            semi += 1
+        }
+        let colon = pos
+        while colon < semi && src[colon] != ':' {
+            colon += 1
+        }
+        if colon < semi {
+            let kr = trim_bytes_range(src, pos, colon)
+            if bytes_eq_lit(src, kr.0, kr.1, key_lex) {
+                let vr = trim_bytes_range(src, colon + 1, semi)
+                if vr.0 < vr.1 {
+                    if bytes_eq_lit(src, vr.0, vr.1, val_nil) {
+                        return .Some(false)
+                    }
+                    return .Some(true)
+                }
+            }
+        }
+        pos = if semi < end { semi + 1 } else { end }
+    }
+    .None
+}
+
+/// Detects Emacs `-*- lexical-binding: t -*-` header cookie on line 1 (or line 2 after `#!`)
+/// and optional `Local Variables:` trailer block at EOF. Defaults to `false` (GNU Emacs 32).
+pub fn detect_lexical_binding(src: [u8]) -> bool {
+    let n = src.len()
+    if n == 0 {
+        return false
+    }
+    let line_start: u64 = 0
+    let line_end = std.bytes.find_byte(src, 0, n, '\n')
+    // If line 1 is a `#!` shebang, Emacs inspects line 2 for the `-*- ... -*-` cookie
+    if line_end >= 2 && src[0] == '#' && src[1] == '!' {
+        if line_end + 1 < n {
+            line_start = line_end + 1
+            line_end = std.bytes.find_byte(src, line_start, n, '\n')
+        }
+    }
+    let marker: [u8; 3] = b"-*-"
+    if find_subseq(src, line_start, line_end, marker) is .Some(m1) {
+        let span_start = m1 + 3
+        if find_subseq(src, span_start, line_end, marker) is .Some(m2) {
+            if parse_lex_cookie_span(src, span_start, m2) is .Some(res) {
+                return res
+            }
+        }
+    }
+
+    // Check file-local trailer (`Local Variables:` ... `End:`) within last 3000 bytes AFTER last `\f` (m12)
+    let tail_start: u64 = if n > 3000 { n - 3000 } else { 0 }
+    let ff_scan = n
+    while ff_scan > tail_start {
+        ff_scan -= 1
+        if src[ff_scan] == 12u8 {
+            tail_start = ff_scan + 1
+            break
+        }
+    }
+    let lv_pat: [u8; 16] = b"Local Variables:"
+    let end_pat: [u8; 4] = b"End:"
+    let key_lex: [u8; 15] = b"lexical-binding"
+    let val_nil: [u8; 3] = b"nil"
+    if find_subseq(src, tail_start, n, lv_pat) is .Some(lv_pos) {
+        let p = std.bytes.find_byte(src, lv_pos, n, '\n')
+        if p < n { p += 1 }
+        while p < n {
+            let le = std.bytes.find_byte(src, p, n, '\n')
+            if find_subseq(src, p, le, end_pat) is .Some(_) {
+                break
+            }
+            if find_subseq(src, p, le, key_lex) is .Some(kpos) {
+                // Verify word boundary before `lexical-binding` (start of line, whitespace, or `;`)
+                let boundary_ok = kpos == p || is_ascii_ws(src[kpos - 1]) || src[kpos - 1] == ';'
+                let after = kpos + 15
+                if boundary_ok {
+                    while after < le && is_ascii_ws(src[after]) { after += 1 }
+                    if after < le && src[after] == ':' {
+                        // Strip trailing `; comment` before trimming value
+                        let val_end = std.bytes.find_byte(src, after + 1, le, ';')
+                        let vr = trim_bytes_range(src, after + 1, val_end)
+                        if vr.0 < vr.1 {
+                            return !bytes_eq_lit(src, vr.0, vr.1, val_nil)
+                        }
+                    }
+                }
+            }
+            p = if le < n { le + 1 } else { n }
+        }
+    }
+    false
+}
+
+// =========================================================================
+// Whitespace / Comment EOF Scanner (distinguishes clean EOF vs truncated form)
+// =========================================================================
+
+@inline(always)
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+priv fn skip_ws_and_comments_eof(src: [u8], start: u64) -> u64 {
+    let n = src.len()
+    let pos = start
+    while pos < n {
+        let b = src[pos]
+        if is_ws_byte(b) {
+            pos += 1
+            continue
+        }
+        if b == 194 && pos + 1 < n && src[pos + 1] == 160 {
+            pos += 2
+            continue
+        }
+        if b == ';' {
+            pos = std.bytes.find_byte(src, pos + 1, n, '\n')
+            if pos < n { pos += 1 }
+            continue
+        }
+        if b == '#' && pos + 1 < n {
+            let nxt = src[pos + 1]
+            if nxt == '!' {
+                pos = std.bytes.find_byte(src, pos + 2, n, '\n')
+                if pos < n { pos += 1 }
+                continue
+            }
+            if nxt == '@' {
+                let q = pos + 2
+                if q < n && src[q] >= '0' && src[q] <= '9' {
+                    let skip_n: u64 = 0
+                    let sat = false
+                    while q < n && src[q] >= '0' && src[q] <= '9' {
+                        let d = (src[q] - '0').to_u64()
+                        if !sat {
+                            if skip_n > (std.u64.MAX - d) / 10 {
+                                sat = true
+                            } else {
+                                skip_n = skip_n * 10 + d
+                            }
+                        }
+                        q += 1
+                    }
+                    if skip_n == 0 && !sat {
+                        return n
+                    }
+                    if sat || skip_n >= n - q {
+                        return n
+                    }
+                    pos = q + skip_n
+                    continue
+                }
+            }
+        }
+        break
+    }
+    pos
+}
+
+// =========================================================================
+// Context Helpers, Compile-Time Scope Isolation & Rollback
+// =========================================================================
+
+priv fn intern_sym_id(mut vm: runtime.gc.Vm, name: str) -> Result<u32, compiler.ir.CompileError> {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(v) => match runtime.symbol.sym_id_of(v) {
+            .Some(sid) => .Ok(sid),
+            .None => .Err(.MalformedForm { form: name.clone(), detail: "intern-failed" }),
+        },
+        .Err(he) => .Err(.HeapError(he.clone())),
+    }
+}
+
+priv fn frontend_ctx_new(mut vm: runtime.gc.Vm, is_lexical: bool) -> Result<FrontendCtx, compiler.ir.CompileError> {
+    let s_ewc = intern_sym_id(mut vm, "eval-when-compile")?
+    let s_eac = intern_sym_id(mut vm, "eval-and-compile")?
+    let s_df = intern_sym_id(mut vm, "declare-function")?
+    let s_dec = intern_sym_id(mut vm, "declare")?
+    let s_int = intern_sym_id(mut vm, "interactive")?
+    let s_bp = intern_sym_id(mut vm, "boundp")?
+    let s_wnw = intern_sym_id(mut vm, "with-no-warnings")?
+    let s_wsw = intern_sym_id(mut vm, "with-suppressed-warnings")?
+    let s_iwsw = intern_sym_id(mut vm, "internal--with-suppressed-warnings")?
+    let s_mo = intern_sym_id(mut vm, "make-obsolete")?
+    let s_mov = intern_sym_id(mut vm, "make-obsolete-variable")?
+    let s_dofa = intern_sym_id(mut vm, "define-obsolete-function-alias")?
+    let s_dova = intern_sym_id(mut vm, "define-obsolete-variable-alias")?
+    let s_defalias = intern_sym_id(mut vm, "defalias")?
+    let s_autoload = intern_sym_id(mut vm, "autoload")?
+    let s_macro = intern_sym_id(mut vm, "macro")?
+    .Ok(FrontendCtx {
+        is_lexical: is_lexical,
+        temp_counter: 0,
+        cur_line: 1,
+        cur_col: 1,
+        in_fn_depth: 0,
+        sym_eval_when_compile: s_ewc,
+        sym_eval_and_compile: s_eac,
+        sym_declare_function: s_df,
+        sym_declare: s_dec,
+        sym_interactive: s_int,
+        sym_boundp: s_bp,
+        sym_with_no_warnings: s_wnw,
+        sym_with_suppressed_warnings: s_wsw,
+        sym_internal_with_suppressed_warnings: s_iwsw,
+        sym_make_obsolete: s_mo,
+        sym_make_obsolete_variable: s_mov,
+        sym_define_obsolete_function_alias: s_dofa,
+        sym_define_obsolete_variable_alias: s_dova,
+        sym_defalias: s_defalias,
+        sym_autoload: s_autoload,
+        sym_macro: s_macro,
+        special_set: Set.new(),
+        declared_set: Set.new(),
+        local_specials: Vec.new(),
+        snap_active: false,
+        snap_len: 0,
+        snap_func: Vec.new(),
+        snap_val: Vec.new(),
+        snap_flags: Vec.new(),
+    })
+}
+
+@inline(always)
+priv fn root_if_heap(mut vm: runtime.gc.Vm, v: u64) {
+    let tag = v & 7
+    if tag == 3 || tag == 4 || tag == 5 || tag == 7 {
+        vm.root_push(.Stack, v)
+    }
+}
+
+@inline(always)
+priv fn push_node_ctx(mut m: compiler.ir.IrModule, ctx: FrontendCtx, n: compiler.ir.IrNode) -> u32 {
+    m.push_node_at(n, ctx.cur_line, ctx.cur_col)
+}
+
+@inline(always)
+priv fn push_const_rooted(mut vm: runtime.gc.Vm, mut m: compiler.ir.IrModule, ctx: FrontendCtx, v: u64) -> u32 {
+    root_if_heap(mut vm, v)
+    m.push_node_at(.Const(v), ctx.cur_line, ctx.cur_col)
+}
+
+priv fn record_obsolete_fn(mut m: compiler.ir.IrModule, sym_id: u32) {
+    for i in 0..m.obsolete_fns.len() {
+        if m.obsolete_fns[i] == sym_id {
+            return
+        }
+    }
+    m.obsolete_fns.push(sym_id)
+}
+
+priv fn record_obsolete_var(mut m: compiler.ir.IrModule, sym_id: u32) {
+    for i in 0..m.obsolete_vars.len() {
+        if m.obsolete_vars[i] == sym_id {
+            return
+        }
+    }
+    m.obsolete_vars.push(sym_id)
+}
+
+priv fn alloc_temp_sym(mut ctx: FrontendCtx) -> u32 {
+    let id = compiler.ir.IR_TEMP_BASE + ctx.temp_counter
+    ctx.temp_counter += 1
+    id
+}
+
+priv fn record_top_special(mut ctx: FrontendCtx, mut m: compiler.ir.IrModule, sym_id: u32) {
+    if ctx.special_set.contains(sym_id) {
+        return
+    }
+    let _ = ctx.special_set.insert(sym_id)
+    m.top_special_at.push((m.top_level.len().to_u32(), sym_id))
+}
+
+priv fn is_ctx_special(vm: runtime.gc.Vm, ctx: FrontendCtx, sym_id: u32) -> bool {
+    if compiler.ir.is_temp_sym(sym_id) {
+        return false
+    }
+    let si = sym_id.to_u64()
+    if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_SPECIAL) != 0 {
+        return true
+    }
+    if ctx.special_set.contains(sym_id) {
+        return true
+    }
+    for i in 0..ctx.local_specials.len() {
+        if ctx.local_specials[i] == sym_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_declared_fn(mut ctx: FrontendCtx, mut m: compiler.ir.IrModule, sym_id: u32) {
+    if ctx.declared_set.contains(sym_id) {
+        return
+    }
+    let _ = ctx.declared_set.insert(sym_id)
+    m.declared_fns.push(sym_id)
+}
+
+/// Lazily snapshots `vm.syms` ONCE before the first compile-time `eval` / `defmacro` (C1).
+/// Never extends `snap_len` on subsequent blocks so symbols interned during compile-time
+/// evaluation are ALWAYS cleanly reverted on both `Ok` and `Err` exit (zero snapshot poisoning!).
+priv fn ensure_compile_snapshot(vm: runtime.gc.Vm, mut ctx: FrontendCtx) {
+    if ctx.snap_active {
+        return
+    }
+    let cur_len = vm.syms.len()
+    ctx.snap_func.reserve(cur_len)
+    ctx.snap_val.reserve(cur_len)
+    ctx.snap_flags.reserve(cur_len)
+    for i in 0..cur_len {
+        ctx.snap_func.push(vm.syms[i].func)
+        ctx.snap_val.push(vm.syms[i].val)
+        ctx.snap_flags.push(vm.syms[i].flags)
+    }
+    ctx.snap_len = cur_len
+    ctx.snap_active = true
+}
+
+/// Restores ALL compile-time `vm.syms` mutations on BOTH `Ok` and `Err` exit of `compile_source_to_ir`:
+/// - Restores `0..snap_len` to exact pre-compilation baseline
+/// - Clears `SYM_FBOUND | SYM_MACRO | SYM_BOUND | SYM_SPECIAL` on all `>= snap_len` symbols
+/// - Increments `vm.fset_epoch` so `BcCache` never observes stale function pointers (C1).
+priv fn restore_compile_env(mut vm: runtime.gc.Vm, ctx: FrontendCtx) {
+    if !ctx.snap_active {
+        return
+    }
+    let clear_mask = std.u32.MAX ^ (
+        runtime.symbol.SYM_FBOUND
+            | runtime.symbol.SYM_MACRO
+            | runtime.symbol.SYM_BOUND
+            | runtime.symbol.SYM_SPECIAL
+    )
+    let lim = if ctx.snap_len < vm.syms.len() { ctx.snap_len } else { vm.syms.len() }
+    for i in 0..lim {
+        vm.syms[i].func = ctx.snap_func[i]
+        vm.syms[i].val = ctx.snap_val[i]
+        vm.syms[i].flags = ctx.snap_flags[i]
+    }
+    for i in lim..vm.syms.len() {
+        if (vm.syms[i].flags & runtime.symbol.SYM_CONSTANT) == 0 {
+            vm.syms[i].func = runtime.value.V_UNBOUND
+            vm.syms[i].val = runtime.value.V_UNBOUND
+            vm.syms[i].flags = vm.syms[i].flags & clear_mask
+        }
+    }
+    vm.fset_epoch += 1
+}
+
+// =========================================================================
+// Proper List Counting & Runtime Backquote Bridge (M6)
+// =========================================================================
+
+priv fn proper_list_len(vm: runtime.gc.Vm, list: u64, form_name: str) -> Result<u64, compiler.ir.CompileError> {
+    let cur = list
+    let len: u64 = 0
+    while runtime.value.is_cons(cur) {
+        if len >= MAX_LIST_STEPS {
+            return .Err(.MalformedForm { form: form_name.clone(), detail: "circular-list" })
+        }
+        cur = vm.cdr_fast(cur)
+        len += 1
+    }
+    if cur != runtime.value.V_NIL {
+        return .Err(.MalformedForm { form: form_name.clone(), detail: "dotted-list" })
+    }
+    .Ok(len)
+}
+
+priv fn mk_cons_ce(mut vm: runtime.gc.Vm, car: u64, cdr: u64) -> Result<u64, compiler.ir.CompileError> {
+    match vm.alloc_cons(car, cdr) {
+        .Ok(c) => .Ok(c),
+        .Err(he) => .Err(.HeapError(he.clone())),
+    }
+}
+
+// =========================================================================
+// Arglist Validation (1:1 with GNU Emacs 32 `defun`/`lambda`/`defmacro`)
+// =========================================================================
+
+priv fn parse_arglist_to_func(
+    vm: runtime.gc.Vm,
+    arglist: u64,
+    fn_sym: u32,
+    is_lexical: bool
+) -> Result<compiler.ir.IrFunction, compiler.ir.CompileError> {
+    if arglist == runtime.value.V_NIL {
+        let empty_params: Vec<u32> = []
+        return .Ok(compiler.ir.IrFunction.new(fn_sym, compiler.ir.FnArity { min_args: 0, max_args: 0, has_rest: false, is_lexical: is_lexical }, move empty_params))
+    }
+    if !runtime.value.is_cons(arglist) {
+        return .Err(.InvalidArglist { fn_sym: fn_sym, detail: "arglist-not-a-list" })
+    }
+    let raw_len = match proper_list_len(vm, arglist, "arglist") {
+        .Ok(n) => n,
+        .Err(_) => {
+            return .Err(.InvalidArglist { fn_sym: fn_sym, detail: "improper-arglist" })
+        },
+    }
+    let params: Vec<u32> = Vec.with_capacity(raw_len)
+    let min_args: u16 = 0
+    let max_args: u16 = 0
+    let has_rest = false
+    // mode: 0 = required, 1 = &optional, 2 = expecting &rest var, 3 = after &rest var
+    let mode: u8 = 0
+    let cur = arglist
+    while runtime.value.is_cons(cur) {
+        let elem = vm.car_fast(cur)
+        cur = vm.cdr_fast(cur)
+        let .Some(sid) = runtime.symbol.sym_id_of(elem) else {
+            return .Err(.InvalidArglist { fn_sym: fn_sym, detail: "non-symbol-parameter" })
+        }
+        if sid == runtime.symbol.SYM_AMP_OPTIONAL {
+            if mode != 0 {
+                return .Err(.InvalidArglist { fn_sym: fn_sym, detail: "misplaced-&optional" })
+            }
+            mode = 1
+            continue
+        }
+        if sid == runtime.symbol.SYM_AMP_REST {
+            if mode >= 2 {
+                return .Err(.InvalidArglist { fn_sym: fn_sym, detail: "misplaced-&rest" })
+            }
+            mode = 2
+            continue
+        }
+        if compiler.cconv.is_constant_sym(vm, sid) {
+            return .Err(.InvalidArglist { fn_sym: fn_sym, detail: "constant-parameter" })
+        }
+        if mode == 0 {
+            min_args += 1
+            max_args += 1
+            params.push(sid)
+        } else if mode == 1 {
+            max_args += 1
+            params.push(sid)
+        } else if mode == 2 {
+            has_rest = true
+            params.push(sid)
+            mode = 3
+        } else {
+            return .Err(.InvalidArglist { fn_sym: fn_sym, detail: "extra-param-after-&rest" })
+        }
+    }
+    if mode == 2 {
+        return .Err(.InvalidArglist { fn_sym: fn_sym, detail: "missing-param-after-&rest" })
+    }
+    .Ok(compiler.ir.IrFunction.new(fn_sym, compiler.ir.FnArity { min_args: min_args, max_args: max_args, has_rest: has_rest, is_lexical: is_lexical }, move params))
+}
+
+// =========================================================================
+// Macro Expansion (with Strict Recursion Depth Guard, Aliases & `(macro . fn)` — C2, M6)
+// =========================================================================
+
+@inline(always)
+priv fn is_compiler_special_form(ctx: FrontendCtx, sid: u32) -> bool {
+    (sid >= runtime.symbol.SYM_QUOTE && sid <= runtime.symbol.SYM_DEFMACRO)
+        || sid == runtime.symbol.SYM_DEFVAR
+        || sid == runtime.symbol.SYM_DEFCONST
+        || sid == ctx.sym_eval_when_compile
+        || sid == ctx.sym_eval_and_compile
+        || sid == ctx.sym_declare_function
+        || sid == ctx.sym_with_no_warnings
+        || sid == ctx.sym_with_suppressed_warnings
+        || sid == ctx.sym_internal_with_suppressed_warnings
+}
+
+/// Resolves macro definitions through symbol alias chains and `(macro . expander)` cons cells (C2).
+priv fn resolve_macro_expander(vm: runtime.gc.Vm, ctx: FrontendCtx, start_sid: u32) -> Option<u64> {
+    let cur_sid = start_sid
+    let hops: u32 = 0
+    while hops < 64 {
+        let si = cur_sid.to_u64()
+        if si >= vm.syms.len() {
+            return .None
+        }
+        let fl = vm.syms[si].flags
+        let fn_val = vm.syms[si].func
+        if (fl & runtime.symbol.SYM_FBOUND) == 0 || fn_val == runtime.value.V_NIL || fn_val == runtime.value.V_UNBOUND {
+            return .None
+        }
+        // Unwrap `(macro . expander)` cons cell (standard Emacs / `.elc` defalias format)
+        if runtime.value.is_cons(fn_val) {
+            if runtime.symbol.sym_id_of(vm.car_fast(fn_val)) is .Some(car_sid) {
+                if car_sid == ctx.sym_macro {
+                    return .Some(vm.cdr_fast(fn_val))
+                }
+            }
+        }
+        if (fl & runtime.symbol.SYM_MACRO) != 0 {
+            return .Some(fn_val)
+        }
+        // Follow symbol function alias chain `(defalias 'my-when 'when)`
+        if runtime.symbol.sym_id_of(fn_val) is .Some(next_sid) {
+            cur_sid = next_sid
+            hops += 1
+            continue
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn macroexpand_head(
+    mut vm: runtime.gc.Vm,
+    ctx: FrontendCtx,
+    form: u64,
+    start_depth: u32
+) -> Result<(u64, u32), compiler.ir.CompileError> needs { std.sys.Fs } {
+    let cur = form
+    let depth = start_depth
+    while runtime.value.is_cons(cur) {
+        let head = vm.car_fast(cur)
+        let .Some(sid) = runtime.symbol.sym_id_of(head) else {
+            break
+        }
+        if is_compiler_special_form(ctx, sid) {
+            break
+        }
+        let .Some(macro_fn) = resolve_macro_expander(vm, ctx, sid) else {
+            break
+        }
+        if depth >= MAX_MACROEXPAND_DEPTH {
+            return .Err(.MacroExpansionDepthExceeded { sym_id: sid, depth: depth })
+        }
+        let raw_args = vm.cdr_fast(cur)
+        let argc = proper_list_len(vm, raw_args, "macro-call")?
+        let args_vec: Vec<u64> = Vec.with_capacity(argc)
+        let p = raw_args
+        while runtime.value.is_cons(p) {
+            args_vec.push(vm.car_fast(p))
+            p = vm.cdr_fast(p)
+        }
+        root_if_heap(mut vm, cur)
+        let exp_res = runtime.eval.funcall(mut vm, macro_fn, args_vec.view_of())
+        match exp_res {
+            .Ok(expanded) => {
+                root_if_heap(mut vm, expanded)
+                cur = expanded
+                depth += 1
+            },
+            .Signal { sym, .. } => {
+                return .Err(.MacroExpansionFailed { sym_id: sid, sig_sym: sym })
+            },
+            .Quit => {
+                return .Err(.MacroExpansionFailed { sym_id: sid, sig_sym: runtime.symbol.SYM_QUIT })
+            },
+            .Throw { .. } => {
+                return .Err(.MacroExpansionFailed { sym_id: sid, sig_sym: runtime.symbol.SYM_NO_CATCH })
+            },
+            .Exit(_) => {
+                return .Err(.MacroExpansionFailed { sym_id: sid, sig_sym: runtime.symbol.SYM_ERROR })
+            },
+        }
+    }
+    .Ok((cur, depth))
+}
+
+// =========================================================================
+// Function Body Metadata Stripping (docstring, `(declare ...)`, `(interactive ...)`)
+// =========================================================================
+
+priv fn scan_fn_declarations(
+    vm: runtime.gc.Vm,
+    ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    name_sid: u32,
+    raw_body: u64
+) {
+    if name_sid == runtime.symbol.SYM_NIL {
+        return
+    }
+    let cur = raw_body
+    let seen_doc = false
+    while runtime.value.is_cons(cur) {
+        let first = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !seen_doc && runtime.value.is_str(first) && runtime.value.is_cons(rest) {
+            seen_doc = true
+            cur = rest
+            continue
+        }
+        if runtime.value.is_cons(first) {
+            if runtime.symbol.sym_id_of(vm.car_fast(first)) is .Some(hsid) {
+                if hsid == ctx.sym_declare {
+                    let cl = vm.cdr_fast(first)
+                    let steps: u32 = 0
+                    while runtime.value.is_cons(cl) && steps < 256 {
+                        let item = vm.car_fast(cl)
+                        if runtime.value.is_cons(item) {
+                            if runtime.symbol.sym_id_of(vm.car_fast(item)) is .Some(dsid) {
+                                let dsi = dsid.to_u64()
+                                if dsi < vm.syms.len() && vm.syms[dsi].name == "obsolete" {
+                                    record_obsolete_fn(mut m, name_sid)
+                                }
+                            }
+                        }
+                        cl = vm.cdr_fast(cl)
+                        steps += 1
+                    }
+                    seen_doc = true
+                    cur = rest
+                    continue
+                }
+                if hsid == ctx.sym_interactive {
+                    seen_doc = true
+                    cur = rest
+                    continue
+                }
+            }
+        }
+        break
+    }
+}
+
+priv fn strip_fn_body_headers(vm: runtime.gc.Vm, ctx: FrontendCtx, raw_body: u64) -> u64 {
+    let cur = raw_body
+    let seen_doc = false
+    while runtime.value.is_cons(cur) {
+        let first = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !seen_doc && runtime.value.is_str(first) && runtime.value.is_cons(rest) {
+            seen_doc = true
+            cur = rest
+            continue
+        }
+        if runtime.value.is_cons(first) {
+            if runtime.symbol.sym_id_of(vm.car_fast(first)) is .Some(hsid) {
+                if hsid == ctx.sym_declare || hsid == ctx.sym_interactive {
+                    seen_doc = true
+                    cur = rest
+                    continue
+                }
+            }
+        }
+        break
+    }
+    cur
+}
+
+// =========================================================================
+// Special Form & Expression Lowering to Flat Arena `IrModule`
+// =========================================================================
+
+priv fn lower_progn_list(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    list: u64,
+    mdepth: u32,
+    ldepth: u32
+) -> Result<u32, compiler.ir.CompileError> needs { std.sys.Fs } {
+    if list == runtime.value.V_NIL {
+        return .Ok(push_node_ctx(mut m, ctx, .Const(runtime.value.V_NIL)))
+    }
+    let count = proper_list_len(vm, list, "progn")?
+    if count == 1 {
+        return lower_expr(mut vm, mut ctx, mut m, vm.car_fast(list), mdepth, ldepth + 1)
+    }
+    let ids: Vec<u32> = Vec.with_capacity(count)
+    let cur = list
+    while runtime.value.is_cons(cur) {
+        let item_id = lower_expr(mut vm, mut ctx, mut m, vm.car_fast(cur), mdepth, ldepth + 1)?
+        ids.push(item_id)
+        cur = vm.cdr_fast(cur)
+    }
+    let span = m.push_list(ids.view_of())
+    .Ok(push_node_ctx(mut m, ctx, .Progn { start: span.0, len: span.1 }))
+}
+
+priv fn lower_lambda(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    name_sym: u32,
+    arglist: u64,
+    raw_body: u64,
+    mdepth: u32,
+    ldepth: u32
+) -> Result<u32, compiler.ir.CompileError> needs { std.sys.Fs } {
+    let f = parse_arglist_to_func(vm, arglist, name_sym, ctx.is_lexical)?
+    f.line = ctx.cur_line
+    f.col = ctx.cur_col
+    let fn_idx = m.push_func(move f)
+    scan_fn_declarations(vm, ctx, mut m, name_sym, raw_body)
+    let body_forms = strip_fn_body_headers(vm, ctx, raw_body)
+    let local_sp_mark = ctx.local_specials.len()
+    ctx.in_fn_depth += 1
+    let body_res = lower_progn_list(mut vm, mut ctx, mut m, body_forms, mdepth, ldepth + 1)
+    ctx.in_fn_depth -= 1
+    ctx.local_specials.truncate(local_sp_mark)
+    let body_id = body_res?
+    m.funcs[fn_idx.to_u64()].body = body_id
+    .Ok(fn_idx)
+}
+
+priv fn lower_and(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    args: u64,
+    mdepth: u32,
+    ldepth: u32
+) -> Result<u32, compiler.ir.CompileError> needs { std.sys.Fs } {
+    if args == runtime.value.V_NIL {
+        return .Ok(push_node_ctx(mut m, ctx, .Const(runtime.value.V_T)))
+    }
+    let count = proper_list_len(vm, args, "and")?
+    let ids: Vec<u32> = Vec.with_capacity(count)
+    let cur = args
+    while runtime.value.is_cons(cur) {
+        let id = lower_expr(mut vm, mut ctx, mut m, vm.car_fast(cur), mdepth, ldepth + 1)?
+        ids.push(id)
+        cur = vm.cdr_fast(cur)
+    }
+    let res = ids[count - 1]
+    let i = count - 1
+    while i > 0 {
+        i -= 1
+        let nil_id = push_node_ctx(mut m, ctx, .Const(runtime.value.V_NIL))
+        res = push_node_ctx(mut m, ctx, .If { cond: ids[i], then_b: res, else_b: nil_id })
+    }
+    .Ok(res)
+}
+
+priv fn lower_or(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    args: u64,
+    mdepth: u32,
+    ldepth: u32
+) -> Result<u32, compiler.ir.CompileError> needs { std.sys.Fs } {
+    if args == runtime.value.V_NIL {
+        return .Ok(push_node_ctx(mut m, ctx, .Const(runtime.value.V_NIL)))
+    }
+    let count = proper_list_len(vm, args, "or")?
+    let ids: Vec<u32> = Vec.with_capacity(count)
+    let cur = args
+    while runtime.value.is_cons(cur) {
+        let id = lower_expr(mut vm, mut ctx, mut m, vm.car_fast(cur), mdepth, ldepth + 1)?
+        ids.push(id)
+        cur = vm.cdr_fast(cur)
+    }
+    let res = ids[count - 1]
+    let i = count - 1
+    while i > 0 {
+        i -= 1
+        let expr_id = ids[i]
+        let tsym = alloc_temp_sym(mut ctx)
+        let b_idx = m.push_bind(compiler.ir.IrBind { sym: tsym, init: expr_id, slot: compiler.ir.IR_NONE, boxed: false })
+        let ref_cond = push_node_ctx(mut m, ctx, .DynRef(tsym))
+        let ref_then = push_node_ctx(mut m, ctx, .DynRef(tsym))
+        let if_id = push_node_ctx(mut m, ctx, .If { cond: ref_cond, then_b: ref_then, else_b: res })
+        res = push_node_ctx(mut m, ctx, .LetLex { bind_start: b_idx, bind_len: 1, body: if_id })
+    }
+    .Ok(res)
+}
+
+priv fn lower_cond(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    clauses: u64,
+    mdepth: u32,
+    ldepth: u32
+) -> Result<u32, compiler.ir.CompileError> needs { std.sys.Fs } {
+    if clauses == runtime.value.V_NIL {
+        return .Ok(push_node_ctx(mut m, ctx, .Const(runtime.value.V_NIL)))
+    }
+    // Lower clauses LEFT-TO-RIGHT and stop at the first `(t ...)` clause so compile-time
+    // side effects preserve source order and dead clauses never orphan `IrFunction`s (M5)!
+    let count = proper_list_len(vm, clauses, "cond")?
+    let lowered_kind: Vec<u8> = Vec.with_capacity(count)
+    let lowered_a: Vec<u32> = Vec.with_capacity(count)
+    let lowered_b: Vec<u32> = Vec.with_capacity(count)
+    let cur = clauses
+    while runtime.value.is_cons(cur) {
+        let cl = vm.car_fast(cur)
+        cur = vm.cdr_fast(cur)
+        if cl == runtime.value.V_NIL {
+            continue
+        }
+        if !runtime.value.is_cons(cl) {
+            return .Err(.MalformedForm { form: "cond", detail: "clause-not-a-list" })
+        }
+        let test_form = vm.car_fast(cl)
+        let body_forms = vm.cdr_fast(cl)
+        if body_forms == runtime.value.V_NIL {
+            let test_id = lower_expr(mut vm, mut ctx, mut m, test_form, mdepth, ldepth + 1)?
+            lowered_kind.push(1u8)
+            lowered_a.push(test_id)
+            lowered_b.push(compiler.ir.IR_NONE)
+        } else if test_form == runtime.value.V_T {
+            let then_id = lower_progn_list(mut vm, mut ctx, mut m, body_forms, mdepth, ldepth + 1)?
+            lowered_kind.push(2u8)
+            lowered_a.push(then_id)
+            lowered_b.push(compiler.ir.IR_NONE)
+            break
+        } else {
+            let test_id = lower_expr(mut vm, mut ctx, mut m, test_form, mdepth, ldepth + 1)?
+            let then_id = lower_progn_list(mut vm, mut ctx, mut m, body_forms, mdepth, ldepth + 1)?
+            lowered_kind.push(3u8)
+            lowered_a.push(test_id)
+            lowered_b.push(then_id)
+        }
+    }
+    let res = push_node_ctx(mut m, ctx, .Const(runtime.value.V_NIL))
+    let i = lowered_kind.len()
+    while i > 0 {
+        i -= 1
+        let k = lowered_kind[i]
+        if k == 1u8 {
+            let test_id = lowered_a[i]
+            let tsym = alloc_temp_sym(mut ctx)
+            let b_idx = m.push_bind(compiler.ir.IrBind { sym: tsym, init: test_id, slot: compiler.ir.IR_NONE, boxed: false })
+            let ref_cond = push_node_ctx(mut m, ctx, .DynRef(tsym))
+            let ref_then = push_node_ctx(mut m, ctx, .DynRef(tsym))
+            let if_id = push_node_ctx(mut m, ctx, .If { cond: ref_cond, then_b: ref_then, else_b: res })
+            res = push_node_ctx(mut m, ctx, .LetLex { bind_start: b_idx, bind_len: 1, body: if_id })
+        } else if k == 2u8 {
+            res = lowered_a[i]
+        } else {
+            res = push_node_ctx(mut m, ctx, .If { cond: lowered_a[i], then_b: lowered_b[i], else_b: res })
+        }
+    }
+    .Ok(res)
+}
+
+@derive(Copy)
+priv struct RawBinding {
+    sym: u32
+    init_form: u64
+    is_lex: bool
+}
+
+priv fn parse_let_bindings(
+    vm: runtime.gc.Vm,
+    ctx: FrontendCtx,
+    m: compiler.ir.IrModule,
+    raw_binds: u64,
+    form_name: str
+) -> Result<Vec<RawBinding>, compiler.ir.CompileError> {
+    let count = proper_list_len(vm, raw_binds, form_name)?
+    let out: Vec<RawBinding> = Vec.with_capacity(count)
+    let cur = raw_binds
+    while runtime.value.is_cons(cur) {
+        let entry = vm.car_fast(cur)
+        cur = vm.cdr_fast(cur)
+        let sym_v: u64 = runtime.value.V_NIL
+        let init_form: u64 = runtime.value.V_NIL
+        if runtime.value.is_cons(entry) {
+            sym_v = vm.car_fast(entry)
+            let rest = vm.cdr_fast(entry)
+            if rest == runtime.value.V_NIL {
+                init_form = runtime.value.V_NIL
+            } else if runtime.value.is_cons(rest) && vm.cdr_fast(rest) == runtime.value.V_NIL {
+                init_form = vm.car_fast(rest)
+            } else {
+                return .Err(.MalformedForm { form: form_name.clone(), detail: "malformed-binding" })
+            }
+        } else {
+            sym_v = entry
+            init_form = runtime.value.V_NIL
+        }
+        let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
+            return .Err(.MalformedForm { form: form_name.clone(), detail: "binding-not-a-symbol" })
+        }
+        if compiler.cconv.is_constant_sym(vm, sid) {
+            return .Err(.SettingConstant { sym_id: sid })
+        }
+        let is_lex = ctx.is_lexical && !is_ctx_special(vm, ctx, sid)
+        out.push(RawBinding { sym: sid, init_form: init_form, is_lex: is_lex })
+    }
+    .Ok(out)
+}
+
+priv fn lower_let(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    args: u64,
+    mdepth: u32,
+    ldepth: u32
+) -> Result<u32, compiler.ir.CompileError> needs { std.sys.Fs } {
+    if !runtime.value.is_cons(args) {
+        return .Err(.MalformedForm { form: "let", detail: "missing-bindings" })
+    }
+    let raw_binds = vm.car_fast(args)
+    let body_forms = vm.cdr_fast(args)
+    let parsed = parse_let_bindings(vm, ctx, m, raw_binds, "let")?
+    let n = parsed.len()
+    if n == 0 {
+        return lower_progn_list(mut vm, mut ctx, mut m, body_forms, mdepth, ldepth + 1)
+    }
+
+    // Lower all init expressions in exact left-to-right order in the outer scope
+    let init_ids: Vec<u32> = Vec.with_capacity(n)
+    let has_lex = false
+    let has_dyn = false
+    for i in 0..n {
+        let init_id = lower_expr(mut vm, mut ctx, mut m, parsed[i].init_form, mdepth, ldepth + 1)?
+        init_ids.push(init_id)
+        if parsed[i].is_lex { has_lex = true } else { has_dyn = true }
+    }
+    let body_id = lower_progn_list(mut vm, mut ctx, mut m, body_forms, mdepth, ldepth + 1)?
+
+    if has_lex && !has_dyn {
+        let start = m.binds.len().to_u32()
+        m.binds.reserve(n)
+        for i in 0..n {
+            m.binds.push(compiler.ir.IrBind { sym: parsed[i].sym, init: init_ids[i], slot: compiler.ir.IR_NONE, boxed: false })
+        }
+        return .Ok(push_node_ctx(mut m, ctx, .LetLex { bind_start: start, bind_len: n.to_u32(), body: body_id }))
+    }
+    if !has_lex && has_dyn {
+        let start = m.binds.len().to_u32()
+        m.binds.reserve(n)
+        for i in 0..n {
+            m.binds.push(compiler.ir.IrBind { sym: parsed[i].sym, init: init_ids[i], slot: compiler.ir.IR_NONE, boxed: false })
+        }
+        return .Ok(push_node_ctx(mut m, ctx, .LetDyn { bind_start: start, bind_len: n.to_u32(), body: body_id }))
+    }
+
+    // Mixed lexical + dynamic `let`: evaluate all inits in exact order via outer `LetLex`
+    // (real lexical bindings + temp slots for dynamic values), then bind inner `LetDyn`.
+    let lex_binds: Vec<compiler.ir.IrBind> = Vec.with_capacity(n)
+    let dyn_binds: Vec<compiler.ir.IrBind> = Vec.with_capacity(n)
+    for i in 0..n {
+        if parsed[i].is_lex {
+            lex_binds.push(compiler.ir.IrBind { sym: parsed[i].sym, init: init_ids[i], slot: compiler.ir.IR_NONE, boxed: false })
+        } else {
+            let tsym = alloc_temp_sym(mut ctx)
+            lex_binds.push(compiler.ir.IrBind { sym: tsym, init: init_ids[i], slot: compiler.ir.IR_NONE, boxed: false })
+            let tref = push_node_ctx(mut m, ctx, .DynRef(tsym))
+            dyn_binds.push(compiler.ir.IrBind { sym: parsed[i].sym, init: tref, slot: compiler.ir.IR_NONE, boxed: false })
+        }
+    }
+    let dyn_start = m.binds.len().to_u32()
+    let dyn_len = dyn_binds.len()
+    m.binds.reserve(dyn_len)
+    for i in 0..dyn_len {
+        m.binds.push(dyn_binds[i])
+    }
+    let dyn_node = push_node_ctx(mut m, ctx, .LetDyn { bind_start: dyn_start, bind_len: dyn_len.to_u32(), body: body_id })
+
+    let lex_start = m.binds.len().to_u32()
+    let lex_len = lex_binds.len()
+    m.binds.reserve(lex_len)
+    for i in 0..lex_len {
+        m.binds.push(lex_binds[i])
+    }
+    .Ok(push_node_ctx(mut m, ctx, .LetLex { bind_start: lex_start, bind_len: lex_len.to_u32(), body: dyn_node }))
+}
+
+priv fn lower_let_star(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    args: u64,
+    mdepth: u32,
+    ldepth: u32
+) -> Result<u32, compiler.ir.CompileError> needs { std.sys.Fs } {
+    if !runtime.value.is_cons(args) {
+        return .Err(.MalformedForm { form: "let*", detail: "missing-bindings" })
+    }
+    let raw_binds = vm.car_fast(args)
+    let body_forms = vm.cdr_fast(args)
+    let parsed = parse_let_bindings(vm, ctx, m, raw_binds, "let*")?
+    let n = parsed.len()
+    if n == 0 {
+        return lower_progn_list(mut vm, mut ctx, mut m, body_forms, mdepth, ldepth + 1)
+    }
+    let init_ids: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let init_id = lower_expr(mut vm, mut ctx, mut m, parsed[i].init_form, mdepth, ldepth + 1)?
+        init_ids.push(init_id)
+    }
+    let cur_body = lower_progn_list(mut vm, mut ctx, mut m, body_forms, mdepth, ldepth + 1)?
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b_idx = m.push_bind(compiler.ir.IrBind { sym: parsed[i].sym, init: init_ids[i], slot: compiler.ir.IR_NONE, boxed: false })
+        if parsed[i].is_lex {
+            cur_body = push_node_ctx(mut m, ctx, .LetLex { bind_start: b_idx, bind_len: 1, body: cur_body })
+        } else {
+            cur_body = push_node_ctx(mut m, ctx, .LetDyn { bind_start: b_idx, bind_len: 1, body: cur_body })
+        }
+    }
+    .Ok(cur_body)
+}
+
+priv fn lower_setq(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    args: u64,
+    mdepth: u32,
+    ldepth: u32
+) -> Result<u32, compiler.ir.CompileError> needs { std.sys.Fs } {
+    if args == runtime.value.V_NIL {
+        return .Ok(push_node_ctx(mut m, ctx, .Const(runtime.value.V_NIL)))
+    }
+    let count = proper_list_len(vm, args, "setq")?
+    if (count & 1) != 0 {
+        return .Err(.MalformedForm { form: "setq", detail: "odd-number-of-arguments" })
+    }
+    let pairs = count >> 1
+    let ids: Vec<u32> = Vec.with_capacity(pairs)
+    let cur = args
+    while runtime.value.is_cons(cur) {
+        let sym_v = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        let val_form = vm.car_fast(rest)
+        cur = vm.cdr_fast(rest)
+        let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
+            return .Err(.MalformedForm { form: "setq", detail: "target-not-a-symbol" })
+        }
+        let val_id = lower_expr(mut vm, mut ctx, mut m, val_form, mdepth, ldepth + 1)?
+        ids.push(push_node_ctx(mut m, ctx, .DynSet { sym: sid, val: val_id }))
+    }
+    if pairs == 1 {
+        return .Ok(ids[0])
+    }
+    let span = m.push_list(ids.view_of())
+    .Ok(push_node_ctx(mut m, ctx, .Progn { start: span.0, len: span.1 }))
+}
+
+priv fn lower_condition_case(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    args: u64,
+    mdepth: u32,
+    ldepth: u32
+) -> Result<u32, compiler.ir.CompileError> needs { std.sys.Fs } {
+    if !runtime.value.is_cons(args) {
+        return .Err(.MalformedForm { form: "condition-case", detail: "missing-var" })
+    }
+    let var_v = vm.car_fast(args)
+    let rest1 = vm.cdr_fast(args)
+    if !runtime.value.is_cons(rest1) {
+        return .Err(.MalformedForm { form: "condition-case", detail: "missing-body" })
+    }
+    let .Some(var_sid) = runtime.symbol.sym_id_of(var_v) else {
+        return .Err(.MalformedForm { form: "condition-case", detail: "var-not-a-symbol" })
+    }
+    if var_sid != runtime.symbol.SYM_NIL && compiler.cconv.is_constant_sym(vm, var_sid) {
+        return .Err(.SettingConstant { sym_id: var_sid })
+    }
+    let body_form = vm.car_fast(rest1)
+    let handlers_list = vm.cdr_fast(rest1)
+    let hcount = proper_list_len(vm, handlers_list, "condition-case")?
+    let body_id = lower_expr(mut vm, mut ctx, mut m, body_form, mdepth, ldepth + 1)?
+
+    let tmp_handlers: Vec<compiler.ir.IrCondHandler> = Vec.with_capacity(hcount)
+    let cur = handlers_list
+    while runtime.value.is_cons(cur) {
+        let clause = vm.car_fast(cur)
+        cur = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(clause) {
+            return .Err(.MalformedForm { form: "condition-case", detail: "handler-not-a-list" })
+        }
+        let cond_val = vm.car_fast(clause)
+        let hbody_forms = vm.cdr_fast(clause)
+        let hbody_id = lower_progn_list(mut vm, mut ctx, mut m, hbody_forms, mdepth, ldepth + 1)?
+        tmp_handlers.push(compiler.ir.IrCondHandler {
+            cond_val: cond_val,
+            body: hbody_id,
+            var_slot: compiler.ir.IR_NONE,
+            var_boxed: false,
+            var_is_lex: false,
+        })
+    }
+    let h_start = m.handlers.len().to_u32()
+    m.handlers.reserve(hcount)
+    for i in 0..hcount {
+        root_if_heap(mut vm, tmp_handlers[i].cond_val)
+        m.handlers.push(tmp_handlers[i])
+    }
+    .Ok(push_node_ctx(mut m, ctx, .ConditionCase {
+        var_sym: var_sid,
+        body: body_id,
+        handler_start: h_start,
+        handler_len: hcount.to_u32(),
+    }))
+}
+
+priv fn lower_defvar_const(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    args: u64,
+    is_const: bool,
+    mdepth: u32,
+    ldepth: u32
+) -> Result<u32, compiler.ir.CompileError> needs { std.sys.Fs } {
+    let fname = if is_const { "defconst" } else { "defvar" }
+    let argc = proper_list_len(vm, args, fname)?
+    if argc == 0 {
+        return .Err(.MalformedForm { form: fname.clone(), detail: "missing-symbol" })
+    }
+    if argc > 3 {
+        return .Err(.MalformedForm { form: fname.clone(), detail: "too-many-arguments" })
+    }
+    if is_const && argc < 2 {
+        return .Err(.MalformedForm { form: "defconst", detail: "missing-initvalue" })
+    }
+    let sym_v = vm.car_fast(args)
+    let rest = vm.cdr_fast(args)
+    let .Some(sid) = runtime.symbol.sym_id_of(sym_v) else {
+        return .Err(.MalformedForm { form: fname.clone(), detail: "name-not-a-symbol" })
+    }
+    if compiler.cconv.is_constant_sym(vm, sid) {
+        return .Err(.SettingConstant { sym_id: sid })
+    }
+    let is_top = ctx.in_fn_depth == 0
+    if is_top {
+        record_top_special(mut ctx, mut m, sid)
+    } else {
+        ctx.local_specials.push(sid)
+    }
+
+    let out_node: u32 = if !runtime.value.is_cons(rest) {
+        push_node_ctx(mut m, ctx, .Const(sym_v))
+    } else {
+        let init_form = vm.car_fast(rest)
+        let init_id = lower_expr(mut vm, mut ctx, mut m, init_form, mdepth, ldepth + 1)?
+        let set_id = push_node_ctx(mut m, ctx, .DynSet { sym: sid, val: init_id })
+        let ret_sym = push_node_ctx(mut m, ctx, .Const(sym_v))
+        if is_const {
+            let pair: [u32; 2] = [set_id, ret_sym]
+            let span = m.push_list(pair)
+            push_node_ctx(mut m, ctx, .Progn { start: span.0, len: span.1 })
+        } else {
+            // `(defvar sym init)` only sets `sym` if `(not (boundp 'sym))`
+            let bp_fn = push_node_ctx(mut m, ctx, .Const(runtime.symbol.sym_val_of(ctx.sym_boundp)))
+            let sym_const = push_node_ctx(mut m, ctx, .Const(sym_v))
+            let bp_args: [u32; 1] = [sym_const]
+            let bp_span = m.push_list(bp_args)
+            let bp_call = push_node_ctx(mut m, ctx, .Call { fun: bp_fn, arg_start: bp_span.0, arg_len: bp_span.1 })
+            let ret_sym2 = push_node_ctx(mut m, ctx, .Const(sym_v))
+            let else_pair: [u32; 2] = [set_id, ret_sym]
+            let else_span = m.push_list(else_pair)
+            let else_progn = push_node_ctx(mut m, ctx, .Progn { start: else_span.0, len: else_span.1 })
+            push_node_ctx(mut m, ctx, .If { cond: bp_call, then_b: ret_sym2, else_b: else_progn })
+        }
+    }
+    if !is_top {
+        m.local_special_at.push((out_node, sid))
+    }
+    .Ok(out_node)
+}
+
+priv fn lower_defun(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    args: u64,
+    mdepth: u32,
+    ldepth: u32
+) -> Result<u32, compiler.ir.CompileError> needs { std.sys.Fs } {
+    if !runtime.value.is_cons(args) {
+        return .Err(.MalformedForm { form: "defun", detail: "missing-name" })
+    }
+    let name_v = vm.car_fast(args)
+    let rest1 = vm.cdr_fast(args)
+    if !runtime.value.is_cons(rest1) {
+        return .Err(.MalformedForm { form: "defun", detail: "missing-arglist" })
+    }
+    let .Some(name_sid) = runtime.symbol.sym_id_of(name_v) else {
+        return .Err(.MalformedForm { form: "defun", detail: "name-not-a-symbol" })
+    }
+    if compiler.cconv.is_constant_sym(vm, name_sid) {
+        return .Err(.MalformedForm { form: "defun", detail: "cannot-define-constant" })
+    }
+    let arglist = vm.car_fast(rest1)
+    let raw_body = vm.cdr_fast(rest1)
+    record_declared_fn(mut ctx, mut m, name_sid)
+    let fn_idx = lower_lambda(mut vm, mut ctx, mut m, name_sid, arglist, raw_body, mdepth, ldepth + 1)?
+    .Ok(push_node_ctx(mut m, ctx, .Defun { name_sym: name_sid, fn_idx: fn_idx }))
+}
+
+priv fn lower_defmacro(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    full_form: u64,
+    args: u64,
+    mdepth: u32,
+    ldepth: u32
+) -> Result<u32, compiler.ir.CompileError> needs { std.sys.Fs } {
+    if !runtime.value.is_cons(args) {
+        return .Err(.MalformedForm { form: "defmacro", detail: "missing-name" })
+    }
+    let name_v = vm.car_fast(args)
+    let rest1 = vm.cdr_fast(args)
+    if !runtime.value.is_cons(rest1) {
+        return .Err(.MalformedForm { form: "defmacro", detail: "missing-arglist" })
+    }
+    let .Some(name_sid) = runtime.symbol.sym_id_of(name_v) else {
+        return .Err(.MalformedForm { form: "defmacro", detail: "name-not-a-symbol" })
+    }
+    if compiler.cconv.is_constant_sym(vm, name_sid) {
+        return .Err(.MalformedForm { form: "defmacro", detail: "cannot-define-constant" })
+    }
+    let arglist = vm.car_fast(rest1)
+    let raw_body = vm.cdr_fast(rest1)
+    record_declared_fn(mut ctx, mut m, name_sid)
+
+    // Lower macro body to an `IrFunction` so codegen emits `(defalias 'name '(macro . #[...]))` into `.elc`.
+    let fn_idx = lower_lambda(mut vm, mut ctx, mut m, name_sid, arglist, raw_body, mdepth, ldepth + 1)?
+
+    // Install macro into file-local compile-time snapshot so subsequent forms in this file expand it;
+    // `restore_compile_env` cleanly reverts `vm.syms` at EOF/error so File A never leaks into File B (C1)!
+    ensure_compile_snapshot(vm, mut ctx)
+    root_if_heap(mut vm, full_form)
+    match runtime.eval.eval_with_lexical(mut vm, full_form, ctx.is_lexical) {
+        .Ok(_) => (),
+        .Signal { sym, .. } => return .Err(.EvalWhenCompileError { sig_sym: sym }),
+        .Quit => return .Err(.EvalWhenCompileError { sig_sym: runtime.symbol.SYM_QUIT }),
+        .Throw { .. } => return .Err(.EvalWhenCompileError { sig_sym: runtime.symbol.SYM_NO_CATCH }),
+        .Exit(_) => return .Err(.EvalWhenCompileError { sig_sym: runtime.symbol.SYM_ERROR }),
+    }
+    .Ok(push_node_ctx(mut m, ctx, .Defmacro { name_sym: name_sid, fn_idx: fn_idx }))
+}
+
+priv fn eval_compile_time_body(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    body_list: u64
+) -> Result<u64, compiler.ir.CompileError> needs { std.sys.Fs } {
+    ensure_compile_snapshot(vm, mut ctx)
+    let pre_specials_len = vm.syms.len()
+    let raw_progn = mk_cons_ce(mut vm, runtime.symbol.sym_val_of(runtime.symbol.SYM_PROGN), body_list)?
+    root_if_heap(mut vm, raw_progn)
+    let res_val: u64 = match runtime.eval.eval_with_lexical(mut vm, raw_progn, ctx.is_lexical) {
+        .Ok(v) => v,
+        .Signal { sym, .. } => return .Err(.EvalWhenCompileError { sig_sym: sym }),
+        .Quit => return .Err(.EvalWhenCompileError { sig_sym: runtime.symbol.SYM_QUIT }),
+        .Throw { .. } => return .Err(.EvalWhenCompileError { sig_sym: runtime.symbol.SYM_NO_CATCH }),
+        .Exit(_) => return .Err(.EvalWhenCompileError { sig_sym: runtime.symbol.SYM_ERROR }),
+    }
+    root_if_heap(mut vm, res_val)
+    // Propagate any `defvar` specials registered during compile-time evaluation into the file's specials
+    for i in 0..vm.syms.len() {
+        if (vm.syms[i].flags & runtime.symbol.SYM_SPECIAL) != 0 {
+            if i >= pre_specials_len || (ctx.snap_active && i < ctx.snap_len && (ctx.snap_flags[i] & runtime.symbol.SYM_SPECIAL) == 0) {
+                record_top_special(mut ctx, mut m, i.to_u32())
+            }
+        }
+    }
+    .Ok(res_val)
+}
+
+// =========================================================================
+// Warning Suppression (`with-no-warnings` / `with-suppressed-warnings`)
+// =========================================================================
+
+priv fn warning_type_mask(name: str) -> u32 {
+    if name == "t" { return 4294967295u32 }
+    if name == "free-vars" {
+        return compiler.ir.warning_kind_bit(.FreeVarRef) | compiler.ir.warning_kind_bit(.FreeVarAssign)
+    }
+    if name == "unused-vars" || name == "lexical" {
+        return compiler.ir.warning_kind_bit(.UnusedLexicalVar)
+    }
+    if name == "unresolved" || name == "not-defined" || name == "noruntime" || name == "callargs" {
+        return compiler.ir.warning_kind_bit(.UnboundFunction)
+    }
+    if name == "obsolete" {
+        return compiler.ir.warning_kind_bit(.ObsoleteFunction) | compiler.ir.warning_kind_bit(.ObsoleteVar)
+    }
+    if name == "constants" || name == "suspicious" {
+        return compiler.ir.warning_kind_bit(.SettingConstant)
+    }
+    0u32
+}
+
+priv fn record_suppressed_warning_specs(
+    vm: runtime.gc.Vm,
+    mut m: compiler.ir.IrModule,
+    raw_specs: u64,
+    node_start: u32,
+    node_end: u32,
+    fn_start: u32,
+    fn_end: u32
+) {
+    // Unwrap `(quote SPECS)` used by `internal--with-suppressed-warnings`.
+    let specs = raw_specs
+    if runtime.value.is_cons(specs) && vm.car_fast(specs) == runtime.symbol.sym_val_of(runtime.symbol.SYM_QUOTE) {
+        let qrest = vm.cdr_fast(specs)
+        if runtime.value.is_cons(qrest) {
+            specs = vm.car_fast(qrest)
+        }
+    }
+    let cur = specs
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 256 {
+        let entry = vm.car_fast(cur)
+        cur = vm.cdr_fast(cur)
+        steps += 1
+        if !runtime.value.is_cons(entry) {
+            continue
+        }
+        let type_v = vm.car_fast(entry)
+        let syms = vm.cdr_fast(entry)
+        let .Some(tsid) = runtime.symbol.sym_id_of(type_v) else { continue }
+        let tsi = tsid.to_u64()
+        if tsi >= vm.syms.len() { continue }
+        let mask = warning_type_mask(vm.syms[tsi].name)
+        if mask == 0 { continue }
+        if !runtime.value.is_cons(syms) {
+            m.suppress_spans.reserve(1)
+            m.suppress_spans.push(compiler.ir.SuppressSpan {
+                node_start: node_start,
+                node_end: node_end,
+                fn_start: fn_start,
+                fn_end: fn_end,
+                kind_mask: mask,
+                sym_id: compiler.ir.IR_NONE,
+            })
+        } else {
+            let sc = syms
+            let ssteps: u32 = 0
+            while runtime.value.is_cons(sc) && ssteps < 256 {
+                let sv = vm.car_fast(sc)
+                sc = vm.cdr_fast(sc)
+                ssteps += 1
+                if runtime.symbol.sym_id_of(sv) is .Some(ssid) {
+                    m.suppress_spans.reserve(1)
+                    m.suppress_spans.push(compiler.ir.SuppressSpan {
+                        node_start: node_start,
+                        node_end: node_end,
+                        fn_start: fn_start,
+                        fn_end: fn_end,
+                        kind_mask: mask,
+                        sym_id: ssid,
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn extract_quoted_sym(vm: runtime.gc.Vm, form: u64) -> Option<u32> {
+    if runtime.value.is_cons(form) && vm.car_fast(form) == runtime.symbol.sym_val_of(runtime.symbol.SYM_QUOTE) {
+        let tail = vm.cdr_fast(form)
+        if runtime.value.is_cons(tail) && vm.cdr_fast(tail) == runtime.value.V_NIL {
+            return runtime.symbol.sym_id_of(vm.car_fast(tail))
+        }
+    }
+    .None
+}
+
+priv fn lower_expr(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    raw_form: u64,
+    mdepth: u32,
+    ldepth: u32
+) -> Result<u32, compiler.ir.CompileError> needs { std.sys.Fs } {
+    if ldepth >= MAX_LOWER_DEPTH {
+        return .Err(.MalformedForm { form: "expr", detail: "nesting-depth-exceeded" })
+    }
+    let exp = macroexpand_head(mut vm, ctx, raw_form, mdepth)?
+    let form = exp.0
+    let cur_mdepth = exp.1
+
+    // Atoms (constants vs variable references)
+    if !runtime.value.is_cons(form) {
+        if runtime.symbol.sym_id_of(form) is .Some(sid) {
+            if compiler.cconv.is_constant_sym(vm, sid) {
+                return .Ok(push_node_ctx(mut m, ctx, .Const(form)))
+            }
+            return .Ok(push_node_ctx(mut m, ctx, .DynRef(sid)))
+        }
+        return .Ok(push_node_ctx(mut m, ctx, .Const(form)))
+    }
+
+    let head = vm.car_fast(form)
+    let args = vm.cdr_fast(form)
+
+    if runtime.symbol.sym_id_of(head) is .Some(sid) {
+        if sid == runtime.symbol.SYM_QUOTE {
+            if !runtime.value.is_cons(args) || vm.cdr_fast(args) != runtime.value.V_NIL {
+                return .Err(.MalformedForm { form: "quote", detail: "expected-1-argument" })
+            }
+            return .Ok(push_const_rooted(mut vm, mut m, ctx, vm.car_fast(args)))
+        }
+        if sid == runtime.symbol.SYM_FUNCTION {
+            if !runtime.value.is_cons(args) || vm.cdr_fast(args) != runtime.value.V_NIL {
+                return .Err(.MalformedForm { form: "function", detail: "expected-1-argument" })
+            }
+            let target = vm.car_fast(args)
+            if runtime.value.is_cons(target) && vm.car_fast(target) == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA) {
+                let lrest = vm.cdr_fast(target)
+                if !runtime.value.is_cons(lrest) {
+                    return .Err(.MalformedForm { form: "lambda", detail: "missing-arglist" })
+                }
+                let fn_idx = lower_lambda(
+                    mut vm, mut ctx, mut m,
+                    runtime.symbol.SYM_NIL,
+                    vm.car_fast(lrest),
+                    vm.cdr_fast(lrest),
+                    cur_mdepth,
+                    ldepth + 1
+                )?
+                return .Ok(push_node_ctx(mut m, ctx, .MakeClosure { fn_idx: fn_idx, cap_start: 0, cap_len: 0 }))
+            }
+            return .Ok(push_node_ctx(mut m, ctx, .Const(target)))
+        }
+        if sid == runtime.symbol.SYM_LAMBDA {
+            if !runtime.value.is_cons(args) {
+                return .Err(.MalformedForm { form: "lambda", detail: "missing-arglist" })
+            }
+            let fn_idx = lower_lambda(
+                mut vm, mut ctx, mut m,
+                runtime.symbol.SYM_NIL,
+                vm.car_fast(args),
+                vm.cdr_fast(args),
+                cur_mdepth,
+                ldepth + 1
+            )?
+            return .Ok(push_node_ctx(mut m, ctx, .MakeClosure { fn_idx: fn_idx, cap_start: 0, cap_len: 0 }))
+        }
+        if sid == runtime.symbol.SYM_IF {
+            if !runtime.value.is_cons(args) {
+                return .Err(.MalformedForm { form: "if", detail: "missing-condition" })
+            }
+            let cond_f = vm.car_fast(args)
+            let rest1 = vm.cdr_fast(args)
+            if !runtime.value.is_cons(rest1) {
+                return .Err(.MalformedForm { form: "if", detail: "missing-then-branch" })
+            }
+            let then_f = vm.car_fast(rest1)
+            let else_fs = vm.cdr_fast(rest1)
+            let cond_id = lower_expr(mut vm, mut ctx, mut m, cond_f, cur_mdepth, ldepth + 1)?
+            let then_id = lower_expr(mut vm, mut ctx, mut m, then_f, cur_mdepth, ldepth + 1)?
+            let else_id = lower_progn_list(mut vm, mut ctx, mut m, else_fs, cur_mdepth, ldepth + 1)?
+            return .Ok(push_node_ctx(mut m, ctx, .If { cond: cond_id, then_b: then_id, else_b: else_id }))
+        }
+        if sid == runtime.symbol.SYM_WHILE {
+            if !runtime.value.is_cons(args) {
+                return .Err(.MalformedForm { form: "while", detail: "missing-condition" })
+            }
+            let cond_id = lower_expr(mut vm, mut ctx, mut m, vm.car_fast(args), cur_mdepth, ldepth + 1)?
+            let body_id = lower_progn_list(mut vm, mut ctx, mut m, vm.cdr_fast(args), cur_mdepth, ldepth + 1)?
+            return .Ok(push_node_ctx(mut m, ctx, .While { cond: cond_id, body: body_id }))
+        }
+        if sid == runtime.symbol.SYM_PROGN {
+            return lower_progn_list(mut vm, mut ctx, mut m, args, cur_mdepth, ldepth + 1)
+        }
+        if sid == runtime.symbol.SYM_PROG1 {
+            if !runtime.value.is_cons(args) {
+                return .Err(.MalformedForm { form: "prog1", detail: "missing-first-form" })
+            }
+            let first_id = lower_expr(mut vm, mut ctx, mut m, vm.car_fast(args), cur_mdepth, ldepth + 1)?
+            let rest = vm.cdr_fast(args)
+            if rest == runtime.value.V_NIL {
+                return .Ok(first_id)
+            }
+            let tsym = alloc_temp_sym(mut ctx)
+            let b_idx = m.push_bind(compiler.ir.IrBind { sym: tsym, init: first_id, slot: compiler.ir.IR_NONE, boxed: false })
+            let rlen = proper_list_len(vm, rest, "prog1")?
+            let seq: Vec<u32> = Vec.with_capacity(rlen + 1)
+            let cur = rest
+            while runtime.value.is_cons(cur) {
+                let id = lower_expr(mut vm, mut ctx, mut m, vm.car_fast(cur), cur_mdepth, ldepth + 1)?
+                seq.push(id)
+                cur = vm.cdr_fast(cur)
+            }
+            seq.push(push_node_ctx(mut m, ctx, .DynRef(tsym)))
+            let span = m.push_list(seq.view_of())
+            let body_id = push_node_ctx(mut m, ctx, .Progn { start: span.0, len: span.1 })
+            return .Ok(push_node_ctx(mut m, ctx, .LetLex { bind_start: b_idx, bind_len: 1, body: body_id }))
+        }
+        if sid == runtime.symbol.SYM_AND {
+            return lower_and(mut vm, mut ctx, mut m, args, cur_mdepth, ldepth + 1)
+        }
+        if sid == runtime.symbol.SYM_OR {
+            return lower_or(mut vm, mut ctx, mut m, args, cur_mdepth, ldepth + 1)
+        }
+        if sid == runtime.symbol.SYM_COND {
+            return lower_cond(mut vm, mut ctx, mut m, args, cur_mdepth, ldepth + 1)
+        }
+        if sid == runtime.symbol.SYM_LET {
+            return lower_let(mut vm, mut ctx, mut m, args, cur_mdepth, ldepth + 1)
+        }
+        if sid == runtime.symbol.SYM_LET_STAR {
+            return lower_let_star(mut vm, mut ctx, mut m, args, cur_mdepth, ldepth + 1)
+        }
+        if sid == runtime.symbol.SYM_SETQ {
+            return lower_setq(mut vm, mut ctx, mut m, args, cur_mdepth, ldepth + 1)
+        }
+        if sid == runtime.symbol.SYM_CATCH {
+            if !runtime.value.is_cons(args) {
+                return .Err(.MalformedForm { form: "catch", detail: "missing-tag" })
+            }
+            let tag_id = lower_expr(mut vm, mut ctx, mut m, vm.car_fast(args), cur_mdepth, ldepth + 1)?
+            let body_id = lower_progn_list(mut vm, mut ctx, mut m, vm.cdr_fast(args), cur_mdepth, ldepth + 1)?
+            return .Ok(push_node_ctx(mut m, ctx, .Catch { tag: tag_id, body: body_id }))
+        }
+        if sid == runtime.symbol.SYM_UNWIND_PROTECT {
+            if !runtime.value.is_cons(args) {
+                return .Err(.MalformedForm { form: "unwind-protect", detail: "missing-body" })
+            }
+            let body_id = lower_expr(mut vm, mut ctx, mut m, vm.car_fast(args), cur_mdepth, ldepth + 1)?
+            let cleanup_forms = vm.cdr_fast(args)
+            let _ = proper_list_len(vm, cleanup_forms, "unwind-protect")?
+            if cleanup_forms == runtime.value.V_NIL {
+                return .Ok(body_id)
+            }
+            // Compile cleanup as a 0-arg closure so `cconv` automatically captures & boxes
+            // any enclosing lexical variables referenced or mutated in cleanup (1:1 GNU Emacs 32).
+            let empty_params: Vec<u32> = []
+            let cfn = compiler.ir.IrFunction.new(runtime.symbol.SYM_NIL, compiler.ir.FnArity { min_args: 0, max_args: 0, has_rest: false, is_lexical: ctx.is_lexical }, move empty_params)
+            cfn.line = ctx.cur_line
+            cfn.col = ctx.cur_col
+            let cfn_idx = m.push_func(move cfn)
+            let cbody_id = lower_progn_list(mut vm, mut ctx, mut m, cleanup_forms, cur_mdepth, ldepth + 1)?
+            m.funcs[cfn_idx.to_u64()].body = cbody_id
+            let cleanup_closure = push_node_ctx(mut m, ctx, .MakeClosure { fn_idx: cfn_idx, cap_start: 0, cap_len: 0 })
+            return .Ok(push_node_ctx(mut m, ctx, .UnwindProtect { body: body_id, cleanup: cleanup_closure }))
+        }
+        if sid == runtime.symbol.SYM_CONDITION_CASE {
+            return lower_condition_case(mut vm, mut ctx, mut m, args, cur_mdepth, ldepth + 1)
+        }
+        if sid == runtime.symbol.SYM_DEFVAR {
+            return lower_defvar_const(mut vm, mut ctx, mut m, args, false, cur_mdepth, ldepth + 1)
+        }
+        if sid == runtime.symbol.SYM_DEFCONST {
+            return lower_defvar_const(mut vm, mut ctx, mut m, args, true, cur_mdepth, ldepth + 1)
+        }
+        if sid == runtime.symbol.SYM_DEFUN {
+            return lower_defun(mut vm, mut ctx, mut m, args, cur_mdepth, ldepth + 1)
+        }
+        if sid == runtime.symbol.SYM_DEFMACRO {
+            return lower_defmacro(mut vm, mut ctx, mut m, form, args, cur_mdepth, ldepth + 1)
+        }
+        if sid == ctx.sym_eval_when_compile {
+            let val = eval_compile_time_body(mut vm, mut ctx, mut m, args)?
+            return .Ok(push_const_rooted(mut vm, mut m, ctx, val))
+        }
+        if sid == ctx.sym_eval_and_compile {
+            let _ = eval_compile_time_body(mut vm, mut ctx, mut m, args)?
+            return lower_progn_list(mut vm, mut ctx, mut m, args, cur_mdepth, ldepth + 1)
+        }
+        if sid == ctx.sym_declare_function {
+            if runtime.value.is_cons(args) {
+                if runtime.symbol.sym_id_of(vm.car_fast(args)) is .Some(fn_sid) {
+                    record_declared_fn(mut ctx, mut m, fn_sid)
+                }
+            }
+            return .Ok(push_node_ctx(mut m, ctx, .Const(runtime.value.V_NIL)))
+        }
+        if sid == ctx.sym_with_no_warnings {
+            let n_start = m.nodes.len().to_u32()
+            let f_start = m.funcs.len().to_u32()
+            let res_id = lower_progn_list(mut vm, mut ctx, mut m, args, cur_mdepth, ldepth + 1)?
+            let n_end = m.nodes.len().to_u32()
+            let f_end = m.funcs.len().to_u32()
+            m.suppress_spans.push(compiler.ir.SuppressSpan {
+                node_start: n_start,
+                node_end: n_end,
+                fn_start: f_start,
+                fn_end: f_end,
+                kind_mask: 4294967295u32,
+                sym_id: compiler.ir.IR_NONE,
+            })
+            return .Ok(res_id)
+        }
+        if sid == ctx.sym_with_suppressed_warnings || sid == ctx.sym_internal_with_suppressed_warnings {
+            if !runtime.value.is_cons(args) {
+                return .Err(.MalformedForm { form: "with-suppressed-warnings", detail: "missing-warnings" })
+            }
+            let raw_specs = vm.car_fast(args)
+            let body_forms = vm.cdr_fast(args)
+            let n_start = m.nodes.len().to_u32()
+            let f_start = m.funcs.len().to_u32()
+            let res_id = lower_progn_list(mut vm, mut ctx, mut m, body_forms, cur_mdepth, ldepth + 1)?
+            let n_end = m.nodes.len().to_u32()
+            let f_end = m.funcs.len().to_u32()
+            record_suppressed_warning_specs(vm, mut m, raw_specs, n_start, n_end, f_start, f_end)
+            return .Ok(res_id)
+        }
+
+        // Track compile-time declarations from `defalias`, `fset`, `autoload`, `make-obsolete*`, `define-obsolete-*`
+        if runtime.value.is_cons(args) {
+            if extract_quoted_sym(vm, vm.car_fast(args)) is .Some(target_sid) {
+                if sid == ctx.sym_defalias || sid == runtime.symbol.SYM_FSET || sid == ctx.sym_autoload {
+                    record_declared_fn(mut ctx, mut m, target_sid)
+                } else if sid == ctx.sym_make_obsolete {
+                    record_obsolete_fn(mut m, target_sid)
+                } else if sid == ctx.sym_define_obsolete_function_alias {
+                    record_declared_fn(mut ctx, mut m, target_sid)
+                    record_obsolete_fn(mut m, target_sid)
+                } else if sid == ctx.sym_make_obsolete_variable || sid == ctx.sym_define_obsolete_variable_alias {
+                    record_obsolete_var(mut m, target_sid)
+                }
+            }
+        }
+
+        // Regular or builtin function call `(sym arg1 arg2 ...)`
+        let argc = proper_list_len(vm, args, "call")?
+        let arg_ids: Vec<u32> = Vec.with_capacity(argc)
+        let cur = args
+        while runtime.value.is_cons(cur) {
+            let aid = lower_expr(mut vm, mut ctx, mut m, vm.car_fast(cur), cur_mdepth, ldepth + 1)?
+            arg_ids.push(aid)
+            cur = vm.cdr_fast(cur)
+        }
+        let span = m.push_list(arg_ids.view_of())
+        if sid >= runtime.symbol.SYM_ADD && sid <= runtime.symbol.SYM_SUB1 {
+            return .Ok(push_node_ctx(mut m, ctx, .BuiltinCall { sym_id: sid, arg_start: span.0, arg_len: span.1 }))
+        }
+        let fun_id = push_node_ctx(mut m, ctx, .Const(head))
+        return .Ok(push_node_ctx(mut m, ctx, .Call { fun: fun_id, arg_start: span.0, arg_len: span.1 }))
+    }
+
+    // Immediate lambda application `((lambda (...) ...) args...)`
+    if runtime.value.is_cons(head) && vm.car_fast(head) == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA) {
+        let fun_id = lower_expr(mut vm, mut ctx, mut m, head, cur_mdepth, ldepth + 1)?
+        let argc = proper_list_len(vm, args, "lambda-call")?
+        let arg_ids: Vec<u32> = Vec.with_capacity(argc)
+        let cur = args
+        while runtime.value.is_cons(cur) {
+            let aid = lower_expr(mut vm, mut ctx, mut m, vm.car_fast(cur), cur_mdepth, ldepth + 1)?
+            arg_ids.push(aid)
+            cur = vm.cdr_fast(cur)
+        }
+        let span = m.push_list(arg_ids.view_of())
+        return .Ok(push_node_ctx(mut m, ctx, .Call { fun: fun_id, arg_start: span.0, arg_len: span.1 }))
+    }
+
+    .Err(.MalformedForm { form: "call", detail: "invalid-function-head" })
+}
+
+// =========================================================================
+// Top-Level Form Processing (splices top-level `progn` and `eval-and-compile`)
+// =========================================================================
+
+priv fn process_top_level(
+    mut vm: runtime.gc.Vm,
+    mut ctx: FrontendCtx,
+    mut m: compiler.ir.IrModule,
+    raw_form: u64,
+    mdepth: u32,
+    ldepth: u32
+) -> Result<(), compiler.ir.CompileError> needs { std.sys.Fs } {
+    if ldepth >= MAX_LOWER_DEPTH {
+        return .Err(.MalformedForm { form: "top-level", detail: "nesting-depth-exceeded" })
+    }
+    let exp = macroexpand_head(mut vm, ctx, raw_form, mdepth)?
+    let form = exp.0
+    let cur_mdepth = exp.1
+
+    if runtime.value.is_cons(form) {
+        if runtime.symbol.sym_id_of(vm.car_fast(form)) is .Some(sid) {
+            let args = vm.cdr_fast(form)
+            if sid == runtime.symbol.SYM_PROGN {
+                let _ = proper_list_len(vm, args, "progn")?
+                let cur = args
+                while runtime.value.is_cons(cur) {
+                    process_top_level(mut vm, mut ctx, mut m, vm.car_fast(cur), cur_mdepth, ldepth + 1)?
+                    cur = vm.cdr_fast(cur)
+                }
+                return .Ok(())
+            }
+            if sid == ctx.sym_with_no_warnings {
+                let _ = proper_list_len(vm, args, "with-no-warnings")?
+                let n_start = m.nodes.len().to_u32()
+                let f_start = m.funcs.len().to_u32()
+                let cur = args
+                while runtime.value.is_cons(cur) {
+                    process_top_level(mut vm, mut ctx, mut m, vm.car_fast(cur), cur_mdepth, ldepth + 1)?
+                    cur = vm.cdr_fast(cur)
+                }
+                let n_end = m.nodes.len().to_u32()
+                let f_end = m.funcs.len().to_u32()
+                m.suppress_spans.push(compiler.ir.SuppressSpan {
+                    node_start: n_start,
+                    node_end: n_end,
+                    fn_start: f_start,
+                    fn_end: f_end,
+                    kind_mask: 4294967295u32,
+                    sym_id: compiler.ir.IR_NONE,
+                })
+                return .Ok(())
+            }
+            if sid == ctx.sym_with_suppressed_warnings || sid == ctx.sym_internal_with_suppressed_warnings {
+                if !runtime.value.is_cons(args) {
+                    return .Err(.MalformedForm { form: "with-suppressed-warnings", detail: "missing-warnings" })
+                }
+                let raw_specs = vm.car_fast(args)
+                let body_forms = vm.cdr_fast(args)
+                let _ = proper_list_len(vm, body_forms, "with-suppressed-warnings")?
+                let n_start = m.nodes.len().to_u32()
+                let f_start = m.funcs.len().to_u32()
+                let cur = body_forms
+                while runtime.value.is_cons(cur) {
+                    process_top_level(mut vm, mut ctx, mut m, vm.car_fast(cur), cur_mdepth, ldepth + 1)?
+                    cur = vm.cdr_fast(cur)
+                }
+                let n_end = m.nodes.len().to_u32()
+                let f_end = m.funcs.len().to_u32()
+                record_suppressed_warning_specs(vm, mut m, raw_specs, n_start, n_end, f_start, f_end)
+                return .Ok(())
+            }
+            if sid == ctx.sym_eval_and_compile {
+                let _ = proper_list_len(vm, args, "eval-and-compile")?
+                let _ = eval_compile_time_body(mut vm, mut ctx, mut m, args)?
+                let cur_emit = args
+                while runtime.value.is_cons(cur_emit) {
+                    process_top_level(mut vm, mut ctx, mut m, vm.car_fast(cur_emit), cur_mdepth, ldepth + 1)?
+                    cur_emit = vm.cdr_fast(cur_emit)
+                }
+                return .Ok(())
+            }
+            if sid == ctx.sym_eval_when_compile {
+                let _ = proper_list_len(vm, args, "eval-when-compile")?
+                let val = eval_compile_time_body(mut vm, mut ctx, mut m, args)?
+                let id = push_const_rooted(mut vm, mut m, ctx, val)
+                m.top_level.push(id)
+                return .Ok(())
+            }
+        }
+    }
+
+    let id = lower_expr(mut vm, mut ctx, mut m, form, cur_mdepth, ldepth + 1)?
+    m.top_level.push(id)
+    .Ok(())
+}
+
+// =========================================================================
+// End-of-File Call Diagnostics (`UnboundFunction` & `ObsoleteFunction`)
+// =========================================================================
+
+priv fn is_vm_fbound_or_builtin(vm: runtime.gc.Vm, sym_id: u32) -> bool {
+    let si = sym_id.to_u64()
+    if si >= vm.syms.len() {
+        return false
+    }
+    if (vm.syms[si].flags & runtime.symbol.SYM_FBOUND) != 0 {
+        return true
+    }
+    vm.syms[si].name == "make-closure"
+        || vm.syms[si].name == "make-byte-code"
+        || vm.syms[si].name == "byte-code"
+}
+
+priv fn is_obsolete_fn(vm: runtime.gc.Vm, m: compiler.ir.IrModule, sym_id: u32) -> bool {
+    for i in 0..m.obsolete_fns.len() {
+        if m.obsolete_fns[i] == sym_id {
+            return true
+        }
+    }
+    let si = sym_id.to_u64()
+    if si < vm.syms.len() {
+        let cur = vm.syms[si].plist
+        let steps: u32 = 0
+        while runtime.value.is_cons(cur) && steps < 256 {
+            let key = vm.car_fast(cur)
+            let rest = vm.cdr_fast(cur)
+            if !runtime.value.is_cons(rest) { break }
+            let val = vm.car_fast(rest)
+            if runtime.symbol.sym_id_of(key) is .Some(ksid) {
+                let ki = ksid.to_u64()
+                if ki < vm.syms.len() && vm.syms[ki].name == "byte-obsolete-info" && val != runtime.value.V_NIL {
+                    return true
+                }
+            }
+            cur = vm.cdr_fast(rest)
+            steps += 1
+        }
+    }
+    false
+}
+
+priv fn emit_call_warning(
+    mut m: compiler.ir.IrModule,
+    node_id: u32,
+    fn_idx: u32,
+    kind: compiler.ir.CompileWarningKind,
+    sym_id: u32,
+    mut warned: Set<u64>
+) {
+    if compiler.ir.is_warning_suppressed(m, node_id, fn_idx, kind, sym_id) {
+        return
+    }
+    let fn_sym_id = if fn_idx != compiler.ir.IR_NONE && fn_idx.to_u64() < m.funcs.len() {
+        m.funcs[fn_idx.to_u64()].name_sym
+    } else {
+        runtime.symbol.SYM_NIL
+    }
+    let key = (fn_sym_id.to_u64() << 32) | sym_id.to_u64()
+    if warned.contains(key) {
+        return
+    }
+    let _ = warned.insert(key)
+    let loc = m.node_loc(node_id)
+    let w = compiler.ir.CompileWarning {
+        kind: kind,
+        sym_id: sym_id,
+        fn_sym_id: fn_sym_id,
+        line: loc.0,
+        col: loc.1,
+    }
+    m.warnings.push(w)
+    if fn_idx != compiler.ir.IR_NONE && fn_idx.to_u64() < m.funcs.len() {
+        m.funcs[fn_idx.to_u64()].warnings.push(w)
+    }
+}
+
+priv fn check_calls_in_node(
+    vm: runtime.gc.Vm,
+    mut m: compiler.ir.IrModule,
+    node_id: u32,
+    cur_fn: u32,
+    defined_fns: Set<u32>,
+    mut warned_undef: Set<u64>,
+    mut warned_obs: Set<u64>
+) {
+    if node_id == compiler.ir.IR_NONE || node_id.to_u64() >= m.nodes.len() {
+        return
+    }
+    let node = m.nodes[node_id.to_u64()]
+    match node {
+        .Const(_) => (),
+        .LexRef { .. } => (),
+        .DynRef(_) => (),
+        .LexSet { val, .. } => check_calls_in_node(vm, mut m, val, cur_fn, defined_fns, mut warned_undef, mut warned_obs),
+        .DynSet { val, .. } => check_calls_in_node(vm, mut m, val, cur_fn, defined_fns, mut warned_undef, mut warned_obs),
+        .If { cond, then_b, else_b } => {
+            check_calls_in_node(vm, mut m, cond, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+            check_calls_in_node(vm, mut m, then_b, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+            check_calls_in_node(vm, mut m, else_b, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+        },
+        .While { cond, body } => {
+            check_calls_in_node(vm, mut m, cond, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+            check_calls_in_node(vm, mut m, body, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+        },
+        .Progn { start, len } => {
+            let end = start.to_u64() + len.to_u64()
+            for i in start.to_u64()..end {
+                let c = m.list_pool[i]
+                check_calls_in_node(vm, mut m, c, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+            }
+        },
+        .LetLex { bind_start, bind_len, body } => {
+            let end = bind_start.to_u64() + bind_len.to_u64()
+            for i in bind_start.to_u64()..end {
+                let init_id = m.binds[i].init
+                check_calls_in_node(vm, mut m, init_id, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+            }
+            check_calls_in_node(vm, mut m, body, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+        },
+        .LetDyn { bind_start, bind_len, body } => {
+            let end = bind_start.to_u64() + bind_len.to_u64()
+            for i in bind_start.to_u64()..end {
+                let init_id = m.binds[i].init
+                check_calls_in_node(vm, mut m, init_id, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+            }
+            check_calls_in_node(vm, mut m, body, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+        },
+        .Call { fun, arg_start, arg_len } => {
+            if fun != compiler.ir.IR_NONE && fun.to_u64() < m.nodes.len() {
+                if m.nodes[fun.to_u64()] is .Const(fn_val) {
+                    if runtime.symbol.sym_id_of(fn_val) is .Some(csid) {
+                        if is_obsolete_fn(vm, m, csid) {
+                            emit_call_warning(mut m, node_id, cur_fn, .ObsoleteFunction, csid, mut warned_obs)
+                        }
+                        if !defined_fns.contains(csid) && !is_vm_fbound_or_builtin(vm, csid) {
+                            emit_call_warning(mut m, node_id, cur_fn, .UnboundFunction, csid, mut warned_undef)
+                        }
+                    }
+                } else {
+                    check_calls_in_node(vm, mut m, fun, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+                }
+            }
+            let end = arg_start.to_u64() + arg_len.to_u64()
+            for i in arg_start.to_u64()..end {
+                let aid = m.list_pool[i]
+                check_calls_in_node(vm, mut m, aid, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+            }
+        },
+        .BuiltinCall { sym_id, arg_start, arg_len } => {
+            if is_obsolete_fn(vm, m, sym_id) {
+                emit_call_warning(mut m, node_id, cur_fn, .ObsoleteFunction, sym_id, mut warned_obs)
+            }
+            let end = arg_start.to_u64() + arg_len.to_u64()
+            for i in arg_start.to_u64()..end {
+                let aid = m.list_pool[i]
+                check_calls_in_node(vm, mut m, aid, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+            }
+        },
+        .MakeClosure { fn_idx, .. } => {
+            let fi = fn_idx.to_u64()
+            if fi < m.funcs.len() {
+                let body = m.funcs[fi].body
+                check_calls_in_node(vm, mut m, body, fn_idx, defined_fns, mut warned_undef, mut warned_obs)
+            }
+        },
+        .Catch { tag, body } => {
+            check_calls_in_node(vm, mut m, tag, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+            check_calls_in_node(vm, mut m, body, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+        },
+        .UnwindProtect { body, cleanup } => {
+            check_calls_in_node(vm, mut m, body, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+            check_calls_in_node(vm, mut m, cleanup, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+        },
+        .ConditionCase { var_sym: _, body, handler_start, handler_len } => {
+            check_calls_in_node(vm, mut m, body, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+            let end = handler_start.to_u64() + handler_len.to_u64()
+            for i in handler_start.to_u64()..end {
+                let hb = m.handlers[i].body
+                check_calls_in_node(vm, mut m, hb, cur_fn, defined_fns, mut warned_undef, mut warned_obs)
+            }
+        },
+        .Defun { name_sym: _, fn_idx } => {
+            let fi = fn_idx.to_u64()
+            if fi < m.funcs.len() {
+                let body = m.funcs[fi].body
+                check_calls_in_node(vm, mut m, body, fn_idx, defined_fns, mut warned_undef, mut warned_obs)
+            }
+        },
+        .Defmacro { name_sym: _, fn_idx } => {
+            let fi = fn_idx.to_u64()
+            if fi < m.funcs.len() {
+                let body = m.funcs[fi].body
+                check_calls_in_node(vm, mut m, body, fn_idx, defined_fns, mut warned_undef, mut warned_obs)
+            }
+        },
+    }
+}
+
+priv fn check_call_warnings(vm: runtime.gc.Vm, mut m: compiler.ir.IrModule) {
+    let defined_fns: Set<u32> = Set.new()
+    for i in 0..m.declared_fns.len() {
+        let _ = defined_fns.insert(m.declared_fns[i])
+    }
+    for i in 0..m.nodes.len() {
+        match m.nodes[i] {
+            .Defun { name_sym, .. } => { let _ = defined_fns.insert(name_sym) },
+            .Defmacro { name_sym, .. } => { let _ = defined_fns.insert(name_sym) },
+            _ => (),
+        }
+    }
+    let warned_undef: Set<u64> = Set.new()
+    let warned_obs: Set<u64> = Set.new()
+    for i in 0..m.top_level.len() {
+        let root_id = m.top_level[i]
+        check_calls_in_node(vm, mut m, root_id, compiler.ir.IR_NONE, defined_fns, mut warned_undef, mut warned_obs)
+    }
+}
+
+// =========================================================================
+// Public Entry Points
+// =========================================================================
+
+/// Compiles Emacs Lisp source bytes `[u8]` directly (zero buffer dependency!) into a
+/// closure-converted flat arena `IrModule` with full GNU Emacs 32 `cconv` diagnostics.
+pub fn compile_source_to_ir(mut vm: runtime.gc.Vm, src: [u8]) -> Result<compiler.ir.IrModule, compiler.ir.CompileError> needs { std.sys.Fs } {
+    let is_lexical = detect_lexical_binding(src)
+    let ctx = frontend_ctx_new(mut vm, is_lexical)?
+    let m = compiler.ir.IrModule.new(is_lexical)
+    let root_mark = vm.roots_stack.len()
+    let n = src.len()
+    let pos: u64 = 0
+    let scan_pos: u64 = 0
+    let cur_line: u32 = 1
+    let cur_col: u32 = 1
+
+    while true {
+        pos = skip_ws_and_comments_eof(src, pos)
+        if pos >= n {
+            break
+        }
+        while scan_pos < pos {
+            if src[scan_pos] == '\n' {
+                cur_line += 1
+                cur_col = 1
+            } else {
+                cur_col += 1
+            }
+            scan_pos += 1
+        }
+        ctx.cur_line = cur_line
+        ctx.cur_col = cur_col
+        let rd = match runtime.reader.read_from_bytes(mut vm, src, pos) {
+            .Ok(r) => r,
+            .Err(he) => {
+                vm.roots_stack.truncate(root_mark)
+                restore_compile_env(mut vm, ctx)
+                return match he {
+                    .EndOfFile => .Err(.ReadError { detail: "end-of-file" }),
+                    .InvalidReadSyntax { detail } => .Err(.ReadError { detail: detail.clone() }),
+                    other => .Err(.HeapError(other.clone())),
+                }
+            },
+        }
+        let form = rd.0
+        pos = rd.1
+        root_if_heap(mut vm, form)
+        match process_top_level(mut vm, mut ctx, mut m, form, 0, 0) {
+            .Ok(_) => (),
+            .Err(e) => {
+                vm.roots_stack.truncate(root_mark)
+                restore_compile_env(mut vm, ctx)
+                return .Err(e.clone())
+            },
+        }
+    }
+
+    // Run full GNU Emacs 32 `cconv` analysis & IR rewrite, restore file-local compile-time
+    // symbol environment cleanly (zero leaks into `vm`), then run end-of-file call diagnostics.
+    compiler.cconv.run_cconv(vm, mut m)
+    vm.roots_stack.truncate(root_mark)
+    restore_compile_env(mut vm, ctx)
+    check_call_warnings(vm, mut m)
+    .Ok(m)
+}
+
+/// Convenience wrapper compiling a UTF-8 `str` directly into an `IrModule`.
+pub fn compile_str_to_ir(mut vm: runtime.gc.Vm, src: str) -> Result<compiler.ir.IrModule, compiler.ir.CompileError> needs { std.sys.Fs } {
+    compile_source_to_ir(mut vm, src)
+}

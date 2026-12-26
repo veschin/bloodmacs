@@ -1,0 +1,1359 @@
+namespace compiler.codegen
+
+// GNU Emacs 32.0.50 Bytecode Code Generator:
+// - Lowers symbolic `compiler.opt.AsmInst` streams into 100% standard GNU Emacs 32.0.50
+//   bytecode bytes (`std.bytes.Bytes`) + deduplicated constants `Vec<u64>` + exact `maxdepth`.
+// - Layout relaxation loop with exact 16-bit LE jump target encoding (>255) and explicit
+//   overflow rejection (>65535) — never truncates or miscomputes jump offsets.
+// - Constant table deduplication (`eq` + `eql` for floats/bignums) with `constant` (192..255)
+//   and `constant2` (129 + u16_le) encoding.
+// - Inline GNU Emacs 32 opcodes for hot primitives (`car`, `cdr`, `cons`, `eq`, `not`, `1+`,
+//   `1-`, `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=`, `>=`, `=`, `aref`, `aset`, `length`,
+//   `memq`, `nth`, `symbol-value`, `concat2..4`/`concatN`, `list1..4`/`listN`, etc.).
+
+@derive(Eq, Show)
+pub enum CodegenError {
+    UndefinedLabel { label: u32 }
+    DuplicateLabel { label: u32 }
+    JumpTargetOverflow { target: u64 }
+    ConstantPoolOverflow { count: u64 }
+    OperandOverflow { operand: u32 }
+    ArglistOverflow { mandatory: u32 }
+    StackUnderflow { pc: u64, required: u32, depth: u32 }
+    StackDepthMismatch { pc: u64, expected: u32, got: u32 }
+    HeapAllocFailed { detail: str }
+}
+
+pub struct CompiledBytecode {
+    pub code: std.bytes.Bytes
+    pub constants: Vec<u64>
+    pub maxdepth: u32
+}
+
+// =========================================================================
+// Constant Pool with O(1) `eq`/`eql` Deduplication
+// =========================================================================
+
+pub struct ConstantPool {
+    pub values: Vec<u64>
+    eq_map: Map<u64, u32>
+    float_bits_map: Map<u64, u32>
+    bignum_indices: Vec<u32>
+}
+
+pub fn ConstantPool.new() -> ConstantPool {
+    ConstantPool {
+        values: Vec.with_capacity(32),
+        eq_map: Map.new(),
+        float_bits_map: Map.new(),
+        bignum_indices: Vec.new(),
+    }
+}
+
+/// Creates a `ConstantPool` with `reserved_caps` placeholder slots (`0..reserved_caps-1`)
+/// prepended for GNU Emacs 32 `make-closure` (`emacs/src/alloc.c:3486`).
+/// Placeholder slots are NOT inserted into `eq_map` so ordinary constants never alias them!
+pub fn ConstantPool.with_reserved_caps(reserved_caps: u32) -> ConstantPool {
+    let rc = reserved_caps.to_u64()
+    let cap = if rc + 32 > 32 { rc + 32 } else { 32 }
+    let vals: Vec<u64> = Vec.with_capacity(cap)
+    for _ in 0..rc {
+        vals.push(runtime.value.V_NIL)
+    }
+    ConstantPool {
+        values: vals,
+        eq_map: Map.new(),
+        float_bits_map: Map.new(),
+        bignum_indices: Vec.new(),
+    }
+}
+
+pub fn ConstantPool.len(pool: ConstantPool) -> u64 {
+    pool.values.len()
+}
+
+pub fn ConstantPool.into_vec(move pool: ConstantPool) -> Vec<u64> {
+    pool.values
+}
+
+/// Interns `val` into `pool` using GNU Emacs `eq` / `eql` deduplication.
+/// Immediates, symbols, fixnums, identical heap handles, and bit-equal floats are O(1).
+/// Rejects overflow beyond 65536 constants (Emacs 32 `Bconstant2` u16 limit).
+pub fn ConstantPool.intern(mut pool: ConstantPool, vm: runtime.gc.Vm, val: u64) -> Result<u32, CodegenError> {
+    if pool.eq_map.lookup(val) is .Some(idx) {
+        return .Ok(idx)
+    }
+    if runtime.value.is_float(val) {
+        let fi = runtime.value.as_idx(val)
+        if fi < vm.floats.len() {
+            let bits = std.f64.to_bits(vm.floats[fi])
+            if pool.float_bits_map.lookup(bits) is .Some(idx) {
+                return .Ok(idx)
+            }
+            if pool.values.len() >= 65536 {
+                return .Err(.ConstantPoolOverflow { count: pool.values.len() + 1 })
+            }
+            let new_idx = pool.values.len().to_u32()
+            pool.values.push(val)
+            pool.eq_map.insert(val, new_idx)
+            pool.float_bits_map.insert(bits, new_idx)
+            return .Ok(new_idx)
+        }
+    } else if runtime.value.is_veclike(val) {
+        let vi = runtime.value.as_idx(val)
+        if vi < vm.veclikes.len() && runtime.pool.veclike_kind(vm.veclikes[vi]) == .Bignum {
+            for i in 0..pool.bignum_indices.len() {
+                let bidx = pool.bignum_indices[i]
+                if vm.eql(pool.values[bidx.to_u64()], val) {
+                    return .Ok(bidx)
+                }
+            }
+            if pool.values.len() >= 65536 {
+                return .Err(.ConstantPoolOverflow { count: pool.values.len() + 1 })
+            }
+            let new_idx = pool.values.len().to_u32()
+            pool.values.push(val)
+            pool.eq_map.insert(val, new_idx)
+            pool.bignum_indices.push(new_idx)
+            return .Ok(new_idx)
+        }
+    }
+    if pool.values.len() >= 65536 {
+        return .Err(.ConstantPoolOverflow { count: pool.values.len() + 1 })
+    }
+    let new_idx = pool.values.len().to_u32()
+    pool.values.push(val)
+    pool.eq_map.insert(val, new_idx)
+    .Ok(new_idx)
+}
+
+// =========================================================================
+// Inline Hot Primitive Opcode Mapping (1:1 GNU Emacs 32 bytecomp.el)
+// =========================================================================
+
+/// Maps a known Elisp primitive name + exact argument count to its inline Emacs 32 opcode.
+/// Returns `.None` when the call must go through generic `Call(nargs)` (e.g. variadic `+`
+/// with >2 args or unknown/non-inlineable symbol).
+pub fn lookup_inline_prim_name(name: str, nargs: u32) -> Option<compiler.opt.AsmInst> {
+    if nargs == 0 {
+        if name == "point" { return .Some(.PrimOp(compiler.opt.OP_POINT)) }
+        if name == "point-max" { return .Some(.PrimOp(compiler.opt.OP_POINT_MAX)) }
+        if name == "point-min" { return .Some(.PrimOp(compiler.opt.OP_POINT_MIN)) }
+        if name == "following-char" { return .Some(.PrimOp(compiler.opt.OP_FOLLOWING_CHAR)) }
+        if name == "preceding-char" { return .Some(.PrimOp(compiler.opt.OP_PRECEDING_CHAR)) }
+        if name == "current-column" { return .Some(.PrimOp(compiler.opt.OP_CURRENT_COLUMN)) }
+        if name == "eolp" { return .Some(.PrimOp(compiler.opt.OP_EOLP)) }
+        if name == "eobp" { return .Some(.PrimOp(compiler.opt.OP_EOBP)) }
+        if name == "bolp" { return .Some(.PrimOp(compiler.opt.OP_BOLP)) }
+        if name == "bobp" { return .Some(.PrimOp(compiler.opt.OP_BOBP)) }
+        if name == "current-buffer" { return .Some(.PrimOp(compiler.opt.OP_CURRENT_BUFFER)) }
+        if name == "widen" { return .Some(.PrimOp(compiler.opt.OP_WIDEN)) }
+        return .None
+    }
+    if nargs == 1 {
+        if name == "car" { return .Some(.PrimOp(compiler.opt.OP_CAR)) }
+        if name == "cdr" { return .Some(.PrimOp(compiler.opt.OP_CDR)) }
+        if name == "not" || name == "null" { return .Some(.PrimOp(compiler.opt.OP_NOT)) }
+        if name == "1+" { return .Some(.PrimOp(compiler.opt.OP_ADD1)) }
+        if name == "1-" { return .Some(.PrimOp(compiler.opt.OP_SUB1)) }
+        if name == "-" { return .Some(.PrimOp(compiler.opt.OP_NEGATE)) }
+        if name == "length" { return .Some(.PrimOp(compiler.opt.OP_LENGTH)) }
+        if name == "symbol-value" { return .Some(.PrimOp(compiler.opt.OP_SYMBOL_VALUE)) }
+        if name == "symbol-function" { return .Some(.PrimOp(compiler.opt.OP_SYMBOL_FUNCTION)) }
+        if name == "symbolp" { return .Some(.PrimOp(compiler.opt.OP_SYMBOLP)) }
+        if name == "consp" { return .Some(.PrimOp(compiler.opt.OP_CONSP)) }
+        if name == "stringp" { return .Some(.PrimOp(compiler.opt.OP_STRINGP)) }
+        if name == "listp" { return .Some(.PrimOp(compiler.opt.OP_LISTP)) }
+        if name == "numberp" { return .Some(.PrimOp(compiler.opt.OP_NUMBERP)) }
+        if name == "integerp" { return .Some(.PrimOp(compiler.opt.OP_INTEGERP)) }
+        if name == "list" { return .Some(.PrimOp(compiler.opt.OP_LIST1)) }
+        if name == "nreverse" { return .Some(.PrimOp(compiler.opt.OP_NREVERSE)) }
+        if name == "car-safe" { return .Some(.PrimOp(compiler.opt.OP_CAR_SAFE)) }
+        if name == "cdr-safe" { return .Some(.PrimOp(compiler.opt.OP_CDR_SAFE)) }
+        if name == "goto-char" { return .Some(.PrimOp(compiler.opt.OP_GOTO_CHAR)) }
+        if name == "insert" { return .Some(.PrimOp(compiler.opt.OP_INSERT)) }
+        if name == "char-after" { return .Some(.PrimOp(compiler.opt.OP_CHAR_AFTER)) }
+        if name == "set-buffer" { return .Some(.PrimOp(compiler.opt.OP_SET_BUFFER)) }
+        if name == "forward-char" { return .Some(.PrimOp(compiler.opt.OP_FORWARD_CHAR)) }
+        if name == "forward-word" { return .Some(.PrimOp(compiler.opt.OP_FORWARD_WORD)) }
+        if name == "forward-line" { return .Some(.PrimOp(compiler.opt.OP_FORWARD_LINE)) }
+        if name == "char-syntax" { return .Some(.PrimOp(compiler.opt.OP_CHAR_SYNTAX)) }
+        if name == "end-of-line" { return .Some(.PrimOp(compiler.opt.OP_END_OF_LINE)) }
+        if name == "match-beginning" { return .Some(.PrimOp(compiler.opt.OP_MATCH_BEGINNING)) }
+        if name == "match-end" { return .Some(.PrimOp(compiler.opt.OP_MATCH_END)) }
+        if name == "upcase" { return .Some(.PrimOp(compiler.opt.OP_UPCASE)) }
+        if name == "downcase" { return .Some(.PrimOp(compiler.opt.OP_DOWNCASE)) }
+        return .None
+    }
+    if nargs == 2 {
+        if name == "cons" { return .Some(.PrimOp(compiler.opt.OP_CONS)) }
+        if name == "eq" { return .Some(.PrimOp(compiler.opt.OP_EQ)) }
+        if name == "equal" { return .Some(.PrimOp(compiler.opt.OP_EQUAL)) }
+        if name == "+" { return .Some(.PrimOp(compiler.opt.OP_PLUS)) }
+        if name == "-" { return .Some(.PrimOp(compiler.opt.OP_DIFF)) }
+        if name == "*" { return .Some(.PrimOp(compiler.opt.OP_MULT)) }
+        if name == "/" { return .Some(.PrimOp(compiler.opt.OP_QUO)) }
+        if name == "%" { return .Some(.PrimOp(compiler.opt.OP_REM)) }
+        if name == "<" { return .Some(.PrimOp(compiler.opt.OP_LSS)) }
+        if name == ">" { return .Some(.PrimOp(compiler.opt.OP_GTR)) }
+        if name == "<=" { return .Some(.PrimOp(compiler.opt.OP_LEQ)) }
+        if name == ">=" { return .Some(.PrimOp(compiler.opt.OP_GEQ)) }
+        if name == "=" { return .Some(.PrimOp(compiler.opt.OP_EQLSIGN)) }
+        if name == "max" { return .Some(.PrimOp(compiler.opt.OP_MAX)) }
+        if name == "min" { return .Some(.PrimOp(compiler.opt.OP_MIN)) }
+        if name == "aref" { return .Some(.PrimOp(compiler.opt.OP_AREF)) }
+        if name == "memq" { return .Some(.PrimOp(compiler.opt.OP_MEMQ)) }
+        if name == "member" { return .Some(.PrimOp(compiler.opt.OP_MEMBER)) }
+        if name == "assq" { return .Some(.PrimOp(compiler.opt.OP_ASSQ)) }
+        if name == "nth" { return .Some(.PrimOp(compiler.opt.OP_NTH)) }
+        if name == "nthcdr" { return .Some(.PrimOp(compiler.opt.OP_NTHCDR)) }
+        if name == "elt" { return .Some(.PrimOp(compiler.opt.OP_ELT)) }
+        if name == "set" { return .Some(.PrimOp(compiler.opt.OP_SET)) }
+        if name == "fset" { return .Some(.PrimOp(compiler.opt.OP_FSET)) }
+        if name == "get" { return .Some(.PrimOp(compiler.opt.OP_GET)) }
+        if name == "setcar" { return .Some(.PrimOp(compiler.opt.OP_SETCAR)) }
+        if name == "setcdr" { return .Some(.PrimOp(compiler.opt.OP_SETCDR)) }
+        if name == "nconc" { return .Some(.PrimOp(compiler.opt.OP_NCONC)) }
+        if name == "string=" || name == "string-equal" { return .Some(.PrimOp(compiler.opt.OP_STRING_EQLSIGN)) }
+        if name == "string<" || name == "string-lessp" { return .Some(.PrimOp(compiler.opt.OP_STRING_LSS)) }
+        if name == "list" { return .Some(.PrimOp(compiler.opt.OP_LIST2)) }
+        if name == "concat" { return .Some(.PrimOp(compiler.opt.OP_CONCAT2)) }
+        if name == "insert" { return .Some(.InsertN(2u8)) }
+        if name == "skip-chars-forward" { return .Some(.PrimOp(compiler.opt.OP_SKIP_CHARS_FORWARD)) }
+        if name == "skip-chars-backward" { return .Some(.PrimOp(compiler.opt.OP_SKIP_CHARS_BACKWARD)) }
+        if name == "buffer-substring" { return .Some(.PrimOp(compiler.opt.OP_BUFFER_SUBSTRING)) }
+        if name == "delete-region" { return .Some(.PrimOp(compiler.opt.OP_DELETE_REGION)) }
+        if name == "narrow-to-region" { return .Some(.PrimOp(compiler.opt.OP_NARROW_TO_REGION)) }
+        return .None
+    }
+    if nargs == 3 {
+        if name == "aset" { return .Some(.PrimOp(compiler.opt.OP_ASET)) }
+        if name == "substring" { return .Some(.PrimOp(compiler.opt.OP_SUBSTRING)) }
+        if name == "list" { return .Some(.PrimOp(compiler.opt.OP_LIST3)) }
+        if name == "concat" { return .Some(.PrimOp(compiler.opt.OP_CONCAT3)) }
+        if name == "insert" { return .Some(.InsertN(3u8)) }
+        if name == "set-marker" { return .Some(.PrimOp(compiler.opt.OP_SET_MARKER)) }
+        return .None
+    }
+    if nargs == 4 {
+        if name == "list" { return .Some(.PrimOp(compiler.opt.OP_LIST4)) }
+        if name == "concat" { return .Some(.PrimOp(compiler.opt.OP_CONCAT4)) }
+        if name == "insert" { return .Some(.InsertN(4u8)) }
+        return .None
+    }
+    if nargs >= 5 && nargs <= 255 {
+        if name == "list" { return .Some(.ListN(nargs.to_u8())) }
+        if name == "concat" { return .Some(.ConcatN(nargs.to_u8())) }
+        if name == "insert" { return .Some(.InsertN(nargs.to_u8())) }
+    }
+    .None
+}
+
+/// Fast zero-string-compare lookup for pre-interned core `SymId`s, falling back to `vm.syms[id].name`.
+pub fn lookup_inline_prim_sym_id(vm: runtime.gc.Vm, sym_id: u32, nargs: u32) -> Option<compiler.opt.AsmInst> {
+    if nargs == 1 {
+        if sym_id == runtime.symbol.SYM_CAR { return .Some(.PrimOp(compiler.opt.OP_CAR)) }
+        if sym_id == runtime.symbol.SYM_CDR { return .Some(.PrimOp(compiler.opt.OP_CDR)) }
+        if sym_id == runtime.symbol.SYM_NOT || sym_id == runtime.symbol.SYM_NULL { return .Some(.PrimOp(compiler.opt.OP_NOT)) }
+        if sym_id == runtime.symbol.SYM_ADD1 { return .Some(.PrimOp(compiler.opt.OP_ADD1)) }
+        if sym_id == runtime.symbol.SYM_SUB1 { return .Some(.PrimOp(compiler.opt.OP_SUB1)) }
+        if sym_id == runtime.symbol.SYM_SUB { return .Some(.PrimOp(compiler.opt.OP_NEGATE)) }
+        if sym_id == runtime.symbol.SYM_CONSP { return .Some(.PrimOp(compiler.opt.OP_CONSP)) }
+        if sym_id == runtime.symbol.SYM_LIST { return .Some(.PrimOp(compiler.opt.OP_LIST1)) }
+        if sym_id == runtime.symbol.SYM_SYMBOL_VALUE { return .Some(.PrimOp(compiler.opt.OP_SYMBOL_VALUE)) }
+    } else if nargs == 2 {
+        if sym_id == runtime.symbol.SYM_ADD { return .Some(.PrimOp(compiler.opt.OP_PLUS)) }
+        if sym_id == runtime.symbol.SYM_SUB { return .Some(.PrimOp(compiler.opt.OP_DIFF)) }
+        if sym_id == runtime.symbol.SYM_MUL { return .Some(.PrimOp(compiler.opt.OP_MULT)) }
+        if sym_id == runtime.symbol.SYM_DIV { return .Some(.PrimOp(compiler.opt.OP_QUO)) }
+        if sym_id == runtime.symbol.SYM_NUM_EQ { return .Some(.PrimOp(compiler.opt.OP_EQLSIGN)) }
+        if sym_id == runtime.symbol.SYM_LT { return .Some(.PrimOp(compiler.opt.OP_LSS)) }
+        if sym_id == runtime.symbol.SYM_LE { return .Some(.PrimOp(compiler.opt.OP_LEQ)) }
+        if sym_id == runtime.symbol.SYM_GT { return .Some(.PrimOp(compiler.opt.OP_GTR)) }
+        if sym_id == runtime.symbol.SYM_GE { return .Some(.PrimOp(compiler.opt.OP_GEQ)) }
+        if sym_id == runtime.symbol.SYM_CONS { return .Some(.PrimOp(compiler.opt.OP_CONS)) }
+        if sym_id == runtime.symbol.SYM_EQ { return .Some(.PrimOp(compiler.opt.OP_EQ)) }
+        if sym_id == runtime.symbol.SYM_EQUAL { return .Some(.PrimOp(compiler.opt.OP_EQUAL)) }
+        if sym_id == runtime.symbol.SYM_LIST { return .Some(.PrimOp(compiler.opt.OP_LIST2)) }
+        if sym_id == runtime.symbol.SYM_SETCAR { return .Some(.PrimOp(compiler.opt.OP_SETCAR)) }
+        if sym_id == runtime.symbol.SYM_SETCDR { return .Some(.PrimOp(compiler.opt.OP_SETCDR)) }
+        if sym_id == runtime.symbol.SYM_SET { return .Some(.PrimOp(compiler.opt.OP_SET)) }
+        if sym_id == runtime.symbol.SYM_FSET { return .Some(.PrimOp(compiler.opt.OP_FSET)) }
+    } else if sym_id == runtime.symbol.SYM_LIST {
+        if nargs == 3 { return .Some(.PrimOp(compiler.opt.OP_LIST3)) }
+        if nargs == 4 { return .Some(.PrimOp(compiler.opt.OP_LIST4)) }
+        if nargs >= 5 && nargs <= 255 { return .Some(.ListN(nargs.to_u8())) }
+    }
+    let idx = sym_id.to_u64()
+    if idx < vm.syms.len() {
+        return lookup_inline_prim_name(vm.syms[idx].name, nargs)
+    }
+    .None
+}
+
+pub fn lookup_inline_prim_val(vm: runtime.gc.Vm, fn_val: u64, nargs: u32) -> Option<compiler.opt.AsmInst> {
+    if runtime.symbol.sym_id_of(fn_val) is .Some(sid) {
+        return lookup_inline_prim_sym_id(vm, sid, nargs)
+    }
+    .None
+}
+
+/// Emits the inline opcode for `(fn_val arg1 ... argN)` into `out` (assuming arguments are
+/// already pushed on the stack). Returns `true` if inlined, `false` if caller must emit `Call`.
+pub fn emit_inline_call(vm: runtime.gc.Vm, fn_val: u64, nargs: u32, mut out: Vec<compiler.opt.AsmInst>) -> bool {
+    if lookup_inline_prim_val(vm, fn_val, nargs) is .Some(inst) {
+        out.push(inst)
+        return true
+    }
+    false
+}
+
+// =========================================================================
+// Lexical Arglist Descriptor Encoder (`byte-compile-make-args-desc`)
+// =========================================================================
+
+/// Encodes lexical function arity into GNU Emacs 32's compact integer argdesc:
+/// `mandatory | (has_rest << 7) | ((mandatory + optional) << 8)` as a 62-bit fixnum.
+pub fn encode_lexical_arglist(mandatory: u32, optional: u32, has_rest: bool) -> Result<u64, CodegenError> {
+    if mandatory > 127 {
+        return .Err(.ArglistOverflow { mandatory: mandatory })
+    }
+    let nonrest: u64 = mandatory.to_u64() + optional.to_u64()
+    let rest_bit: u64 = if has_rest { 128u64 } else { 0u64 }
+    let desc: i64 = (mandatory.to_u64() | rest_bit | (nonrest << 8)).to_i64()
+    .Ok(runtime.value.mk_fix(desc))
+}
+
+// =========================================================================
+// Variable-Width Instruction Sizing & Byte Encoding (1:1 emacs/src/bytecode.c)
+// =========================================================================
+
+@inline(always)
+priv fn family_op_size(arg: u32) -> Result<u64, CodegenError> {
+    if arg < 6 { return .Ok(1) }
+    if arg < 256 { return .Ok(2) }
+    if arg < 65536 { return .Ok(3) }
+    .Err(.OperandOverflow { operand: arg })
+}
+
+@inline(always)
+priv fn stack_ref_size(k: u32) -> Result<u64, CodegenError> {
+    if k == 0 { return .Ok(1) } // Bdup
+    if k < 6 { return .Ok(1) }  // Bstack_ref1..5
+    if k < 256 { return .Ok(2) } // Bstack_ref6 + u8
+    if k < 65536 { return .Ok(3) } // Bstack_ref7 + u16_le
+    .Err(.OperandOverflow { operand: k })
+}
+
+@inline(always)
+priv fn stack_set_size(k: u32) -> Result<u64, CodegenError> {
+    if k < 256 { return .Ok(2) } // Bstack_set + u8
+    if k < 65536 { return .Ok(3) } // Bstack_set2 + u16_le
+    .Err(.OperandOverflow { operand: k })
+}
+
+@inline(always)
+priv fn const_op_size(cidx: u32) -> Result<u64, CodegenError> {
+    if cidx < 64 { return .Ok(1) } // Bconstant + cidx (192..255)
+    if cidx < 65536 { return .Ok(3) } // Bconstant2 (129) + u16_le
+    .Err(.ConstantPoolOverflow { count: cidx.to_u64() + 1 })
+}
+
+@inline(always)
+priv fn discard_n_size(n: u32, keep_tos: bool) -> u64 {
+    if n == 0 { return 0 }
+    if n == 1 && !keep_tos { return 1 } // Bdiscard
+    // Each BdiscardN encodes up to 127 items in 2 bytes.
+    let chunks = (n.to_u64() + 126) / 127
+    chunks * 2
+}
+
+priv fn emit_family_op(mut out: std.bytes.Bytes, base: u8, arg: u32) {
+    if arg < 6 {
+        out.push_byte(base + arg.to_u8())
+    } else if arg < 256 {
+        out.push_byte(base + 6u8)
+        out.push_byte(arg.to_u8())
+    } else {
+        out.push_byte(base + 7u8)
+        out.push_u16_le(arg.to_u16())
+    }
+}
+
+priv fn emit_const_op(mut out: std.bytes.Bytes, cidx: u32) {
+    if cidx < 64 {
+        out.push_byte(compiler.opt.OP_CONSTANT + cidx.to_u8())
+    } else {
+        out.push_byte(compiler.opt.OP_CONSTANT2)
+        out.push_u16_le(cidx.to_u16())
+    }
+}
+
+priv fn emit_discard_n(mut out: std.bytes.Bytes, n: u32, keep_tos: bool) {
+    if n == 0 { return }
+    if n == 1 && !keep_tos {
+        out.push_byte(compiler.opt.OP_DISCARD)
+        return
+    }
+    let flag: u8 = if keep_tos { 128u8 } else { 0u8 }
+    let rem = n
+    while rem > 127 {
+        out.push_byte(compiler.opt.OP_DISCARDN)
+        out.push_byte(127u8 | flag)
+        rem -= 127
+    }
+    out.push_byte(compiler.opt.OP_DISCARDN)
+    out.push_byte(rem.to_u8() | flag)
+}
+
+priv fn emit_jump_op(mut out: std.bytes.Bytes, opcode: u8, target_pc: u64) -> Result<(), CodegenError> {
+    // GNU Emacs 32 FETCH2 encodes absolute jump target as 2-byte little-endian u16 [0..65535].
+    // Never silently truncate targets > 65535!
+    if target_pc > 65535 {
+        return .Err(.JumpTargetOverflow { target: target_pc })
+    }
+    out.push_byte(opcode)
+    out.push_u16_le(target_pc.to_u16())
+    .Ok(())
+}
+
+// =========================================================================
+// Main Bytecode Assembler & Relaxation Loop
+// =========================================================================
+
+priv fn map_stack_err(e: compiler.opt.StackVerifyError) -> CodegenError {
+    match e {
+        .UndefinedLabel { label } => .UndefinedLabel { label: label },
+        .DuplicateLabel { label } => .DuplicateLabel { label: label },
+        .StackUnderflow { pc, required, depth } => .StackUnderflow { pc: pc, required: required, depth: depth },
+        .DepthMismatch { pc, expected, got } => .StackDepthMismatch { pc: pc, expected: expected, got: got },
+    }
+}
+
+/// Lowers symbolic `AsmInst` stream to GNU Emacs 32.0.50 bytecode, constants, and exact `maxdepth`,
+/// reserving `reserved_caps` leading constant slots (`0..reserved_caps-1`) for `make-closure`.
+pub fn compile_asm_with_init_and_caps(
+    vm: runtime.gc.Vm,
+    insts: [compiler.opt.AsmInst],
+    init_depth: u32,
+    reserved_caps: u32,
+    optimize_code: bool,
+) -> Result<CompiledBytecode, CodegenError> {
+    let lowered: Vec<compiler.opt.AsmInst> = if optimize_code {
+        compiler.opt.optimize(insts)
+    } else {
+        insts.to_vec()
+    }
+    let slice = lowered.view_of()
+    let n = slice.len()
+
+    // Step 1: Exact CFG abstract-interpretation stack depth verification.
+    let maxdepth = match compiler.opt.verify_and_compute_maxdepth(slice, init_depth) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(map_stack_err(e)),
+    }
+
+    // Step 2: Assign deduplicated constant pool indices deterministically for every Const/Var op,
+    // preserving slots `0..reserved_caps-1` exclusively for closure captures (`ConstSlot`).
+    let pool = ConstantPool.with_reserved_caps(reserved_caps)
+    let const_idx: Vec<u32> = Vec.filled(n, 0u32)
+    for i in 0..n {
+        match slice[i] {
+            .Const(v) => {
+                const_idx[i] = pool.intern(vm, v)?
+            },
+            .ConstSlot(ci) => {
+                const_idx[i] = ci
+            },
+            .VarRef(sym) => {
+                const_idx[i] = pool.intern(vm, sym)?
+            },
+            .VarSet(sym) => {
+                const_idx[i] = pool.intern(vm, sym)?
+            },
+            .VarBind(sym) => {
+                const_idx[i] = pool.intern(vm, sym)?
+            },
+            _ => {},
+        }
+    }
+
+    // Step 3: Iterative layout relaxation loop to compute exact byte offsets for every instruction
+    // and every symbolic label before emitting any bytes.
+    let sizes: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        let sz: u64 = match slice[i] {
+            .Label(_) => 0,
+            .Const(_) => const_op_size(const_idx[i])?,
+            .ConstSlot(ci) => const_op_size(ci)?,
+            .StackRef(k) => stack_ref_size(k)?,
+            .StackSet(k) => stack_set_size(k)?,
+            .VarRef(_) => family_op_size(const_idx[i])?,
+            .VarSet(_) => family_op_size(const_idx[i])?,
+            .VarBind(_) => family_op_size(const_idx[i])?,
+            .Unbind(cnt) => family_op_size(cnt)?,
+            .Call(cnt) => family_op_size(cnt)?,
+            .Discard => 1,
+            .DiscardN(cnt) => discard_n_size(cnt, false),
+            .DiscardNKeepTos(cnt) => discard_n_size(cnt, true),
+            .Dup => 1,
+            .Return => 1,
+            .Goto(_) => 3,
+            .GotoIfNil(_) => 3,
+            .GotoIfNonNil(_) => 3,
+            .GotoIfNilElsePop(_) => 3,
+            .GotoIfNonNilElsePop(_) => 3,
+            .PushConditionCase(_) => 3,
+            .PushCatch(_) => 3,
+            .PopHandler => 1,
+            .UnwindProtect => 1,
+            .PrimOp(_) => 1,
+            .ListN(_) => 2,
+            .ConcatN(_) => 2,
+            .InsertN(_) => 2,
+            .Switch => 1,
+        }
+        sizes[i] = sz
+    }
+
+    let offsets: Vec<u64> = Vec.filled(n + 1, 0u64)
+    let label_byte_pc: Map<u32, u64> = Map.new()
+    let _ = for _ in 0..4 {
+        let cur_pc: u64 = 0
+        let changed = false
+        for i in 0..n {
+            if offsets[i] != cur_pc {
+                offsets[i] = cur_pc
+                changed = true
+            }
+            if slice[i] is .Label(id) {
+                label_byte_pc.insert(id, cur_pc)
+            }
+            cur_pc += sizes[i]
+        }
+        if offsets[n] != cur_pc {
+            offsets[n] = cur_pc
+            changed = true
+        }
+        if !changed {
+            break true
+        }
+    } else {
+        false
+    }
+    let total_bytes = offsets[n]
+
+    // Step 4: Validate all jump targets fit in u16 (0..=65535) and emit exact bytecode bytes.
+    let out = std.bytes.Bytes.with_capacity(total_bytes)
+    for i in 0..n {
+        match slice[i] {
+            .Label(_) => {},
+            .Const(_) => emit_const_op(mut out, const_idx[i]),
+            .ConstSlot(ci) => emit_const_op(mut out, ci),
+            .StackRef(k) => {
+                if k == 0 {
+                    out.push_byte(compiler.opt.OP_DUP)
+                } else {
+                    emit_family_op(mut out, compiler.opt.OP_STACK_REF, k)
+                }
+            },
+            .StackSet(k) => {
+                if k < 256 {
+                    out.push_byte(compiler.opt.OP_STACK_SET)
+                    out.push_byte(k.to_u8())
+                } else {
+                    out.push_byte(compiler.opt.OP_STACK_SET2)
+                    out.push_u16_le(k.to_u16())
+                }
+            },
+            .VarRef(_) => emit_family_op(mut out, compiler.opt.OP_VARREF, const_idx[i]),
+            .VarSet(_) => emit_family_op(mut out, compiler.opt.OP_VARSET, const_idx[i]),
+            .VarBind(_) => emit_family_op(mut out, compiler.opt.OP_VARBIND, const_idx[i]),
+            .Unbind(cnt) => emit_family_op(mut out, compiler.opt.OP_UNBIND, cnt),
+            .Call(cnt) => emit_family_op(mut out, compiler.opt.OP_CALL, cnt),
+            .Discard => out.push_byte(compiler.opt.OP_DISCARD),
+            .DiscardN(cnt) => emit_discard_n(mut out, cnt, false),
+            .DiscardNKeepTos(cnt) => emit_discard_n(mut out, cnt, true),
+            .Dup => out.push_byte(compiler.opt.OP_DUP),
+            .Return => out.push_byte(compiler.opt.OP_RETURN),
+            .Goto(lbl) => {
+                let .Some(tpc) = label_byte_pc.lookup(lbl) else {
+                    return .Err(.UndefinedLabel { label: lbl })
+                }
+                emit_jump_op(mut out, compiler.opt.OP_GOTO, tpc)?
+            },
+            .GotoIfNil(lbl) => {
+                let .Some(tpc) = label_byte_pc.lookup(lbl) else {
+                    return .Err(.UndefinedLabel { label: lbl })
+                }
+                emit_jump_op(mut out, compiler.opt.OP_GOTOIFNIL, tpc)?
+            },
+            .GotoIfNonNil(lbl) => {
+                let .Some(tpc) = label_byte_pc.lookup(lbl) else {
+                    return .Err(.UndefinedLabel { label: lbl })
+                }
+                emit_jump_op(mut out, compiler.opt.OP_GOTOIFNONNIL, tpc)?
+            },
+            .GotoIfNilElsePop(lbl) => {
+                let .Some(tpc) = label_byte_pc.lookup(lbl) else {
+                    return .Err(.UndefinedLabel { label: lbl })
+                }
+                emit_jump_op(mut out, compiler.opt.OP_GOTOIFNILELSEPOP, tpc)?
+            },
+            .GotoIfNonNilElsePop(lbl) => {
+                let .Some(tpc) = label_byte_pc.lookup(lbl) else {
+                    return .Err(.UndefinedLabel { label: lbl })
+                }
+                emit_jump_op(mut out, compiler.opt.OP_GOTOIFNONNILELSEPOP, tpc)?
+            },
+            .PushConditionCase(lbl) => {
+                let .Some(tpc) = label_byte_pc.lookup(lbl) else {
+                    return .Err(.UndefinedLabel { label: lbl })
+                }
+                emit_jump_op(mut out, compiler.opt.OP_PUSHCONDITIONCASE, tpc)?
+            },
+            .PushCatch(lbl) => {
+                let .Some(tpc) = label_byte_pc.lookup(lbl) else {
+                    return .Err(.UndefinedLabel { label: lbl })
+                }
+                emit_jump_op(mut out, compiler.opt.OP_PUSHCATCH, tpc)?
+            },
+            .PopHandler => out.push_byte(compiler.opt.OP_POPHANDLER),
+            .UnwindProtect => out.push_byte(compiler.opt.OP_UNWIND_PROTECT),
+            .PrimOp(op) => out.push_byte(op),
+            .ListN(cnt) => {
+                out.push_byte(compiler.opt.OP_LISTN)
+                out.push_byte(cnt)
+            },
+            .ConcatN(cnt) => {
+                out.push_byte(compiler.opt.OP_CONCATN)
+                out.push_byte(cnt)
+            },
+            .InsertN(cnt) => {
+                out.push_byte(compiler.opt.OP_INSERTN)
+                out.push_byte(cnt)
+            },
+            .Switch => out.push_byte(compiler.opt.OP_SWITCH),
+        }
+    }
+
+    .Ok(CompiledBytecode {
+        code: out,
+        constants: ConstantPool.into_vec(move pool),
+        maxdepth: maxdepth,
+    })
+}
+
+/// Lowers symbolic `AsmInst` stream to GNU Emacs 32.0.50 bytecode, constants, and exact `maxdepth`.
+/// Runs exact CFG stack verification, constant-pool deduplication, iterative layout relaxation,
+/// and strict bounds checking for long jumps (>255 encoded in u16_le, >65535 rejected cleanly).
+pub fn compile_asm_with_init(
+    vm: runtime.gc.Vm,
+    insts: [compiler.opt.AsmInst],
+    init_depth: u32,
+    optimize_code: bool,
+) -> Result<CompiledBytecode, CodegenError> {
+    compile_asm_with_init_and_caps(vm, insts, init_depth, 0u32, optimize_code)
+}
+
+/// Compiles symbolic `AsmInst` without optimization (for differential testing against optimized).
+pub fn compile_asm(vm: runtime.gc.Vm, insts: [compiler.opt.AsmInst]) -> Result<CompiledBytecode, CodegenError> {
+    compile_asm_with_init(vm, insts, 0, false)
+}
+
+/// Optimizes and compiles symbolic `AsmInst` to GNU Emacs 32.0.50 bytecode.
+pub fn compile_asm_optimized(vm: runtime.gc.Vm, insts: [compiler.opt.AsmInst]) -> Result<CompiledBytecode, CodegenError> {
+    compile_asm_with_init(vm, insts, 0, true)
+}
+
+// =========================================================================
+// Live Emacs Closure Object Builder (`#[arglist bytecode constants maxdepth ...]`)
+// =========================================================================
+
+/// Compiles `insts` with `reserved_caps` leading capture slots and allocates a live GNU Emacs 32
+/// byte-code closure object in `vm`: `#[argspec bytestr constants_vec maxdepth [doc [interactive]]]`.
+pub fn compile_to_closure_value_with_caps(
+    mut vm: runtime.gc.Vm,
+    argspec: u64,
+    insts: [compiler.opt.AsmInst],
+    init_depth: u32,
+    reserved_caps: u32,
+    optimize_code: bool,
+    doc: Option<u64>,
+    interactive: Option<u64>,
+) -> Result<u64, CodegenError> {
+    let CompiledBytecode { code, constants, maxdepth } = compile_asm_with_init_and_caps(
+        vm,
+        insts,
+        init_depth,
+        reserved_caps,
+        optimize_code
+    )?
+    let bytestr_vec = std.bytes.Bytes.into_vec(move code)
+    let bytestr_val = match vm.alloc_vec_bytes(move bytestr_vec, false) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.HeapAllocFailed { detail: "alloc_bytestr" }),
+    }
+    let consts_val = match vm.alloc_vector(move constants) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.HeapAllocFailed { detail: "alloc_constants" }),
+    }
+    let maxdepth_val = runtime.value.mk_fix(maxdepth.to_u64().to_i64())
+
+    let slots: Vec<u64> = Vec.with_capacity(6)
+    slots.push(argspec)
+    slots.push(bytestr_val)
+    slots.push(consts_val)
+    slots.push(maxdepth_val)
+    if interactive is .Some(inter_val) {
+        slots.push(doc ?? runtime.value.V_NIL)
+        slots.push(inter_val)
+    } else if doc is .Some(doc_val) {
+        slots.push(doc_val)
+    }
+
+    match vm.alloc_veclike(move runtime.pool.VecLikeData.Closure(slots)) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err(.HeapAllocFailed { detail: "alloc_closure" }),
+    }
+}
+
+/// Compiles `insts` and allocates a live GNU Emacs 32 byte-code closure object in `vm`:
+/// `#[argspec bytestr constants_vec maxdepth [doc [interactive]]]`.
+pub fn compile_to_closure_value(
+    mut vm: runtime.gc.Vm,
+    argspec: u64,
+    insts: [compiler.opt.AsmInst],
+    init_depth: u32,
+    optimize_code: bool,
+    doc: Option<u64>,
+    interactive: Option<u64>,
+) -> Result<u64, CodegenError> {
+    compile_to_closure_value_with_caps(mut vm, argspec, insts, init_depth, 0u32, optimize_code, doc, interactive)
+}
+
+// =========================================================================
+// Direct Flat Arena IR (`compiler.ir.IrModule`) -> `AsmInst` Lowering
+// =========================================================================
+
+priv struct IrLowerCtx {
+    out: Vec<compiler.opt.AsmInst>
+    slot_depth: Map<u32, u32>
+    capture_slots: Map<u32, u32>
+    depth: u32
+    next_label: u32
+}
+
+priv fn ir_lower_ctx_new(init_depth: u32) -> IrLowerCtx {
+    IrLowerCtx {
+        out: Vec.with_capacity(64),
+        slot_depth: Map.new(),
+        capture_slots: Map.new(),
+        depth: init_depth,
+        next_label: 1,
+    }
+}
+
+priv fn fresh_label(mut ctx: IrLowerCtx) -> u32 {
+    let id = ctx.next_label
+    ctx.next_label += 1
+    id
+}
+
+/// Emits a `ConstSlot(ci)` for captured lexical slots (`0..cap_len-1`) or `StackRef` for local lexical slots.
+priv fn emit_lex_slot_ref(mut ctx: IrLowerCtx, slot: u32) {
+    if ctx.capture_slots.lookup(slot) is .Some(cap_idx) {
+        ctx.out.push(.ConstSlot(cap_idx))
+        ctx.depth += 1
+        return
+    }
+    let slot_d = ctx.slot_depth.lookup(slot) ?? 0u32
+    let off = if ctx.depth > slot_d { ctx.depth - 1 - slot_d } else { 0u32 }
+    ctx.out.push(.StackRef(off))
+    ctx.depth += 1
+}
+
+/// Lowers a single `IrNode` (identified by `node_id`) into `ctx.out`, leaving exactly
+/// one result value pushed on the operand stack (`ctx.depth` increases by +1).
+priv fn lower_ir_node_rec(
+    mut vm: runtime.gc.Vm,
+    m: compiler.ir.IrModule,
+    node_id: u32,
+    mut ctx: IrLowerCtx,
+    optimize_nested: bool,
+) -> Result<(), CodegenError> {
+    if node_id == compiler.ir.IR_NONE || node_id.to_u64() >= m.nodes.len() {
+        ctx.out.push(.Const(runtime.value.V_NIL))
+        ctx.depth += 1
+        return .Ok(())
+    }
+    let node = m.nodes[node_id.to_u64()]
+    match node {
+        .Const(v) => {
+            ctx.out.push(.Const(v))
+            ctx.depth += 1
+        },
+        .LexRef { slot, boxed } => {
+            emit_lex_slot_ref(mut ctx, slot)
+            if boxed {
+                ctx.out.push(.PrimOp(compiler.opt.OP_CAR))
+            }
+        },
+        .LexSet { slot, boxed, val } => {
+            if boxed {
+                emit_lex_slot_ref(mut ctx, slot)
+                lower_ir_node_rec(mut vm, m, val, mut ctx, optimize_nested)?
+                ctx.out.push(.PrimOp(compiler.opt.OP_SETCAR))
+                ctx.depth -= 1
+            } else {
+                lower_ir_node_rec(mut vm, m, val, mut ctx, optimize_nested)?
+                ctx.out.push(.Dup)
+                ctx.depth += 1
+                let slot_d = ctx.slot_depth.lookup(slot) ?? 0u32
+                let off = if ctx.depth > slot_d { ctx.depth - 1 - slot_d } else { 0u32 }
+                ctx.out.push(.StackSet(off))
+                ctx.depth -= 1
+            }
+        },
+        .DynRef(sym) => {
+            ctx.out.push(.VarRef(runtime.symbol.sym_val_of(sym)))
+            ctx.depth += 1
+        },
+        .DynSet { sym, val } => {
+            lower_ir_node_rec(mut vm, m, val, mut ctx, optimize_nested)?
+            ctx.out.push(.Dup)
+            ctx.out.push(.VarSet(runtime.symbol.sym_val_of(sym)))
+        },
+        .If { cond, then_b, else_b } => {
+            let l_else = fresh_label(mut ctx)
+            let l_end = fresh_label(mut ctx)
+            lower_ir_node_rec(mut vm, m, cond, mut ctx, optimize_nested)?
+            ctx.out.push(.GotoIfNil(l_else))
+            ctx.depth -= 1
+            let branch_base = ctx.depth
+            lower_ir_node_rec(mut vm, m, then_b, mut ctx, optimize_nested)?
+            ctx.out.push(.Goto(l_end))
+            ctx.out.push(.Label(l_else))
+            ctx.depth = branch_base
+            lower_ir_node_rec(mut vm, m, else_b, mut ctx, optimize_nested)?
+            ctx.out.push(.Label(l_end))
+        },
+        .While { cond, body } => {
+            let l_loop = fresh_label(mut ctx)
+            let l_done = fresh_label(mut ctx)
+            ctx.out.push(.Label(l_loop))
+            lower_ir_node_rec(mut vm, m, cond, mut ctx, optimize_nested)?
+            ctx.out.push(.GotoIfNil(l_done))
+            ctx.depth -= 1
+            lower_ir_node_rec(mut vm, m, body, mut ctx, optimize_nested)?
+            ctx.out.push(.Discard)
+            ctx.depth -= 1
+            ctx.out.push(.Goto(l_loop))
+            ctx.out.push(.Label(l_done))
+            ctx.out.push(.Const(runtime.value.V_NIL))
+            ctx.depth += 1
+        },
+        .Progn { start, len } => {
+            if len == 0 {
+                ctx.out.push(.Const(runtime.value.V_NIL))
+                ctx.depth += 1
+            } else {
+                let s = start.to_u64()
+                let n = len.to_u64()
+                for i in 0..n {
+                    let cid = m.list_pool[s + i]
+                    lower_ir_node_rec(mut vm, m, cid, mut ctx, optimize_nested)?
+                    if i + 1 < n {
+                        ctx.out.push(.Discard)
+                        ctx.depth -= 1
+                    }
+                }
+            }
+        },
+        .LetLex { bind_start, bind_len, body } => {
+            let bs = bind_start.to_u64()
+            let bn = bind_len.to_u64()
+            // Evaluate all init expressions in outer lexical scope first (parallel `let`).
+            for i in 0..bn {
+                let b = m.binds[bs + i]
+                lower_ir_node_rec(mut vm, m, b.init, mut ctx, optimize_nested)?
+                if b.boxed {
+                    ctx.out.push(.Const(runtime.value.V_NIL))
+                    ctx.out.push(.PrimOp(compiler.opt.OP_CONS))
+                }
+            }
+            // Bind each evaluated slot in reverse/matching stack order:
+            // stack top holds the last binding at depth `ctx.depth - 1`,
+            // first binding sits at `ctx.depth - bn`.
+            let base_d = ctx.depth - bind_len
+            let lex_count: u32 = 0
+            let dyn_count: u32 = 0
+            let prev_slots: Vec<(u32, Option<u32>)> = Vec.with_capacity(bn)
+            for i in 0..bn {
+                let b = m.binds[bs + i]
+                if b.slot == compiler.ir.IR_NONE {
+                    dyn_count += 1
+                } else {
+                    lex_count += 1
+                }
+            }
+            if lex_count == 0 {
+                // All bindings are dynamic/special: VarBind in reverse order.
+                let k = bn
+                while k > 0 {
+                    k -= 1
+                    let b = m.binds[bs + k]
+                    ctx.out.push(.VarBind(runtime.symbol.sym_val_of(b.sym)))
+                    ctx.depth -= 1
+                }
+                lower_ir_node_rec(mut vm, m, body, mut ctx, optimize_nested)?
+                if dyn_count > 0 {
+                    ctx.out.push(.Unbind(dyn_count))
+                }
+            } else if dyn_count == 0 {
+                for i in 0..bn {
+                    let b = m.binds[bs + i]
+                    let prev = ctx.slot_depth.lookup(b.slot)
+                    prev_slots.push((b.slot, prev))
+                    ctx.slot_depth.insert(b.slot, base_d + i.to_u32())
+                }
+                lower_ir_node_rec(mut vm, m, body, mut ctx, optimize_nested)?
+                if lex_count > 0 {
+                    ctx.out.push(.DiscardNKeepTos(lex_count))
+                    ctx.depth -= lex_count
+                }
+                for i in 0..prev_slots.len() {
+                    let entry = prev_slots[i]
+                    if entry.1 is .Some(old_d) {
+                        ctx.slot_depth.insert(entry.0, old_d)
+                    } else {
+                        let _ = ctx.slot_depth.remove(entry.0)
+                    }
+                }
+            } else {
+                // Interleaved special + lexical bindings: keep all `bn` evaluated slots on stack,
+                // bind special vars via StackRef + VarBind in exact left-to-right order,
+                // map lexical slots to their stack depths, then Unbind + DiscardNKeepTos(bind_len).
+                for i in 0..bn {
+                    let b = m.binds[bs + i]
+                    let slot_d = base_d + i.to_u32()
+                    if b.slot == compiler.ir.IR_NONE {
+                        let off = ctx.depth - 1 - slot_d
+                        ctx.out.push(.StackRef(off))
+                        ctx.out.push(.VarBind(runtime.symbol.sym_val_of(b.sym)))
+                    } else {
+                        let prev = ctx.slot_depth.lookup(b.slot)
+                        prev_slots.push((b.slot, prev))
+                        ctx.slot_depth.insert(b.slot, slot_d)
+                    }
+                }
+                lower_ir_node_rec(mut vm, m, body, mut ctx, optimize_nested)?
+                if dyn_count > 0 {
+                    ctx.out.push(.Unbind(dyn_count))
+                }
+                if bind_len > 0 {
+                    ctx.out.push(.DiscardNKeepTos(bind_len))
+                    ctx.depth -= bind_len
+                }
+                for i in 0..prev_slots.len() {
+                    let entry = prev_slots[i]
+                    if entry.1 is .Some(old_d) {
+                        ctx.slot_depth.insert(entry.0, old_d)
+                    } else {
+                        let _ = ctx.slot_depth.remove(entry.0)
+                    }
+                }
+            }
+        },
+        .LetDyn { bind_start, bind_len, body } => {
+            let bs = bind_start.to_u64()
+            let bn = bind_len.to_u64()
+            for i in 0..bn {
+                let b = m.binds[bs + i]
+                lower_ir_node_rec(mut vm, m, b.init, mut ctx, optimize_nested)?
+            }
+            let k = bn
+            while k > 0 {
+                k -= 1
+                let b = m.binds[bs + k]
+                ctx.out.push(.VarBind(runtime.symbol.sym_val_of(b.sym)))
+                ctx.depth -= 1
+            }
+            lower_ir_node_rec(mut vm, m, body, mut ctx, optimize_nested)?
+            if bind_len > 0 {
+                ctx.out.push(.Unbind(bind_len))
+            }
+        },
+        .BuiltinCall { sym_id, arg_start, arg_len } => {
+            let s = arg_start.to_u64()
+            let n = arg_len.to_u64()
+            if lookup_inline_prim_sym_id(vm, sym_id, arg_len) is .Some(prim_inst) {
+                for i in 0..n {
+                    lower_ir_node_rec(mut vm, m, m.list_pool[s + i], mut ctx, optimize_nested)?
+                }
+                ctx.out.push(prim_inst)
+                if arg_len == 0 {
+                    ctx.depth += 1
+                } else {
+                    ctx.depth = ctx.depth + 1 - arg_len
+                }
+            } else {
+                ctx.out.push(.Const(runtime.symbol.sym_val_of(sym_id)))
+                ctx.depth += 1
+                for i in 0..n {
+                    lower_ir_node_rec(mut vm, m, m.list_pool[s + i], mut ctx, optimize_nested)?
+                }
+                ctx.out.push(.Call(arg_len))
+                ctx.depth -= arg_len
+            }
+        },
+        .Call { fun, arg_start, arg_len } => {
+            let s = arg_start.to_u64()
+            let n = arg_len.to_u64()
+            let inlined = false
+            if fun != compiler.ir.IR_NONE && fun.to_u64() < m.nodes.len() {
+                if m.nodes[fun.to_u64()] is .Const(fn_val) {
+                    if lookup_inline_prim_val(vm, fn_val, arg_len) is .Some(prim_inst) {
+                        for i in 0..n {
+                            lower_ir_node_rec(mut vm, m, m.list_pool[s + i], mut ctx, optimize_nested)?
+                        }
+                        ctx.out.push(prim_inst)
+                        if arg_len == 0 {
+                            ctx.depth += 1
+                        } else {
+                            ctx.depth = ctx.depth + 1 - arg_len
+                        }
+                        inlined = true
+                    }
+                }
+            }
+            if !inlined {
+                lower_ir_node_rec(mut vm, m, fun, mut ctx, optimize_nested)?
+                for i in 0..n {
+                    lower_ir_node_rec(mut vm, m, m.list_pool[s + i], mut ctx, optimize_nested)?
+                }
+                ctx.out.push(.Call(arg_len))
+                ctx.depth -= arg_len
+            }
+        },
+        .Catch { tag, body } => {
+            let l_caught = fresh_label(mut ctx)
+            lower_ir_node_rec(mut vm, m, tag, mut ctx, optimize_nested)?
+            ctx.out.push(.PushCatch(l_caught))
+            ctx.depth -= 1
+            lower_ir_node_rec(mut vm, m, body, mut ctx, optimize_nested)?
+            ctx.out.push(.PopHandler)
+            ctx.out.push(.Label(l_caught))
+        },
+        .UnwindProtect { body, cleanup } => {
+            // If `cleanup` is already a `MakeClosure` (produced by `frontend.blood` with full
+            // lexical capture & boxing), evaluate it onto TOS directly; otherwise compile a clean
+            // standalone 0-arg thunk for synthetic raw IR nodes.
+            let is_closure_node = if cleanup != compiler.ir.IR_NONE && cleanup.to_u64() < m.nodes.len() {
+                m.nodes[cleanup.to_u64()] is .MakeClosure { .. }
+            } else {
+                false
+            }
+            if is_closure_node {
+                lower_ir_node_rec(mut vm, m, cleanup, mut ctx, optimize_nested)?
+                ctx.out.push(.UnwindProtect)
+                ctx.depth -= 1
+            } else {
+                let c_ctx = ir_lower_ctx_new(0)
+                lower_ir_node_rec(mut vm, m, cleanup, mut c_ctx, optimize_nested)?
+                c_ctx.out.push(.Return)
+                let argdesc = encode_lexical_arglist(0, 0, false)?
+                let thunk = compile_to_closure_value(mut vm, argdesc, c_ctx.out.view_of(), 0, optimize_nested, .None, .None)?
+                ctx.out.push(.Const(thunk))
+                ctx.out.push(.UnwindProtect)
+            }
+            lower_ir_node_rec(mut vm, m, body, mut ctx, optimize_nested)?
+            ctx.out.push(.Unbind(1))
+        },
+        .ConditionCase { var_sym, body, handler_start, handler_len } => {
+            let l_end = fresh_label(mut ctx)
+            let h_start = handler_start.to_u64()
+            let h_len = handler_len.to_u64()
+            let h_labels: Vec<u32> = Vec.with_capacity(h_len)
+            for _ in 0..h_len {
+                h_labels.push(fresh_label(mut ctx))
+            }
+            // Push handlers in reverse order so earlier clauses take priority (1:1 Emacs 32).
+            // GNU Emacs 32 `bytecomp.el:4976` & `eval.c` `find_handler_clause` require each
+            // `Bpushconditioncase` condition spec to be a CONS list `(sym)` rather than bare `sym`!
+            let k = h_len
+            while k > 0 {
+                k -= 1
+                let h = m.handlers[h_start + k]
+                let cond_spec = if runtime.value.is_cons(h.cond_val) {
+                    h.cond_val
+                } else {
+                    match vm.alloc_cons(h.cond_val, runtime.value.V_NIL) {
+                        .Ok(c) => c,
+                        .Err(_) => return .Err(.HeapAllocFailed { detail: "condition-case-spec" }),
+                    }
+                }
+                ctx.out.push(.Const(cond_spec))
+                ctx.out.push(.PushConditionCase(h_labels[k]))
+            }
+            let body_base = ctx.depth
+            lower_ir_node_rec(mut vm, m, body, mut ctx, optimize_nested)?
+            for _ in 0..h_len {
+                ctx.out.push(.PopHandler)
+            }
+            ctx.out.push(.Goto(l_end))
+            for i in 0..h_len {
+                let h = m.handlers[h_start + i]
+                ctx.out.push(.Label(h_labels[i]))
+                // Handler entry has the signaled error datum pushed onto TOS (`body_base + 1`).
+                ctx.depth = body_base + 1
+                // Handlers were pushed in reverse order (h_len - 1 first, 0 last).
+                // Catching h[i] already unwound h[0..=i]; pop the remaining outer handlers h[i+1..h_len].
+                let outer_pops = if h_len > i + 1 { h_len - 1 - i } else { 0u64 }
+                for _ in 0..outer_pops {
+                    ctx.out.push(.PopHandler)
+                }
+                if var_sym == runtime.symbol.SYM_NIL {
+                    ctx.out.push(.Discard)
+                    ctx.depth -= 1
+                    lower_ir_node_rec(mut vm, m, h.body, mut ctx, optimize_nested)?
+                } else if h.var_is_lex && h.var_slot != compiler.ir.IR_NONE {
+                    if h.var_boxed {
+                        ctx.out.push(.Const(runtime.value.V_NIL))
+                        ctx.out.push(.PrimOp(compiler.opt.OP_CONS))
+                    }
+                    let prev = ctx.slot_depth.lookup(h.var_slot)
+                    ctx.slot_depth.insert(h.var_slot, body_base)
+                    lower_ir_node_rec(mut vm, m, h.body, mut ctx, optimize_nested)?
+                    ctx.out.push(.DiscardNKeepTos(1))
+                    ctx.depth -= 1
+                    if prev is .Some(old_d) {
+                        ctx.slot_depth.insert(h.var_slot, old_d)
+                    } else {
+                        let _ = ctx.slot_depth.remove(h.var_slot)
+                    }
+                } else {
+                    ctx.out.push(.VarBind(runtime.symbol.sym_val_of(var_sym)))
+                    ctx.depth -= 1
+                    lower_ir_node_rec(mut vm, m, h.body, mut ctx, optimize_nested)?
+                    ctx.out.push(.Unbind(1))
+                }
+                ctx.out.push(.Goto(l_end))
+            }
+            ctx.out.push(.Label(l_end))
+            ctx.depth = body_base + 1
+        },
+        .MakeClosure { fn_idx, cap_start, cap_len } => {
+            let closure_val = compile_ir_function_to_closure(mut vm, m, fn_idx, optimize_nested)?
+            if cap_len == 0 {
+                ctx.out.push(.Const(closure_val))
+                ctx.depth += 1
+            } else {
+                // GNU Emacs 32 `alloc.c:3486`: call `(make-closure proto cap_0 ... cap_{N-1})`
+                // which copies `proto` and overwrites constant slots `0..N-1` with captured values!
+                let mc_sym = match runtime.obarray.intern_str(mut vm, "make-closure") {
+                    .Ok(s) => s,
+                    .Err(_) => return .Err(.HeapAllocFailed { detail: "intern-make-closure" }),
+                }
+                ctx.out.push(.Const(mc_sym))
+                ctx.depth += 1
+                ctx.out.push(.Const(closure_val))
+                ctx.depth += 1
+                let cs = cap_start.to_u64()
+                for i in 0..cap_len.to_u64() {
+                    emit_lex_slot_ref(mut ctx, m.list_pool[cs + i])
+                }
+                ctx.out.push(.Call(1 + cap_len))
+                ctx.depth -= (1 + cap_len)
+            }
+        },
+        .Defun { name_sym, fn_idx } => {
+            let closure_val = compile_ir_function_to_closure(mut vm, m, fn_idx, optimize_nested)?
+            let sym_val = runtime.symbol.sym_val_of(name_sym)
+            ctx.out.push(.Const(sym_val))
+            ctx.out.push(.Const(closure_val))
+            ctx.out.push(.PrimOp(compiler.opt.OP_FSET))
+            ctx.out.push(.Discard)
+            ctx.out.push(.Const(sym_val))
+            ctx.depth += 1
+        },
+        .Defmacro { name_sym, fn_idx } => {
+            let closure_val = compile_ir_function_to_closure(mut vm, m, fn_idx, optimize_nested)?
+            let macro_sym = match runtime.obarray.intern_str(mut vm, "macro") {
+                .Ok(s) => s,
+                .Err(_) => return .Err(.HeapAllocFailed { detail: "intern-macro" }),
+            }
+            let defalias_sym = match runtime.obarray.intern_str(mut vm, "defalias") {
+                .Ok(s) => s,
+                .Err(_) => return .Err(.HeapAllocFailed { detail: "intern-defalias" }),
+            }
+            let macro_cell = match vm.alloc_cons(macro_sym, closure_val) {
+                .Ok(c) => c,
+                .Err(_) => return .Err(.HeapAllocFailed { detail: "alloc-macro-cell" }),
+            }
+            let sym_val = runtime.symbol.sym_val_of(name_sym)
+            ctx.out.push(.Const(defalias_sym))
+            ctx.out.push(.Const(sym_val))
+            ctx.out.push(.Const(macro_cell))
+            ctx.out.push(.Call(2))
+            ctx.depth += 1
+        },
+    }
+    .Ok(())
+}
+
+pub struct LoweredFunction {
+    pub insts: Vec<compiler.opt.AsmInst>
+    pub init_depth: u32
+}
+
+/// Lowers an `IrFunction` from `m.funcs[fn_idx]` into symbolic `Vec<AsmInst>` + initial stack depth.
+pub fn lower_ir_function(
+    mut vm: runtime.gc.Vm,
+    m: compiler.ir.IrModule,
+    fn_idx: u32,
+    optimize_nested: bool,
+) -> Result<LoweredFunction, CodegenError> {
+    let fi = fn_idx.to_u64()
+    if fi >= m.funcs.len() {
+        let fallback: Vec<compiler.opt.AsmInst> = Vec.with_capacity(2)
+        fallback.push(.Const(runtime.value.V_NIL))
+        fallback.push(.Return)
+        return .Ok(LoweredFunction { insts: fallback, init_depth: 0u32 })
+    }
+    let np = m.funcs[fi].params.len()
+    let is_lex = m.funcs[fi].is_lexical
+    let init_depth: u32 = if is_lex { np.to_u32() } else { 0u32 }
+    let ctx = ir_lower_ctx_new(init_depth)
+
+    // Bind captured `inner_slot`s to prepended constant slots `0..cap_len-1`
+    // (1:1 GNU Emacs 32 `alloc.c:3486` where `make-closure` overwrites slots `0..captured-1`).
+    let ncaps = m.funcs[fi].captures.len()
+    for ci in 0..ncaps {
+        let cap = m.funcs[fi].captures[ci]
+        ctx.capture_slots.insert(cap.inner_slot, ci.to_u32())
+    }
+
+    let dyn_param_count: u32 = 0
+    if is_lex {
+        for i in 0..np {
+            let slot = m.funcs[fi].param_slots[i]
+            let off = init_depth - 1 - i.to_u32()
+            if slot == compiler.ir.IR_NONE {
+                // Special (`defvar`) parameter inside a lexical function: dynamically bind
+                // from its stack argument slot via `VarBind` and unbind before `Return`.
+                let psym = m.funcs[fi].params[i]
+                ctx.out.push(.StackRef(off))
+                ctx.out.push(.VarBind(runtime.symbol.sym_val_of(psym)))
+                dyn_param_count += 1
+            } else {
+                ctx.slot_depth.insert(slot, i.to_u32())
+                if m.funcs[fi].param_boxed[i] {
+                    // Box mutable captured parameter in place on stack.
+                    ctx.out.push(.StackRef(off))
+                    ctx.out.push(.Const(runtime.value.V_NIL))
+                    ctx.out.push(.PrimOp(compiler.opt.OP_CONS))
+                    ctx.out.push(.StackSet(off + 1))
+                }
+            }
+        }
+    }
+    let body_id = m.funcs[fi].body
+    lower_ir_node_rec(mut vm, m, body_id, mut ctx, optimize_nested)?
+    if dyn_param_count > 0 {
+        ctx.out.push(.Unbind(dyn_param_count))
+    }
+    ctx.out.push(.Return)
+    .Ok(LoweredFunction { insts: ctx.out, init_depth: init_depth })
+}
+
+/// Reconstructs a full dynamic-binding arglist list `(a b &optional c d &rest more)`
+/// from `IrFunction`'s `(params, min_args, max_args, has_rest)`.
+priv fn build_dynamic_arglist(
+    mut vm: runtime.gc.Vm,
+    m: compiler.ir.IrModule,
+    fi: u64
+) -> Result<u64, CodegenError> {
+    let np = m.funcs[fi].params.len()
+    let min_u = m.funcs[fi].min_args.to_u64()
+    let max_u = m.funcs[fi].max_args.to_u64()
+    let has_rest = m.funcs[fi].has_rest
+    let syms: Vec<u32> = Vec.with_capacity(np + 2)
+    for i in 0..min_u {
+        if i < np { syms.push(m.funcs[fi].params[i]) }
+    }
+    if max_u > min_u {
+        syms.push(runtime.symbol.SYM_AMP_OPTIONAL)
+        for i in min_u..max_u {
+            if i < np { syms.push(m.funcs[fi].params[i]) }
+        }
+    }
+    if has_rest && max_u < np {
+        syms.push(runtime.symbol.SYM_AMP_REST)
+        syms.push(m.funcs[fi].params[max_u])
+    }
+    let acc = runtime.value.V_NIL
+    let i = syms.len()
+    while i > 0 {
+        i -= 1
+        let psym = runtime.symbol.sym_val_of(syms[i])
+        acc = match vm.alloc_cons(psym, acc) {
+            .Ok(c) => c,
+            .Err(_) => return .Err(.HeapAllocFailed { detail: "alloc_arglist" }),
+        }
+    }
+    .Ok(acc)
+}
+
+/// Compiles `m.funcs[fn_idx]` into a live GNU Emacs 32 byte-code closure value in `vm`.
+pub fn compile_ir_function_to_closure(
+    mut vm: runtime.gc.Vm,
+    m: compiler.ir.IrModule,
+    fn_idx: u32,
+    optimize_code: bool,
+) -> Result<u64, CodegenError> {
+    let fi = fn_idx.to_u64()
+    let lowered = lower_ir_function(mut vm, m, fn_idx, optimize_code)?
+    let min_a = m.funcs[fi].min_args.to_u32()
+    let max_a = m.funcs[fi].max_args.to_u32()
+    let opt_a = if max_a > min_a { max_a - min_a } else { 0u32 }
+    let argspec = if m.funcs[fi].is_lexical {
+        encode_lexical_arglist(min_a, opt_a, m.funcs[fi].has_rest)?
+    } else {
+        build_dynamic_arglist(mut vm, m, fi)?
+    }
+    let reserved_caps = m.funcs[fi].captures.len().to_u32()
+    compile_to_closure_value_with_caps(
+        mut vm,
+        argspec,
+        lowered.insts.view_of(),
+        lowered.init_depth,
+        reserved_caps,
+        optimize_code,
+        .None,
+        .None
+    )
+}
+
+/// Compiles all top-level forms in `IrModule` into a single GNU Emacs 32 `CompiledBytecode`.
+pub fn compile_ir_toplevel(
+    mut vm: runtime.gc.Vm,
+    m: compiler.ir.IrModule,
+    optimize_code: bool,
+) -> Result<CompiledBytecode, CodegenError> {
+    let ctx = ir_lower_ctx_new(0)
+    let nt = m.top_level.len()
+    if nt == 0 {
+        ctx.out.push(.Const(runtime.value.V_NIL))
+    } else {
+        for i in 0..nt {
+            lower_ir_node_rec(mut vm, m, m.top_level[i], mut ctx, optimize_code)?
+            if i + 1 < nt {
+                ctx.out.push(.Discard)
+                ctx.depth -= 1
+            }
+        }
+    }
+    ctx.out.push(.Return)
+    compile_asm_with_init(vm, ctx.out.view_of(), 0, optimize_code)
+}
