@@ -41,73 +41,73 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 ## Modules
 
 > [!NOTE]
-> Measured live against the frozen GNU Emacs 32.0.50 oracle via [`./scripts/parity_report.sh`](scripts/parity_report.sh):
-> **~780 live C-primitives (`subr`) wired into VM** · **`loadup.el` 103 / 108 files load & dump to `.bdmp`** · **`emacs/test/src/*-tests.el`: 5 / 49 PASS + 4 skip-only (231 / 605 executed ERT tests expected)** · **Doom `early-init.el` boots into `doom-cli.el` (blocked on `charset-after`)**.
+> Measured live via [`./scripts/parity_report.sh`](scripts/parity_report.sh):
+> **~780 live `subr` in VM** · **`loadup.el` 103 / 108** · **`emacs/test/src/*-tests.el`: 5 / 49 PASS + 4 skip-only (231 / 605 ERT)**.
 
-| Emacs Module | Parity, % |
-|---|---:|
-| `alloc.c` | 100% |
-| `chartab.c` | 100% |
-| `character.c` | 100% |
-| `lread.c` | 56% |
-| `print.c` | 23% |
-| `eval.c` | 54% |
-| `data.c` | 40% |
-| `fns.c` | 56% |
-| `floatfns.c` | 100% |
-| `bignum.c` | 90% |
-| `editfns.c` | 19% |
-| `ert.el` | 90% |
-| `buffer.c` | 50% |
-| `marker.c` | 30% |
-| `intervals.c` | 30% |
-| `itree.c` | 30% |
-| `undo.c` | 25% |
-| `search.c` | 40% |
-| `regex-emacs.c` | 51% |
-| `syntax.c` | 1% |
-| `fileio.c` | 45% |
-| `inotify.c` | 30% |
-| `jka-compr.el` | 60% |
-| `filelock.c` | 20% |
-| `coding.c` | 22% |
-| `bidi.c` | 15% |
-| `ccl.c` | 15% |
-| `keymap.c` | 65% |
-| `keyboard.c` | 20% |
-| `minibuf.c` | 55% |
-| `window.c` | 40% |
-| `xdisp.c` | 10% |
-| `term.c` | 15% |
-| `bytecode.c` | 90% |
-| `bytecomp.el` | 90% |
-| `byte-opt.el` | 90% |
-| `macroexp.el` | 95% |
-| `backquote.el` | 100% |
-| `pdumper.c` | 85% |
-| `loadup.el` | 95% |
-| `cl-lib.el` | 90% |
-| `seq.el` | 90% |
-| `gv.el` | 90% |
-| `pcase.el` | 95% |
-| `eieio.el` | 0% |
-| `nadvice.el` | 90% |
-| `rx.el` | 90% |
-| `process.c` | 40% |
-| `json.c` | 40% |
-| `xml.c` | 100% |
-| `decompress.c` | 85% |
-| `sqlite.c` | 67% |
-| `emacs-module.c` | 40% |
-| `package.el` | 50% |
-| `use-package.el` | 0% |
-| `loaddefs-gen.el` | 50% |
-| `startup.el` | 80% |
-| `Doom Emacs` | 25% |
-| `comp.c` | 0% |
-| `treesit.c` | 0% |
-| `pgtk` | 0% |
-| **Summary readiness** | **53%** |
+### Core Checkpoint
+
+| Name | Min, % | Parity, % |
+|---|---:|---:|
+| `alloc.c` | 100% | 100% |
+| `chartab.c` | 100% | 100% |
+| `character.c` | 100% | 100% |
+| `floatfns.c` | 100% | 100% |
+| `bignum.c` | 100% | 90% |
+| `lread.c` | 100% | 56% |
+| `print.c` | 100% | 23% |
+| `eval.c` | 100% | 54% |
+| `data.c` | 100% | 40% |
+| `fns.c` | 100% | 56% |
+| `editfns.c` | 100% | 19% |
+| `bytecode.c` | 100% | 90% |
+| `bytecomp.el` / `byte-opt.el` | 100% | 90% |
+| `buffer.c` | 100% | 50% |
+| `marker.c` | 100% | 30% |
+| `intervals.c` / `itree.c` | 90% | 30% |
+| `undo.c` | 90% | 25% |
+| `search.c` | 100% | 40% |
+| `regex-emacs.c` | 100% | 51% |
+| `syntax.c` | 90% | 1% |
+| `fileio.c` / `filelock.c` | 100% | 35% |
+| `process.c` / `callproc.c` | 90% | 40% |
+| `coding.c` / `charset.c` | 85% | 22% |
+| `inotify.c` | 80% | 30% |
+| `json.c` | 100% | 40% |
+| `xml.c` | 100% | 100% |
+| `decompress.c` | 100% | 85% |
+| `sqlite.c` | 100% | 67% |
+| `emacs-module.c` | 90% | 40% |
+| `pdumper.c` | 100% | 85% |
+| `loadup.el` (108 files) | 100% | 95% |
+| **Core Checkpoint** | **97%** | **58%** |
+
+### TUI Checkpoint
+
+| Name | Min, % | Parity, % |
+|---|---:|---:|
+| `keymap.c` | 100% | 65% |
+| `keyboard.c` | 95% | 20% |
+| `minibuf.c` | 100% | 55% |
+| `window.c` | 95% | 40% |
+| `xdisp.c` | 85% | 10% |
+| `term.c` (`-nw` TTY) | 95% | 15% |
+| `bidi.c` | 80% | 15% |
+| `startup.el` | 100% | 80% |
+| `package.el` / `use-package.el` | 95% | 25% |
+| `Doom Emacs` (TUI gate) | 100% | 25% |
+| **TUI Checkpoint** | **94%** | **35%** |
+
+### UI Checkpoint
+
+| Name | Min, % | Parity, % |
+|---|---:|---:|
+| `pgtk` (Wayland/X11) | 95% | 0% |
+| `xfaces.c` / `font.c` | 90% | 10% |
+| `image.c` | 85% | 0% |
+| `comp.c` (native-comp) | 90% | 0% |
+| `treesit.c` | 95% | 0% |
+| `Doom Emacs` (GUI gate) | 100% | 0% |
+| **UI Checkpoint** | **92%** | **2%** |
 
 ---
 
