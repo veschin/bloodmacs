@@ -1,0 +1,1338 @@
+namespace mvp3_p0_exit_tests
+
+// TDD Bad-Paths-First + Happy-Path Test Suite for Task 19
+// (`tasks/19-bootstrap-dump-p0-exit.md`, `scenarios/19-bootstrap-dump-p0-exit.feature`)
+// Covers `.bdmp` binary image integrity/round-trip, post-reload GC stability,
+// ordered `loadup.blood` bootstrap, and safe `init.el` loading.
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn hex_nibble(n: u8) -> u8 {
+    let z: u8 = '0'
+    let a: u8 = 'a'
+    if n < 10 { z + n } else { a + (n - 10) }
+}
+
+@overflow(wrap)
+priv fn bytes_to_hex(bs: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bs.len() * 2)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        out.push_byte(hex_nibble((b >> 4) & 15))
+        out.push_byte(hex_nibble(b & 15))
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+@overflow(wrap)
+priv fn write_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 255).to_u8()
+    buf[off + 1] = ((v >> 8) & 255).to_u8()
+    buf[off + 2] = ((v >> 16) & 255).to_u8()
+    buf[off + 3] = ((v >> 24) & 255).to_u8()
+}
+
+@overflow(wrap)
+priv fn write_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    buf[off] = (v & 255).to_u8()
+    buf[off + 1] = ((v >> 8) & 255).to_u8()
+    buf[off + 2] = ((v >> 16) & 255).to_u8()
+    buf[off + 3] = ((v >> 24) & 255).to_u8()
+    buf[off + 4] = ((v >> 32) & 255).to_u8()
+    buf[off + 5] = ((v >> 40) & 255).to_u8()
+    buf[off + 6] = ((v >> 48) & 255).to_u8()
+    buf[off + 7] = ((v >> 56) & 255).to_u8()
+}
+
+@overflow(wrap)
+priv fn read_u64_le_buf(buf: [u8], off: u64) -> u64 {
+    buf[off].to_u64()
+        | (buf[off + 1].to_u64() << 8)
+        | (buf[off + 2].to_u64() << 16)
+        | (buf[off + 3].to_u64() << 24)
+        | (buf[off + 4].to_u64() << 32)
+        | (buf[off + 5].to_u64() << 40)
+        | (buf[off + 6].to_u64() << 48)
+        | (buf[off + 7].to_u64() << 56)
+}
+
+/// Recomputes the header SHA-256 digest over `raw[0..24] || raw[56..raw.len()]`
+/// so bad-path tests can exercise structural validation beyond checksum rejection.
+priv fn recompute_bdmp_sha256(mut raw: Vec<u8>) {
+    let n = raw.len()
+    if n < 56 {
+        return
+    }
+    let msg = std.bytes.Bytes.with_capacity(n - 32)
+    let rv = raw.view_of()
+    msg.push_bytes(rv[0..24])
+    msg.push_bytes(rv[56..n])
+    let digest = bootstrap.dump.sha256(msg.view_of())
+    for i in 0..32u64 {
+        raw[24 + i] = digest[i]
+    }
+}
+
+priv fn assert_eval_ok(mut vm: runtime.gc.Vm, src: str) -> u64 needs { std.sys.Fs } {
+    match runtime.eval.eval_str(mut vm, src) {
+        .Ok(v) => v,
+        _ => {
+            assert false
+            runtime.value.V_NIL
+        },
+    }
+}
+
+priv fn assert_eval_prin1(mut vm: runtime.gc.Vm, src: str, expected: str) needs { std.sys.Fs } {
+    let v = assert_eval_ok(mut vm, src)
+    assert runtime.printer.prin1_to_str(vm, v) == expected
+}
+
+priv fn assert_sym_val(vm: runtime.gc.Vm, name: str) -> u64 {
+    let sym = match runtime.obarray.intern_soft_str(vm, name) {
+        .Some(s) => s,
+        .None => {
+            assert false
+            runtime.value.V_NIL
+        },
+    }
+    match runtime.obarray.symbol_value(vm, sym) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            runtime.value.V_NIL
+        },
+    }
+}
+
+priv fn make_small_populated_vm() -> runtime.gc.Vm needs { std.sys.Fs } {
+    let vm = runtime.gc.Vm.new(65536)
+    let _ = assert_eval_ok(mut vm, "(defvar bm-seed-var 42)")
+    let _ = assert_eval_ok(mut vm, "(defun bm-seed-fn (x) (+ x bm-seed-var))")
+    let _ = assert_eval_ok(mut vm, "(setq bm-seed-list '(1 2 3))")
+    vm
+}
+
+// =========================================================================
+// BAD PATH 1: FIPS 180-4 SHA-256 known-answer tests & .bdmp header/checksum
+// rejections (truncated, bad magic, wrong version, wrong flags/build-id,
+// length mismatch, bit-flipped digest/header/payload)
+// =========================================================================
+
+test "bad: SHA-256 FIPS 180-4 known-answer vectors (empty, abc, 56B wraparound, 112B multi-block)" {
+    let d_empty = bootstrap.dump.sha256(b"")
+    assert d_empty.len() == 32
+    assert bytes_to_hex(d_empty.view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    let d_abc = bootstrap.dump.sha256(b"abc")
+    assert bytes_to_hex(d_abc.view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    // 56 bytes exercises padding wraparound (`buf_len > 56` extra compression block)
+    let d_56 = bootstrap.dump.sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    assert bytes_to_hex(d_56.view_of()) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+    // 112 bytes exercises streaming multi-block compression
+    let d_112 = bootstrap.dump.sha256(
+        b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+    )
+    assert bytes_to_hex(d_112.view_of()) == "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+}
+
+test "bad: truncated .bdmp, wrong magic, wrong version/flags, length mismatch, and bit-flipped payload rejected cleanly" {
+    provide { std.sys.MemFs } {
+        let vm = make_small_populated_vm()
+        let img = bootstrap.dump.dump_vm_to_bytes(vm)
+        let good = img.view_of()
+        assert good.len() > bootstrap.dump.HEADER_SIZE
+        assert (good.len() & 7) == 0
+
+        // 1. Empty & header-truncated buffers -> Truncated (never panic)
+        let cut_lens: [u64; 6] = [0, 1, 7, 24, 55, bootstrap.dump.HEADER_SIZE - 1]
+        for i in 0..cut_lens.len() {
+            let cut = cut_lens[i]
+            assert match bootstrap.dump.load_vm_from_bytes(good[0..cut]) {
+                .Err(e) => {
+                    let desc = e.describe()
+                    e == .Truncated { expected: bootstrap.dump.HEADER_SIZE, got: cut }
+                        && desc.contains("truncated")
+                },
+                .Ok(_) => false,
+            }
+        }
+
+        // 2. Payload-truncated & overlong buffers -> LengthMismatch
+        let trunc_payload = good[0..good.len() - 1]
+        assert match bootstrap.dump.load_vm_from_bytes(trunc_payload) {
+            .Err(e) => e == .LengthMismatch { header_len: good.len(), actual_len: good.len() - 1 }
+                && e.describe().contains("length mismatch"),
+            .Ok(_) => false,
+        }
+        let header_only = good[0..bootstrap.dump.HEADER_SIZE]
+        assert match bootstrap.dump.load_vm_from_bytes(header_only) {
+            .Err(.LengthMismatch { header_len, actual_len }) => header_len == good.len() && actual_len == bootstrap.dump.HEADER_SIZE,
+            _ => false,
+        }
+        let overlong = good.to_vec()
+        overlong.push(0u8)
+        assert match bootstrap.dump.load_vm_from_bytes(overlong.view_of()) {
+            .Err(.LengthMismatch { header_len, actual_len }) => header_len == good.len() && actual_len == good.len() + 1,
+            _ => false,
+        }
+
+        // 3. Wrong magic header (corrupted first byte & foreign magic "BDMP9999") -> InvalidMagic
+        let bad_magic = good.to_vec()
+        bad_magic[0] = bad_magic[0] ^ 1u8
+        assert match bootstrap.dump.load_vm_from_bytes(bad_magic.view_of()) {
+            .Err(e) => e == .InvalidMagic && e.describe().contains("magic"),
+            .Ok(_) => false,
+        }
+        let foreign_magic = good.to_vec()
+        foreign_magic[7] = '9'
+        assert match bootstrap.dump.load_vm_from_bytes(foreign_magic.view_of()) {
+            .Err(.InvalidMagic) => true,
+            _ => false,
+        }
+
+        // 4. Wrong format version (0, 2, 999 -> foreign build/incompatible format) -> UnsupportedVersion
+        let bad_vers: [u32; 3] = [0u32, 2u32, 999u32]
+        for i in 0..bad_vers.len() {
+            let v = bad_vers[i]
+            let raw = good.to_vec()
+            write_u32_le(mut raw, 8, v)
+            recompute_bdmp_sha256(mut raw)
+            assert match bootstrap.dump.load_vm_from_bytes(raw.view_of()) {
+                .Err(e) => e == .UnsupportedVersion { found: v, expected: bootstrap.dump.FORMAT_VERSION }
+                    && e.describe().contains("version"),
+                .Ok(_) => false,
+            }
+        }
+
+        // 5. Wrong flags / incompatible build flags -> UnsupportedFlags
+        let bad_flags: [u32; 3] = [0u32, 2u32, 0xFFu32]
+        for i in 0..bad_flags.len() {
+            let fl = bad_flags[i]
+            let raw = good.to_vec()
+            write_u32_le(mut raw, 12, fl)
+            recompute_bdmp_sha256(mut raw)
+            assert match bootstrap.dump.load_vm_from_bytes(raw.view_of()) {
+                .Err(e) => e == .UnsupportedFlags { flags: fl } && e.describe().contains("flags"),
+                .Ok(_) => false,
+            }
+        }
+
+        // 6. Single bit-flip anywhere in digest, metadata, segment table, or payload -> ChecksumMismatch
+        let flip_positions: [u64; 6] = [
+            24,
+            55,
+            56,
+            96,
+            bootstrap.dump.HEADER_SIZE + (good.len() - bootstrap.dump.HEADER_SIZE) / 2,
+            good.len() - 1,
+        ]
+        for i in 0..flip_positions.len() {
+            let pos = flip_positions[i]
+            let flipped = good.to_vec()
+            flipped[pos] = flipped[pos] ^ 0x01u8
+            assert match bootstrap.dump.load_vm_from_bytes(flipped.view_of()) {
+                .Err(e) => e == .ChecksumMismatch && e.describe().contains("SHA-256"),
+                .Ok(_) => false,
+            }
+        }
+    }
+}
+
+// =========================================================================
+// BAD PATH 2: Crafted valid-checksum .bdmp images with broken segment table
+// or corrupt pool invariants must return DumpError cleanly (zero panic/UB)
+// =========================================================================
+
+test "bad: valid-checksum .bdmp with corrupt segment table or pool invariants rejected cleanly" {
+    provide { std.sys.MemFs } {
+        let vm = make_small_populated_vm()
+        let img = bootstrap.dump.dump_vm_to_bytes(vm)
+        let good = img.view_of()
+
+        // 1. Wrong segment count (7 instead of 8)
+        let bad_seg_cnt = good.to_vec()
+        write_u64_le(mut bad_seg_cnt, 88, 7)
+        recompute_bdmp_sha256(mut bad_seg_cnt)
+        assert match bootstrap.dump.load_vm_from_bytes(bad_seg_cnt.view_of()) {
+            .Err(.InvalidSegmentTable { .. }) => true,
+            _ => false,
+        }
+
+        // 2. Non-zero seg_flags on segment 0 (offset 96+4 = 100)
+        let bad_seg_flags = good.to_vec()
+        write_u32_le(mut bad_seg_flags, 100, 1u32)
+        recompute_bdmp_sha256(mut bad_seg_flags)
+        assert match bootstrap.dump.load_vm_from_bytes(bad_seg_flags.view_of()) {
+            .Err(.InvalidSegmentTable { .. }) => true,
+            _ => false,
+        }
+
+        // 3. Unaligned segment 0 offset (+1 breaks 8-byte alignment)
+        let bad_align = good.to_vec()
+        let orig_off0 = read_u64_le_buf(good, 104)
+        write_u64_le(mut bad_align, 104, orig_off0 + 1)
+        recompute_bdmp_sha256(mut bad_align)
+        assert match bootstrap.dump.load_vm_from_bytes(bad_align.view_of()) {
+            .Err(.InvalidSegmentTable { .. }) => true,
+            _ => false,
+        }
+
+        // 4. Out-of-bounds segment 0 length (> raw.len() - offset)
+        let bad_len = good.to_vec()
+        write_u64_le(mut bad_len, 112, good.len())
+        recompute_bdmp_sha256(mut bad_len)
+        assert match bootstrap.dump.load_vm_from_bytes(bad_len.view_of()) {
+            .Err(.InvalidSegmentTable { .. }) => true,
+            _ => false,
+        }
+
+        // 5. Capacity = 0 while live objects > 0 -> CorruptSegment("Header")
+        let bad_cap = good.to_vec()
+        write_u64_le(mut bad_cap, 56, 0)
+        recompute_bdmp_sha256(mut bad_cap)
+        assert match bootstrap.dump.load_vm_from_bytes(bad_cap.view_of()) {
+            .Err(.CorruptSegment { segment, .. }) => segment == "Header",
+            _ => false,
+        }
+
+        // 6. Truncated Cons segment length (shrunk by 8 bytes) -> CorruptSegment("Cons")
+        let bad_cons_len = good.to_vec()
+        let orig_len0 = read_u64_le_buf(good, 112)
+        assert orig_len0 >= 16
+        write_u64_le(mut bad_cons_len, 112, orig_len0 - 8)
+        recompute_bdmp_sha256(mut bad_cons_len)
+        assert match bootstrap.dump.load_vm_from_bytes(bad_cons_len.view_of()) {
+            .Err(.CorruptSegment { segment, .. }) => segment == "Cons",
+            _ => false,
+        }
+    }
+}
+
+// =========================================================================
+// BAD PATH 3: Missing / corrupt .bdmp on filesystem + clean fallback to fresh Vm
+// =========================================================================
+
+test "bad: missing dump file, corrupted disk image, atomic write error, and clean fallback to fresh Vm" {
+    // 1. MemFs missing & corrupt files -> clean error diagnostic + fallback Vm works
+    provide { std.sys.MemFs } {
+        assert match bootstrap.dump.read_dump_file("/does-not-exist.bdmp") {
+            .Err(msg) => msg.contains("failed to read dump"),
+            .Ok(_) => false,
+        }
+
+        std.sys.Fs.write("/short.bdmp", b"BDMP")?
+        assert match bootstrap.dump.read_dump_file("/short.bdmp") {
+            .Err(msg) => msg.contains("invalid dump") && msg.contains("truncated"),
+            .Ok(_) => false,
+        }
+
+        let seed_vm = make_small_populated_vm()
+        assert bootstrap.dump.write_dump_atomic("/ok.bdmp", seed_vm) is .Ok(_)
+        let raw = std.sys.Fs.read("/ok.bdmp")?
+        raw[raw.len() - 1] = raw[raw.len() - 1] ^ 0x80u8
+        std.sys.Fs.write("/corrupt.bdmp", raw)?
+
+        // Fallback pattern: failed reload cleanly falls back to a fresh Vm
+        let active_vm = match bootstrap.dump.read_dump_file("/corrupt.bdmp") {
+            .Ok(v) => {
+                assert false
+                v
+            },
+            .Err(msg) => {
+                assert msg.contains("SHA-256")
+                runtime.gc.Vm.new(65536)
+            },
+        }
+        assert_eval_prin1(mut active_vm, "(+ 20 22)", "42")
+    }
+
+    // 2. Host TempDir: atomic dump leaves zero sibling .bdmp.tmp files and rejects missing parent dir
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t19-dump-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dpath = dir.path()
+        let dump_path = "${dpath}/bloodmacs.bdmp"
+
+        let vm = make_small_populated_vm()
+        assert bootstrap.dump.write_dump_atomic(dump_path, vm) is .Ok(_)
+        let dir_entries = std.sys.Fs.list(dpath)?
+        assert dir_entries.len() == 1 && dir_entries[0].name == "bloodmacs.bdmp"
+
+        // Writing to missing parent directory fails cleanly
+        assert bootstrap.dump.write_dump_atomic("${dpath}/no-such-parent/x.bdmp", vm) is .Err(_)
+
+        // Reloading valid file succeeds and evaluates restored function
+        let restored = match bootstrap.dump.read_dump_file(dump_path) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.gc.Vm.new(1024)
+            },
+        }
+        assert_eval_prin1(mut restored, "(bm-seed-fn 8)", "50")
+    }
+}
+
+// =========================================================================
+// BAD PATH 4: loadup.blood missing files, circular loadup, depth limits,
+// malformed Elisp syntax, runtime signals, and safe broken init.el
+// =========================================================================
+
+test "bad: loadup missing file, circular loadup, depth limit, syntax errors, and runtime signals never panic" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/boot")?
+        std.sys.Fs.write("/boot/a.el", b"(setq boot-a 1)\n")?
+        std.sys.Fs.write("/boot/b.el", b"(setq boot-b 2)\n")?
+
+        // 1. resolve_load_file empty / missing
+        assert bootstrap.loadup.resolve_load_file(["/boot"], "") is .None
+        assert bootstrap.loadup.resolve_load_file(["/boot"], "no-such-mod") is .None
+
+        // 2. run_loadup_files missing file -> clean Err
+        let vm = runtime.gc.Vm.new(65536)
+        assert match bootstrap.loadup.run_loadup_files(mut vm, ["/boot"], ["a", "missing-mod"]) {
+            .Err(msg) => msg.contains("cannot find bootstrap file") && msg.contains("missing-mod"),
+            .Ok(_) => false,
+        }
+
+        // 3. Circular loadup (duplicate file in sequence) -> stops before reload with clean diagnostic
+        let vm_cyc = runtime.gc.Vm.new(65536)
+        let cyc_rep = bootstrap.loadup.run_loadup_detailed(mut vm_cyc, ["/boot"], ["a", "b", "a"])
+        assert cyc_rep.loaded_files.len() == 2
+        assert match cyc_rep.error {
+            .Some(msg) => msg.contains("circular loadup"),
+            .None => false,
+        }
+
+        // 4. Exceeding MAX_LOAD_DEPTH via true nested recursion -> rejected cleanly
+        let vm_deep = runtime.gc.Vm.new(65536)
+        let depth_sym = match runtime.obarray.intern_str(mut vm_deep, "--bloodmacs-bootstrap-load-depth--") {
+            .Ok(s) => s,
+            .Err(_) => 0,
+        }
+        assert depth_sym != 0
+        let _ = runtime.obarray.set_sym(mut vm_deep, depth_sym, runtime.value.mk_fix(bootstrap.loadup.MAX_LOAD_DEPTH.to_i64()))
+        let deep_rep = bootstrap.loadup.run_loadup_detailed(mut vm_deep, ["/boot"], ["a"])
+        assert deep_rep.loaded_files.is_empty()
+        assert match deep_rep.error {
+            .Some(msg) => msg.contains("MAX_LOAD_DEPTH"),
+            .None => false,
+        }
+        assert match bootstrap.loadup.eval_elisp_bytes(mut vm_deep, b"(+ 1 2)", "nested.el") {
+            .Err(msg) => msg.contains("MAX_LOAD_DEPTH"),
+            .Ok(_) => false,
+        }
+
+        // 5. Malformed Elisp syntax (EOF, invalid dotted list, bad #@ skip-comment) -> clean Err
+        let vm_syn = runtime.gc.Vm.new(65536)
+        assert match bootstrap.loadup.eval_elisp_bytes(mut vm_syn, b"(+ 1 2", "eof.el") {
+            .Err(msg) => msg.contains("read error") && msg.contains("eof.el"),
+            .Ok(_) => false,
+        }
+        assert match bootstrap.loadup.eval_elisp_bytes(mut vm_syn, b"(1 . 2 3)", "dot.el") {
+            .Err(msg) => msg.contains("read error"),
+            .Ok(_) => false,
+        }
+        assert match bootstrap.loadup.eval_elisp_bytes(mut vm_syn, b"#@xyz (+ 1 2)", "skip.el") {
+            .Err(msg) => msg.contains("read error"),
+            .Ok(_) => false,
+        }
+
+        // 6. Runtime signal & uncaught throw during eval_elisp_bytes leave Vm completely healthy
+        let vm_sig = runtime.gc.Vm.new(65536)
+        let broken_src = b"(defun ok-before () 11)\n(error \"boom-loadup\")\n(defun never-after () 22)\n"
+        assert match bootstrap.loadup.eval_elisp_bytes(mut vm_sig, broken_src, "broken.el") {
+            .Err(msg) => msg.contains("load error") && msg.contains("boom-loadup"),
+            .Ok(_) => false,
+        }
+        assert_eval_prin1(mut vm_sig, "(list (ok-before) (fboundp 'never-after))", "(11 nil)")
+
+        assert match bootstrap.loadup.eval_elisp_bytes(mut vm_sig, b"(throw 'no-such-tag 7)", "throw.el") {
+            .Err(msg) => msg.contains("no-catch") || msg.contains("uncaught throw"),
+            .Ok(_) => false,
+        }
+        assert_eval_prin1(mut vm_sig, "(+ 3 4)", "7")
+    }
+}
+
+test "bad: load_init_file_safe handles missing and broken init.el (debug-init nil vs t) while keeping Vm usable" {
+    provide { std.sys.MemFs } {
+        let vm = runtime.gc.Vm.new(65536)
+
+        // 1. Empty path or missing init.el -> clean no-op (standard Emacs startup behavior)
+        let r_empty = bootstrap.loadup.load_init_file_safe(mut vm, "", false)
+        assert r_empty.error is .None && r_empty.loaded_files.is_empty() && r_empty.warnings.is_empty()
+        let r_miss = bootstrap.loadup.load_init_file_safe(mut vm, "/home/user/.emacs.d/init.el", false)
+        assert r_miss.error is .None && r_miss.loaded_files.is_empty() && r_miss.warnings.is_empty()
+
+        // 2. Broken init.el with debug_init = false -> warning + error recorded, Vm stays usable
+        std.sys.Fs.make_dir_all("/home/user")?
+        std.sys.Fs.write(
+            "/home/user/bad-init.el",
+            b"(setq init-before 'reached)\n(error \"broken-user-init\")\n(setq init-after 'never)\n",
+        )?
+        let r_norm = bootstrap.loadup.load_init_file_safe(mut vm, "/home/user/bad-init.el", false)
+        assert match r_norm.error {
+            .Some(msg) => msg.contains("broken-user-init"),
+            .None => false,
+        }
+        assert r_norm.warnings.len() == 1
+        assert r_norm.warnings[0].starts_with("Warning (initialization):")
+        assert_eval_prin1(mut vm, "(list init-before (boundp 'init-after))", "(reached nil)")
+
+        // 3. Same broken init.el with debug_init = true -> debug-init warning prefix, Vm still healthy
+        let r_dbg = bootstrap.loadup.load_init_file_safe(mut vm, "/home/user/bad-init.el", true)
+        assert match r_dbg.error {
+            .Some(msg) => msg.contains("broken-user-init"),
+            .None => false,
+        }
+        assert r_dbg.warnings.len() == 1
+        assert r_dbg.warnings[0].starts_with("debug-init:")
+        assert_eval_prin1(mut vm, "(+ 100 23)", "123")
+    }
+}
+
+// =========================================================================
+// HAPPY PATH 1: Full populated Vm round-trip across ALL typed pools
+// (symbols, cons lists, cycles, raw-byte strings, floats, bignums, vectors,
+// records, hash-tables, char-tables, closures, bytecode closures, macros,
+// special vars, GC holes) + post-reload GC stability
+// =========================================================================
+
+test "happy: populated Vm dump/reload preserves all Lisp types, cycles, raw bytes, tables, closures, bytecode, macros, and GC stability" {
+    provide { std.sys.MemFs } {
+        let vm = runtime.gc.Vm.new(131072)
+
+        // 1. Symbols, special vars, constants, keywords, plists, uninterned symbol & obarray tombstone
+        let _ = assert_eval_ok(mut vm, "(defvar bm-special 777)")
+        let _ = assert_eval_ok(mut vm, "(defconst bm-const 'frozen)")
+        let _ = assert_eval_ok(mut vm, "(setq bm-kw :bm-tag)")
+        let _ = assert_eval_ok(mut vm, "(put 'bm-plist-sym 'alpha 100)")
+        let _ = assert_eval_ok(mut vm, "(put 'bm-plist-sym 'beta \"two\")")
+        let _ = assert_eval_ok(mut vm, "(setq bm-uninterned (make-symbol \"ghost\"))")
+        let _ = runtime.obarray.intern_str(mut vm, "bm-ephemeral-tomb")
+        assert runtime.obarray.unintern_str(mut vm, "bm-ephemeral-tomb")
+
+        // 2. Fixnums, bignums, IEEE-754 floats (-0.0 sign bit, pi, +Inf, -Inf)
+        let _ = assert_eval_ok(mut vm, "(setq bm-big (* 1000000000000000000 1000000000000000000))")
+        let _ = assert_eval_ok(mut vm, "(setq bm-neg-big (- 0 bm-big))")
+        let _ = assert_eval_ok(mut vm, "(setq bm-pi 3.141592653589793)")
+        let neg_zero_v = match vm.alloc_float(-0.0) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let s_nz = match runtime.obarray.intern_str(mut vm, "bm-neg-zero") {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.obarray.set_sym(mut vm, s_nz, neg_zero_v) is .Ok(_)
+
+        // 3. Cons lists, dotted pairs, cyclic list `#1=(10 20 . #1#)`, cyclic vector `#1=[1 #1#]`
+        let _ = assert_eval_ok(mut vm, "(setq bm-list '(1 2 (3 . 4)))")
+        let cyc_list = match runtime.reader.read_from_str(mut vm, "#1=(10 20 . #1#)") {
+            .Ok(p) => p.0,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let s_cl = match runtime.obarray.intern_str(mut vm, "bm-cyc-list") {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.obarray.set_sym(mut vm, s_cl, cyc_list) is .Ok(_)
+
+        let cyc_vec = match runtime.reader.read_from_str(mut vm, "#1=[1 #1#]") {
+            .Ok(p) => p.0,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let s_cv = match runtime.obarray.intern_str(mut vm, "bm-cyc-vec") {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.obarray.set_sym(mut vm, s_cv, cyc_vec) is .Ok(_)
+
+        // 4. Strings: multibyte UTF-8 + unibyte raw bytes (0x00, 0x80..0xFF, invalid UTF-8) + purecopy
+        let _ = assert_eval_ok(mut vm, "(setq bm-utf8 \"Привет мир 🚀\")")
+        let raw_bytes: [u8; 10] = [0x00u8, 0x41u8, 0x7Fu8, 0x80u8, 0xC0u8, 0xEDu8, 0xA0u8, 0xFEu8, 0xFFu8, 0x99u8]
+        let raw_str_v = match vm.alloc_bytes(raw_bytes, false) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let s_rs = match runtime.obarray.intern_str(mut vm, "bm-raw-str") {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.obarray.set_sym(mut vm, s_rs, raw_str_v) is .Ok(_)
+        let pure_a = match vm.alloc_bytes(b"pure-dedup-key", true) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let pure_res = match runtime.tables.purecopy(mut vm, pure_a) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        vm.root_push(.Globals, pure_res)
+
+        // 5. Vectors & Records
+        let _ = assert_eval_ok(mut vm, "(setq bm-vec [10 \"hi\" (a b) [99]])")
+        let rec_v = match runtime.reader.read_from_str(mut vm, "#s(bm-point 10 20)") {
+            .Ok(p) => p.0,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let s_rec = match runtime.obarray.intern_str(mut vm, "bm-rec") {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.obarray.set_sym(mut vm, s_rec, rec_v) is .Ok(_)
+
+        // 6. Hash tables (equal + tombstone, eq, eql, weak)
+        let ht_eq = match runtime.tables.make_hash_table(mut vm, .Eq, .None, 32) {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let sym_k1 = match runtime.obarray.intern_str(mut vm, "bm-ht-k1") {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.tables.puthash(mut vm, ht_eq, sym_k1, runtime.value.mk_fix(555)) is .Ok(_)
+        let s_ht_eq = match runtime.obarray.intern_str(mut vm, "bm-ht-eq") {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.obarray.set_sym(mut vm, s_ht_eq, ht_eq) is .Ok(_)
+
+        let ht_equal = match runtime.tables.make_hash_table(mut vm, .Equal, .None, 32) {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let k_keep = match vm.alloc_bytes(b"keep-key", true) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let k_del = match vm.alloc_bytes(b"del-key", true) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.tables.puthash(mut vm, ht_equal, k_keep, runtime.value.mk_fix(888)) is .Ok(_)
+        assert runtime.tables.puthash(mut vm, ht_equal, k_del, runtime.value.mk_fix(999)) is .Ok(_)
+        assert match runtime.tables.remhash(mut vm, ht_equal, k_del) {
+            .Ok(removed) => removed,
+            .Err(_) => false,
+        }
+        let s_ht_equal = match runtime.obarray.intern_str(mut vm, "bm-ht-equal") {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.obarray.set_sym(mut vm, s_ht_equal, ht_equal) is .Ok(_)
+
+        let ht_weak = match runtime.tables.make_hash_table(mut vm, .Eq, .Key, 16) {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let s_ht_weak = match runtime.obarray.intern_str(mut vm, "bm-ht-weak") {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.obarray.set_sym(mut vm, s_ht_weak, ht_weak) is .Ok(_)
+
+        // 7. Char tables (parent + child, ASCII + BMP + SMP + range + extra slot)
+        let ct_purpose = match runtime.obarray.intern_str(mut vm, "bm-ct-purpose") {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let ct_parent = match runtime.tables.make_char_table(mut vm, ct_purpose, runtime.value.mk_fix(10), 2) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.tables.set_char_table_extra_slot(mut vm, ct_parent, 0, runtime.value.mk_fix(77)) is .Ok(_)
+        let ct_child = match runtime.tables.make_char_table(mut vm, ct_purpose, runtime.value.V_NIL, 1) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.tables.set_char_table_parent(mut vm, ct_child, ct_parent) is .Ok(_)
+        assert runtime.tables.set_char_table_range(mut vm, ct_child, runtime.value.mk_fix(97), runtime.value.mk_fix(101)) is .Ok(_)
+        assert runtime.tables.set_char_table_range(mut vm, ct_child, runtime.value.mk_fix(0x0410), runtime.value.mk_fix(202)) is .Ok(_)
+        assert runtime.tables.set_char_table_range(mut vm, ct_child, runtime.value.mk_fix(0x1F680), runtime.value.mk_fix(303)) is .Ok(_)
+        let ct_rng = match vm.alloc_cons(runtime.value.mk_fix(0x3000), runtime.value.mk_fix(0x30FF)) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.tables.set_char_table_range(mut vm, ct_child, ct_rng, runtime.value.mk_fix(404)) is .Ok(_)
+        let s_ct = match runtime.obarray.intern_str(mut vm, "bm-ct-child") {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.obarray.set_sym(mut vm, s_ct, ct_child) is .Ok(_)
+
+        // 8. Lexical closure (mutable boxed counter), dynamic function, macro, and GNU Emacs 32 bytecode closure
+        let _ = assert_eval_ok(mut vm, "(defun bm-make-counter (n) (lambda () (setq n (1+ n))))")
+        let _ = assert_eval_ok(mut vm, "(setq bm-counter (bm-make-counter 10))")
+        assert_eval_prin1(mut vm, "(funcall bm-counter)", "11")
+        let _ = assert_eval_ok(mut vm, "(defun bm-read-special () bm-special)")
+        let _ = assert_eval_ok(mut vm, "(defmacro bm-twice (x) (list '+ x x))")
+
+        // Bytecode closure: #[257 "\0T\207" [42] 2 "inc"] (stack-ref 0; add1; return)
+        let bc_ops: [u8; 3] = [0x00u8, 0x54u8, 0x87u8]
+        let bc_str = match vm.alloc_bytes(bc_ops, false) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let bc_consts_v: Vec<u64> = Vec.with_capacity(1)
+        bc_consts_v.push(runtime.value.mk_fix(42))
+        let bc_consts = match vm.alloc_vector(move bc_consts_v) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let bc_doc = match vm.alloc_bytes(b"inc", true) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let bc_slots: Vec<u64> = Vec.with_capacity(5)
+        bc_slots.push(runtime.value.mk_fix(257))
+        bc_slots.push(bc_str)
+        bc_slots.push(bc_consts)
+        bc_slots.push(runtime.value.mk_fix(2))
+        bc_slots.push(bc_doc)
+        let bc_fn = match vm.alloc_veclike(move runtime.pool.VecLikeData.Closure(bc_slots)) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let s_bc = match runtime.obarray.intern_str(mut vm, "bm-bc-fn") {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert runtime.obarray.set_sym(mut vm, s_bc, bc_fn) is .Ok(_)
+        let bc_prin1_before = runtime.printer.prin1_to_str(vm, bc_fn)
+        let circ_opts = runtime.printer.PrintOpts { escape: true, circle: true, level: -1, length: -1 }
+        let cyc_list_before = runtime.printer.print_with_opts(vm, cyc_list, circ_opts)
+        let cyc_vec_before = runtime.printer.print_with_opts(vm, cyc_vec, circ_opts)
+
+        // 9. Create real GC holes across pools + lazy fast-path cons alloc right before dump!
+        let _ = assert_eval_ok(mut vm, "(let ((i 0) (g nil)) (while (< i 500) (setq g (cons i g)) (setq i (1+ i))) nil)")
+        let _ = vm.alloc_float(123.456)
+        let _ = vm.alloc_bytes(b"ephemeral-garbage-str", true)
+        let _ = vm.gc_collect()
+        let _ = vm.alloc_cons(runtime.value.mk_fix(1), runtime.value.V_NIL)
+
+        // 10. Dump -> Reload in memory AND double round-trip through atomic filesystem persistence
+        let img = bootstrap.dump.dump_vm_to_bytes(vm)
+        let vm2 = match bootstrap.dump.load_vm_from_bytes(img.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.gc.Vm.new(1024)
+            },
+        }
+        assert bootstrap.dump.write_dump_atomic("/full-roundtrip.bdmp", vm2) is .Ok(_)
+        let vm3 = match bootstrap.dump.read_dump_file("/full-roundtrip.bdmp") {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.gc.Vm.new(1024)
+            },
+        }
+
+        // 11. Verify EVERY restored object & behavior on vm3
+        // Symbols, special vars, keywords, plists, uninterned, tombstone
+        let sp_sym = match runtime.obarray.intern_soft_str(vm3, "bm-special") {
+            .Some(s) => s,
+            .None => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let sp_flags = runtime.obarray.symbol_flags(vm3, sp_sym)
+        assert (sp_flags & runtime.symbol.SYM_SPECIAL) != 0
+        assert (sp_flags & runtime.symbol.SYM_BOUND) != 0
+        assert_eval_prin1(mut vm3, "bm-special", "777")
+        assert_eval_prin1(mut vm3, "(let ((bm-special 999)) (bm-read-special))", "999")
+        assert_eval_prin1(mut vm3, "(bm-read-special)", "777")
+        assert_eval_prin1(mut vm3, "bm-const", "frozen")
+        assert_eval_prin1(mut vm3, "bm-kw", ":bm-tag")
+        assert_eval_prin1(mut vm3, "(list (get 'bm-plist-sym 'alpha) (get 'bm-plist-sym 'beta))", "(100 \"two\")")
+        assert_eval_prin1(mut vm3, "(list (symbolp bm-uninterned) (eq bm-uninterned 'ghost))", "(t nil)")
+        assert runtime.obarray.intern_soft_str(vm3, "bm-ephemeral-tomb") is .None
+
+        // Bignums & floats (including -0.0 sign bit!)
+        assert_eval_prin1(mut vm3, "bm-big", "1000000000000000000000000000000000000")
+        assert_eval_prin1(mut vm3, "(+ bm-big bm-neg-big)", "0")
+        let nz_after = assert_sym_val(vm3, "bm-neg-zero")
+        let nz_f: f64 = match vm3.float_val(nz_after) {
+            .Ok(f) => f,
+            .Err(_) => {
+                assert false
+                1.0
+            },
+        }
+        assert std.f64.to_bits(nz_f) == std.f64.to_bits(-0.0)
+
+        // Lists & cyclic structures
+        assert_eval_prin1(mut vm3, "bm-list", "(1 2 (3 . 4))")
+        assert_eval_prin1(mut vm3, "(eq (cdr (cdr bm-cyc-list)) bm-cyc-list)", "t")
+        assert_eval_prin1(mut vm3, "(eq (aref bm-cyc-vec 1) bm-cyc-vec)", "t")
+        assert runtime.printer.print_with_opts(vm3, assert_sym_val(vm3, "bm-cyc-list"), circ_opts) == cyc_list_before
+        assert runtime.printer.print_with_opts(vm3, assert_sym_val(vm3, "bm-cyc-vec"), circ_opts) == cyc_vec_before
+
+        // Multibyte UTF-8 & unibyte raw bytes (bit-exact, multibyte=false preserved!)
+        assert_eval_prin1(mut vm3, "bm-utf8", "\"Привет мир 🚀\"")
+        let raw_after = assert_sym_val(vm3, "bm-raw-str")
+        let raw_idx = runtime.value.as_idx(raw_after)
+        assert !vm3.strings[raw_idx].multibyte
+        let raw_got: Vec<u8> = match vm3.str_bytes(raw_after) {
+            .Ok(bs) => bs,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert bytes_eq(raw_got.view_of(), raw_bytes)
+
+        // Purecopy deduplication table still deduplicates identically after reload!
+        let pure_new = match vm3.alloc_bytes(b"pure-dedup-key", true) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let pure_after = match runtime.tables.purecopy(mut vm3, pure_new) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert pure_after == vm3.root_get(.Globals, 0)
+
+        // Vectors & records
+        assert_eval_prin1(mut vm3, "bm-vec", "[10 \"hi\" (a b) [99]]")
+        assert_eval_prin1(mut vm3, "(list (recordp bm-rec) (aref bm-rec 1) (aref bm-rec 2))", "(t 10 20)")
+
+        // Hash tables (eq, equal + tombstone, weak)
+        let ht_eq_after = assert_sym_val(vm3, "bm-ht-eq")
+        let sym_k1_after = match runtime.obarray.intern_soft_str(vm3, "bm-ht-k1") {
+            .Some(s) => s,
+            .None => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert match runtime.tables.gethash(vm3, ht_eq_after, sym_k1_after, runtime.value.V_NIL) {
+            .Ok(v) => v == runtime.value.mk_fix(555),
+            .Err(_) => false,
+        }
+
+        let ht_eq2_after = assert_sym_val(vm3, "bm-ht-equal")
+        let probe_keep = match vm3.alloc_bytes(b"keep-key", true) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        let probe_del = match vm3.alloc_bytes(b"del-key", true) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.value.V_NIL
+            },
+        }
+        assert match runtime.tables.hash_table_count(vm3, ht_eq2_after) {
+            .Ok(c) => c == 1,
+            .Err(_) => false,
+        }
+        assert match runtime.tables.gethash(vm3, ht_eq2_after, probe_keep, runtime.value.V_NIL) {
+            .Ok(v) => v == runtime.value.mk_fix(888),
+            .Err(_) => false,
+        }
+        assert match runtime.tables.gethash(vm3, ht_eq2_after, probe_del, runtime.value.mk_fix(-1)) {
+            .Ok(v) => v == runtime.value.mk_fix(-1),
+            .Err(_) => false,
+        }
+        let ht_weak_after = assert_sym_val(vm3, "bm-ht-weak")
+        assert match vm3.veclikes[runtime.value.as_idx(ht_weak_after)] {
+            .HashTable(hid) => vm3.hash_tables[hid.to_u64()].weakness == .Key,
+            _ => false,
+        }
+
+        // Char tables (parent inheritance, ASCII, BMP, SMP, range, extra slot)
+        let ct_after = assert_sym_val(vm3, "bm-ct-child")
+        assert runtime.tables.char_table_ref_fast(vm3, ct_after, 97) == runtime.value.mk_fix(101)
+        assert runtime.tables.char_table_ref_fast(vm3, ct_after, 0x0410) == runtime.value.mk_fix(202)
+        assert runtime.tables.char_table_ref_fast(vm3, ct_after, 0x1F680) == runtime.value.mk_fix(303)
+        assert runtime.tables.char_table_ref_fast(vm3, ct_after, 0x3055) == runtime.value.mk_fix(404)
+        // Unmapped char inherits parent default (10)
+        assert runtime.tables.char_table_ref_fast(vm3, ct_after, 98) == runtime.value.mk_fix(10)
+        let ct_parent_after = match vm3.veclikes[runtime.value.as_idx(ct_after)] {
+            .CharTable(cid) => vm3.char_tables[cid.to_u64()].parent,
+            _ => runtime.value.V_NIL,
+        }
+        assert match runtime.tables.char_table_extra_slot(vm3, ct_parent_after, 0) {
+            .Ok(v) => v == runtime.value.mk_fix(77),
+            .Err(_) => false,
+        }
+
+        // Closures (stateful counter continues 12 -> 13!), macros, and bytecode closure
+        assert_eval_prin1(mut vm3, "(funcall bm-counter)", "12")
+        assert_eval_prin1(mut vm3, "(funcall bm-counter)", "13")
+        assert_eval_prin1(mut vm3, "(bm-twice 21)", "42")
+
+        let bc_after = assert_sym_val(vm3, "bm-bc-fn")
+        assert runtime.printer.prin1_to_str(vm3, bc_after) == bc_prin1_before
+        let bc_idx = runtime.value.as_idx(bc_after)
+        assert match vm3.veclikes[bc_idx] {
+            .Closure(elems) => {
+                if elems.len() == 5 && elems[0] == runtime.value.mk_fix(257) && elems[3] == runtime.value.mk_fix(2) {
+                    let bs_i = runtime.value.as_idx(elems[1])
+                    !vm3.strings[bs_i].multibyte && bytes_eq(vm3.strings[bs_i].bytes.view_of(), bc_ops)
+                } else {
+                    false
+                }
+            },
+            _ => false,
+        }
+
+        // 12. Post-reload GC stress: heavy allocation + 2 GC cycles must keep all restored state intact!
+        let _ = assert_eval_ok(
+            mut vm3,
+            "(let ((i 0) (acc nil)) (while (< i 10000) (setq acc (cons i acc)) (setq i (1+ i))) (car acc))",
+        )
+        let st1 = vm3.gc_collect()
+        assert st1.freed_last > 5000
+        let _ = assert_eval_ok(mut vm3, "(let ((i 0)) (while (< i 2000) (cons i \"tmp\") (setq i (1+ i))) t)")
+        let _ = vm3.gc_collect()
+
+        assert_eval_prin1(mut vm3, "(funcall bm-counter)", "14")
+        assert_eval_prin1(mut vm3, "(bm-twice 10)", "20")
+        assert_eval_prin1(mut vm3, "(eq (cdr (cdr bm-cyc-list)) bm-cyc-list)", "t")
+        assert runtime.tables.char_table_ref_fast(vm3, assert_sym_val(vm3, "bm-ct-child"), 0x1F680) == runtime.value.mk_fix(303)
+    }
+}
+
+// =========================================================================
+// HAPPY PATH 2: Ordered `loadup.blood` bootstrap -> `.bdmp` dump -> reload ->
+// post-reload evaluation & user `init.el`
+// =========================================================================
+
+test "happy: loadup bootstrap sequence with lexical cookies & #@ comments -> dump -> reload -> init.el" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t19-loadup-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dpath = dir.path()
+
+        let lisp1 = "${dpath}/lisp1"
+        let lisp2 = "${dpath}/lisp2"
+        std.sys.Fs.make_dir_all(lisp1)?
+        std.sys.Fs.make_dir_all(lisp2)?
+
+        // 01-core.el: lexical-binding: t + `#@6 skip!` skip-comment + closure + macro
+        std.sys.Fs.write(
+            "${lisp1}/01-core.el",
+            b";;; 01-core.el --- -*- lexical-binding: t -*-\n#@6 skip!(defvar bm-boot-ver 32)\n(defun bm-make-adder (k) (lambda (x) (+ x k)))\n(defmacro bm-inc2 (x) (list '+ x 2))\n",
+        )?
+        // Shadowed 01-core.el in lisp2 MUST NOT be loaded (lisp1 takes priority)
+        std.sys.Fs.write("${lisp2}/01-core.el", b"(error \"shadowed-file-must-not-load\")\n")?
+
+        // 02-dyn.el: shebang on line 1 + lexical-binding: nil on line 2
+        std.sys.Fs.write(
+            "${lisp1}/02-dyn.el",
+            b"#!/usr/bin/env emacs\n;; -*- lexical-binding: nil -*-\n(defvar bm-dyn-mode 'default)\n(defun bm-current-mode () bm-dyn-mode)\n",
+        )?
+
+        // 03-app.el (in lisp2): uses functions/macros from 01-core and 02-dyn
+        std.sys.Fs.write(
+            "${lisp2}/03-app.el",
+            b";;; -*- lexical-binding: t -*-\n(setq bm-add10 (bm-make-adder 10))\n(defun bm-boot-summary () (list bm-boot-ver (bm-inc2 (funcall bm-add10 5)) (bm-current-mode)))\n(provide 'bm-boot-app)\n",
+        )?
+
+        let vm = runtime.gc.Vm.new(131072)
+        let load_paths: [str; 2] = [lisp1.clone(), lisp2.clone()]
+        let boot_files: [str; 3] = ["01-core", "02-dyn.el", "03-app"]
+        let rep = bootstrap.loadup.run_loadup_detailed(mut vm, load_paths, boot_files)
+        assert rep.error is .None
+        assert rep.loaded_files.len() == 3
+        assert rep.loaded_files[0].resolved_path == "${lisp1}/01-core.el"
+        assert rep.loaded_files[1].resolved_path == "${lisp1}/02-dyn.el"
+        assert rep.loaded_files[2].resolved_path == "${lisp2}/03-app.el"
+        assert rep.total_forms == 8
+        assert_eval_prin1(mut vm, "(bm-boot-summary)", "(32 17 default)")
+
+        // Dump bootstrapped Vm atomically to disk and reload into a brand-new Vm
+        let dump_file = "${dpath}/bloodmacs.bdmp"
+        assert bootstrap.dump.write_dump_atomic(dump_file, vm) is .Ok(_)
+        let restored = match bootstrap.dump.read_dump_file(dump_file) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                runtime.gc.Vm.new(1024)
+            },
+        }
+
+        // Verify restored bootstrap state: lexical closure, dynamic binding, macro, feature
+        assert_eval_prin1(mut restored, "(bm-boot-summary)", "(32 17 default)")
+        assert_eval_prin1(mut restored, "(let ((k 999)) (funcall bm-add10 7))", "17")
+        assert_eval_prin1(mut restored, "(let ((bm-dyn-mode 'tty)) (bm-current-mode))", "tty")
+        assert_eval_prin1(mut restored, "(featurep 'bm-boot-app)", "t")
+
+        // Load a valid user init.el on top of the restored dump
+        let init_path = "${dpath}/init.el"
+        std.sys.Fs.write(
+            init_path,
+            b"(setq bm-dyn-mode 'user-tty)\n(setq bm-init-sum (bm-inc2 (funcall bm-add10 30)))\n",
+        )?
+        let init_rep = bootstrap.loadup.load_init_file_safe(mut restored, init_path, false)
+        assert init_rep.error is .None
+        assert init_rep.warnings.is_empty()
+        assert init_rep.total_forms == 2
+        assert init_rep.loaded_files.len() == 1
+        assert_eval_prin1(mut restored, "(list (bm-boot-summary) bm-init-sum)", "((32 17 user-tty) 42)")
+
+        // Final GC pass on restored+initialized Vm
+        let _ = restored.gc_collect()
+        assert_eval_prin1(mut restored, "(bm-boot-summary)", "(32 17 user-tty)")
+    }
+}
+
+priv struct ProcOut {
+    code: i32
+    stdout: str
+    stderr: str
+}
+
+priv fn run_bin(bin: str, args: [str]) -> ProcOut needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        ProcOut { code: 0, stdout: out.stdout, stderr: out.stderr }
+    } catch {
+        std.sys.Nonzero { output } => {
+            let c: i32 = match output.status {
+                .Code { code } => code.to_i32(),
+                _ => -1,
+            }
+            ProcOut { code: c, stdout: output.stdout, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => ProcOut { code: -2, stdout: "", stderr: "io-error" },
+    }
+}
+
+test "bad+happy: CLI --dump-out, --dump-file (valid + corrupt exit 1), and --init-file/--debug-init safety" {
+    provide { std.sys.Host } {
+        assert (std.sys.Fs.exists("artifacts/tools/bloodmacs") ?? false)
+        let dir = std.r#test.TempDir.with_prefix("bm-t19-cli-dump-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dp = dir.path()
+
+        // 1. Corrupt `.bdmp` via CLI `--dump-file` exits 1 with clear diagnostic (1:1 GNU Emacs 32!)
+        let bad_dump = "${dp}/corrupt.bdmp"
+        std.sys.Fs.write(bad_dump, b"NOT-A-VALID-BDMP-IMAGE")?
+        let bm_bad = run_bin("artifacts/tools/bloodmacs", ["-Q", "--dump-file", bad_dump.clone(), "--batch", "--eval", "(princ 1)"])
+        let em_bad = run_bin("artifacts/oracle/install/bin/emacs", ["-Q", "--dump-file", bad_dump.clone(), "--batch", "--eval", "(princ 1)"])
+        assert bm_bad.code == 1
+        assert em_bad.code == 1
+        assert bm_bad.stderr.contains("could not load dump file")
+
+        // 2. Real `--dump-out` -> `--dump-file` CLI round-trip loading real `emacs/lisp/emacs-lisp/range.el`
+        let ok_dump = "${dp}/boot_range.bdmp"
+        let mk = run_bin("artifacts/tools/bloodmacs", [
+            "-Q", "--batch",
+            "-l", "emacs/lisp/emacs-lisp/range.el",
+            "--eval", "(defun bm-dumped-hi (x) (+ x 100))",
+            "--dump-out", ok_dump.clone(),
+        ])
+        assert mk.code == 0
+        assert (std.sys.Fs.exists(ok_dump) ?? false)
+
+        let use_d = run_bin("artifacts/tools/bloodmacs", [
+            "-Q", "--dump-file", ok_dump.clone(),
+            "--batch",
+            "--eval", "(princ (list (bm-dumped-hi 23) (range-compress-list '(1 2 3 7 8))))",
+        ])
+        assert use_d.code == 0
+        assert use_d.stdout == "(123 ((1 . 3) (7 . 8)))"
+
+        // 3. Bit-flipped `.bdmp` rejected cleanly with SHA-256 mismatch & exit 1
+        let raw_ok = std.sys.Fs.read(ok_dump)?
+        let flipped: Vec<u8> = Vec.with_capacity(raw_ok.len())
+        for i in 0..raw_ok.len() {
+            flipped.push(if i == raw_ok.len() - 1 { raw_ok[i] ^ 1u8 } else { raw_ok[i] })
+        }
+        let flip_dump = "${dp}/flipped.bdmp"
+        std.sys.Fs.write(flip_dump, flipped)?
+        let bm_flip = run_bin("artifacts/tools/bloodmacs", ["-Q", "--dump-file", flip_dump, "--batch", "--eval", "(princ 1)"])
+        assert bm_flip.code == 1
+        assert bm_flip.stderr.contains("SHA-256 checksum mismatch")
+
+        // 4. Broken `init.el` with `--debug-init`: reports error cleanly WITHOUT crashing, session stays usable!
+        let broken_init = "${dp}/broken_init.el"
+        std.sys.Fs.write(broken_init, b"(defun init-before () 20)\n(error \"broken-user-init\")\n")?
+        let bm_init = run_bin("artifacts/tools/bloodmacs", [
+            "--batch",
+            "--debug-init",
+            "--init-file", broken_init,
+            "--eval", "(princ (+ (init-before) 22))",
+        ])
+        assert bm_init.code == 0
+        assert bm_init.stdout == "42"
+        assert bm_init.stderr.contains("debug-init") && bm_init.stderr.contains("broken-user-init")
+    }
+}
+
+test "happy: buffer-dependent bytecomp & byte-opt .elc parity (with-temp-buffer, insert, narrow/widen, save-excursion) vs GNU Emacs 32" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t19-buf-bytecomp-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dp = dir.path()
+
+        let src = r##";;; -*- lexical-binding: t; -*-
+(defun bm-t19-buf-ops ()
+  (with-temp-buffer
+    (insert "hello ")
+    (insert "bloodmacs" " world")
+    (let ((p1 (point))
+          (s1 (buffer-substring (point-min) (point-max))))
+      (goto-char 7)
+      (delete-region 7 16)
+      (insert "emacs")
+      (save-excursion
+        (goto-char (point-min))
+        (narrow-to-region 1 6)
+        (let ((narrow-txt (buffer-substring (point-min) (point-max))))
+          (widen)
+          (list p1 s1 narrow-txt (buffer-substring (point-min) (point-max)) (point)))))))
+"##
+        let el_path = "${dp}/buf_bc.el"
+        let bm_elc = "${dp}/buf_bc_bm.elc"
+        let em_elc = "${dp}/buf_bc.elc"
+        let raw_src: [u8] = src
+        let sv: Vec<u8> = Vec.with_capacity(raw_src.len())
+        for b in raw_src { sv.push(b) }
+        std.sys.Fs.write(el_path, sv)?
+
+        // Compile with Bloodmacs native compiler -> `.elc` -> execute in live GNU Emacs 32!
+        let vm = runtime.gc.Vm.new(131072)
+        let opts = compiler.diag.CompileFileOptions {
+            dest_path: .Some(bm_elc.clone()),
+            optimize: true,
+            error_on_warn: .Some(false),
+        }
+        let cres = compiler.diag.compile_file_with_diag(mut vm, el_path, opts)
+        assert cres.ok && cres.emitted_elc
+
+        // Compile the same file with GNU Emacs 32 oracle and compare execution 1:1!
+        let em_c = run_bin("artifacts/oracle/install/bin/emacs", ["-Q", "--batch", "-f", "batch-byte-compile", el_path])
+        assert em_c.code == 0
+
+        let em_on_em = run_bin("artifacts/oracle/install/bin/emacs", ["-Q", "--batch", "-l", em_elc, "--eval", "(prin1 (bm-t19-buf-ops))"])
+        let em_on_bm = run_bin("artifacts/oracle/install/bin/emacs", ["-Q", "--batch", "-l", bm_elc, "--eval", "(prin1 (bm-t19-buf-ops))"])
+        assert em_on_em.code == 0
+        assert em_on_bm.code == 0
+        assert em_on_bm.stdout == em_on_em.stdout
+        assert em_on_bm.stdout == "(22 \"hello bloodmacs world\" \"hello\" \"hello emacs world\" 1)"
+    }
+}
+
+test "bad+happy: Task 19 audit regressions (C1 hygiene, M2-M5 dump/CLI/compiler invariants, m6-m8)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t19-audit-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dp = dir.path()
+
+        // M2 + M3 + m6: BuildMismatch, overlapping segments, invalid pure_str_table, zero-empty-slot obarray!
+        let vm = make_small_populated_vm()
+        let base_bytes = bootstrap.dump.dump_vm_to_bytes(vm)
+        let base_img = std.bytes.Bytes.into_vec(move base_bytes)
+
+        // 1. BuildMismatch (flip byte in BUILD_FINGERPRINT_OFFSET..+32 and recompute SHA-256!)
+        let fp_img = base_img.clone()
+        fp_img[bootstrap.dump.BUILD_FINGERPRINT_OFFSET] = fp_img[bootstrap.dump.BUILD_FINGERPRINT_OFFSET] ^ 0x55u8
+        recompute_bdmp_sha256(mut fp_img)
+        assert match bootstrap.dump.load_vm_from_bytes(fp_img.view_of()) {
+            .Err(.BuildMismatch) => true,
+            _ => false,
+        }
+
+        // 2. Overlapping segments (seg[1].offset = seg[0].offset, valid SHA-256!)
+        let ov_img = base_img.clone()
+        let seg0_off = read_u64_le_buf(ov_img.view_of(), 96 + 8)
+        write_u64_le(mut ov_img, 96 + 24 + 8, seg0_off)
+        recompute_bdmp_sha256(mut ov_img)
+        assert match bootstrap.dump.load_vm_from_bytes(ov_img.view_of()) {
+            .Err(.InvalidSegmentTable { .. }) => true,
+            _ => false,
+        }
+
+        // 3. Invalid `pure_str_table` handle (non-HashTable fixnum 42 at header offset 80, valid SHA-256!)
+        let pst_img = base_img.clone()
+        write_u64_le(mut pst_img, 80, runtime.value.mk_fix(42))
+        recompute_bdmp_sha256(mut pst_img)
+        assert match bootstrap.dump.load_vm_from_bytes(pst_img.view_of()) {
+            .Err(.CorruptSegment { segment: "Header", .. }) => true,
+            _ => false,
+        }
+
+        // 4. Zero-empty-slot obarray (fill every ctrl byte with 1 = tombstone and patch tombstones = cap)
+        let ob_img = base_img.clone()
+        let ob_off = read_u64_le_buf(ob_img.view_of(), 96 + 5 * 24 + 8)
+        let ob_cap = read_u64_le_buf(ob_img.view_of(), ob_off)
+        write_u64_le(mut ob_img, ob_off + 8, 0u64)
+        write_u64_le(mut ob_img, ob_off + 16, ob_cap)
+        for ci in 0..ob_cap {
+            ob_img[ob_off + 32 + ci] = 1u8
+        }
+        recompute_bdmp_sha256(mut ob_img)
+        assert match bootstrap.dump.load_vm_from_bytes(ob_img.view_of()) {
+            .Err(.CorruptSegment { segment: "Obarray", .. }) => true,
+            _ => false,
+        }
+
+        // C1 + m6: `with-temp-buffer` hygiene (`temp-buffer` capture + `with-current-buffer` + `save-restriction`) in live GNU Emacs 32!
+        let hyg_src = r##";;; -*- lexical-binding: t; -*-
+(defun bm-t19-hygiene ()
+  (let ((temp-buffer "user-data-ok"))
+    (with-temp-buffer
+      (insert temp-buffer)
+      (save-restriction
+        (narrow-to-region 1 5)
+        (let ((s1 (buffer-substring (point-min) (point-max))))
+          (with-current-buffer (current-buffer)
+            (list s1 temp-buffer (buffer-substring (point-min) (point-max)))))))))
+"##
+        let hyg_el = "${dp}/hygiene.el"
+        let hyg_elc = "${dp}/hygiene.elc"
+        let hb: [u8] = hyg_src
+        let hv: Vec<u8> = Vec.with_capacity(hb.len())
+        for b in hb { hv.push(b) }
+        std.sys.Fs.write(hyg_el, hv)?
+        let cvm = runtime.gc.Vm.new(131072)
+        let copts = compiler.diag.CompileFileOptions {
+            dest_path: .Some(hyg_elc.clone()),
+            optimize: true,
+            error_on_warn: .Some(false),
+        }
+        let hres = compiler.diag.compile_file_with_diag(mut cvm, hyg_el, copts)
+        assert hres.ok && hres.emitted_elc
+        let em_hyg = run_bin("artifacts/oracle/install/bin/emacs", ["-Q", "--batch", "-l", hyg_elc, "--eval", "(prin1 (bm-t19-hygiene))"])
+        assert em_hyg.code == 0
+        assert em_hyg.stdout == "(\"user\" \"user-data-ok\" \"user\")"
+
+        // M4: `init.el` sees `noninteractive`, `default-directory`, and flushed `princ`; `-q` suppresses `--init-file`!
+        let init_ok = "${dp}/init_env.el"
+        std.sys.Fs.write(init_ok, b"(princ (list noninteractive (stringp default-directory)))\n")?
+        let bm_init_env = run_bin("artifacts/tools/bloodmacs", ["--batch", "-init-file=${init_ok}", "--eval", "(princ \"|ok\")"])
+        assert bm_init_env.code == 0
+        assert bm_init_env.stdout == "(t t)|ok"
+
+        let bm_q_skip = run_bin("artifacts/tools/bloodmacs", ["-q", "--batch", "--init-file", init_ok, "--eval", "(princ \"skipped\")"])
+        assert bm_q_skip.code == 0
+        assert bm_q_skip.stdout == "skipped"
+    }
+}
