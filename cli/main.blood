@@ -12,6 +12,8 @@ Batch and initialization options:
   --dump-out FILE         write verified .bdmp image to FILE after batch actions
   --debug-init            report detailed diagnostics on init.el errors
   --init-file FILE        load user initialization FILE safely
+  --init-directory DIR    use DIR as user-emacs-directory (loads early-init.el + init.el)
+  --script FILE           run FILE as an Emacs Lisp batch script
   -L, --directory DIR     prepend DIR to load-path (prefix ':' to append)
   -l, --load FILE         load Emacs Lisp FILE
   -f, --funcall FUNCTION  call Emacs Lisp FUNCTION with no arguments
@@ -522,10 +524,48 @@ priv fn set_args_left_slice(mut vm: runtime.gc.Vm, raw_args: [str], start: u64) 
     let slice: [str] = if start <= n { raw_args[start..n] } else { raw_args[n..n] }
     let v = make_lisp_str_list(mut vm, slice)?
     bind_special_var(mut vm, "command-line-args-left", v)
+    bind_special_var(mut vm, "argv", v)
     .Ok(())
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+priv fn opts_needs_doom_compat(opts: cli.args.CliOptions) -> bool {
+    if !opts.quick { return true }
+    if opts.init_directory is .Some(_) || opts.init_file is .Some(_) { return true }
+    for act in opts.actions {
+        if act is .LoadFile { .. } { return true }
+    }
+    false
+}
+
+priv fn make_command_line_args(mut vm: runtime.gc.Vm, raw_args: [str]) -> Result<u64, runtime.pool.HeapError> {
+    let tail = make_lisp_str_list(mut vm, raw_args)?
+    let prog_bs: [u8] = "bloodmacs"
+    let prog_v = vm.alloc_bytes(prog_bs, true)?
+    vm.alloc_cons(prog_v, tail)
+}
+
+priv fn resolve_user_emacs_dir(init_dir_opt: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let base: str = match init_dir_opt {
+        .Some(d) => d.clone(),
+        .None => match std.sys.Env.var("EMACSDIR") {
+            .Some(ed) => if !ed.is_empty() { ed } else { "~/.emacs.d/" },
+            .None => {
+                let home = std.sys.Env.var("HOME") ?? ""
+                let xdg = if !home.is_empty() { "${home}/.config/emacs" } else { "" }
+                if !xdg.is_empty() && (std.sys.Fs.exists(xdg) ?? false) {
+                    xdg
+                } else if !home.is_empty() {
+                    "${home}/.emacs.d"
+                } else {
+                    "~/.emacs.d"
+                }
+            },
+        },
+    }
+    if base.ends_with("/") { base } else { "${base}/" }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let raw_args = std.os.args()
     let opts = match cli.args.parse_args(raw_args) {
         .Ok(o) => o,
@@ -544,6 +584,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Proc
         return 0
     }
 
+    let load_compat = opts_needs_doom_compat(opts)
+
     // Load verified `.bdmp` image if `--dump-file` is provided (1:1 GNU Emacs 32 exit 1 on corrupt/mismatch).
     let vm = match opts.dump_file {
         .Some(dp) => match bootstrap.dump.read_dump_file(dp) {
@@ -553,10 +595,21 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Proc
                 return 1
             },
         },
-        .None => runtime.gc.Vm.new(65536),
+        .None => runtime.gc.Vm.new(if load_compat { 2097152 } else { 65536 }),
     }
 
-    // Initialize runtime stdio, `noninteractive`, and `default-directory` BEFORE loading `init.el` (M4)!
+    // Register full Doom / Packages / CoreExt compat runtime when not `-Q --batch --eval`
+    // (keeps `-Q --batch --eval` cold-start at ~0.3ms while giving `bin/doom`, `--script`,
+    // `--init-directory`, and interactive `-nw` the complete GNU Emacs 32 environment!).
+    if load_compat {
+        if doom.register_doom_compat(mut vm) is .Err(msg) {
+            std.sys.Stdio.eprintln("bloodmacs: failed to initialize compat runtime: ${msg}")
+            return 255
+        }
+    }
+
+    // Initialize runtime stdio, `noninteractive`, `default-directory`, `temporary-file-directory`,
+    // `user-emacs-directory`, and `command-line-args` BEFORE loading `early-init.el` / `init.el`!
     vm.capture_stdio = true
     bind_special_var(mut vm, "noninteractive", if opts.batch { runtime.value.V_T } else { runtime.value.V_NIL })
     // 1:1 GNU Emacs 32: `default-directory` is initialized to CWD with trailing `/`
@@ -566,11 +619,55 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Proc
     if vm.alloc_bytes(cwd_bs, true) is .Ok(cwd_v) {
         bind_special_var(mut vm, "default-directory", cwd_v)
     }
+    let tmp_raw = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tmp_dir = if tmp_raw.ends_with("/") { tmp_raw } else { "${tmp_raw}/" }
+    let tmp_bs: [u8] = tmp_dir
+    if vm.alloc_bytes(tmp_bs, true) is .Ok(tmp_v) {
+        bind_special_var(mut vm, "temporary-file-directory", tmp_v)
+    }
+    let ued = resolve_user_emacs_dir(opts.init_directory)
+    let ued_bs: [u8] = ued
+    if vm.alloc_bytes(ued_bs, true) is .Ok(ued_v) {
+        bind_special_var(mut vm, "user-emacs-directory", ued_v)
+    }
+    if make_command_line_args(mut vm, raw_args) is .Ok(cla_v) {
+        bind_special_var(mut vm, "command-line-args", cla_v)
+    }
 
-    // Safe user `init.el` loading (`--init-file`, skipped under `-Q`/`-q`, never crashes batch or `-nw` TTY!)
+    // Safe user `early-init.el` -> `init.el` loading (`--init-directory` / `--init-file`,
+    // skipped under `-Q`/`-q`/`--script`, never crashes batch or `-nw` TTY!)
     let init_warn_for_tty: Option<str> = .None
     if !opts.no_init {
-        if opts.init_file is .Some(init_p) {
+        if opts.init_directory is .Some(_) {
+            let early_p = "${ued}early-init.el"
+            if stat_is_file(early_p) {
+                let ep_bs: [u8] = early_p
+                if vm.alloc_bytes(ep_bs, true) is .Ok(ep_v) {
+                    bind_special_var(mut vm, "early-init-file", ep_v)
+                }
+                let early_res = bootstrap.loadup.load_init_file_safe(mut vm, early_p, opts.debug_init)
+                flush_stdio(mut vm)?
+                for w in early_res.warnings {
+                    if init_warn_for_tty is .None { init_warn_for_tty = .Some(w.clone()) }
+                    if opts.batch { std.sys.Stdio.eprintln(w) }
+                }
+            }
+        }
+        let target_init: Option<str> = match opts.init_file {
+            .Some(ip) => .Some(ip.clone()),
+            .None => match opts.init_directory {
+                .Some(_) => {
+                    let cand = "${ued}init.el"
+                    if stat_is_file(cand) { .Some(cand) } else { .None }
+                },
+                .None => .None,
+            },
+        }
+        if target_init is .Some(init_p) {
+            let ip_bs: [u8] = init_p
+            if vm.alloc_bytes(ip_bs, true) is .Ok(ip_v) {
+                bind_special_var(mut vm, "user-init-file", ip_v)
+            }
             let init_res = bootstrap.loadup.load_init_file_safe(mut vm, init_p, opts.debug_init)
             flush_stdio(mut vm)?
             for w in init_res.warnings {
@@ -598,6 +695,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Proc
         },
     }
     bind_special_var(mut vm, "command-line-args-left", args_left_val)
+    bind_special_var(mut vm, "argv", args_left_val)
 
     let splice_cell: u64 = runtime.value.V_NIL
     let ert_loaded = false

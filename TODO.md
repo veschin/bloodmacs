@@ -47,7 +47,7 @@
 - [x] 24 Нативные форматы на Blood `std`/`pkg`: JSON, XML, zlib/gzip, SQLite под Elisp API -- `tasks/24-formats-parsers-native.md` -- G20 -> G24 -- `scenarios/24-formats-parsers-native.feature`
 - [x] 25 Динамические модули C ABI (`emacs-module.h`) через Blood FFI -- `tasks/25-dynamic-modules-abi.md` -- G20 -> G25 -- `scenarios/25-dynamic-modules-abi.feature`
 - [x] 26 Пакеты: `package.el`, `use-package`, `straight.el`, `autoloads` и `load-path` -- `tasks/26-packages-ecosystem.md` -- G23, G24, G25 -> G26 -- `scenarios/26-packages-ecosystem.feature`
-- [ ] 27 Doom Emacs без правок Doom: `install`/`sync`/`doctor` и модули (ДО порта Lisp!) -- `tasks/27-doom-emacs-unmodified.md` -- G26 -> G27 -- `scenarios/27-doom-emacs-unmodified.feature`
+- [x] 27 Doom Emacs без правок Doom: `install`/`sync`/`doctor` и модули (ДО порта Lisp!) -- `tasks/27-doom-emacs-unmodified.md` -- G26 -> G27 -- `scenarios/27-doom-emacs-unmodified.feature`
 - [ ] 28 Порт горячих Lisp-библиотек ядра (`subr`/`simple`/`files`/`font-lock`/`url`) на Blood -- `tasks/28-port-hot-core-lisp-libs-blood.md` -- G27 -> G28 -- `scenarios/28-port-hot-core-lisp-libs-blood.feature`
 - [ ] 29 Отладка (`edebug`/`ert`/`profiler`) и выход P1 (MVP-4) -- `tasks/29-debug-ert-profiler-p1-exit.md` -- G28 -> G29 -- `scenarios/29-debug-ert-profiler-p1-exit.feature`
 
