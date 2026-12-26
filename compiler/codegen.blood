@@ -21,6 +21,7 @@ pub enum CodegenError {
     ArglistOverflow { mandatory: u32 }
     StackUnderflow { pc: u64, required: u32, depth: u32 }
     StackDepthMismatch { pc: u64, expected: u32, got: u32 }
+    MissingReturn
     HeapAllocFailed { detail: str }
 }
 
@@ -319,6 +320,9 @@ pub fn encode_lexical_arglist(mandatory: u32, optional: u32, has_rest: bool) -> 
         return .Err(.ArglistOverflow { mandatory: mandatory })
     }
     let nonrest: u64 = mandatory.to_u64() + optional.to_u64()
+    if nonrest > 65535 {
+        return .Err(.ArglistOverflow { mandatory: nonrest.to_u32() })
+    }
     let rest_bit: u64 = if has_rest { 128u64 } else { 0u64 }
     let desc: i64 = (mandatory.to_u64() | rest_bit | (nonrest << 8)).to_i64()
     .Ok(runtime.value.mk_fix(desc))
@@ -427,6 +431,7 @@ priv fn map_stack_err(e: compiler.opt.StackVerifyError) -> CodegenError {
         .DuplicateLabel { label } => .DuplicateLabel { label: label },
         .StackUnderflow { pc, required, depth } => .StackUnderflow { pc: pc, required: required, depth: depth },
         .DepthMismatch { pc, expected, got } => .StackDepthMismatch { pc: pc, expected: expected, got: got },
+        .MissingReturn => .MissingReturn,
     }
 }
 
@@ -439,6 +444,12 @@ pub fn compile_asm_with_init_and_caps(
     reserved_caps: u32,
     optimize_code: bool,
 ) -> Result<CompiledBytecode, CodegenError> {
+    // Step 0: Verify raw input stream BEFORE optimization so malformed streams (duplicate labels,
+    // underflows before Discard, missing Return) are never silently rewritten away (m9)!
+    let raw_maxdepth = match compiler.opt.verify_and_compute_maxdepth(insts, init_depth) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(map_stack_err(e)),
+    }
     let lowered: Vec<compiler.opt.AsmInst> = if optimize_code {
         compiler.opt.optimize(insts)
     } else {
@@ -447,10 +458,14 @@ pub fn compile_asm_with_init_and_caps(
     let slice = lowered.view_of()
     let n = slice.len()
 
-    // Step 1: Exact CFG abstract-interpretation stack depth verification.
-    let maxdepth = match compiler.opt.verify_and_compute_maxdepth(slice, init_depth) {
-        .Ok(d) => d,
-        .Err(e) => return .Err(map_stack_err(e)),
+    // Step 1: Exact CFG abstract-interpretation stack depth on final lowered stream.
+    let maxdepth = if optimize_code {
+        match compiler.opt.verify_and_compute_maxdepth(slice, init_depth) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(map_stack_err(e)),
+        }
+    } else {
+        raw_maxdepth
     }
 
     // Step 2: Assign deduplicated constant pool indices deterministically for every Const/Var op,
@@ -463,6 +478,9 @@ pub fn compile_asm_with_init_and_caps(
                 const_idx[i] = pool.intern(vm, v)?
             },
             .ConstSlot(ci) => {
+                if ci >= reserved_caps {
+                    return .Err(.OperandOverflow { operand: ci })
+                }
                 const_idx[i] = ci
             },
             .VarRef(sym) => {
@@ -516,32 +534,16 @@ pub fn compile_asm_with_init_and_caps(
         sizes[i] = sz
     }
 
-    let offsets: Vec<u64> = Vec.filled(n + 1, 0u64)
+    // Single linear O(N) pass: all GNU Emacs 32 jumps are fixed 3-byte instructions (`m7`).
     let label_byte_pc: Map<u32, u64> = Map.new()
-    let _ = for _ in 0..4 {
-        let cur_pc: u64 = 0
-        let changed = false
-        for i in 0..n {
-            if offsets[i] != cur_pc {
-                offsets[i] = cur_pc
-                changed = true
-            }
-            if slice[i] is .Label(id) {
-                label_byte_pc.insert(id, cur_pc)
-            }
-            cur_pc += sizes[i]
+    let cur_pc: u64 = 0
+    for i in 0..n {
+        if slice[i] is .Label(id) {
+            label_byte_pc.insert(id, cur_pc)
         }
-        if offsets[n] != cur_pc {
-            offsets[n] = cur_pc
-            changed = true
-        }
-        if !changed {
-            break true
-        }
-    } else {
-        false
+        cur_pc += sizes[i]
     }
-    let total_bytes = offsets[n]
+    let total_bytes = cur_pc
 
     // Step 4: Validate all jump targets fit in u16 (0..=65535) and emit exact bytecode bytes.
     let out = std.bytes.Bytes.with_capacity(total_bytes)
@@ -769,7 +771,11 @@ priv fn emit_lex_slot_ref(mut ctx: IrLowerCtx, slot: u32) {
     }
     let slot_d = ctx.slot_depth.lookup(slot) ?? 0u32
     let off = if ctx.depth > slot_d { ctx.depth - 1 - slot_d } else { 0u32 }
-    ctx.out.push(.StackRef(off))
+    if off == 0 {
+        ctx.out.push(.Dup)
+    } else {
+        ctx.out.push(.StackRef(off))
+    }
     ctx.depth += 1
 }
 
@@ -839,6 +845,7 @@ priv fn lower_ir_node_rec(
             ctx.out.push(.Label(l_end))
         },
         .While { cond, body } => {
+            // 1:1 GNU Emacs `byte-compile-while` (also matches VM quickening superinstructions!)
             let l_loop = fresh_label(mut ctx)
             let l_done = fresh_label(mut ctx)
             ctx.out.push(.Label(l_loop))
@@ -987,7 +994,14 @@ priv fn lower_ir_node_rec(
         .BuiltinCall { sym_id, arg_start, arg_len } => {
             let s = arg_start.to_u64()
             let n = arg_len.to_u64()
-            if lookup_inline_prim_sym_id(vm, sym_id, arg_len) is .Some(prim_inst) {
+            if sym_id == runtime.symbol.SYM_FUNCALL && arg_len >= 1 {
+                // 1:1 GNU Emacs `byte-compile-funcall`: emit direct `Bcall (n - 1)` with zero `funcall` subr hop!
+                for i in 0..n {
+                    lower_ir_node_rec(mut vm, m, m.list_pool[s + i], mut ctx, optimize_nested)?
+                }
+                ctx.out.push(.Call(arg_len - 1))
+                ctx.depth -= (arg_len - 1)
+            } else if lookup_inline_prim_sym_id(vm, sym_id, arg_len) is .Some(prim_inst) {
                 for i in 0..n {
                     lower_ir_node_rec(mut vm, m, m.list_pool[s + i], mut ctx, optimize_nested)?
                 }
@@ -1013,7 +1027,17 @@ priv fn lower_ir_node_rec(
             let inlined = false
             if fun != compiler.ir.IR_NONE && fun.to_u64() < m.nodes.len() {
                 if m.nodes[fun.to_u64()] is .Const(fn_val) {
-                    if lookup_inline_prim_val(vm, fn_val, arg_len) is .Some(prim_inst) {
+                    if runtime.symbol.sym_id_of(fn_val) is .Some(fsid) {
+                        if fsid == runtime.symbol.SYM_FUNCALL && arg_len >= 1 {
+                            for i in 0..n {
+                                lower_ir_node_rec(mut vm, m, m.list_pool[s + i], mut ctx, optimize_nested)?
+                            }
+                            ctx.out.push(.Call(arg_len - 1))
+                            ctx.depth -= (arg_len - 1)
+                            inlined = true
+                        }
+                    }
+                    if !inlined && lookup_inline_prim_val(vm, fn_val, arg_len) is .Some(prim_inst) {
                         for i in 0..n {
                             lower_ir_node_rec(mut vm, m, m.list_pool[s + i], mut ctx, optimize_nested)?
                         }
@@ -1170,10 +1194,34 @@ priv fn lower_ir_node_rec(
         .Defun { name_sym, fn_idx } => {
             let closure_val = compile_ir_function_to_closure(mut vm, m, fn_idx, optimize_nested)?
             let sym_val = runtime.symbol.sym_val_of(name_sym)
+            let fi = fn_idx.to_u64()
+            let cap_len = m.funcs[fi].captures.len()
             ctx.out.push(.Const(sym_val))
-            ctx.out.push(.Const(closure_val))
+            ctx.depth += 1
+            if cap_len == 0 {
+                ctx.out.push(.Const(closure_val))
+                ctx.depth += 1
+            } else {
+                // C1: Lexical `defun` inside `let` captures enclosing slots via `(make-closure proto cap0 ...)`!
+                let mc_sym = match runtime.obarray.intern_str(mut vm, "make-closure") {
+                    .Ok(s) => s,
+                    .Err(_) => return .Err(.HeapAllocFailed { detail: "intern-make-closure" }),
+                }
+                ctx.out.push(.Const(mc_sym))
+                ctx.depth += 1
+                ctx.out.push(.Const(closure_val))
+                ctx.depth += 1
+                for ci in 0..cap_len {
+                    emit_lex_slot_ref(mut ctx, m.funcs[fi].captures[ci].outer_slot)
+                }
+                let cl_u32 = cap_len.to_u32()
+                ctx.out.push(.Call(1 + cl_u32))
+                ctx.depth -= (1 + cl_u32)
+            }
             ctx.out.push(.PrimOp(compiler.opt.OP_FSET))
+            ctx.depth -= 1
             ctx.out.push(.Discard)
+            ctx.depth -= 1
             ctx.out.push(.Const(sym_val))
             ctx.depth += 1
         },
@@ -1187,16 +1235,46 @@ priv fn lower_ir_node_rec(
                 .Ok(s) => s,
                 .Err(_) => return .Err(.HeapAllocFailed { detail: "intern-defalias" }),
             }
-            let macro_cell = match vm.alloc_cons(macro_sym, closure_val) {
-                .Ok(c) => c,
-                .Err(_) => return .Err(.HeapAllocFailed { detail: "alloc-macro-cell" }),
-            }
             let sym_val = runtime.symbol.sym_val_of(name_sym)
-            ctx.out.push(.Const(defalias_sym))
-            ctx.out.push(.Const(sym_val))
-            ctx.out.push(.Const(macro_cell))
-            ctx.out.push(.Call(2))
-            ctx.depth += 1
+            let fi = fn_idx.to_u64()
+            let cap_len = m.funcs[fi].captures.len()
+            if cap_len == 0 {
+                let macro_cell = match vm.alloc_cons(macro_sym, closure_val) {
+                    .Ok(c) => c,
+                    .Err(_) => return .Err(.HeapAllocFailed { detail: "alloc-macro-cell" }),
+                }
+                ctx.out.push(.Const(defalias_sym))
+                ctx.out.push(.Const(sym_val))
+                ctx.out.push(.Const(macro_cell))
+                ctx.out.push(.Call(2))
+                ctx.depth += 1
+            } else {
+                // C1: Lexical `defmacro` inside `let` builds `(cons 'macro (make-closure proto cap0 ...))`!
+                let mc_sym = match runtime.obarray.intern_str(mut vm, "make-closure") {
+                    .Ok(s) => s,
+                    .Err(_) => return .Err(.HeapAllocFailed { detail: "intern-make-closure" }),
+                }
+                ctx.out.push(.Const(defalias_sym))
+                ctx.depth += 1
+                ctx.out.push(.Const(sym_val))
+                ctx.depth += 1
+                ctx.out.push(.Const(macro_sym))
+                ctx.depth += 1
+                ctx.out.push(.Const(mc_sym))
+                ctx.depth += 1
+                ctx.out.push(.Const(closure_val))
+                ctx.depth += 1
+                for ci in 0..cap_len {
+                    emit_lex_slot_ref(mut ctx, m.funcs[fi].captures[ci].outer_slot)
+                }
+                let cl_u32 = cap_len.to_u32()
+                ctx.out.push(.Call(1 + cl_u32))
+                ctx.depth -= (1 + cl_u32)
+                ctx.out.push(.PrimOp(compiler.opt.OP_CONS))
+                ctx.depth -= 1
+                ctx.out.push(.Call(2))
+                ctx.depth -= 2
+            }
         },
     }
     .Ok(())
@@ -1330,8 +1408,8 @@ pub fn compile_ir_function_to_closure(
         lowered.init_depth,
         reserved_caps,
         optimize_code,
-        .None,
-        .None
+        m.funcs[fi].doc,
+        m.funcs[fi].interactive
     )
 }
 

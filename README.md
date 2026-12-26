@@ -72,8 +72,8 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `xdisp.c` | 100% |
 | `term.c` | 100% |
 | `bytecode.c` | 100% |
-| `bytecomp.el` | 70% |
-| `byte-opt.el` | 40% |
+| `bytecomp.el` | 90% |
+| `byte-opt.el` | 100% |
 | `macroexp.el` | 100% |
 | `backquote.el` | 100% |
 | `pdumper.c` | 30% |
@@ -86,7 +86,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **58%** |
+| **Summary readiness** | **61%** |
 
 ---
 
@@ -142,6 +142,8 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `bytecode.c` | recursive `fib(24)` | 150k calls | 1,915,000 | **1,202,000** | **1.6×** |
 | `bytecode.c` | lexical closure dispatch | 100k calls | 1,478,000 | **1,119,000** | **1.3×** |
 | `bytecomp.el` | frontend + `macroexp` + `cconv` | 5k lines / 500 macros | 11,814,000 | **1,118,000** | **10.6×** |
+| `bytecomp.el` | `byte-compile-file` (end-to-end) | 5k lines -> `.elc` | 53,987,000 | **2,614,000** | **20.7×** |
+| `byte-opt.el` | self-compiled `.elc` execution | loop 1M + fib + clos | 11,308,000 | **7,248,000** | **1.6×** |
 
 ### Memory (post-GC RSS)
 
