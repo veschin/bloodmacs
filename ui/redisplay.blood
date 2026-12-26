@@ -1,0 +1,1108 @@
+namespace ui.redisplay
+
+// Color encoding in GlyphCell.fg / GlyphCell.bg (u32):
+// - 0x0000_0000: terminal default
+// - 0x0100_0000 | idx (0..255): ANSI / 256-color indexed palette
+// - 0x0200_0000 | (r << 16) | (g << 8) | b: 24-bit truecolor RGB
+pub const COLOR_DEFAULT: u32 = 0
+pub const COLOR_INDEXED_TAG: u32 = 16777216
+pub const COLOR_RGB_TAG: u32 = 33554432
+
+// Text attribute bitflags in GlyphCell.attrs (u8)
+pub const ATTR_NONE: u8 = 0
+pub const ATTR_BOLD: u8 = 1
+pub const ATTR_DIM: u8 = 2
+pub const ATTR_ITALIC: u8 = 4
+pub const ATTR_UNDERLINE: u8 = 8
+pub const ATTR_INVERSE: u8 = 16
+pub const ATTR_STRIKE: u8 = 32
+
+pub fn color_default() -> u32 {
+    COLOR_DEFAULT
+}
+
+pub fn color_indexed(idx: u8) -> u32 {
+    COLOR_INDEXED_TAG | idx.to_u32()
+}
+
+pub fn color_rgb(r: u8, g: u8, b: u8) -> u32 {
+    COLOR_RGB_TAG | (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+}
+
+/// Strictly 16-byte terminal cell (4 cells per 64-byte cache line).
+/// `width == 1` normal glyph, `width == 2` leading half of double-width CJK/emoji,
+/// `width == 0` trailing continuation half of a wide glyph (`ch == 0`).
+@derive(Copy, Eq)
+pub struct GlyphCell {
+    pub ch: u32
+    pub fg: u32
+    pub bg: u32
+    pub attrs: u8
+    pub width: u8
+}
+
+pub fn GlyphCell.blank() -> GlyphCell {
+    GlyphCell { ch: ' ', fg: COLOR_DEFAULT, bg: COLOR_DEFAULT, attrs: ATTR_NONE, width: 1 }
+}
+
+pub fn GlyphCell.continuation(fg: u32, bg: u32, attrs: u8) -> GlyphCell {
+    GlyphCell { ch: 0, fg: fg, bg: bg, attrs: attrs, width: 0 }
+}
+
+/// Flat row-major `rows * cols` glyph matrix; resized only on terminal resize.
+pub struct GlyphMatrix {
+    pub cols: u16
+    pub rows: u16
+    pub cells: Vec<GlyphCell>
+}
+
+priv fn safe_dim(v: u16) -> u16 {
+    if v == 0 { 1 } else { v }
+}
+
+pub fn GlyphMatrix.new(cols: u16, rows: u16) -> GlyphMatrix {
+    let c = safe_dim(cols)
+    let r = safe_dim(rows)
+    let total = c.to_u64() * r.to_u64()
+    let cells: Vec<GlyphCell> = Vec.with_capacity(total)
+    let blank = GlyphCell.blank()
+    for _ in 0..total {
+        cells.push(blank)
+    }
+    GlyphMatrix { cols: c, rows: r, cells: cells }
+}
+
+/// Resizes the matrix in place, reusing existing storage without allocating when shrinking.
+pub fn GlyphMatrix.resize(mut m: GlyphMatrix, cols: u16, rows: u16) {
+    let c = safe_dim(cols)
+    let r = safe_dim(rows)
+    let total = c.to_u64() * r.to_u64()
+    m.cols = c
+    m.rows = r
+    let blank = GlyphCell.blank()
+    if m.cells.len() >= total {
+        m.cells.truncate(total)
+        for i in 0..total {
+            m.cells[i] = blank
+        }
+    } else {
+        let old_len = m.cells.len()
+        for i in 0..old_len {
+            m.cells[i] = blank
+        }
+        let extra = total - old_len
+        m.cells.reserve(extra)
+        for _ in 0..extra {
+            m.cells.push(blank)
+        }
+    }
+}
+
+/// Fills all cells with blank spaces (0 heap allocations).
+pub fn GlyphMatrix.clear(mut m: GlyphMatrix) {
+    let blank = GlyphCell.blank()
+    for elem in mut m.cells {
+        elem = blank
+    }
+}
+
+/// Fills a clamped rectangle with `fill` (0 heap allocations, never panics).
+pub fn GlyphMatrix.clear_rect(mut m: GlyphMatrix, left: u16, top: u16, width: u16, height: u16, fill: GlyphCell) {
+    if width == 0 || height == 0 || left >= m.cols || top >= m.rows { return }
+    let cols_u = m.cols.to_u64()
+    let max_x = left.to_u64() + width.to_u64()
+    let end_x = if max_x > cols_u { cols_u } else { max_x }
+    let max_y = top.to_u64() + height.to_u64()
+    let end_y = if max_y > m.rows.to_u64() { m.rows.to_u64() } else { max_y }
+    let y = top.to_u64()
+    while y < end_y {
+        let row_base = y * cols_u
+        let x = left.to_u64()
+        while x < end_x {
+            m.cells[row_base + x] = fill
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pub fn GlyphMatrix.set_cell(mut m: GlyphMatrix, x: u16, y: u16, cell: GlyphCell) {
+    if x < m.cols && y < m.rows {
+        m.cells[y.to_u64() * m.cols.to_u64() + x.to_u64()] = cell
+    }
+}
+
+pub fn GlyphMatrix.get_cell(m: GlyphMatrix, x: u16, y: u16) -> GlyphCell {
+    if x < m.cols && y < m.rows {
+        m.cells[y.to_u64() * m.cols.to_u64() + x.to_u64()]
+    } else {
+        GlyphCell.blank()
+    }
+}
+
+/// Double-buffered zero-alloc diff redisplay engine (`current` vs `desired` + reusable ANSI `out_buf`).
+pub struct DisplayEngine {
+    pub current: GlyphMatrix
+    pub desired: GlyphMatrix
+    pub out_buf: std.bytes.Bytes
+    pub dirty_full: bool
+    pub last_cursor_x: u16 = 0
+    pub last_cursor_y: u16 = 0
+    pub cursor_valid: bool = false
+    pub out_cap: u64 = 0
+}
+
+priv fn estimate_out_cap(cols: u16, rows: u16) -> u64 {
+    cols.to_u64() * rows.to_u64() * 48 + 4096
+}
+
+pub fn DisplayEngine.new(cols: u16, rows: u16) -> DisplayEngine {
+    let c = safe_dim(cols)
+    let r = safe_dim(rows)
+    let cap = estimate_out_cap(c, r)
+    DisplayEngine {
+        current: GlyphMatrix.new(c, r),
+        desired: GlyphMatrix.new(c, r),
+        out_buf: std.bytes.Bytes.with_capacity(cap),
+        dirty_full: true,
+        last_cursor_x: 0,
+        last_cursor_y: 0,
+        cursor_valid: false,
+        out_cap: cap,
+    }
+}
+
+/// Resizes both glyph matrices and grows `out_buf` only if the new screen exceeds previous capacity.
+pub fn DisplayEngine.resize(mut eng: DisplayEngine, cols: u16, rows: u16) {
+    let c = safe_dim(cols)
+    let r = safe_dim(rows)
+    eng.current.resize(c, r)
+    eng.desired.resize(c, r)
+    let need = estimate_out_cap(c, r)
+    if need > eng.out_cap {
+        eng.out_buf = std.bytes.Bytes.with_capacity(need)
+        eng.out_cap = need
+    }
+    eng.dirty_full = true
+    eng.cursor_valid = false
+}
+
+/// Forces a full redraw on the next `diff_to_ansi` call without reallocating.
+pub fn DisplayEngine.invalidate(mut eng: DisplayEngine) {
+    eng.dirty_full = true
+    eng.cursor_valid = false
+}
+
+/// Returns terminal display column width for Unicode code point `cp`:
+/// - Printable ASCII: 1
+/// - Combining marks / zero-width / LF / CR: 0
+/// - Control chars `0x00..0x1F` (non-tab/LF/CR) and DEL `0x7F`: 2 (`^X`, `^?`)
+/// - Tab `0x09`: 8 (default standalone tab width; `layout_text_into_desired` expands to `tab_width` stops)
+/// - East Asian Wide / Fullwidth / CJK / Hangul Syllables / wide Emoji: 2
+/// - Other BMP / Unicode characters: 1
+pub fn char_display_width(cp: u32) -> u8 {
+    // Fast path: printable ASCII
+    if cp >= 32 && cp <= 126 { return 1 }
+    if cp == 10 || cp == 13 { return 0 }
+    if cp == 9 { return 8 }
+    if cp < 32 || cp == 127 { return 2 }
+
+    // Combining marks, zero-width formatters, variation selectors (width 0)
+    if (cp >= 768 && cp <= 879)             // 0x0300..=0x036F Combining Diacritical Marks
+        || (cp >= 1155 && cp <= 1161)       // 0x0483..=0x0489 Cyrillic combining
+        || (cp >= 1425 && cp <= 1469)       // 0x0591..=0x05BD Hebrew combining
+        || cp == 1471 || cp == 1473 || cp == 1474 || cp == 1476 || cp == 1477 || cp == 1479
+        || (cp >= 1552 && cp <= 1562)       // 0x0610..=0x061A Arabic combining
+        || (cp >= 1611 && cp <= 1631)       // 0x064B..=0x065F Arabic combining
+        || cp == 1648                       // 0x0670 Arabic superscript alef
+        || (cp >= 1750 && cp <= 1756)       // 0x06D6..=0x06DC
+        || (cp >= 1759 && cp <= 1764)       // 0x06DF..=0x06E4
+        || cp == 1767 || cp == 1768
+        || (cp >= 1770 && cp <= 1773)       // 0x06EA..=0x06ED
+        || (cp >= 2304 && cp <= 2306)       // 0x0900..=0x0902 Devanagari combining
+        || cp == 2362 || cp == 2364
+        || (cp >= 2369 && cp <= 2376)       // 0x0941..=0x0948
+        || cp == 2381 || (cp >= 2385 && cp <= 2391) || cp == 2402 || cp == 2403
+        || (cp >= 4448 && cp <= 4607)       // 0x1160..=0x11FF Hangul Jamo medial/final
+        || (cp >= 6832 && cp <= 6911)       // 0x1AB0..=0x1AFF Combining Extended
+        || (cp >= 7616 && cp <= 7679)       // 0x1DC0..=0x1DFF Combining Supplement
+        || (cp >= 8203 && cp <= 8207)       // 0x200B..=0x200F ZWSP/ZWNJ/ZWJ/LRM/RLM
+        || (cp >= 8234 && cp <= 8238)       // 0x202A..=0x202E Bidi overrides
+        || (cp >= 8288 && cp <= 8303)       // 0x2060..=0x206F Word joiner / invisible ops
+        || (cp >= 8400 && cp <= 8447)       // 0x20D0..=0x20FF Combining for Symbols
+        || (cp >= 12330 && cp <= 12333)     // 0x302A..=0x302D CJK tone marks
+        || cp == 12441 || cp == 12442       // 0x3099..=0x309A Kana combining voiced marks
+        || (cp >= 65024 && cp <= 65039)     // 0xFE00..=0xFE0F Variation Selectors
+        || (cp >= 65056 && cp <= 65071)     // 0xFE20..=0xFE2F Combining Half Marks
+        || cp == 65279                      // 0xFEFF BOM / ZWNBSP
+        || (cp >= 917760 && cp <= 917999)   // 0xE0100..=0xE01EF Variation Selectors Supp
+    {
+        return 0
+    }
+
+    // East Asian Wide / Fullwidth / CJK / Hangul / Emoji (width 2)
+    if (cp >= 4352 && cp <= 4447)           // 0x1100..=0x115F Hangul Jamo init
+        || cp == 8986 || cp == 8987         // 0x231A..=0x231B Watch, Hourglass
+        || cp == 9001 || cp == 9002         // 0x2329..=0x232A Angle brackets
+        || (cp >= 9193 && cp <= 9196)       // 0x23E9..=0x23EC
+        || cp == 9200 || cp == 9203         // 0x23F0, 0x23F3
+        || cp == 9725 || cp == 9726         // 0x25FD..=0x25FE
+        || cp == 9748 || cp == 9749         // 0x2614..=0x2615
+        || (cp >= 9800 && cp <= 9811)       // 0x2648..=0x2653 Zodiac
+        || cp == 9855 || cp == 9875 || cp == 9889 || cp == 9898 || cp == 9899
+        || cp == 9917 || cp == 9918 || cp == 9924 || cp == 9925 || cp == 9934
+        || cp == 9940 || cp == 9962 || cp == 9970 || cp == 9971 || cp == 9973
+        || cp == 9978 || cp == 9981 || cp == 9989 || cp == 9994 || cp == 9995
+        || cp == 10024 || cp == 10060 || cp == 10062
+        || (cp >= 10067 && cp <= 10069) || cp == 10071
+        || (cp >= 10133 && cp <= 10135) || cp == 10160 || cp == 10175
+        || cp == 11035 || cp == 11036 || cp == 11088 || cp == 11093
+        || (cp >= 11904 && cp <= 12350)     // 0x2E80..=0x303E CJK Radicals / Symbols
+        || (cp >= 12353 && cp <= 13311)     // 0x3041..=0x33FF Kana / Bopomofo / CJK Compat
+        || (cp >= 13312 && cp <= 19903)     // 0x3400..=0x4DBF CJK Ext A
+        || (cp >= 19968 && cp <= 40959)     // 0x4E00..=0x9FFF CJK Unified Ideographs
+        || (cp >= 40960 && cp <= 42191)     // 0xA000..=0xA4CF Yi Syllables & Radicals
+        || (cp >= 43360 && cp <= 43391)     // 0xA960..=0xA97F Hangul Jamo Ext A
+        || (cp >= 44032 && cp <= 55203)     // 0xAC00..=0xD7A3 Hangul Syllables
+        || (cp >= 63744 && cp <= 64255)     // 0xF900..=0xFAFF CJK Compat Ideographs
+        || (cp >= 65040 && cp <= 65049)     // 0xFE10..=0xFE19 Vertical Forms
+        || (cp >= 65072 && cp <= 65131)     // 0xFE30..=0xFE6B CJK Compat Forms
+        || (cp >= 65281 && cp <= 65376)     // 0xFF01..=0xFF60 Fullwidth ASCII
+        || (cp >= 65504 && cp <= 65510)     // 0xFFE0..=0xFFE6 Fullwidth symbols
+        || (cp >= 110592 && cp <= 111359)   // 0x1B000..=0x1B2FF Kana Supp / Nushu
+        || cp == 126980 || cp == 127183 || cp == 127374
+        || (cp >= 127377 && cp <= 127386)
+        || (cp >= 127488 && cp <= 127743)   // 0x1F200..=0x1F2FF Enclosed Ideographic
+        || (cp >= 127744 && cp <= 128591)   // 0x1F300..=0x1F64F Pictographs & Emoticons
+        || (cp >= 128640 && cp <= 128767)   // 0x1F680..=0x1F6FF Transport & Map
+        || (cp >= 129280 && cp <= 129535)   // 0x1F900..=0x1F9FF Supplemental Symbols
+        || (cp >= 129536 && cp <= 129791)   // 0x1FA00..=0x1FAFF Symbols Ext A
+        || (cp >= 131072 && cp <= 196605)   // 0x20000..=0x2FFFD CJK Ext B..F
+        || (cp >= 196608 && cp <= 262141)   // 0x30000..=0x3FFFD CJK Ext G..I
+    {
+        return 2
+    }
+
+    1
+}
+
+@derive(Copy)
+priv struct Utf8Step {
+    cp: u32
+    next: u64
+}
+
+priv fn decode_utf8_at(src: [u8], pos: u64) -> Utf8Step {
+    let n = src.len()
+    let b0 = src[pos]
+    if b0 < 128 {
+        return Utf8Step { cp: b0.to_u32(), next: pos + 1 }
+    }
+    if (b0 & 224) == 192 && pos + 1 < n {
+        let b1 = src[pos + 1]
+        if (b1 & 192) == 128 {
+            let cp = ((b0 & 31).to_u32() << 6) | (b1 & 63).to_u32()
+            if cp >= 128 {
+                return Utf8Step { cp: cp, next: pos + 2 }
+            }
+        }
+    } else if (b0 & 240) == 224 && pos + 2 < n {
+        let b1 = src[pos + 1]
+        let b2 = src[pos + 2]
+        if (b1 & 192) == 128 && (b2 & 192) == 128 {
+            let cp = ((b0 & 15).to_u32() << 12) | ((b1 & 63).to_u32() << 6) | (b2 & 63).to_u32()
+            if cp >= 2048 && (cp < 55296 || cp > 57343) {
+                return Utf8Step { cp: cp, next: pos + 3 }
+            }
+        }
+    } else if (b0 & 248) == 240 && pos + 3 < n {
+        let b1 = src[pos + 1]
+        let b2 = src[pos + 2]
+        let b3 = src[pos + 3]
+        if (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128 {
+            let cp = ((b0 & 7).to_u32() << 18)
+                | ((b1 & 63).to_u32() << 12)
+                | ((b2 & 63).to_u32() << 6)
+                | (b3 & 63).to_u32()
+            if cp >= 65536 && cp <= 1114111 {
+                return Utf8Step { cp: cp, next: pos + 4 }
+            }
+        }
+    }
+    // Invalid/raw 8-bit Emacs byte (`0x80..0xFF`) -> Emacs raw codepoint `0x3FFF80..0x3FFFFF` (NEVER U+FFFD!)
+    Utf8Step { cp: 4194048u32 + b0.to_u32(), next: pos + 1 }
+}
+
+priv fn put_trunc_marker(mut m: GlyphMatrix, left: u16, top: u16, w: u16, row: u16, cur_col: u16) {
+    if w == 0 { return }
+    let last_x = left + w - 1
+    let y = top + row
+    // Only clear cell `last_x - 1` if a wide char written on THIS frame straddles `(last_x - 1, last_x)`
+    // (prevents stale `width == 0` continuation cells from prior frames from blanking a valid narrow char!).
+    if w >= 2 && cur_col >= w && m.get_cell(last_x - 1, y).width == 2 {
+        m.set_cell(last_x - 1, y, GlyphCell.blank())
+    }
+    m.set_cell(last_x, y, GlyphCell { ch: '$', fg: COLOR_DEFAULT, bg: COLOR_DEFAULT, attrs: ATTR_NONE, width: 1 })
+}
+
+priv fn place_narrow_glyph(
+    mut m: GlyphMatrix,
+    left: u16,
+    top: u16,
+    w: u16,
+    text_rows: u16,
+    truncate_lines: bool,
+    mut row: u16,
+    mut col: u16,
+    mut skipping: bool,
+    cp: u32,
+) {
+    if skipping || row >= text_rows { return }
+    if col >= w {
+        if truncate_lines {
+            put_trunc_marker(mut m, left, top, w, row, col)
+            skipping = true
+            return
+        }
+        row += 1
+        col = 0
+        if row >= text_rows { return }
+    }
+    m.set_cell(left + col, top + row, GlyphCell {
+        ch: cp,
+        fg: COLOR_DEFAULT,
+        bg: COLOR_DEFAULT,
+        attrs: ATTR_NONE,
+        width: 1,
+    })
+    col += 1
+}
+
+/// Fast 128-byte/iter AVX2 newline finder (`4 x std.simd.u8x32`) for O(viewport) `truncate_lines`
+/// skipping across 500k+ char lines (zero heap allocations).
+@overflow(wrap)
+pub fn find_newline_simd(src: [u8], from: u64) -> u64 {
+    let n = src.len()
+    let pos = from
+    let nl_v = std.simd.u8x32.splat(10u8)
+    while pos + 128 <= n {
+        let v0 = std.simd.u8x32.load_slice(src, pos)
+        let v1 = std.simd.u8x32.load_slice(src, pos + 32)
+        let v2 = std.simd.u8x32.load_slice(src, pos + 64)
+        let v3 = std.simd.u8x32.load_slice(src, pos + 96)
+        let m0 = std.simd.boolx32.bitmask(v0 == nl_v)
+        let m1 = std.simd.boolx32.bitmask(v1 == nl_v)
+        let m2 = std.simd.boolx32.bitmask(v2 == nl_v)
+        let m3 = std.simd.boolx32.bitmask(v3 == nl_v)
+        if (m0 | m1 | m2 | m3) != 0u32 {
+            if m0 != 0u32 { return pos + std.u32.trailing_zeros(m0).to_u64() }
+            if m1 != 0u32 { return pos + 32 + std.u32.trailing_zeros(m1).to_u64() }
+            if m2 != 0u32 { return pos + 64 + std.u32.trailing_zeros(m2).to_u64() }
+            return pos + 96 + std.u32.trailing_zeros(m3).to_u64()
+        }
+        pos += 128
+    }
+    while pos + 32 <= n {
+        let m = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(src, pos) == nl_v)
+        if m != 0u32 {
+            return pos + std.u32.trailing_zeros(m).to_u64()
+        }
+        pos += 32
+    }
+    while pos < n {
+        if src[pos] == 10u8 { return pos }
+        pos += 1
+    }
+    n
+}
+
+priv fn clear_row_tail(mut m: GlyphMatrix, row_base: u64, from_col: u16, w: u16) {
+    let blank = GlyphCell.blank()
+    let c = from_col.to_u64()
+    let end = w.to_u64()
+    while c < end {
+        m.cells[row_base + c] = blank
+        c += 1
+    }
+}
+
+/// Advances forward by `count` newlines from `from` in `src` using AVX2 `find_newline_simd`.
+pub fn advance_lines_simd(src: [u8], from: u64, count: u64) -> u64 {
+    let n = src.len()
+    let pos = if from > n { n } else { from }
+    let rem = count
+    while rem > 0 && pos < n {
+        let nl = find_newline_simd(src, pos)
+        if nl >= n { return n }
+        pos = nl + 1
+        rem -= 1
+    }
+    pos
+}
+
+/// Lays out UTF-8 buffer text and optional inverted mode-line directly into `eng.desired`
+/// with 0 heap allocations. Handles tabs, CJK/wide width 2, combining width 0, control chars,
+/// wrap/truncate (O(viewport) with 128B/iter AVX2 newline jump), and safely survives `1x1` windows.
+/// Returns `(cursor_x, cursor_y)` in screen coords.
+@overflow(wrap)
+pub fn layout_text_into_desired(
+    mut eng: DisplayEngine,
+    left: u16,
+    top: u16,
+    width: u16,
+    height: u16,
+    text: [u8],
+    point_byte: u64,
+    tab_width: u16,
+    truncate_lines: bool,
+    mode_line: [u8],
+) -> (u16, u16) {
+    let m_cols = eng.desired.cols
+    let m_rows = eng.desired.rows
+    if width == 0 || height == 0 || left >= m_cols || top >= m_rows {
+        let sx = if left < m_cols { left } else { m_cols - 1 }
+        let sy = if top < m_rows { top } else { m_rows - 1 }
+        return (sx, sy)
+    }
+
+    let w: u16 = if left.to_u64() + width.to_u64() > m_cols.to_u64() { m_cols - left } else { width }
+    let h: u16 = if top.to_u64() + height.to_u64() > m_rows.to_u64() { m_rows - top } else { height }
+    let has_ml = h >= 2 && mode_line.len() > 0
+    let text_rows: u16 = if has_ml { h - 1 } else { h }
+    let tw: u16 = if tab_width == 0 { 8 } else { tab_width }
+    let cols_u = m_cols.to_u64()
+    let left_u = left.to_u64()
+
+    let row: u16 = 0
+    let col: u16 = 0
+    let skipping = false
+    let cursor_x: u16 = left
+    let cursor_y: u16 = top
+    let cursor_found = false
+
+    let pos: u64 = 0
+    let n = text.len()
+    while pos < n {
+        if row >= text_rows {
+            break
+        }
+
+        // Fast path: printable ASCII run written directly into `eng.desired.cells` without `set_cell`/Unicode overhead!
+        if !skipping {
+            let b0 = text[pos]
+            if b0 >= 32 && b0 <= 126 {
+                if col >= w {
+                    if truncate_lines {
+                        put_trunc_marker(mut eng.desired, left, top, w, row, col)
+                        skipping = true
+                        continue
+                    }
+                    row += 1
+                    col = 0
+                    if row >= text_rows { break }
+                }
+                let row_base = (top.to_u64() + row.to_u64()) * cols_u + left_u
+                let avail_cols = (w - col).to_u64()
+                let avail_bytes = n - pos
+                let run_max = if avail_cols < avail_bytes { avail_cols } else { avail_bytes }
+                let start_pos = pos
+                let end_pos = pos + run_max
+                let cur_col = col.to_u64()
+                while pos < end_pos {
+                    let b = text[pos]
+                    if b < 32 || b > 126 { break }
+                    eng.desired.cells[row_base + cur_col] = GlyphCell {
+                        ch: b.to_u32(),
+                        fg: COLOR_DEFAULT,
+                        bg: COLOR_DEFAULT,
+                        attrs: ATTR_NONE,
+                        width: 1,
+                    }
+                    cur_col += 1
+                    pos += 1
+                }
+                if !cursor_found && point_byte < pos {
+                    cursor_found = true
+                    let off = if point_byte > start_pos { point_byte - start_pos } else { 0 }
+                    cursor_x = left + col + off.to_u16()
+                    cursor_y = top + row
+                }
+                col = cur_col.to_u16()
+                continue
+            }
+        }
+
+        if skipping {
+            // TRUE O(viewport) 128B/iter AVX2 SIMD jump directly to next newline!
+            let nl_pos = find_newline_simd(text, pos)
+            if !cursor_found && point_byte <= nl_pos {
+                cursor_found = true
+                cursor_x = left + w - 1
+                cursor_y = top + row
+            }
+            if nl_pos >= n {
+                pos = n
+                break
+            }
+            pos = nl_pos + 1
+            row += 1
+            col = 0
+            skipping = false
+            continue
+        }
+
+        let char_pos = pos
+        let step = decode_utf8_at(text, pos)
+        let cp = step.cp
+        pos = step.next
+
+        if cp == 10 {
+            if !cursor_found && char_pos >= point_byte {
+                cursor_found = true
+                let cx_rel: u16 = if col < w { col } else { w - 1 }
+                cursor_x = left + cx_rel
+                cursor_y = top + row
+            }
+            let row_base = (top.to_u64() + row.to_u64()) * cols_u + left_u
+            clear_row_tail(mut eng.desired, row_base, col, w)
+            row += 1
+            col = 0
+            skipping = false
+            continue
+        }
+        // Raw Emacs 8-bit bytes (`0x3FFF80..0x3FFFFF`) and C1 controls (`0x80..0x9F`):
+        // render as 4-column octal escape `\200..\377` (NEVER U+FFFD or raw 8-bit CSI 0x9B!)
+        if (cp >= 4194176u32 && cp <= 4194303u32) || (cp >= 128u32 && cp <= 159u32) {
+            if !truncate_lines && col >= w {
+                row += 1
+                col = 0
+                if row >= text_rows { break }
+            }
+            if !cursor_found && char_pos >= point_byte {
+                cursor_found = true
+                let cx_rel: u16 = if col < w { col } else { w - 1 }
+                cursor_x = left + cx_rel
+                cursor_y = top + row
+            }
+            let raw_b = cp & 255u32
+            let d0: u32 = 48u32 + ((raw_b >> 6) & 7u32)
+            let d1: u32 = 48u32 + ((raw_b >> 3) & 7u32)
+            let d2: u32 = 48u32 + (raw_b & 7u32)
+            place_narrow_glyph(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, 92u32)
+            place_narrow_glyph(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, d0)
+            place_narrow_glyph(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, d1)
+            place_narrow_glyph(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, d2)
+            continue
+        }
+        if cp == 13 {
+            if pos < n && text[pos] == 10 {
+                if !cursor_found && char_pos >= point_byte {
+                    cursor_found = true
+                    let cx_rel: u16 = if col < w { col } else { w - 1 }
+                    cursor_x = left + cx_rel
+                    cursor_y = top + row
+                }
+                continue
+            }
+            if !truncate_lines && col >= w {
+                row += 1
+                col = 0
+                if row >= text_rows { break }
+            }
+            if !cursor_found && char_pos >= point_byte {
+                cursor_found = true
+                let cx_rel: u16 = if col < w { col } else { w - 1 }
+                cursor_x = left + cx_rel
+                cursor_y = top + row
+            }
+            place_narrow_glyph(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, '^')
+            place_narrow_glyph(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, 'M')
+            continue
+        }
+        if cp == 9 {
+            if !truncate_lines && col >= w {
+                row += 1
+                col = 0
+                if row >= text_rows { break }
+            }
+            if !cursor_found && char_pos >= point_byte {
+                cursor_found = true
+                let cx_rel: u16 = if col < w { col } else { w - 1 }
+                cursor_x = left + cx_rel
+                cursor_y = top + row
+            }
+            let rem = col % tw
+            let spaces = tw - rem
+            let s: u16 = 0
+            while s < spaces && row < text_rows && !skipping {
+                place_narrow_glyph(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, ' ')
+                s += 1
+            }
+            continue
+        }
+        if cp < 32 || cp == 127 {
+            if !truncate_lines && col >= w {
+                row += 1
+                col = 0
+                if row >= text_rows { break }
+            }
+            if !cursor_found && char_pos >= point_byte {
+                cursor_found = true
+                let cx_rel: u16 = if col < w { col } else { w - 1 }
+                cursor_x = left + cx_rel
+                cursor_y = top + row
+            }
+            let ctl_ch: u32 = if cp == 127 { '?' } else { cp + 64 }
+            place_narrow_glyph(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, '^')
+            place_narrow_glyph(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, ctl_ch)
+            continue
+        }
+
+        let gw = char_display_width(cp)
+        if gw == 0 {
+            if !cursor_found && char_pos >= point_byte {
+                cursor_found = true
+                let cx_rel: u16 = if col < w { col } else { w - 1 }
+                cursor_x = left + cx_rel
+                cursor_y = top + row
+            }
+            // Combining / zero-width mark: does not advance column or disturb cursor alignment.
+            continue
+        }
+        if gw == 2 {
+            if w == 1 {
+                if !truncate_lines && col >= w {
+                    row += 1
+                    col = 0
+                    if row >= text_rows { break }
+                }
+                if !cursor_found && char_pos >= point_byte {
+                    cursor_found = true
+                    cursor_x = left
+                    cursor_y = top + row
+                }
+                // 1-column window cannot fit a 2-column glyph: fall back safely without panic/hang.
+                place_narrow_glyph(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, '?')
+                continue
+            }
+            if col + 2 > w {
+                if truncate_lines {
+                    if !cursor_found && char_pos >= point_byte {
+                        cursor_found = true
+                        cursor_x = left + w - 1
+                        cursor_y = top + row
+                    }
+                    put_trunc_marker(mut eng.desired, left, top, w, row, col)
+                    skipping = true
+                    continue
+                }
+                let row_base = (top.to_u64() + row.to_u64()) * cols_u + left_u
+                clear_row_tail(mut eng.desired, row_base, col, w)
+                row += 1
+                col = 0
+                if row >= text_rows { break }
+            }
+            if !cursor_found && char_pos >= point_byte {
+                cursor_found = true
+                cursor_x = left + col
+                cursor_y = top + row
+            }
+            eng.desired.set_cell(left + col, top + row, GlyphCell {
+                ch: cp,
+                fg: COLOR_DEFAULT,
+                bg: COLOR_DEFAULT,
+                attrs: ATTR_NONE,
+                width: 2,
+            })
+            eng.desired.set_cell(left + col + 1, top + row, GlyphCell.continuation(COLOR_DEFAULT, COLOR_DEFAULT, ATTR_NONE))
+            col += 2
+        } else {
+            if !truncate_lines && col >= w {
+                row += 1
+                col = 0
+                if row >= text_rows { break }
+            }
+            if !cursor_found && char_pos >= point_byte {
+                cursor_found = true
+                let cx_rel: u16 = if col < w { col } else { w - 1 }
+                cursor_x = left + cx_rel
+                cursor_y = top + row
+            }
+            place_narrow_glyph(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, cp)
+        }
+    }
+
+    // Clear any unused tail of the final row and remaining blank rows (never clobber '$' when skipping!)
+    if row < text_rows {
+        if !skipping {
+            let row_base = (top.to_u64() + row.to_u64()) * cols_u + left_u
+            clear_row_tail(mut eng.desired, row_base, col, w)
+        }
+        if row + 1 < text_rows {
+            eng.desired.clear_rect(left, top + row + 1, w, text_rows - (row + 1), GlyphCell.blank())
+        }
+    }
+
+    if !cursor_found {
+        if row < text_rows {
+            if col < w {
+                cursor_x = left + col
+                cursor_y = top + row
+            } else if !truncate_lines && row + 1 < text_rows {
+                cursor_x = left
+                cursor_y = top + row + 1
+            } else {
+                cursor_x = left + w - 1
+                cursor_y = top + row
+            }
+        } else {
+            cursor_x = left + w - 1
+            cursor_y = top + text_rows - 1
+        }
+    }
+
+    if has_ml {
+        let ml_y = top + h - 1
+        let ml_blank = GlyphCell { ch: ' ', fg: COLOR_DEFAULT, bg: COLOR_DEFAULT, attrs: ATTR_INVERSE, width: 1 }
+        eng.desired.clear_rect(left, ml_y, w, 1, ml_blank)
+        let ml_col: u16 = 0
+        let ml_pos: u64 = 0
+        while ml_pos < mode_line.len() && ml_col < w {
+            let st = decode_utf8_at(mode_line, ml_pos)
+            ml_pos = st.next
+            let c = st.cp
+            if c == 10 || c == 13 { break }
+            // Sanitize C0/DEL/C1/raw bytes BEFORE `char_display_width` so ESC/controls NEVER inject ANSI or desync cursor!
+            if c < 32 || c == 127 || (c >= 128 && c <= 159) || c >= 4194176 {
+                eng.desired.set_cell(left + ml_col, ml_y, GlyphCell {
+                    ch: ' ',
+                    fg: COLOR_DEFAULT,
+                    bg: COLOR_DEFAULT,
+                    attrs: ATTR_INVERSE,
+                    width: 1,
+                })
+                ml_col += 1
+                continue
+            }
+            let mw = char_display_width(c)
+            if mw == 0 { continue }
+            if mw == 2 {
+                if ml_col + 2 > w { break }
+                eng.desired.set_cell(left + ml_col, ml_y, GlyphCell {
+                    ch: c,
+                    fg: COLOR_DEFAULT,
+                    bg: COLOR_DEFAULT,
+                    attrs: ATTR_INVERSE,
+                    width: 2,
+                })
+                eng.desired.set_cell(left + ml_col + 1, ml_y, GlyphCell.continuation(COLOR_DEFAULT, COLOR_DEFAULT, ATTR_INVERSE))
+                ml_col += 2
+            } else {
+                eng.desired.set_cell(left + ml_col, ml_y, GlyphCell {
+                    ch: c,
+                    fg: COLOR_DEFAULT,
+                    bg: COLOR_DEFAULT,
+                    attrs: ATTR_INVERSE,
+                    width: 1,
+                })
+                ml_col += 1
+            }
+        }
+    }
+
+    (cursor_x, cursor_y)
+}
+
+/// Renders an echo-area / minibuffer line into `eng.desired` at `row` (0 heap allocations).
+pub fn layout_echo_area(mut eng: DisplayEngine, row: u16, width: u16, echo: [u8]) {
+    if row >= eng.desired.rows || width == 0 { return }
+    let w: u16 = if width > eng.desired.cols { eng.desired.cols } else { width }
+    eng.desired.clear_rect(0, row, w, 1, GlyphCell.blank())
+    let col: u16 = 0
+    let pos: u64 = 0
+    while pos < echo.len() && col < w {
+        let st = decode_utf8_at(echo, pos)
+        pos = st.next
+        let c = st.cp
+        if c == 10 || c == 13 { break }
+        // Sanitize C0/DEL/C1/raw bytes BEFORE `char_display_width` so ESC/controls NEVER inject ANSI or desync cursor!
+        if c < 32 || c == 127 || (c >= 128 && c <= 159) || c >= 4194176 {
+            eng.desired.set_cell(col, row, GlyphCell {
+                ch: ' ',
+                fg: COLOR_DEFAULT,
+                bg: COLOR_DEFAULT,
+                attrs: ATTR_NONE,
+                width: 1,
+            })
+            col += 1
+            continue
+        }
+        let gw = char_display_width(c)
+        if gw == 0 { continue }
+        if gw == 2 {
+            if col + 2 > w { break }
+            eng.desired.set_cell(col, row, GlyphCell {
+                ch: c,
+                fg: COLOR_DEFAULT,
+                bg: COLOR_DEFAULT,
+                attrs: ATTR_NONE,
+                width: 2,
+            })
+            eng.desired.set_cell(col + 1, row, GlyphCell.continuation(COLOR_DEFAULT, COLOR_DEFAULT, ATTR_NONE))
+            col += 2
+        } else {
+            eng.desired.set_cell(col, row, GlyphCell {
+                ch: c,
+                fg: COLOR_DEFAULT,
+                bg: COLOR_DEFAULT,
+                attrs: ATTR_NONE,
+                width: 1,
+            })
+            col += 1
+        }
+    }
+}
+
+priv fn push_cup(mut out: std.bytes.Bytes, row: u16, col: u16) {
+    out.push_byte(27)
+    out.push_byte('[')
+    if row != 0 || col != 0 {
+        out.push_u64(row.to_u64() + 1)
+        out.push_byte(';')
+        out.push_u64(col.to_u64() + 1)
+    }
+    out.push_byte('H')
+}
+
+priv fn push_sgr_sep(mut out: std.bytes.Bytes, mut first: bool) {
+    if first {
+        first = false
+    } else {
+        out.push_byte(';')
+    }
+}
+
+priv fn push_color_param(mut out: std.bytes.Bytes, color: u32, is_bg: bool, mut first: bool) {
+    push_sgr_sep(mut out, mut first)
+    if color == COLOR_DEFAULT {
+        if is_bg { out.push_str("49") } else { out.push_str("39") }
+        return
+    }
+    if (color & COLOR_RGB_TAG) != 0 {
+        if is_bg { out.push_str("48;2;") } else { out.push_str("38;2;") }
+        out.push_u64(((color >> 16) & 255).to_u64())
+        out.push_byte(';')
+        out.push_u64(((color >> 8) & 255).to_u64())
+        out.push_byte(';')
+        out.push_u64((color & 255).to_u64())
+    } else if (color & COLOR_INDEXED_TAG) != 0 {
+        let idx = (color & 255).to_u64()
+        if idx < 8 {
+            let base: u64 = if is_bg { 40 } else { 30 }
+            out.push_u64(base + idx)
+        } else if idx < 16 {
+            let base: u64 = if is_bg { 100 } else { 90 }
+            out.push_u64(base + (idx - 8))
+        } else {
+            if is_bg { out.push_str("48;5;") } else { out.push_str("38;5;") }
+            out.push_u64(idx)
+        }
+    } else {
+        if is_bg { out.push_str("49") } else { out.push_str("39") }
+    }
+}
+
+priv fn push_sgr(
+    mut out: std.bytes.Bytes,
+    des_fg: u32,
+    des_bg: u32,
+    des_attrs: u8,
+    sgr_known: bool,
+    cur_fg: u32,
+    cur_bg: u32,
+    cur_attrs: u8,
+) {
+    // Any attribute bit cleared requires a reset (`\x1b[0...m`).
+    let need_reset = !sgr_known || (cur_attrs & des_attrs) != cur_attrs
+    out.push_byte(27)
+    out.push_byte('[')
+    let first = true
+    if need_reset {
+        out.push_byte('0')
+        first = false
+        if (des_attrs & ATTR_BOLD) != 0 { out.push_str(";1") }
+        if (des_attrs & ATTR_DIM) != 0 { out.push_str(";2") }
+        if (des_attrs & ATTR_ITALIC) != 0 { out.push_str(";3") }
+        if (des_attrs & ATTR_UNDERLINE) != 0 { out.push_str(";4") }
+        if (des_attrs & ATTR_INVERSE) != 0 { out.push_str(";7") }
+        if (des_attrs & ATTR_STRIKE) != 0 { out.push_str(";9") }
+        if des_fg != COLOR_DEFAULT {
+            push_color_param(mut out, des_fg, false, mut first)
+        }
+        if des_bg != COLOR_DEFAULT {
+            push_color_param(mut out, des_bg, true, mut first)
+        }
+    } else {
+        if (des_attrs & ATTR_BOLD) != 0 && (cur_attrs & ATTR_BOLD) == 0 {
+            push_sgr_sep(mut out, mut first)
+            out.push_byte('1')
+        }
+        if (des_attrs & ATTR_DIM) != 0 && (cur_attrs & ATTR_DIM) == 0 {
+            push_sgr_sep(mut out, mut first)
+            out.push_byte('2')
+        }
+        if (des_attrs & ATTR_ITALIC) != 0 && (cur_attrs & ATTR_ITALIC) == 0 {
+            push_sgr_sep(mut out, mut first)
+            out.push_byte('3')
+        }
+        if (des_attrs & ATTR_UNDERLINE) != 0 && (cur_attrs & ATTR_UNDERLINE) == 0 {
+            push_sgr_sep(mut out, mut first)
+            out.push_byte('4')
+        }
+        if (des_attrs & ATTR_INVERSE) != 0 && (cur_attrs & ATTR_INVERSE) == 0 {
+            push_sgr_sep(mut out, mut first)
+            out.push_byte('7')
+        }
+        if (des_attrs & ATTR_STRIKE) != 0 && (cur_attrs & ATTR_STRIKE) == 0 {
+            push_sgr_sep(mut out, mut first)
+            out.push_byte('9')
+        }
+        if des_fg != cur_fg {
+            push_color_param(mut out, des_fg, false, mut first)
+        }
+        if des_bg != cur_bg {
+            push_color_param(mut out, des_bg, true, mut first)
+        }
+    }
+    out.push_byte('m')
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp == 0 {
+        out.push_byte(' ')
+    } else if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 | (cp >> 6)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 | (cp >> 12)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp <= 1114111 {
+        out.push_byte((240 | (cp >> 18)).to_u8())
+        out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else {
+        out.push_byte('?')
+    }
+}
+
+/// Computes minimal ANSI/256/truecolor diff from `eng.current` to `eng.desired` into the
+/// reusable `eng.out_buf` (cleared without freeing), updating `eng.current` in place.
+/// Ready for `@budget(max_heap_allocs: 0)` on stable frames.
+pub fn diff_to_ansi(mut eng: DisplayEngine, cursor_x: u16, cursor_y: u16) {
+    eng.out_buf.clear()
+
+    let cols = eng.desired.cols
+    let rows = eng.desired.rows
+    let total = cols.to_u64() * rows.to_u64()
+    if eng.current.cells.len() < total || eng.desired.cells.len() < total {
+        return
+    }
+    let target_cx: u16 = if cols > 0 && cursor_x >= cols { cols - 1 } else { cursor_x }
+    let target_cy: u16 = if rows > 0 && cursor_y >= rows { rows - 1 } else { cursor_y }
+
+    let full = eng.dirty_full
+    let any_emitted = false
+    let cur_x: u16 = 65535
+    let cur_y: u16 = 65535
+    let cur_fg: u32 = COLOR_DEFAULT
+    let cur_bg: u32 = COLOR_DEFAULT
+    let cur_attrs: u8 = ATTR_NONE
+    let sgr_known = false
+
+    if full {
+        eng.out_buf.push_bytes(b"\x1b[0m")
+        sgr_known = true
+        any_emitted = true
+    }
+
+    let y: u16 = 0
+    let idx: u64 = 0
+    let cols_u = cols.to_u64()
+    while y < rows {
+        let x: u16 = 0
+        while x < cols {
+            let des = eng.desired.cells[idx]
+            let cur = eng.current.cells[idx]
+
+            if !full && cur == des {
+                x += 1
+                idx += 1
+                continue
+            }
+
+            if des.width == 0 {
+                // Continuation half of a wide glyph is emitted by its leading cell; sync only.
+                eng.current.cells[idx] = des
+                x += 1
+                idx += 1
+                continue
+            }
+
+            if cur_y != y || cur_x != x {
+                push_cup(mut eng.out_buf, y, x)
+                cur_x = x
+                cur_y = y
+            }
+
+            if !sgr_known || des.fg != cur_fg || des.bg != cur_bg || des.attrs != cur_attrs {
+                push_sgr(mut eng.out_buf, des.fg, des.bg, des.attrs, sgr_known, cur_fg, cur_bg, cur_attrs)
+                cur_fg = des.fg
+                cur_bg = des.bg
+                cur_attrs = des.attrs
+                sgr_known = true
+            }
+
+            push_utf8(mut eng.out_buf, des.ch)
+            eng.current.cells[idx] = des
+            any_emitted = true
+
+            if des.width == 2 {
+                if x + 1 < cols {
+                    eng.current.cells[idx + 1] = eng.desired.cells[idx + 1]
+                    cur_x = if cur_x < 65533 { cur_x + 2 } else { 65535 }
+                    x += 2
+                    idx += 2
+                } else {
+                    cur_x = 65535
+                    x += 1
+                    idx += 1
+                }
+            } else {
+                cur_x = if cur_x < 65534 { cur_x + 1 } else { 65535 }
+                x += 1
+                idx += 1
+            }
+        }
+        y += 1
+    }
+    let _ = cols_u
+
+    eng.dirty_full = false
+
+    let need_cursor_move = if any_emitted {
+        cur_x != target_cx || cur_y != target_cy
+    } else {
+        !eng.cursor_valid || eng.last_cursor_x != target_cx || eng.last_cursor_y != target_cy
+    }
+    if need_cursor_move {
+        push_cup(mut eng.out_buf, target_cy, target_cx)
+    }
+
+    eng.last_cursor_x = target_cx
+    eng.last_cursor_y = target_cy
+    eng.cursor_valid = true
+}

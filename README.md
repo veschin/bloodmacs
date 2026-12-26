@@ -68,9 +68,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `keymap.c` | 100% |
 | `keyboard.c` | 100% |
 | `minibuf.c` | 100% |
-| `window.c` | 45% |
-| `xdisp.c` | 45% |
-| `term.c` | 45% |
+| `window.c` | 100% |
+| `xdisp.c` | 100% |
+| `term.c` | 100% |
 | `bytecode.c` | 45% |
 | `bytecomp.el` | 40% |
 | `byte-opt.el` | 40% |
@@ -86,7 +86,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **50%** |
+| **Summary readiness** | **54%** |
 
 ---
 
@@ -135,6 +135,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `syntax.c` | `parse-partial-sexp` | 10 MiB corpus | 47,899,000 | **12,682,000** | **3.8×** |
 | `keymap.c` | `lookup-key` | 100k lookups | 6,843,000 | **540,000** | **12.7×** |
 | `minibuf.c` | `all-completions` | 20k cmds (10×) | 2,484,000 | **401,000** | **6.2×** |
+| `xdisp.c` | 200×60 frame layout+diff | 500 frames | 24,716,000 | **14,049,000** | **1.8×** |
+| `xdisp.c` | 524 KB long-line O(viewport) | 100 frames | 794,000 | **459,000** | **1.7×** |
+| `window.c` | 10k-line scroll + redisplay | 200 steps | 1,516,000 | **998,000** | **1.5×** |
 
 ### Memory (post-GC RSS)
 
@@ -151,6 +154,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 blood test
 blood build cli.main --opt 3 --lto thin -o artifacts/tools/bloodmacs
 ./artifacts/tools/bloodmacs -Q --batch --eval '(princ (+ 1 2))'
+./artifacts/tools/bloodmacs -nw README.md
 ./artifacts/tools/bloodmacs -Q --batch -l emacs/test/src/floatfns-tests.el -f ert-run-tests-batch-and-exit
 blood build bench_gate.main --opt 3 --lto thin -o artifacts/tools/bench_gate
 ./artifacts/tools/bench_gate
