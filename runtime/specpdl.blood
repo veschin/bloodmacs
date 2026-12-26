@@ -103,3 +103,375 @@ pub fn lex_capture_env(mut vm: runtime.gc.Vm, base: u64) -> Result<u64, runtime.
     }
     .Ok(env)
 }
+
+priv fn collect_param_sids(vm: runtime.gc.Vm, params: u64, mut bound: Set<u32>) {
+    let cur = params
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        let sym_v = vm.car_fast(cur)
+        if runtime.symbol.sym_id_of(sym_v) is .Some(sid) {
+            if sid != runtime.symbol.SYM_AMP_OPTIONAL && sid != runtime.symbol.SYM_AMP_REST {
+                let _ = bound.insert(sid)
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+}
+
+priv fn is_macro_sym_sp(vm: runtime.gc.Vm, start_sid: u32) -> bool {
+    let cur = start_sid
+    let hops: u32 = 0
+    while hops < 64 {
+        let si = cur.to_u64()
+        if si >= vm.syms.len() { return false }
+        let fl = vm.syms[si].flags
+        let f = vm.syms[si].func
+        if (fl & runtime.symbol.SYM_FBOUND) == 0 || f == runtime.value.V_NIL || f == runtime.value.V_UNBOUND {
+            return false
+        }
+        if runtime.value.is_cons(f) {
+            let head = vm.car_fast(f)
+            if runtime.symbol.sym_id_of(head) is .Some(hsid) {
+                let hsi = hsid.to_u64()
+                if hsi < vm.syms.len() && vm.syms[hsi].name == "macro" {
+                    return true
+                }
+            }
+        }
+        if (fl & runtime.symbol.SYM_MACRO) != 0 {
+            return true
+        }
+        if runtime.symbol.sym_id_of(f) is .Some(next_sid) {
+            cur = next_sid
+            hops += 1
+            continue
+        }
+        return false
+    }
+    false
+}
+
+priv fn shadow_contains(shadow: [u32], sid: u32) -> bool {
+    for i in 0..shadow.len() {
+        if shadow[i] == sid { return true }
+    }
+    false
+}
+
+priv fn push_list_elems_rev(vm: runtime.gc.Vm, list: u64, mut work: Vec<(u64, u64)>) {
+    let tmp: Vec<u64> = Vec.with_capacity(8)
+    let cur = list
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        tmp.push(vm.car_fast(cur))
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    if cur != runtime.value.V_NIL {
+        tmp.push(cur)
+    }
+    work.reserve(tmp.len())
+    let k = tmp.len()
+    while k > 0 {
+        k -= 1
+        work.push((tmp[k], 0))
+    }
+}
+
+/// Scope-aware iterative free-variable collector for interpreted closures.
+/// Returns `true` when exact free references were collected in `refs`, or `false` if the
+/// body invokes a macro (in which case the caller conservatively captures all active lexical
+/// bindings so macro-expanded free references are never lost).
+priv fn collect_referenced_sids(vm: runtime.gc.Vm, body_forms: u64, mut refs: Set<u32>) -> bool {
+    // Work item: (val, kind): kind==0 -> expr; kind==1 -> pop shadow to val; kind==2 -> push shadow sid=val.to_u32()
+    let work: Vec<(u64, u64)> = Vec.with_capacity(64)
+    let shadow: Vec<u32> = Vec.with_capacity(16)
+    let visited: Set<u64> = Set.new()
+    push_list_elems_rev(vm, body_forms, mut work)
+    let budget: u32 = 0
+    while !work.is_empty() {
+        budget += 1
+        if budget > 65536 {
+            return false
+        }
+        let item = work.pop() ?? break
+        if item.1 == 1 {
+            shadow.truncate(item.0)
+            continue
+        }
+        if item.1 == 2 {
+            shadow.push(item.0.to_u32())
+            continue
+        }
+        let v = item.0
+        if runtime.value.is_sym(v) {
+            if runtime.symbol.sym_id_of(v) is .Some(sid) {
+                if !shadow_contains(shadow.view_of(), sid) {
+                    let _ = refs.insert(sid)
+                }
+            }
+            continue
+        }
+        if runtime.value.is_veclike(v) {
+            if !visited.insert(v) { continue }
+            let idx = runtime.value.as_idx(v)
+            if idx < vm.veclikes.len() {
+                match vm.veclikes[idx] {
+                    .Vector(elems) => {
+                        work.reserve(elems.len())
+                        for k in 0..elems.len() {
+                            work.push((elems[k], 0))
+                        }
+                    },
+                    .Record(elems) => {
+                        work.reserve(elems.len())
+                        for k in 0..elems.len() {
+                            work.push((elems[k], 0))
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            continue
+        }
+        if !runtime.value.is_cons(v) {
+            continue
+        }
+        if !visited.insert(v) { continue }
+        let head = vm.car_fast(v)
+        let args = vm.cdr_fast(v)
+        if runtime.symbol.sym_id_of(head) is .Some(hsid) {
+            if hsid == runtime.symbol.SYM_QUOTE {
+                continue
+            }
+            if hsid == runtime.symbol.SYM_FUNCTION {
+                if runtime.value.is_cons(args) {
+                    let target = vm.car_fast(args)
+                    if runtime.value.is_cons(target) {
+                        work.push((target, 0))
+                    }
+                }
+                continue
+            }
+            if hsid == runtime.symbol.SYM_LAMBDA {
+                if runtime.value.is_cons(args) {
+                    let lparams = vm.car_fast(args)
+                    let lbody = vm.cdr_fast(args)
+                    let pset: Set<u32> = Set.new()
+                    collect_param_sids(vm, lparams, mut pset)
+                    let saved = shadow.len()
+                    work.push((saved, 1))
+                    push_list_elems_rev(vm, lbody, mut work)
+                    // Push param sids directly into shadow now (popped when `saved` marker pops).
+                    let cur = lparams
+                    let psteps: u32 = 0
+                    while runtime.value.is_cons(cur) && psteps < 256 {
+                        let p = vm.car_fast(cur)
+                        if runtime.symbol.sym_id_of(p) is .Some(psid) {
+                            if pset.contains(psid) {
+                                shadow.push(psid)
+                            }
+                        }
+                        cur = vm.cdr_fast(cur)
+                        psteps += 1
+                    }
+                }
+                continue
+            }
+            if hsid == runtime.symbol.SYM_LET || hsid == runtime.symbol.SYM_LET_STAR {
+                if runtime.value.is_cons(args) {
+                    let binds = vm.car_fast(args)
+                    let lbody = vm.cdr_fast(args)
+                    let saved = shadow.len()
+                    let is_star = hsid == runtime.symbol.SYM_LET_STAR
+                    // Collect (var_sid_opt, init_expr_opt) pairs in forward order
+                    let bvars: Vec<u32> = Vec.with_capacity(8)
+                    let bhas_var: Vec<bool> = Vec.with_capacity(8)
+                    let binits: Vec<u64> = Vec.with_capacity(8)
+                    let bhas_init: Vec<bool> = Vec.with_capacity(8)
+                    let cur = binds
+                    let bsteps: u32 = 0
+                    while runtime.value.is_cons(cur) && bsteps < 512 {
+                        let b = vm.car_fast(cur)
+                        if runtime.value.is_cons(b) {
+                            let bv = vm.car_fast(b)
+                            let btail = vm.cdr_fast(b)
+                            if runtime.symbol.sym_id_of(bv) is .Some(bsid) {
+                                bvars.push(bsid)
+                                bhas_var.push(true)
+                            } else {
+                                bvars.push(0)
+                                bhas_var.push(false)
+                            }
+                            if runtime.value.is_cons(btail) {
+                                binits.push(vm.car_fast(btail))
+                                bhas_init.push(true)
+                            } else {
+                                binits.push(runtime.value.V_NIL)
+                                bhas_init.push(false)
+                            }
+                        } else if runtime.symbol.sym_id_of(b) is .Some(bsid) {
+                            bvars.push(bsid)
+                            bhas_var.push(true)
+                            binits.push(runtime.value.V_NIL)
+                            bhas_init.push(false)
+                        }
+                        cur = vm.cdr_fast(cur)
+                        bsteps += 1
+                    }
+                    // Pop shadow marker after body finishes
+                    work.push((saved, 1))
+                    push_list_elems_rev(vm, lbody, mut work)
+                    if is_star {
+                        // In `let*`, push in reverse: for each k from len-1 down to 0:
+                        // push shadow(bvars[k]) BEFORE body, then push init[k] BEFORE shadow(bvars[k]).
+                        let k = bvars.len()
+                        work.reserve(k * 2)
+                        while k > 0 {
+                            k -= 1
+                            if bhas_var[k] {
+                                work.push((bvars[k].to_u64(), 2))
+                            }
+                            if bhas_init[k] {
+                                work.push((binits[k], 0))
+                            }
+                        }
+                    } else {
+                        // In `let`, push all shadows right before body, then all inits before shadows!
+                        work.reserve(bvars.len() * 2)
+                        let k = bvars.len()
+                        while k > 0 {
+                            k -= 1
+                            if bhas_var[k] {
+                                work.push((bvars[k].to_u64(), 2))
+                            }
+                        }
+                        let j = binits.len()
+                        while j > 0 {
+                            j -= 1
+                            if bhas_init[j] {
+                                work.push((binits[j], 0))
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+            if hsid == runtime.symbol.SYM_CONDITION_CASE {
+                if runtime.value.is_cons(args) {
+                    let cvar = vm.car_fast(args)
+                    let rest = vm.cdr_fast(args)
+                    if runtime.value.is_cons(rest) {
+                        let body_form = vm.car_fast(rest)
+                        let handlers = vm.cdr_fast(rest)
+                        let saved = shadow.len()
+                        work.push((saved, 1))
+                        // Walk handler bodies under `cvar` shadowed
+                        let hcur = handlers
+                        let hsteps: u32 = 0
+                        while runtime.value.is_cons(hcur) && hsteps < 128 {
+                            let h = vm.car_fast(hcur)
+                            if runtime.value.is_cons(h) {
+                                push_list_elems_rev(vm, vm.cdr_fast(h), mut work)
+                            }
+                            hcur = vm.cdr_fast(hcur)
+                            hsteps += 1
+                        }
+                        if cvar != runtime.value.V_NIL {
+                            if runtime.symbol.sym_id_of(cvar) is .Some(csid) {
+                                work.push((csid.to_u64(), 2))
+                            }
+                        }
+                        work.push((body_form, 0))
+                    }
+                }
+                continue
+            }
+            if hsid == runtime.symbol.SYM_COND {
+                // Each clause `(TEST BODY...)` has an expression in car position, NOT a function call head!
+                let ccur = args
+                let csteps: u32 = 0
+                while runtime.value.is_cons(ccur) && csteps < 1024 {
+                    let clause = vm.car_fast(ccur)
+                    if runtime.value.is_cons(clause) {
+                        push_list_elems_rev(vm, clause, mut work)
+                    } else {
+                        work.push((clause, 0))
+                    }
+                    ccur = vm.cdr_fast(ccur)
+                    csteps += 1
+                }
+                continue
+            }
+            if hsid == runtime.symbol.SYM_DEFUN || hsid == runtime.symbol.SYM_DEFMACRO {
+                return false
+            }
+            if is_macro_sym_sp(vm, hsid) {
+                return false
+            }
+            // Normal call or other special form (e.g. setq, if, while, progn, and, or, cond, catch, unwind-protect):
+            // Walk each argument element directly (never treating a cdr tail as a form head!).
+            push_list_elems_rev(vm, args, mut work)
+            continue
+        }
+        // Non-symbol head (e.g. `((lambda ...) args)` or `(cond ((test) body))`): walk head and args as elements.
+        push_list_elems_rev(vm, args, mut work)
+        work.push((head, 0))
+    }
+    true
+}
+
+/// Captures only the innermost lexical bindings referenced by `body` (and not shadowed by `params`),
+/// matching GNU Emacs 32.0.50 `Ffunction` / `Fmake_interpreted_closure` minimal closure environments.
+pub fn lex_capture_env_for_closure(
+    mut vm: runtime.gc.Vm,
+    base: u64,
+    params: u64,
+    body: u64
+) -> Result<u64, runtime.pool.HeapError> {
+    let top = vm.lex_stack.len()
+    if base >= top {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let refs: Set<u32> = Set.new()
+    let exact = collect_referenced_sids(vm, body, mut refs)
+    if exact && refs.is_empty() {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let bound: Set<u32> = Set.new()
+    collect_param_sids(vm, params, mut bound)
+
+    // Pick only the innermost slot for each referenced (or all, if macro present), non-shadowed symbol.
+    let picked: Vec<u64> = Vec.with_capacity(top - base)
+    let seen_sid: Set<u32> = Set.new()
+    let idx = top
+    while idx > base {
+        idx -= 1
+        let sid = vm.lex_stack[idx].sym_id
+        if !bound.contains(sid) && (!exact || refs.contains(sid)) && seen_sid.insert(sid) {
+            picked.push(idx)
+        }
+    }
+    if picked.is_empty() {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let env = runtime.value.V_NIL
+    // Iterate picked in reverse (outermost -> innermost) so innermost sits at head of `env`.
+    let k = picked.len()
+    while k > 0 {
+        k -= 1
+        let slot_i = picked[k]
+        let sid = vm.lex_stack[slot_i].sym_id
+        let pair = if vm.lex_stack[slot_i].boxed {
+            vm.lex_stack[slot_i].val
+        } else {
+            let p = vm.alloc_cons(runtime.symbol.sym_val_of(sid), vm.lex_stack[slot_i].val)?
+            vm.lex_stack[slot_i].val = p
+            vm.lex_stack[slot_i].boxed = true
+            p
+        }
+        env = vm.alloc_cons(pair, env)?
+    }
+    .Ok(env)
+}
