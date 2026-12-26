@@ -2,7 +2,7 @@
 id: "13"
 title: "Буферный движок: gap-buffer, raw multibyte/unibyte байты и маркеры"
 priority: "P0"
-status: pending
+status: done
 depends_on: ["G08"]
 gate_out: "G13"
 tz: ["FR-03", "NFR-01", "NFR-03", "NFR-05", "NFR-10"]
@@ -36,4 +36,7 @@ G13: `buffer-tests.el` + `editfns-tests.el` (буферы) зелёные, `benc
 
 ## Verification evidence
 
+
 - pending
+- ulimit -s 8192 && blood check && blood lint && blood test && ./artifacts/tools/bench_gate (+ --planted-slow) | G13 PASS: 97/97 tests, 0 lint, gap-buffer + raw multibyte/unibyte + markers + save-excursion + narrowing 1:1 with Emacs 32, 32/32 bench_gate PASS (buf_ins_del_1M 8%/11.8x, buf_fwd_line_1M 10%/9.5x, buf_save_exc_100k 40%/2.5x, RSS 29.9MiB vs 113.2MiB), planted-slow exit 2, review 46c55ebe ACCEPT + 2 clean passes | single-host Zen 5 x86_64 Linux, Phase P0.B core buffer engine
+

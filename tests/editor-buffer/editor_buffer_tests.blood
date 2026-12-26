@@ -1,0 +1,1040 @@
+namespace editor_buffer_tests
+
+// TDD Bad-Paths-First + Happy-Path + Differential Oracle Test Suite for Task 13
+// (`tasks/13-buffer-gap-markers.md`, `scenarios/13-buffer-gap-markers.feature`)
+
+priv const EM_BIN: str = "artifacts/oracle/install/bin/emacs"
+
+priv struct EmacsRes {
+    code: i32
+    stdout: str
+    stderr: str
+}
+
+priv fn run_emacs(expr: str) -> EmacsRes needs { std.sys.Process } {
+    let cmd = std.sys.command(EM_BIN)
+    cmd.args.push("-Q")
+    cmd.args.push("--batch")
+    cmd.args.push("--eval")
+    cmd.args.push(expr.clone())
+    try {
+        let out = std.sys.Process.run(cmd)?
+        EmacsRes { code: 0, stdout: out.stdout, stderr: out.stderr }
+    } catch {
+        std.sys.Nonzero { output } => {
+            let c: i32 = match output.status {
+                .Code { code } => code.to_i32(),
+                _ => -1,
+            }
+            EmacsRes { code: c, stdout: output.stdout, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => EmacsRes { code: -2, stdout: "", stderr: "io-error" },
+    }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Checks that no U+FFFD (`0xEF 0xBF 0xBD`) replacement sequence was silently injected.
+priv fn contains_fffd(bs: [u8]) -> bool {
+    if bs.len() < 3 { return false }
+    for i in 0..(bs.len() - 2) {
+        if bs[i] == 0xEF && bs[i + 1] == 0xBF && bs[i + 2] == 0xBD {
+            return true
+        }
+    }
+    false
+}
+
+/// Exhaustively verifies the charpos <-> bytepos bijection, non-splitting of multibyte chars,
+/// cached anchor parity, point/narrowing consistency, and attached marker consistency.
+priv fn assert_gap_invariant(mut table: editor.buffer.BufferTable) {
+    let cur = table.current_buffer()
+    assert cur != editor.buffer.BUF_NONE
+    let ci = cur.to_u64()
+    assert table.bufs[ci].alive
+
+    let len_b = table.bufs[ci].gap.len_bytes()
+    let len_c = table.bufs[ci].gap.len_chars()
+    assert table.bufs[ci].gap.charpos_to_bytepos(1) == 0
+    assert table.bufs[ci].gap.charpos_to_bytepos(len_c + 1) == len_b
+    assert table.bufs[ci].gap.bytepos_to_charpos(0) == 1
+    assert table.bufs[ci].gap.bytepos_to_charpos(len_b) == len_c + 1
+
+    // Forward walk over every char boundary and interior byte
+    let prev_b: u64 = 0
+    let c: u64 = 1
+    while c <= len_c + 1 {
+        let b = table.bufs[ci].gap.charpos_to_bytepos(c)
+        let bc = table.bufs[ci].gap.charpos_to_bytepos_cached(c)
+        assert b == bc
+        assert table.bufs[ci].gap.bytepos_to_charpos(b) == c
+        assert table.bufs[ci].gap.bytepos_to_charpos_cached(b) == c
+        if c > 1 {
+            assert b > prev_b
+            // Interior bytes inside a multi-byte char must map back to (c - 1), never split!
+            let ib = prev_b + 1
+            while ib < b {
+                assert table.bufs[ci].gap.bytepos_to_charpos(ib) == c - 1
+                ib += 1
+            }
+        }
+        prev_b = b
+        c += 1
+    }
+    assert prev_b == len_b
+
+    // Backward walk across every char boundary to exercise step_chars_backward
+    let rev_c = len_c + 1
+    while rev_c >= 1 {
+        let b = table.bufs[ci].gap.charpos_to_bytepos_cached(rev_c)
+        assert table.bufs[ci].gap.bytepos_to_charpos_cached(b) == rev_c
+        if rev_c == 1 { break }
+        rev_c -= 1
+    }
+
+    // Point and narrowing bounds consistency
+    let pt_c = table.bufs[ci].pt_char
+    let pt_b = table.bufs[ci].pt_byte
+    let beg_c = table.bufs[ci].begv_char
+    let beg_b = table.bufs[ci].begv_byte
+    let zv_c = table.bufs[ci].zv_char
+    let zv_b = table.bufs[ci].zv_byte
+    assert beg_c >= 1
+    assert beg_c <= pt_c
+    assert pt_c <= zv_c
+    assert zv_c <= len_c + 1
+    assert table.bufs[ci].gap.charpos_to_bytepos(pt_c) == pt_b
+    assert table.bufs[ci].gap.charpos_to_bytepos(beg_c) == beg_b
+    assert table.bufs[ci].gap.charpos_to_bytepos(zv_c) == zv_b
+
+    // Every attached marker in this buffer satisfies exact charpos <-> bytepos invariant
+    let mcur = table.markers.first_for_buffer(cur)
+    while mcur != editor.marker.MARKER_NONE {
+        let m = table.markers.get(mcur)
+        assert m.alive
+        assert m.buf_id == cur
+        assert m.charpos >= 1 && m.charpos <= len_c + 1
+        assert table.bufs[ci].gap.charpos_to_bytepos(m.charpos) == m.bytepos
+        assert table.bufs[ci].gap.bytepos_to_charpos(m.bytepos) == m.charpos
+        mcur = table.markers.next_marker(mcur)
+    }
+}
+
+priv fn assert_all_bytes(table: editor.buffer.BufferTable, expected: [u8]) {
+    let got: Vec<u8> = match table.buffer_substring_vec(table.point_min(), table.point_max()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new()
+        },
+    }
+    assert bytes_eq(got.view_of(), expected)
+}
+
+// Helper modeling GNU Emacs `save-excursion` + `save-restriction` unwind on error.
+priv fn nested_excursion_error_inner(
+    mut table: editor.buffer.BufferTable,
+    buf1: u32,
+    buf2: u32,
+) -> Result<(), editor.buffer.BufferError> {
+    let outer_se = table.save_excursion_save()
+    let b1_idx = buf1.to_u64()
+    let beg_m = table.markers.alloc(buf1, table.bufs[b1_idx].begv_char, table.bufs[b1_idx].begv_byte, false)
+    let zv_m = table.markers.alloc(buf1, table.bufs[b1_idx].zv_char, table.bufs[b1_idx].zv_byte, true)
+
+    let inner_res = nested_excursion_error_body(mut table, buf1, buf2)
+
+    // Unwind restriction first, then excursion (mirrors Emacs `save-excursion` wrapping `save-restriction`)
+    let bm = table.markers.get(beg_m)
+    let zm = table.markers.get(zv_m)
+    table.markers.free(beg_m)
+    table.markers.free(zv_m)
+    if bm.alive && zm.alive && bm.buf_id == buf1 && zm.buf_id == buf1 && table.is_alive(buf1) {
+        let _ = table.set_buffer(buf1)
+        table.widen()
+        let _ = table.narrow_to_region(bm.charpos, zm.charpos)
+    }
+    table.save_excursion_restore(outer_se)
+    inner_res
+}
+
+priv fn nested_excursion_error_body(
+    mut table: editor.buffer.BufferTable,
+    buf1: u32,
+    buf2: u32,
+) -> Result<(), editor.buffer.BufferError> {
+    table.narrow_to_region(4, 7)?
+    table.set_buffer(buf2)?
+    let _ = table.goto_char(2)
+
+    let inner_se = table.save_excursion_save()
+    let step = nested_excursion_deep_fail(mut table, buf1)
+    table.save_excursion_restore(inner_se)
+    step
+}
+
+priv fn nested_excursion_deep_fail(
+    mut table: editor.buffer.BufferTable,
+    buf1: u32,
+) -> Result<(), editor.buffer.BufferError> {
+    table.set_buffer(buf1)?
+    let _ = table.goto_char(4)
+    // Insert 2 bytes BEFORE outer saved point (5) inside narrowed region -> saved point must shift to 7!
+    table.insert_str("ZZ")?
+    // Trigger an actual BufferError (out-of-range delete) to simulate signal/unwind!
+    table.delete_region(1, 2)
+}
+
+// =========================================================================
+// BAD PATH 1: Mixed ASCII, UTF-8 (2/3/4B), Combining Marks, and Raw Bytes
+// =========================================================================
+
+test "bad: mixed ASCII, UTF-8 (2/3/4B), combining marks, and raw bytes charpos<->bytepos invariant across edits & gap moves" {
+    let table = editor.buffer.BufferTable.new()
+
+    // Payload (13 chars, 25 bytes):
+    //  1: 'A'           (0x41)                1B -> byte 0
+    //  2: 'é'           (0xC3 0xA9)           2B -> byte 1
+    //  3: 'e'           (0x65)                1B -> byte 3
+    //  4: U+0301 comb   (0xCC 0x81)           2B -> byte 4
+    //  5: '中'          (0xE4 0xB8 0xAD)      3B -> byte 6
+    //  6: U+20E3 comb   (0xE2 0x83 0xA3)      3B -> byte 9
+    //  7: '😀'          (0xF0 0x9F 0x98 0x80) 4B -> byte 12
+    //  8: raw 0x80      (0xC0 0x80)           2B -> byte 16
+    //  9: raw 0xFF      (0xC1 0xBF)           2B -> byte 18
+    // 10: orphan 0xFF   (0xFF)                1B -> byte 20
+    // 11: orphan 0x80   (0x80)                1B -> byte 21
+    // 12: trunc 0xE4    (0xE4)                1B -> byte 22
+    // 13: 'Z'           (0x5A)                1B -> byte 23
+    // Wait: check 0xE4 followed by 0x5A (non-cont) -> 1B; total 13 chars, 24 bytes!
+    let payload: [u8; 24] = [
+        0x41,
+        0xC3, 0xA9,
+        0x65,
+        0xCC, 0x81,
+        0xE4, 0xB8, 0xAD,
+        0xE2, 0x83, 0xA3,
+        0xF0, 0x9F, 0x98, 0x80,
+        0xC0, 0x80,
+        0xC1, 0xBF,
+        0xFF,
+        0x80,
+        0xE4,
+        0x5A,
+    ]
+
+    assert table.insert(payload) is .Ok(_)
+    assert table.buffer_size() == 13
+    assert table.point() == 14
+    assert table.point_byte() == 24
+    assert_all_bytes(table, payload)
+    assert_gap_invariant(mut table)
+
+    // Verify ZERO U+FFFD replacement anywhere in raw bytes
+    let raw_back = match table.buffer_substring_vec(1, 14) { .Ok(v) => v, .Err(_) => Vec.new() }
+    assert !contains_fffd(raw_back.view_of())
+    assert bytes_eq(raw_back.view_of(), payload)
+
+    // Move gap across EVERY single logical byte offset (0 -> 24 -> 0 -> mid -> end -> start)
+    // and assert charpos<->bytepos and raw byte integrity after EVERY move!
+    let ci = table.current_buffer().to_u64()
+    for pos in 0..25u64 {
+        table.bufs[ci].gap.move_gap_to(pos)
+        assert_all_bytes(table, payload)
+        assert_gap_invariant(mut table)
+    }
+    let back_pos: u64 = 24
+    while true {
+        table.bufs[ci].gap.move_gap_to(back_pos)
+        assert_all_bytes(table, payload)
+        assert_gap_invariant(mut table)
+        if back_pos == 0 { break }
+        back_pos -= 1
+    }
+
+    // Verify goto-char clamping and exact point_byte at every charpos
+    assert table.goto_char(0) == 1
+    assert table.point_byte() == 0
+    assert table.goto_char(99999) == 14
+    assert table.point_byte() == 24
+    assert table.goto_char(7) == 7
+    assert table.point_byte() == 12 // start of 4-byte emoji 😀
+    assert table.goto_char(8) == 8
+    assert table.point_byte() == 16 // start of Emacs 2-byte raw 0x80
+    assert table.goto_char(10) == 10
+    assert table.point_byte() == 20 // start of orphan 0xFF
+
+    // Insert at start (pos 1): 2-byte Cyrillic 'Ж' (0xD0 0x96)
+    let _ = table.goto_char(1)
+    let cyr: [u8; 2] = [0xD0, 0x96]
+    assert table.insert(cyr) is .Ok(_)
+    assert table.buffer_size() == 14
+    assert table.point() == 2
+    assert table.point_byte() == 2
+    assert_gap_invariant(mut table)
+
+    // Insert in middle between '中' (now char 6) and U+20E3 combining mark (now char 7): raw 0xC0 0xBF + ASCII '!'
+    let _ = table.goto_char(7)
+    let mid_ins: [u8; 3] = [0xC0, 0xBF, 0x21]
+    assert table.insert(mid_ins) is .Ok(_)
+    assert table.buffer_size() == 16
+    assert_gap_invariant(mut table)
+
+    // Insert at end (EOF): 4-byte '𐐷' (0xF0 0x90 0x90 0xB7) + orphan 0xFE
+    let _ = table.goto_char(table.point_max())
+    let tail_ins: [u8; 5] = [0xF0, 0x90, 0x90, 0xB7, 0xFE]
+    assert table.insert(tail_ins) is .Ok(_)
+    assert table.buffer_size() == 18
+    assert_gap_invariant(mut table)
+
+    // Delete combining mark U+0301 alone (now at char 5 -> [5, 6))
+    assert table.delete_region(5, 6) is .Ok(_)
+    assert table.buffer_size() == 17
+    assert_gap_invariant(mut table)
+
+    // Delete spanning 4-byte emoji + Emacs raw bytes using REVERSED args (end, start)!
+    assert table.delete_region(12, 9) is .Ok(_)
+    assert table.buffer_size() == 14
+    assert_gap_invariant(mut table)
+
+    // Delete from start across Cyrillic + ASCII + 'é'
+    assert table.delete_region(1, 4) is .Ok(_)
+    assert table.buffer_size() == 11
+    assert_gap_invariant(mut table)
+
+    // Stress gap growth beyond DEFAULT_GAP_SIZE (2048 bytes) with mixed UTF-8 + raw bytes
+    let chunk: [u8; 10] = [0x61, 0xC3, 0xA9, 0xE4, 0xB8, 0xAD, 0xF0, 0x9F, 0x98, 0x80]
+    let _ = table.goto_char(1)
+    for _ in 0..120 {
+        assert table.insert(chunk) is .Ok(_)
+    }
+    let _ = table.goto_char(table.point_max())
+    for _ in 0..120 {
+        assert table.insert(chunk) is .Ok(_)
+    }
+    // Insert 40 chunks right in the middle to exercise gap-grow with non-empty post-gap tail!
+    let _ = table.goto_char(table.buffer_size() / 2)
+    for _ in 0..40 {
+        assert table.insert(chunk) is .Ok(_)
+    }
+    assert table.bufs[ci].gap.len_bytes() > editor.gap.DEFAULT_GAP_SIZE
+    assert table.buffer_size() == 11 + 280 * 4
+    // Spot-check round-trip & interior bytes on large buffer
+    let mid_c = table.buffer_size() / 2
+    let mid_b = table.bufs[ci].gap.charpos_to_bytepos_cached(mid_c)
+    assert table.bufs[ci].gap.bytepos_to_charpos_cached(mid_b) == mid_c
+    let end_c = table.buffer_size() + 1
+    assert table.bufs[ci].gap.charpos_to_bytepos(end_c) == table.bufs[ci].gap.len_bytes()
+    assert table.bufs[ci].gap.bytepos_to_charpos(table.bufs[ci].gap.len_bytes()) == end_c
+}
+
+test "bad: unibyte vs multibyte buffer conversion (set-buffer-multibyte) & runtime string-as-unibyte/multibyte parity" {
+    // 1. BufferTable set-buffer-multibyte round-trip without losing a single raw byte
+    let table = editor.buffer.BufferTable.new()
+    let raw_mix: [u8; 14] = [
+        0x41,                   // 'A' (1B)
+        0xC3, 0xA9,             // 'é' (2B)
+        0xE4, 0xB8, 0xAD,       // '中' (3B)
+        0xF0, 0x9F, 0x98, 0x80, // '😀' (4B)
+        0xC0, 0x80,             // Emacs raw 0x80 (2B)
+        0xFF,                   // orphan raw 0xFF (1B)
+        0x5A,                   // 'Z' (1B)
+    ]
+    assert table.insert(raw_mix) is .Ok(_)
+    assert table.buffer_size() == 7
+    let cur = table.current_buffer()
+    let _ = table.goto_char(4) // start of '😀' at byte 6
+    assert table.point_byte() == 6
+
+    let m_zh = match table.create_marker(cur, 3, false) { .Ok(id) => id, .Err(_) => 0 }
+    let m_raw = match table.create_marker(cur, 5, true) { .Ok(id) => id, .Err(_) => 0 }
+    assert table.markers.bytepos(m_zh) == 3
+    assert table.markers.bytepos(m_raw) == 10
+
+    // Convert multibyte -> unibyte: raw bytes preserved 100%, every byte becomes 1 char!
+    table.set_buffer_multibyte(false)
+    assert table.buffer_size() == 14
+    assert table.point() == 7 // byte 6 -> char 7 in unibyte
+    assert table.point_byte() == 6
+    assert table.point_max() == 15
+    assert table.markers.charpos(m_zh) == 4 && table.markers.bytepos(m_zh) == 3
+    assert table.markers.charpos(m_raw) == 11 && table.markers.bytepos(m_raw) == 10
+    assert_all_bytes(table, raw_mix)
+    assert_gap_invariant(mut table)
+
+    // Convert unibyte -> multibyte: exact charpos restored for point, zv, and all markers!
+    table.set_buffer_multibyte(true)
+    assert table.buffer_size() == 7
+    assert table.point() == 4
+    assert table.point_byte() == 6
+    assert table.point_max() == 8
+    assert table.markers.charpos(m_zh) == 3 && table.markers.bytepos(m_zh) == 3
+    assert table.markers.charpos(m_raw) == 5 && table.markers.bytepos(m_raw) == 10
+    assert_all_bytes(table, raw_mix)
+    assert_gap_invariant(mut table)
+
+    // Dedicated unibyte buffer creation & raw byte editing (0x00..0xFF)
+    let uni_id = table.get_buffer_create_with_multibyte("*uni-raw*", false)
+    assert table.set_buffer(uni_id) is .Ok(_)
+    let all_raw: [u8; 8] = [0x00, 0x7F, 0x80, 0xC0, 0xC1, 0xE0, 0xFE, 0xFF]
+    assert table.insert(all_raw) is .Ok(_)
+    assert table.buffer_size() == 8
+    assert table.point() == 9
+    assert table.point_byte() == 8
+    assert_all_bytes(table, all_raw)
+    assert_gap_invariant(mut table)
+    assert table.delete_region(3, 6) is .Ok(_) // removes 0x80, 0xC0, 0xC1
+    assert table.buffer_size() == 5
+    let after_del: [u8; 5] = [0x00, 0x7F, 0xE0, 0xFE, 0xFF]
+    assert_all_bytes(table, after_del)
+    assert_gap_invariant(mut table)
+
+    // 2. Runtime Elisp `string-as-unibyte` / `string-as-multibyte` parity check
+    provide { std.sys.Fs.Empty } {
+        let vm = runtime.gc.Vm.new(65536)
+        let r = runtime.eval.eval_str(
+            mut vm,
+            "(let* ((s \"Aé中😀\") (u (string-as-unibyte s)) (m (string-as-multibyte u))) (list (length s) (length u) (length m) (multibyte-string-p s) (multibyte-string-p u) (multibyte-string-p m) (equal s m)))",
+        )
+        assert match r {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(4 10 4 t nil t t)",
+            _ => false,
+        }
+        // Raw bytes in unibyte string survive string-as-multibyte -> string-as-unibyte without U+FFFD
+        let r2 = runtime.eval.eval_str(
+            mut vm,
+            "(let* ((u (string-as-unibyte \"\\200\\377A\")) (m (string-as-multibyte u)) (u2 (string-as-unibyte m))) (list (length u) (aref u 0) (aref u 1) (aref u 2) (equal u u2)))",
+        )
+        assert match r2 {
+            .Ok(v) => runtime.printer.prin1_to_str(vm, v) == "(3 128 255 65 t)",
+            _ => false,
+        }
+    }
+}
+
+// =========================================================================
+// BAD PATH 2: Markers (insertion-type nil vs t), delete-region & kill-buffer
+// =========================================================================
+
+test "bad: markers with insertion-type nil vs t at edit point, insert-before-markers, delete-region clamping, and kill-buffer detachment" {
+    let table = editor.buffer.BufferTable.new()
+    let b1 = table.get_buffer_create("*m-primary*")
+    let b2 = table.get_buffer_create("*m-other*")
+
+    assert table.set_buffer(b2) is .Ok(_)
+    assert table.insert_str("hello") is .Ok(_)
+    let m_other = match table.create_marker(b2, 3, true) { .Ok(id) => id, .Err(_) => 0 }
+
+    assert table.set_buffer(b1) is .Ok(_)
+    // "Aé中😀Z" -> 5 chars, 11 bytes: A(0), é(1..3), 中(3..6), 😀(6..10), Z(10..11)
+    assert table.insert_str("Aé中😀Z") is .Ok(_)
+    assert table.buffer_size() == 5
+
+    let m_before = match table.create_marker(b1, 2, false) { .Ok(id) => id, .Err(_) => 0 }
+    let m_nil = match table.create_marker(b1, 3, false) { .Ok(id) => id, .Err(_) => 0 }
+    let m_t = match table.create_marker(b1, 3, true) { .Ok(id) => id, .Err(_) => 0 }
+    let m_after = match table.create_marker(b1, 5, false) { .Ok(id) => id, .Err(_) => 0 }
+    assert !table.markers.insertion_type(m_nil)
+    assert table.markers.insertion_type(m_t)
+    assert table.markers.buffer_marker_count(b1) == 4
+    assert table.markers.buffer_marker_count(b2) == 1
+
+    // 1. Insert at EXACT marker position (char 3, byte 3): "Ж!" (2 chars, 3 bytes)
+    let _ = table.goto_char(3)
+    assert table.insert_str("Ж!") is .Ok(_)
+    // m_before (char 2 < 3): unchanged
+    assert table.markers.charpos(m_before) == 2 && table.markers.bytepos(m_before) == 1
+    // m_nil (insertion-type nil at exact edit point): stays BEFORE inserted text!
+    assert table.markers.charpos(m_nil) == 3 && table.markers.bytepos(m_nil) == 3
+    // m_t (insertion-type t at exact edit point): advances AFTER inserted text!
+    assert table.markers.charpos(m_t) == 5 && table.markers.bytepos(m_t) == 6
+    // m_after (char 5 > 3): advances by (+2 chars, +3 bytes)
+    assert table.markers.charpos(m_after) == 7 && table.markers.bytepos(m_after) == 13
+    // m_other in b2: completely untouched!
+    assert table.markers.buf_id(m_other) == b2 && table.markers.charpos(m_other) == 3
+    assert_gap_invariant(mut table)
+
+    // 2. insert_before_markers at exact m_nil position (char 3): advances EVEN insertion-type nil!
+    let _ = table.goto_char(3)
+    assert table.insert_before_markers(b"X") is .Ok(_)
+    assert table.markers.charpos(m_nil) == 4 && table.markers.bytepos(m_nil) == 4
+    assert table.markers.charpos(m_t) == 6 && table.markers.bytepos(m_t) == 7
+    assert table.markers.charpos(m_after) == 8 && table.markers.bytepos(m_after) == 14
+    assert_gap_invariant(mut table)
+
+    // 3. Toggle insertion_type dynamically (`nil -> t -> nil`)
+    table.markers.set_insertion_type(m_nil, true)
+    assert table.markers.insertion_type(m_nil)
+    let _ = table.goto_char(4)
+    assert table.insert_str("Y") is .Ok(_)
+    assert table.markers.charpos(m_nil) == 5 && table.markers.bytepos(m_nil) == 5
+    table.markers.set_insertion_type(m_nil, false)
+    assert !table.markers.insertion_type(m_nil)
+
+    // 4. delete_region spanning markers: [2, 8)
+    // m_before at 2 (exact start): stays at 2
+    // m_nil at 5 (strictly inside): clamps to 2
+    // m_t at 7 (strictly inside): clamps to 2
+    // m_after at 9 (strictly after 8): shifts left by 6 chars -> 3
+    let m_at_end = match table.create_marker(b1, 8, true) { .Ok(id) => id, .Err(_) => 0 }
+    assert table.delete_region(2, 8) is .Ok(_)
+    assert table.markers.charpos(m_before) == 2 && table.markers.bytepos(m_before) == 1
+    assert table.markers.charpos(m_nil) == 2 && table.markers.bytepos(m_nil) == 1
+    assert table.markers.charpos(m_t) == 2 && table.markers.bytepos(m_t) == 1
+    assert table.markers.charpos(m_at_end) == 2 && table.markers.bytepos(m_at_end) == 1
+    assert table.markers.charpos(m_after) == 3
+    assert_gap_invariant(mut table)
+
+    // 5. Relocate marker across buffers via set_marker and detach via MARKER_NO_BUF
+    assert table.set_marker(m_at_end, b2, 4) is .Ok(_)
+    assert table.markers.buf_id(m_at_end) == b2 && table.markers.charpos(m_at_end) == 4
+    assert table.markers.buffer_marker_count(b1) == 4
+    assert table.markers.buffer_marker_count(b2) == 2
+    assert table.set_marker(m_at_end, editor.marker.MARKER_NO_BUF, 0) is .Ok(_)
+    assert !table.markers.is_attached(m_at_end)
+    assert table.markers.buf_id(m_at_end) == editor.marker.MARKER_NO_BUF
+    assert table.markers.buffer_marker_count(b2) == 1
+    table.markers.free(m_at_end)
+
+    // 6. Read-only & out-of-range edits reject cleanly without mutating buffer or markers
+    table.set_read_only(true)
+    assert match table.insert_str("NO") {
+        .Err(e) => e.condition() == "buffer-read-only",
+        _ => false,
+    }
+    assert match table.delete_region(1, 2) {
+        .Err(e) => e.condition() == "buffer-read-only",
+        _ => false,
+    }
+    table.set_read_only(false)
+    assert match table.delete_region(0, 2) {
+        .Err(e) => e.condition() == "args-out-of-range",
+        _ => false,
+    }
+    assert match table.delete_region(1, 999) {
+        .Err(e) => e.condition() == "args-out-of-range",
+        _ => false,
+    }
+    assert table.markers.charpos(m_after) == 3
+
+    // 7. kill_buffer detaches ALL markers in b1 (no UAF/dangling), leaves b2 intact, and dead buffer stays dead!
+    assert table.kill_buffer(b1)
+    assert !table.kill_buffer(b1) // idempotent on already-killed buffer
+    assert !table.is_alive(b1)
+    assert table.buffer_name(b1) is .None
+    assert table.get_buffer("*m-primary*") is .None
+    assert table.current_buffer() != b1
+
+    // All markers formerly in b1 are detached cleanly
+    assert table.markers.buf_id(m_before) == editor.marker.MARKER_NO_BUF
+    assert table.markers.buf_id(m_nil) == editor.marker.MARKER_NO_BUF
+    assert table.markers.buf_id(m_t) == editor.marker.MARKER_NO_BUF
+    assert table.markers.buf_id(m_after) == editor.marker.MARKER_NO_BUF
+    assert !table.markers.is_attached(m_before)
+    assert !table.markers.is_attached(m_nil)
+    assert !table.markers.is_attached(m_t)
+    assert !table.markers.is_attached(m_after)
+    assert table.markers.charpos(m_nil) == 0 && table.markers.bytepos(m_nil) == 0
+    assert table.markers.buffer_marker_count(b1) == 0
+
+    // Dead buffer cannot be selected or targeted by markers
+    assert match table.set_buffer(b1) {
+        .Err(.DeadBuffer { id }) => id == b1,
+        _ => false,
+    }
+    assert match table.create_marker(b1, 1, false) {
+        .Err(.DeadBuffer { id }) => id == b1,
+        _ => false,
+    }
+    assert match table.set_marker(m_nil, b1, 1) {
+        .Err(.DeadBuffer { id }) => id == b1,
+        _ => false,
+    }
+
+    // Re-creating a buffer with the same name allocates a NEW live ID (never resurrects dead b1)
+    let b1_new = table.get_buffer_create("*m-primary*")
+    assert b1_new != b1
+    assert table.is_alive(b1_new)
+    assert !table.is_alive(b1)
+
+    // b2 and its marker m_other remain completely intact
+    assert table.is_alive(b2)
+    assert table.markers.buf_id(m_other) == b2
+    assert table.markers.charpos(m_other) == 3
+
+    // Killing ALL buffers leaves current_buffer == BUF_NONE and edit calls return NoBuffer
+    let scratch = table.get_buffer("*scratch*") ?? editor.buffer.BUF_NONE
+    if scratch != editor.buffer.BUF_NONE {
+        let _ = table.kill_buffer(scratch)
+    }
+    let _ = table.kill_buffer(b2)
+    let _ = table.kill_buffer(b1_new)
+    assert table.current_buffer() == editor.buffer.BUF_NONE
+    assert match table.insert_str("x") {
+        .Err(.NoBuffer) => true,
+        _ => false,
+    }
+    assert match table.delete_region(1, 1) {
+        .Err(.NoBuffer) => true,
+        _ => false,
+    }
+    assert match table.narrow_to_region(1, 1) {
+        .Err(.NoBuffer) => true,
+        _ => false,
+    }
+}
+
+// =========================================================================
+// BAD PATH 3: Nested save-excursion + narrowing with error/unwind & killed buffer
+// =========================================================================
+
+test "bad: nested save-excursion + narrowing (narrow-to-region / widen) with simulated error/unwind & killed buffer" {
+    let table = editor.buffer.BufferTable.new()
+    let b1 = table.get_buffer_create("*se-buf1*")
+    let b2 = table.get_buffer_create("*se-buf2*")
+
+    assert table.set_buffer(b2) is .Ok(_)
+    assert table.insert_str("0123456789") is .Ok(_)
+
+    assert table.set_buffer(b1) is .Ok(_)
+    assert table.insert_str("abcdefghij") is .Ok(_)
+    let _ = table.goto_char(5)
+    assert table.narrow_to_region(3, 9) is .Ok(_)
+    assert table.point_min() == 3
+    assert table.point_max() == 9
+    assert table.point() == 5
+
+    // Verify narrowing clamps goto_char and rejects out-of-bounds edits/substrings
+    assert table.goto_char(1) == 3
+    assert table.goto_char(99) == 9
+    let _ = table.goto_char(5)
+    assert match table.delete_region(1, 4) {
+        .Err(.ArgsOutOfRange { .. }) => true,
+        _ => false,
+    }
+    assert match table.buffer_substring_vec(1, 5) {
+        .Err(.ArgsOutOfRange { .. }) => true,
+        _ => false,
+    }
+
+    // 1. Nested save-excursion + narrowing with inner edit before saved point + simulated error unwind!
+    let res = nested_excursion_error_inner(mut table, b1, b2)
+    assert match res {
+        .Err(.ArgsOutOfRange { .. }) => true,
+        _ => false,
+    }
+    // Current buffer, tracked point (5 + 2 = 7), AND narrowed bounds [3, 11] restored cleanly!
+    assert table.current_buffer() == b1
+    assert table.point() == 7
+    assert table.point_min() == 3
+    assert table.point_max() == 11
+    // Zero leaked excursion/restriction markers!
+    assert table.markers.buffer_marker_count(b1) == 0
+    assert table.markers.buffer_marker_count(b2) == 0
+    assert_gap_invariant(mut table)
+
+    // 2. Insert at EXACT saved point inside save-excursion: restores BEFORE inserted text (insertion_type == false)
+    table.widen()
+    assert table.point_min() == 1
+    assert table.point_max() == 13
+    let _ = table.goto_char(4)
+    let st_exact = table.save_excursion_save()
+    assert table.insert_str("QQQ") is .Ok(_)
+    assert table.point() == 7
+    table.save_excursion_restore(st_exact)
+    assert table.current_buffer() == b1
+    assert table.point() == 4
+    assert table.markers.buffer_marker_count(b1) == 0
+
+    // 3. Narrowing after save_excursion_save so saved point falls OUTSIDE [begv, zv]: restore clamps to [begv, zv]!
+    let _ = table.goto_char(2)
+    let st_clamp = table.save_excursion_save()
+    assert table.narrow_to_region(5, 10) is .Ok(_)
+    assert table.set_buffer(b2) is .Ok(_)
+    table.save_excursion_restore(st_clamp)
+    assert table.current_buffer() == b1
+    assert table.point() == 5 // clamped up to begv = 5
+    table.widen()
+
+    let _ = table.goto_char(14)
+    let st_clamp_hi = table.save_excursion_save()
+    assert table.narrow_to_region(3, 8) is .Ok(_)
+    table.save_excursion_restore(st_clamp_hi)
+    assert table.point() == 8 // clamped down to zv = 8
+    table.widen()
+
+    // 4. Saved buffer killed before save_excursion_restore: safe no-op, does NOT switch to dead buffer!
+    let b_tmp = table.get_buffer_create("*se-kill-me*")
+    assert table.set_buffer(b_tmp) is .Ok(_)
+    assert table.insert_str("ephemeral") is .Ok(_)
+    let _ = table.goto_char(4)
+    let st_dead = table.save_excursion_save()
+    assert table.set_buffer(b2) is .Ok(_)
+    let _ = table.goto_char(6)
+    assert table.kill_buffer(b_tmp)
+    table.save_excursion_restore(st_dead)
+    assert table.current_buffer() == b2
+    assert table.point() == 6
+    assert !table.is_alive(b_tmp)
+    assert table.markers.buffer_marker_count(b_tmp) == 0
+
+    // 5. Out-of-range narrow_to_region rejected cleanly
+    assert match table.narrow_to_region(0, 3) {
+        .Err(.ArgsOutOfRange { .. }) => true,
+        _ => false,
+    }
+    assert match table.narrow_to_region(1, 999) {
+        .Err(.ArgsOutOfRange { .. }) => true,
+        _ => false,
+    }
+}
+
+// =========================================================================
+// HAPPY PATH: Full Buffer Lifecycle, Editing, Navigation, forward-line & Cache
+// =========================================================================
+
+test "happy: full buffer lifecycle, editing, temp-buffer pattern, and forward-line (pos/neg/0/EOF/empty/narrowed/cached)" {
+    // 1. BufferTable.empty() vs BufferTable.new() lifecycle
+    let empty_t = editor.buffer.BufferTable.empty()
+    assert empty_t.current_buffer() == editor.buffer.BUF_NONE
+    let first_id = empty_t.get_buffer_create("*first*")
+    assert empty_t.current_buffer() == first_id
+    let second_id = empty_t.get_buffer_create("*second*")
+    // Creating a second buffer does NOT switch current_buffer (1:1 with Emacs)
+    assert empty_t.current_buffer() == first_id
+    assert empty_t.get_buffer_create("*second*") == second_id
+    assert match empty_t.get_buffer("*second*") { .Some(id) => id == second_id, .None => false }
+    assert match empty_t.buffer_name(second_id) { .Some(n) => n == "*second*", .None => false }
+
+    // 2. Default "*scratch*" + temp-buffer pattern (save-excursion + create + edit + substring + kill)
+    let table = editor.buffer.BufferTable.new()
+    let scratch = table.current_buffer()
+    assert match table.buffer_name(scratch) { .Some(n) => n == "*scratch*", .None => false }
+    assert table.point() == 1 && table.point_min() == 1 && table.point_max() == 1 && table.buffer_size() == 0
+    assert table.insert_str("scratch-body") is .Ok(_)
+    let _ = table.goto_char(8)
+
+    let se = table.save_excursion_save()
+    let tmp = table.get_buffer_create(" *temp-happy*")
+    assert table.set_buffer(tmp) is .Ok(_)
+    assert table.insert_str("temp-αβ-data") is .Ok(_)
+    let tmp_out = match table.buffer_substring_vec(6, 8) { .Ok(v) => v, .Err(_) => Vec.new() }
+    let expect_ab: [u8; 4] = [0xCE, 0xB1, 0xCE, 0xB2] // "αβ"
+    assert bytes_eq(tmp_out.view_of(), expect_ab)
+    assert table.kill_buffer(tmp)
+    table.save_excursion_restore(se)
+    assert table.current_buffer() == scratch
+    assert table.point() == 8
+
+    // 3. forward-line on empty buffer
+    let fl_buf = table.get_buffer_create("*fl-test*")
+    assert table.set_buffer(fl_buf) is .Ok(_)
+    assert table.forward_line(0) == 0 && table.point() == 1
+    assert table.forward_line(1) == 1 && table.point() == 1
+    assert table.forward_line(-1) == -1 && table.point() == 1
+
+    // 4. forward-line on buffer WITHOUT trailing newline: "abc\ndef\nghi"
+    assert table.insert_str("abc\ndef\nghi") is .Ok(_)
+    let _ = table.goto_char(1)
+    assert table.forward_line(1) == 0 && table.point() == 5
+    let _ = table.goto_char(7) // mid line 2 ('f')
+    assert table.forward_line(0) == 0 && table.point() == 5 // beginning-of-line
+    assert table.forward_line(2) == 0 && table.point() == 12 // non-empty final line counts as 1!
+    assert table.forward_line(1) == 1 && table.point() == 12 // already at EOF
+    assert table.forward_line(-1) == 0 && table.point() == 5 // back to line 2 BOL
+    assert table.forward_line(-5) == -4 && table.point() == 1 // hits BOB with -4 remaining
+
+    // 5. forward-line on buffer WITH trailing newline: "abc\ndef\n"
+    assert table.delete_region(table.point_min(), table.point_max()) is .Ok(_)
+    assert table.insert_str("abc\ndef\n") is .Ok(_)
+    let _ = table.goto_char(1)
+    assert table.forward_line(2) == 0 && table.point() == 9
+    let _ = table.goto_char(1)
+    assert table.forward_line(3) == 1 && table.point() == 9
+    assert table.forward_line(-1) == 0 && table.point() == 5
+
+    // 6. forward-line on empty lines "\n\n\n"
+    assert table.delete_region(table.point_min(), table.point_max()) is .Ok(_)
+    assert table.insert_str("\n\n\n") is .Ok(_)
+    let _ = table.goto_char(1)
+    assert table.forward_line(1) == 0 && table.point() == 2
+    assert table.forward_line(1) == 0 && table.point() == 3
+    assert table.forward_line(5) == 4 && table.point() == 4
+    assert table.forward_line(-2) == 0 && table.point() == 2
+
+    // 7. forward-line on multibyte lines + point_byte exactness
+    assert table.delete_region(table.point_min(), table.point_max()) is .Ok(_)
+    assert table.insert_str("αβ\n中😀\nγ\n") is .Ok(_)
+    // line 1: "αβ\n" (3 chars, 5 bytes) -> line 2 starts at char 4, byte 5
+    // line 2: "中😀\n" (3 chars, 8 bytes) -> line 3 starts at char 7, byte 13
+    // line 3: "γ\n" (2 chars, 3 bytes) -> EOF at char 9, byte 16
+    let _ = table.goto_char(1)
+    assert table.forward_line(1) == 0 && table.point() == 4 && table.point_byte() == 5
+    assert table.forward_line(1) == 0 && table.point() == 7 && table.point_byte() == 13
+    assert table.forward_line(0) == 0 && table.point() == 7 && table.point_byte() == 13
+    assert table.forward_line(-1) == 0 && table.point() == 4 && table.point_byte() == 5
+    assert_gap_invariant(mut table)
+
+    // 8. Narrowed forward-line stays strictly inside [begv, zv]
+    assert table.delete_region(table.point_min(), table.point_max()) is .Ok(_)
+    assert table.insert_str("aa\nbb\ncc\ndd\n") is .Ok(_)
+    assert table.narrow_to_region(4, 9) is .Ok(_) // "bb\ncc"
+    let _ = table.goto_char(4)
+    assert table.forward_line(1) == 0 && table.point() == 7
+    assert table.forward_line(2) == 1 && table.point() == 9
+    assert table.forward_line(-5) == -4 && table.point() == 4
+    table.widen()
+
+    // 9. Large 100-line buffer exercising SIMD line-start cache (n >= 32) & cache invalidation on edit
+    let big = table.get_buffer_create("*fl-big*")
+    assert table.set_buffer(big) is .Ok(_)
+    for i in 0..100u64 {
+        assert table.insert_str("L-${i}\n") is .Ok(_)
+    }
+    let _ = table.goto_char(1)
+    assert table.forward_line(50) == 0
+    let p50 = table.point()
+    assert table.bufs[big.to_u64()].gap.line_cache_valid
+    assert table.forward_line(1) == 0
+    assert table.forward_line(-1) == 0 && table.point() == p50
+    assert table.forward_line(-40) == 0
+    assert table.forward_line(-20) == -10 && table.point() == 1
+    // Edit invalidates line cache cleanly and subsequent forward_line sees new newline!
+    let _ = table.goto_char(1)
+    assert table.insert_str("EXTRA\n") is .Ok(_)
+    assert !table.bufs[big.to_u64()].gap.line_cache_valid
+    let _ = table.goto_char(1)
+    assert table.forward_line(1) == 0 && table.point() == 7
+    assert table.forward_line(50) == 0 && table.point() == p50 + 6
+}
+
+// =========================================================================
+// DIFFERENTIAL PARITY: 1:1 Comparison Against Frozen GNU Emacs 32.0.50 Oracle
+// =========================================================================
+
+test "parity: differential verification against frozen GNU Emacs 32.0.50 oracle (multibyte, markers, save-excursion, narrowing, forward-line)" {
+    provide { std.sys.Host } {
+        // 1. Multibyte + combining mark char positions, delete-region, buffer-substring
+        let em1 = run_emacs(
+            "(with-temp-buffer (insert \"Aé\") (insert (string ?e #x0301)) (insert \"中😀Z\") (let ((pmax (point-max)) (sz (buffer-size)) (p3 (progn (goto-char 3) (point)))) (delete-region 3 5) (princ (format \"%d %d %d %d %d %s\" pmax sz p3 (point-max) (point) (buffer-substring (point-min) (point-max))))))",
+        )
+        assert em1.code == 0
+
+        let t1 = editor.buffer.BufferTable.new()
+        let comb_e: [u8; 3] = [0x65, 0xCC, 0x81]
+        assert t1.insert_str("Aé") is .Ok(_)
+        assert t1.insert(comb_e) is .Ok(_)
+        assert t1.insert_str("中😀Z") is .Ok(_)
+        let pmax1 = t1.point_max()
+        let sz1 = t1.buffer_size()
+        let p3_1 = t1.goto_char(3)
+        assert t1.delete_region(3, 5) is .Ok(_)
+        let after_vec = match t1.buffer_substring_vec(t1.point_min(), t1.point_max()) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new(),
+        }
+        let after_str = std.text.from_utf8_slice(after_vec.view_of())?
+        let bm1 = "${pmax1} ${sz1} ${p3_1} ${t1.point_max()} ${t1.point()} ${after_str}"
+        assert bm1 == em1.stdout
+
+        // 2. Markers (insertion-type nil vs t, insert-before-markers, delete-region, kill-buffer)
+        let em2 = run_emacs(
+            "(let ((b1 (get-buffer-create \"*t13-m1*\")) (b2 (get-buffer-create \"*t13-m2*\"))) (set-buffer b2) (insert \"hello\") (let ((m-other (copy-marker 3 t))) (set-buffer b1) (insert \"Aé中😀Z\") (let ((m-nil (copy-marker 3 nil)) (m-t (copy-marker 3 t)) (m-after (copy-marker 5 nil))) (goto-char 3) (insert \"Ж!\") (let ((r1 (list (marker-position m-nil) (marker-position m-t) (marker-position m-after)))) (goto-char 3) (insert-before-markers \"X\") (let ((r2 (list (marker-position m-nil) (marker-position m-t) (marker-position m-after)))) (delete-region 2 7) (let ((r3 (list (marker-position m-nil) (marker-position m-t) (marker-position m-after)))) (kill-buffer b1) (princ (format \"%S %S %S %S %S\" r1 r2 r3 (list (marker-buffer m-nil) (marker-buffer m-t) (marker-buffer m-after)) (list (eq (marker-buffer m-other) b2) (marker-position m-other))))))))))",
+        )
+        assert em2.code == 0
+
+        let t2 = editor.buffer.BufferTable.new()
+        let b1 = t2.get_buffer_create("*t13-m1*")
+        let b2 = t2.get_buffer_create("*t13-m2*")
+        assert t2.set_buffer(b2) is .Ok(_)
+        assert t2.insert_str("hello") is .Ok(_)
+        let m_other = match t2.create_marker(b2, 3, true) { .Ok(id) => id, .Err(_) => 0 }
+        assert t2.set_buffer(b1) is .Ok(_)
+        assert t2.insert_str("Aé中😀Z") is .Ok(_)
+        let m_nil = match t2.create_marker(b1, 3, false) { .Ok(id) => id, .Err(_) => 0 }
+        let m_t = match t2.create_marker(b1, 3, true) { .Ok(id) => id, .Err(_) => 0 }
+        let m_after = match t2.create_marker(b1, 5, false) { .Ok(id) => id, .Err(_) => 0 }
+        let _ = t2.goto_char(3)
+        assert t2.insert_str("Ж!") is .Ok(_)
+        let r1_s = "(${t2.markers.charpos(m_nil)} ${t2.markers.charpos(m_t)} ${t2.markers.charpos(m_after)})"
+        let _ = t2.goto_char(3)
+        assert t2.insert_before_markers(b"X") is .Ok(_)
+        let r2_s = "(${t2.markers.charpos(m_nil)} ${t2.markers.charpos(m_t)} ${t2.markers.charpos(m_after)})"
+        assert t2.delete_region(2, 7) is .Ok(_)
+        let r3_s = "(${t2.markers.charpos(m_nil)} ${t2.markers.charpos(m_t)} ${t2.markers.charpos(m_after)})"
+        assert t2.kill_buffer(b1)
+        let dead_s = if !t2.markers.is_attached(m_nil) && !t2.markers.is_attached(m_t) && !t2.markers.is_attached(m_after) {
+            "(nil nil nil)"
+        } else {
+            "ERR"
+        }
+        let other_ok = if t2.markers.buf_id(m_other) == b2 { "t" } else { "nil" }
+        let bm2 = "${r1_s} ${r2_s} ${r3_s} ${dead_s} (${other_ok} ${t2.markers.charpos(m_other)})"
+        assert bm2 == em2.stdout
+
+        // 3. Nested save-excursion + narrowing + edit before saved point + error unwind
+        let em3 = run_emacs(
+            "(let ((b1 (get-buffer-create \"*t13-se1*\")) (b2 (get-buffer-create \"*t13-se2*\"))) (set-buffer b2) (insert \"0123456789\") (set-buffer b1) (insert \"abcdefghij\") (goto-char 5) (narrow-to-region 3 9) (condition-case nil (save-excursion (save-restriction (narrow-to-region 4 7) (set-buffer b2) (goto-char 2) (save-excursion (set-buffer b1) (goto-char 4) (insert \"ZZ\") (signal 'error '(\"boom\"))))) (error nil)) (princ (format \"%s %d %d %d\" (buffer-name) (point) (point-min) (point-max))))",
+        )
+        assert em3.code == 0
+
+        let t3 = editor.buffer.BufferTable.new()
+        let sb1 = t3.get_buffer_create("*t13-se1*")
+        let sb2 = t3.get_buffer_create("*t13-se2*")
+        assert t3.set_buffer(sb2) is .Ok(_)
+        assert t3.insert_str("0123456789") is .Ok(_)
+        assert t3.set_buffer(sb1) is .Ok(_)
+        assert t3.insert_str("abcdefghij") is .Ok(_)
+        let _ = t3.goto_char(5)
+        assert t3.narrow_to_region(3, 9) is .Ok(_)
+        assert nested_excursion_error_inner(mut t3, sb1, sb2) is .Err(_)
+        let cur_name = t3.buffer_name(t3.current_buffer()) ?? ""
+        let bm3 = "${cur_name} ${t3.point()} ${t3.point_min()} ${t3.point_max()}"
+        assert bm3 == em3.stdout
+
+        // 4. forward-line edge matrix (no trailing NL, trailing NL, empty lines)
+        let em4 = run_emacs(
+            "(let ((res nil)) (with-temp-buffer (insert \"abc\\ndef\\nghi\") (goto-char 1) (push (list (forward-line 1) (point)) res) (goto-char 7) (push (list (forward-line 0) (point)) res) (push (list (forward-line 2) (point)) res) (push (list (forward-line 1) (point)) res) (push (list (forward-line -1) (point)) res) (push (list (forward-line -5) (point)) res)) (with-temp-buffer (insert \"abc\\ndef\\n\") (goto-char 1) (push (list (forward-line 2) (point)) res) (goto-char 1) (push (list (forward-line 3) (point)) res) (push (list (forward-line -1) (point)) res)) (with-temp-buffer (insert \"\\n\\n\\n\") (goto-char 1) (push (list (forward-line 2) (point)) res) (push (list (forward-line 5) (point)) res)) (princ (format \"%S\" (nreverse res))))",
+        )
+        assert em4.code == 0
+
+        let t4 = editor.buffer.BufferTable.new()
+        assert t4.insert_str("abc\ndef\nghi") is .Ok(_)
+        let _ = t4.goto_char(1)
+        let f1 = t4.forward_line(1)
+        let p1 = t4.point()
+        let _ = t4.goto_char(7)
+        let f2 = t4.forward_line(0)
+        let p2 = t4.point()
+        let f3 = t4.forward_line(2)
+        let p3 = t4.point()
+        let f4 = t4.forward_line(1)
+        let p4 = t4.point()
+        let f5 = t4.forward_line(-1)
+        let p5 = t4.point()
+        let f6 = t4.forward_line(-5)
+        let p6 = t4.point()
+
+        let b4_2 = t4.get_buffer_create("*fl-nl*")
+        assert t4.set_buffer(b4_2) is .Ok(_)
+        assert t4.insert_str("abc\ndef\n") is .Ok(_)
+        let _ = t4.goto_char(1)
+        let f7 = t4.forward_line(2)
+        let p7 = t4.point()
+        let _ = t4.goto_char(1)
+        let f8 = t4.forward_line(3)
+        let p8 = t4.point()
+        let f9 = t4.forward_line(-1)
+        let p9 = t4.point()
+
+        let b4_3 = t4.get_buffer_create("*fl-empty*")
+        assert t4.set_buffer(b4_3) is .Ok(_)
+        assert t4.insert_str("\n\n\n") is .Ok(_)
+        let _ = t4.goto_char(1)
+        let f10 = t4.forward_line(2)
+        let p10 = t4.point()
+        let f11 = t4.forward_line(5)
+        let p11 = t4.point()
+
+        let bm4 = "((${f1} ${p1}) (${f2} ${p2}) (${f3} ${p3}) (${f4} ${p4}) (${f5} ${p5}) (${f6} ${p6}) (${f7} ${p7}) (${f8} ${p8}) (${f9} ${p9}) (${f10} ${p10}) (${f11} ${p11}))"
+        assert bm4 == em4.stdout
+    }
+}
+
+test "bad: review regressions (delete/insert raw-byte boundary merges, mid-char set-buffer-multibyte, read-only order vs Emacs 32)" {
+    provide { std.sys.Host } {
+        // 1. Defect 1: [0xC3, 0x20, 0xA9] (3 chars == 3 bytes) delete_region(2, 3) -> [0xC3, 0xA9] ('é', 1 char!)
+        let t1 = editor.buffer.BufferTable.new()
+        let b1 = t1.current_buffer()
+        let raw_merge: [u8; 3] = [0xC3u8, 0x20u8, 0xA9u8]
+        assert t1.insert(raw_merge) is .Ok(_)
+        assert t1.buffer_size() == 3
+        let m_del = match t1.create_marker(b1, 3, false) {
+            .Ok(id) => id,
+            .Err(_) => { assert false; 0u32 },
+        }
+        assert t1.delete_region(2, 3) is .Ok(_)
+        assert t1.buffer_size() == 1
+        assert t1.point_max() == 2
+        assert t1.point() == 2 && t1.point_byte() == 2
+        // Marker that was at char 3 (byte 2 -> shifted to byte 1 inside 'é') snaps forward cleanly to (char=2, byte=2)
+        assert t1.markers.charpos(m_del) == 2 && t1.markers.bytepos(m_del) == 2
+        assert_gap_invariant(mut t1)
+
+        // 2. Defect 2: set-buffer-multibyte with mid-char point & marker matches GNU Emacs 32 oracle!
+        let em_mb = run_emacs(
+            "(with-temp-buffer (insert \"Aé\") (set-buffer-multibyte nil) (goto-char 3) (let ((m (copy-marker 3))) (set-buffer-multibyte t) (princ (format \"%d %d %d\" (point) (1- (position-bytes (point))) (marker-position m)))))",
+        )
+        assert em_mb.code == 0
+        let t2 = editor.buffer.BufferTable.new()
+        let b2 = t2.current_buffer()
+        assert t2.insert_str("Aé") is .Ok(_)
+        t2.set_buffer_multibyte(false)
+        let _ = t2.goto_char(3)
+        let m_mid = match t2.create_marker(b2, 3, false) {
+            .Ok(id) => id,
+            .Err(_) => { assert false; 0u32 },
+        }
+        t2.set_buffer_multibyte(true)
+        assert_gap_invariant(mut t2)
+        let bm_mb = "${t2.point()} ${t2.point_byte()} ${t2.markers.charpos(m_mid)}"
+        assert bm_mb == em_mb.stdout
+        assert t2.markers.bytepos(m_mid) == 3
+
+        // 3. Defect 3: [0xC3] + insert [0xA9] and [0xA9, 0x41] with insertion-type nil marker at byte 1
+        let t3 = editor.buffer.BufferTable.new()
+        let b3 = t3.current_buffer()
+        let lead_c3: [u8; 1] = [0xC3u8]
+        let trail_a9: [u8; 1] = [0xA9u8]
+        assert t3.insert(lead_c3) is .Ok(_)
+        let m3 = match t3.create_marker(b3, 2, false) {
+            .Ok(id) => id,
+            .Err(_) => { assert false; 0u32 },
+        }
+        assert t3.insert(trail_a9) is .Ok(_)
+        assert t3.buffer_size() == 1
+        assert t3.point() == 2 && t3.point_byte() == 2
+        assert t3.markers.charpos(m3) == 2 && t3.markers.bytepos(m3) == 2
+        assert_gap_invariant(mut t3)
+
+        let t3b = editor.buffer.BufferTable.new()
+        let b3b = t3b.current_buffer()
+        let trail_a9_a: [u8; 2] = [0xA9u8, 0x41u8]
+        assert t3b.insert(lead_c3) is .Ok(_)
+        let m3b = match t3b.create_marker(b3b, 2, false) {
+            .Ok(id) => id,
+            .Err(_) => { assert false; 0u32 },
+        }
+        assert t3b.insert(trail_a9_a) is .Ok(_)
+        assert t3b.buffer_size() == 2
+        assert t3b.point() == 3 && t3b.point_byte() == 3
+        assert t3b.markers.charpos(m3b) == 2 && t3b.markers.bytepos(m3b) == 2
+        assert_gap_invariant(mut t3b)
+
+        // 4. Defect 4: read-only check order matches GNU Emacs 32 oracle!
+        let em_ro = run_emacs(
+            "(with-temp-buffer (insert \"abc\") (setq buffer-read-only t) (princ (list (condition-case e (progn (insert \"\") 'ok) (error (car e))) (condition-case e (progn (delete-region 1 1) 'ok) (error (car e))) (condition-case e (progn (delete-region 0 999) 'ok) (error (car e))) (condition-case e (progn (delete-region 1 2) 'ok) (error (car e))))))",
+        )
+        assert em_ro.code == 0
+        assert em_ro.stdout == "(ok ok args-out-of-range buffer-read-only)"
+        let t4 = editor.buffer.BufferTable.new()
+        assert t4.insert_str("abc") is .Ok(_)
+        t4.set_read_only(true)
+        assert t4.insert(b"") is .Ok(_)
+        assert t4.delete_region(1, 1) is .Ok(_)
+        assert match t4.delete_region(0, 999) {
+            .Err(.ArgsOutOfRange { .. }) => true,
+            _ => false,
+        }
+        assert match t4.delete_region(1, 2) {
+            .Err(.ReadOnly { .. }) => true,
+            _ => false,
+        }
+    }
+}

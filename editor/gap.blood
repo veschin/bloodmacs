@@ -1,0 +1,963 @@
+namespace editor.gap
+
+/// Initial/growth gap padding (matches GNU Emacs `GAP_BYTES_DFL` = 2000, aligned to 2048).
+pub const DEFAULT_GAP_SIZE: u64 = 2048
+
+const NL_NOT_FOUND: u64 = 18446744073709551615
+
+/// High-speed contiguous gap buffer backed by ONE flat `Vec<u8>`.
+/// - Logical bytes `[0 .. gap_start)` live at physical `[0 .. gap_start)`.
+/// - Gap occupies physical `[gap_start .. gap_end)`.
+/// - Logical bytes `[gap_start .. len_bytes)` live at physical `[gap_end .. buf.len())`.
+/// - Preserves every raw byte `0x00..0xFF` without UTF-8 lossy replacement (never U+FFFD).
+/// - Maintains a `(cached_charpos, cached_bytepos)` anchor AND lazy newline line-offset cache.
+pub struct GapBuf {
+    pub buf: Vec<u8>
+    pub gap_start: u64
+    pub gap_end: u64
+    pub multibyte: bool
+    pub total_chars: u64
+    pub cached_charpos: u64
+    pub cached_bytepos: u64
+    pub line_starts: Vec<u64>
+    pub line_cache_valid: bool
+    pub last_line_byte: u64
+    pub last_line_idx: u64
+}
+
+pub fn GapBuf.new(multibyte: bool) -> GapBuf {
+    GapBuf.with_capacity(DEFAULT_GAP_SIZE, multibyte)
+}
+
+pub fn GapBuf.with_capacity(cap: u64, multibyte: bool) -> GapBuf {
+    GapBuf {
+        buf: Vec.filled(cap, 0u8),
+        gap_start: 0,
+        gap_end: cap,
+        multibyte: multibyte,
+        total_chars: 0,
+        cached_charpos: 1,
+        cached_bytepos: 0,
+        line_starts: Vec.new(),
+        line_cache_valid: false,
+        last_line_byte: 0,
+        last_line_idx: 0,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn GapBuf.len_bytes(g: GapBuf) -> u64 {
+    g.buf.len() - (g.gap_end - g.gap_start)
+}
+
+@inline(always)
+pub fn GapBuf.len_chars(g: GapBuf) -> u64 {
+    g.total_chars
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn GapBuf.gap_size(g: GapBuf) -> u64 {
+    g.gap_end - g.gap_start
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn GapBuf.byte_at(g: GapBuf, byte_pos: u64) -> u8 {
+    if byte_pos < g.gap_start {
+        g.buf[byte_pos]
+    } else {
+        g.buf[byte_pos + (g.gap_end - g.gap_start)]
+    }
+}
+
+// =========================================================================
+// Exact Emacs Multibyte / Raw-Byte Character Boundary Primitives
+// =========================================================================
+
+@inline(always)
+priv fn is_cont(b: u8) -> bool {
+    (b & 192u8) == 128u8
+}
+
+/// Returns the byte length (1..=5) of the character starting at logical `pos < len`
+/// in a multibyte buffer. Handles ASCII, UTF-8 (2..4 bytes, including combining marks),
+/// Emacs internal 2-byte raw-byte encoding (`0xC0..0xC1` + cont) and 5-byte extended chars
+/// (`0xF8` + 4 conts), while treating invalid/truncated/orphan raw bytes as 1-byte chars
+/// so no byte is ever dropped or corrupted into U+FFFD.
+@inline(always)
+@overflow(wrap)
+priv fn mb_char_len_at(raw: [u8], gap_start: u64, shift: u64, len: u64, pos: u64) -> u64 {
+    let b0 = if pos < gap_start { raw[pos] } else { raw[pos + shift] }
+    if b0 < 128u8 {
+        return 1
+    }
+    if b0 >= 192u8 && b0 <= 223u8 {
+        if pos + 1 < len {
+            let p1 = pos + 1
+            let b1 = if p1 < gap_start { raw[p1] } else { raw[p1 + shift] }
+            if is_cont(b1) { return 2 }
+        }
+        return 1
+    }
+    if b0 >= 224u8 && b0 <= 239u8 {
+        if pos + 2 < len {
+            let p1 = pos + 1
+            let p2 = pos + 2
+            let b1 = if p1 < gap_start { raw[p1] } else { raw[p1 + shift] }
+            let b2 = if p2 < gap_start { raw[p2] } else { raw[p2 + shift] }
+            if is_cont(b1) && is_cont(b2) { return 3 }
+        }
+        return 1
+    }
+    if b0 >= 240u8 && b0 <= 247u8 {
+        if pos + 3 < len {
+            let p1 = pos + 1
+            let p2 = pos + 2
+            let p3 = pos + 3
+            let b1 = if p1 < gap_start { raw[p1] } else { raw[p1 + shift] }
+            let b2 = if p2 < gap_start { raw[p2] } else { raw[p2 + shift] }
+            let b3 = if p3 < gap_start { raw[p3] } else { raw[p3 + shift] }
+            if is_cont(b1) && is_cont(b2) && is_cont(b3) { return 4 }
+        }
+        return 1
+    }
+    if b0 == 248u8 {
+        if pos + 4 < len {
+            let p1 = pos + 1
+            let p2 = pos + 2
+            let p3 = pos + 3
+            let p4 = pos + 4
+            let b1 = if p1 < gap_start { raw[p1] } else { raw[p1 + shift] }
+            let b2 = if p2 < gap_start { raw[p2] } else { raw[p2 + shift] }
+            let b3 = if p3 < gap_start { raw[p3] } else { raw[p3 + shift] }
+            let b4 = if p4 < gap_start { raw[p4] } else { raw[p4 + shift] }
+            if is_cont(b1) && is_cont(b2) && is_cont(b3) && is_cont(b4) { return 5 }
+        }
+        return 1
+    }
+    1
+}
+
+/// Given a valid character boundary `pos > 0`, returns the exact byte length (1..=5)
+/// of the character immediately preceding `pos` (bijective with `mb_char_len_at`!).
+@inline(always)
+@overflow(wrap)
+priv fn mb_prev_char_len(raw: [u8], gap_start: u64, shift: u64, pos: u64) -> u64 {
+    let p_last = pos - 1
+    let b_last = if p_last < gap_start { raw[p_last] } else { raw[p_last + shift] }
+    if !is_cont(b_last) {
+        return 1
+    }
+    // Count consecutive continuation bytes ending at `pos - 1` (at most 4 can belong to a lead byte).
+    let conts: u64 = 1
+    while conts < 5 && conts < pos {
+        let q = pos - 1 - conts
+        let bq = if q < gap_start { raw[q] } else { raw[q + shift] }
+        if !is_cont(bq) {
+            // `bq` is the unique non-continuation byte before this continuation run.
+            if conts == 1 && bq >= 192u8 && bq <= 223u8 { return 2 }
+            if conts == 2 && bq >= 224u8 && bq <= 239u8 { return 3 }
+            if conts == 3 && bq >= 240u8 && bq <= 247u8 { return 4 }
+            if conts == 4 && bq == 248u8 { return 5 }
+            return 1
+        }
+        conts += 1
+    }
+    1
+}
+
+/// Counts characters in logical byte range `[start, end)` where `start` and `end` are boundaries.
+@overflow(wrap)
+priv fn count_chars_in_range(g: GapBuf, start: u64, end: u64) -> u64 {
+    if start >= end { return 0 }
+    if !g.multibyte { return end - start }
+    let raw = g.buf.view_of()
+    let gs = g.gap_start
+    let shift = g.gap_end - gs
+    let len = g.buf.len() - shift
+    let p = start
+    let count: u64 = 0
+    while p < end {
+        let b = if p < gs { raw[p] } else { raw[p + shift] }
+        if b < 128u8 {
+            p += 1
+        } else {
+            p += mb_char_len_at(raw, gs, shift, len, p)
+        }
+        count += 1
+    }
+    count
+}
+
+/// Returns a byte boundary `<= pos` guaranteed unaffected from the left by edits at `>= pos`.
+@overflow(wrap)
+priv fn safe_window_start(g: GapBuf, pos: u64) -> u64 {
+    if pos == 0 { return 0 }
+    let raw = g.buf.view_of()
+    let gs = g.gap_start
+    let shift = g.gap_end - gs
+    let w = pos - 1
+    let steps: u64 = 1
+    while w > 0 && steps < 5 {
+        let bw = if w < gs { raw[w] } else { raw[w + shift] }
+        if !is_cont(bw) {
+            return w
+        }
+        w -= 1
+        steps += 1
+    }
+    let bw = if w < gs { raw[w] } else { raw[w + shift] }
+    if !is_cont(bw) { return w }
+    // 5+ continuation bytes before `pos` => no lead byte can reach `pos`.
+    pos
+}
+
+/// Returns a byte boundary `>= pos` guaranteed unaffected from the right by edits at `<= pos`.
+@overflow(wrap)
+priv fn safe_window_end(g: GapBuf, pos: u64) -> u64 {
+    let len = g.len_bytes()
+    if pos >= len { return len }
+    let raw = g.buf.view_of()
+    let gs = g.gap_start
+    let shift = g.gap_end - gs
+    let w = pos
+    let steps: u64 = 0
+    while w < len && steps < 4 {
+        let bw = if w < gs { raw[w] } else { raw[w + shift] }
+        if !is_cont(bw) {
+            return w
+        }
+        w += 1
+        steps += 1
+    }
+    w
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn slice_is_ascii(src: [u8]) -> bool {
+    let acc: u8 = 0u8
+    for i in 0..src.len() {
+        acc |= src[i]
+    }
+    (acc & 128u8) == 0u8
+}
+
+// =========================================================================
+// Gap Movement, Growth, Insert, Delete, Copy
+// =========================================================================
+
+/// Moves the gap so that `g.gap_start == byte_pos` using overlap-safe contiguous shifts.
+@overflow(wrap)
+pub fn GapBuf.move_gap_to(mut g: GapBuf, byte_pos: u64) {
+    let len = g.len_bytes()
+    let pos = if byte_pos > len { len } else { byte_pos }
+    if pos == g.gap_start { return }
+    if g.gap_start == g.gap_end {
+        g.gap_start = pos
+        g.gap_end = pos
+        return
+    }
+    if pos < g.gap_start {
+        // Move gap left: copy `[pos .. gap_start)` backward to `[gap_end - count .. gap_end)`.
+        let count = g.gap_start - pos
+        let dst_base = g.gap_end - count
+        let i = count
+        while i > 0 {
+            i -= 1
+            g.buf[dst_base + i] = g.buf[pos + i]
+        }
+        g.gap_start = pos
+        g.gap_end = dst_base
+    } else {
+        // Move gap right: copy `[gap_end .. gap_end + count)` forward to `[gap_start .. pos)`.
+        let count = pos - g.gap_start
+        let src_base = g.gap_end
+        let dst_base = g.gap_start
+        for i in 0..count {
+            g.buf[dst_base + i] = g.buf[src_base + i]
+        }
+        g.gap_start = pos
+        g.gap_end = src_base + count
+    }
+}
+
+/// Ensures at least `needed` bytes are available in the gap, expanding in-place with 1.5x growth.
+@inline(never)
+@overflow(wrap)
+priv fn ensure_gap(mut g: GapBuf, needed: u64) {
+    let cur_gap = g.gap_end - g.gap_start
+    if cur_gap >= needed { return }
+    let old_len = g.buf.len()
+    let after_len = old_len - g.gap_end
+    let deficit = needed - cur_gap
+    let extra = deficit + DEFAULT_GAP_SIZE
+    let half = old_len >> 1
+    if half > extra { extra = half }
+
+    g.buf.reserve(extra)
+    for _ in 0..extra {
+        g.buf.push(0u8)
+    }
+    let old_gap_end = g.gap_end
+    let new_gap_end = old_gap_end + extra
+    let i = after_len
+    while i > 0 {
+        i -= 1
+        g.buf[new_gap_end + i] = g.buf[old_gap_end + i]
+    }
+    g.gap_end = new_gap_end
+}
+
+/// Inserts raw bytes `src` at logical `byte_pos`, maintaining exact `total_chars` and caches.
+@overflow(wrap)
+pub fn GapBuf.insert_bytes(mut g: GapBuf, byte_pos: u64, src: [u8]) {
+    let n = src.len()
+    if n == 0 { return }
+    let old_len = g.len_bytes()
+    let pos = if byte_pos > old_len { old_len } else { byte_pos }
+
+    // Fast path 1: unibyte buffer (every byte is 1 char).
+    if !g.multibyte {
+        g.move_gap_to(pos)
+        if g.gap_end - g.gap_start < n {
+            ensure_gap(mut g, n)
+        }
+        for i in 0..n {
+            g.buf[pos + i] = src[i]
+        }
+        g.gap_start = pos + n
+        g.total_chars += n
+        g.cached_bytepos = pos + n
+        g.cached_charpos = pos + n + 1
+        g.line_cache_valid = false
+        return
+    }
+
+    // Fast path 2: multibyte buffer + pure ASCII payload not splitting a continuation sequence.
+    if slice_is_ascii(src) {
+        g.move_gap_to(pos)
+        let split_cont = g.gap_end < g.buf.len() && is_cont(g.buf[g.gap_end])
+        if !split_cont {
+            if g.gap_end - g.gap_start < n {
+                ensure_gap(mut g, n)
+            }
+            for i in 0..n {
+                g.buf[pos + i] = src[i]
+            }
+            g.gap_start = pos + n
+            g.total_chars += n
+            if g.total_chars == old_len + n {
+                g.cached_bytepos = pos + n
+                g.cached_charpos = pos + n + 1
+            } else if g.cached_bytepos >= pos {
+                g.cached_bytepos += n
+                g.cached_charpos += n
+            }
+            g.line_cache_valid = false
+            return
+        }
+    }
+
+    // General multibyte/raw-byte path: exact O(n) boundary-window character delta.
+    let win_start = safe_window_start(g, pos)
+    let win_end = safe_window_end(g, pos)
+    let old_c = count_chars_in_range(g, win_start, win_end)
+
+    g.move_gap_to(pos)
+    if g.gap_end - g.gap_start < n {
+        ensure_gap(mut g, n)
+    }
+    for i in 0..n {
+        g.buf[pos + i] = src[i]
+    }
+    g.gap_start = pos + n
+
+    let new_c = count_chars_in_range(g, win_start, win_end + n)
+    g.total_chars = g.total_chars - old_c + new_c
+
+    if g.cached_bytepos <= win_start {
+        // Anchor lies strictly before affected window: remains exact.
+        ()
+    } else if g.cached_bytepos >= win_end {
+        g.cached_bytepos += n
+        g.cached_charpos = g.cached_charpos - old_c + new_c
+    } else {
+        g.cached_bytepos = 0
+        g.cached_charpos = 1
+    }
+    g.line_cache_valid = false
+}
+
+/// Deletes logical byte range `[b_from, b_to)`, maintaining exact `total_chars` and caches.
+@overflow(wrap)
+pub fn GapBuf.delete_range(mut g: GapBuf, b_from: u64, b_to: u64) {
+    let old_len = g.len_bytes()
+    let from = if b_from > old_len { old_len } else { b_from }
+    let to = if b_to > old_len { old_len } else { b_to }
+    if from >= to { return }
+    let del_bytes = to - from
+
+    // Fast path: unibyte, or pure-ASCII buffer where deletion cannot merge raw bytes across `[from, to)`.
+    let may_merge = g.multibyte && from > 0 && to < old_len
+        && g.byte_at(from - 1) >= 128u8 && is_cont(g.byte_at(to))
+    if !g.multibyte || (g.total_chars == old_len && !may_merge) {
+        g.move_gap_to(from)
+        g.gap_end += del_bytes
+        g.total_chars -= del_bytes
+        g.cached_bytepos = from
+        g.cached_charpos = from + 1
+        g.line_cache_valid = false
+        return
+    }
+
+    // General multibyte/raw-byte path: exact boundary-window character delta.
+    let win_start = safe_window_start(g, from)
+    let win_end = safe_window_end(g, to)
+    let old_c = count_chars_in_range(g, win_start, win_end)
+
+    g.move_gap_to(from)
+    g.gap_end += del_bytes
+
+    let new_win_end = win_end - del_bytes
+    let new_c = count_chars_in_range(g, win_start, new_win_end)
+    g.total_chars = g.total_chars - old_c + new_c
+
+    if g.cached_bytepos <= win_start {
+        ()
+    } else if g.cached_bytepos >= win_end {
+        g.cached_bytepos -= del_bytes
+        g.cached_charpos = g.cached_charpos - old_c + new_c
+    } else {
+        g.cached_bytepos = 0
+        g.cached_charpos = 1
+    }
+    g.line_cache_valid = false
+}
+
+/// Copies logical byte range `[b_from, b_to)` into `out` via at most two contiguous `push_bytes` calls.
+@overflow(wrap)
+pub fn GapBuf.copy_range(g: GapBuf, b_from: u64, b_to: u64, mut out: std.bytes.Bytes) {
+    let len = g.len_bytes()
+    let from = if b_from > len { len } else { b_from }
+    let to = if b_to > len { len } else { b_to }
+    if from >= to { return }
+    let raw = g.buf.view_of()
+    if to <= g.gap_start {
+        out.push_bytes(raw[from..to])
+    } else if from >= g.gap_start {
+        let shift = g.gap_end - g.gap_start
+        out.push_bytes(raw[(from + shift)..(to + shift)])
+    } else {
+        out.push_bytes(raw[from..g.gap_start])
+        let shift = g.gap_end - g.gap_start
+        out.push_bytes(raw[g.gap_end..(to + shift)])
+    }
+}
+
+/// Switches multibyte/unibyte interpretation without modifying a single raw byte in storage.
+@overflow(wrap)
+pub fn GapBuf.set_multibyte(mut g: GapBuf, multibyte: bool) {
+    if g.multibyte == multibyte { return }
+    g.multibyte = multibyte
+    let len = g.len_bytes()
+    if !multibyte {
+        g.total_chars = len
+    } else {
+        g.total_chars = count_chars_in_range(g, 0, len)
+    }
+    g.cached_charpos = 1
+    g.cached_bytepos = 0
+}
+
+// =========================================================================
+// Fast O(1) ASCII / Anchor-Accelerated charpos <-> bytepos Conversions
+// =========================================================================
+
+@overflow(wrap)
+priv fn step_chars_forward(g: GapBuf, start_byte: u64, count: u64) -> u64 {
+    let raw = g.buf.view_of()
+    let gs = g.gap_start
+    let shift = g.gap_end - gs
+    let len = g.buf.len() - shift
+    let p = start_byte
+    let rem = count
+    while rem > 0 && p < len {
+        let b = if p < gs { raw[p] } else { raw[p + shift] }
+        if b < 128u8 {
+            p += 1
+        } else {
+            p += mb_char_len_at(raw, gs, shift, len, p)
+        }
+        rem -= 1
+    }
+    p
+}
+
+@overflow(wrap)
+priv fn step_chars_backward(g: GapBuf, start_byte: u64, count: u64) -> u64 {
+    let raw = g.buf.view_of()
+    let gs = g.gap_start
+    let shift = g.gap_end - gs
+    let p = start_byte
+    let rem = count
+    while rem > 0 && p > 0 {
+        let p_prev = p - 1
+        let b = if p_prev < gs { raw[p_prev] } else { raw[p_prev + shift] }
+        if b < 128u8 {
+            p = p_prev
+        } else {
+            p -= mb_prev_char_len(raw, gs, shift, p)
+        }
+        rem -= 1
+    }
+    p
+}
+
+/// Converts 1-indexed Emacs `charpos` in `[1 .. total_chars + 1]` to 0-indexed logical `bytepos`.
+/// O(1) fast path when unibyte or pure ASCII (`len_chars == len_bytes`) or on cache hit.
+@overflow(wrap)
+pub fn GapBuf.charpos_to_bytepos(g: GapBuf, charpos: u64) -> u64 {
+    let len_b = g.len_bytes()
+    if charpos <= 1 { return 0 }
+    if charpos > g.total_chars { return len_b }
+    if !g.multibyte || g.total_chars == len_b {
+        return charpos - 1
+    }
+    if charpos == g.cached_charpos {
+        return g.cached_bytepos
+    }
+
+    let d_start = charpos - 1
+    let end_c = g.total_chars + 1
+    let d_end = end_c - charpos
+    let d_cache = if charpos > g.cached_charpos {
+        charpos - g.cached_charpos
+    } else {
+        g.cached_charpos - charpos
+    }
+
+    if d_cache <= d_start && d_cache <= d_end {
+        if charpos > g.cached_charpos {
+            return step_chars_forward(g, g.cached_bytepos, charpos - g.cached_charpos)
+        }
+        return step_chars_backward(g, g.cached_bytepos, g.cached_charpos - charpos)
+    }
+    if d_start <= d_end {
+        return step_chars_forward(g, 0, d_start)
+    }
+    step_chars_backward(g, len_b, d_end)
+}
+
+/// Same as `charpos_to_bytepos`, additionally updating the `(cached_charpos, cached_bytepos)` anchor
+/// for O(1) sequential `goto-char` on multibyte text.
+@overflow(wrap)
+pub fn GapBuf.charpos_to_bytepos_cached(mut g: GapBuf, charpos: u64) -> u64 {
+    let len_b = g.len_bytes()
+    if charpos <= 1 { return 0 }
+    if charpos > g.total_chars { return len_b }
+    if !g.multibyte || g.total_chars == len_b {
+        return charpos - 1
+    }
+    if charpos == g.cached_charpos {
+        return g.cached_bytepos
+    }
+    let b = g.charpos_to_bytepos(charpos)
+    g.cached_charpos = charpos
+    g.cached_bytepos = b
+    b
+}
+
+/// Returns `(charpos, aligned_bytepos)` for 0-indexed `bytepos`, where `aligned_bytepos <= bytepos`
+/// is the exact start boundary of the character containing `bytepos`.
+@overflow(wrap)
+priv fn bytepos_to_charpos_aligned(g: GapBuf, bytepos: u64) -> (u64, u64) {
+    let len_b = g.len_bytes()
+    if bytepos == 0 { return (1, 0) }
+    if bytepos >= len_b { return (g.total_chars + 1, len_b) }
+    if !g.multibyte || g.total_chars == len_b {
+        return (bytepos + 1, bytepos)
+    }
+    if bytepos == g.cached_bytepos {
+        return (g.cached_charpos, g.cached_bytepos)
+    }
+
+    let d_start = bytepos
+    let d_end = len_b - bytepos
+    let d_cache = if bytepos > g.cached_bytepos {
+        bytepos - g.cached_bytepos
+    } else {
+        g.cached_bytepos - bytepos
+    }
+
+    let raw = g.buf.view_of()
+    let gs = g.gap_start
+    let shift = g.gap_end - gs
+
+    // Pick closest anchor in byte distance and walk forward or backward.
+    if d_cache <= d_start && d_cache <= d_end {
+        if bytepos > g.cached_bytepos {
+            let p = g.cached_bytepos
+            let c = g.cached_charpos
+            while p < bytepos {
+                let step = mb_char_len_at(raw, gs, shift, len_b, p)
+                if p + step > bytepos {
+                    return (c, p)
+                }
+                p += step
+                c += 1
+            }
+            return (c, p)
+        }
+        let p = g.cached_bytepos
+        let c = g.cached_charpos
+        while p > bytepos {
+            p -= mb_prev_char_len(raw, gs, shift, p)
+            c -= 1
+        }
+        return (c, p)
+    }
+
+    if d_start <= d_end {
+        let p: u64 = 0
+        let c: u64 = 1
+        while p < bytepos {
+            let step = mb_char_len_at(raw, gs, shift, len_b, p)
+            if p + step > bytepos {
+                return (c, p)
+            }
+            p += step
+            c += 1
+        }
+        return (c, p)
+    }
+
+    let p = len_b
+    let c = g.total_chars + 1
+    while p > bytepos {
+        p -= mb_prev_char_len(raw, gs, shift, p)
+        c -= 1
+    }
+    (c, p)
+}
+
+/// Converts 0-indexed logical `bytepos` in `[0 .. len_bytes]` to 1-indexed Emacs `charpos`.
+pub fn GapBuf.bytepos_to_charpos(g: GapBuf, bytepos: u64) -> u64 {
+    bytepos_to_charpos_aligned(g, bytepos).0
+}
+
+/// Snaps `bytepos` forward to the next valid character boundary if it lands mid-character,
+/// returning `(charpos, aligned_bytepos)` matching GNU Emacs `buffer.c` `advance_to_char_boundary`.
+pub fn GapBuf.advance_to_char_boundary(g: GapBuf, bytepos: u64) -> (u64, u64) {
+    let len_b = g.len_bytes()
+    let clamped = if bytepos > len_b { len_b } else { bytepos }
+    if !g.multibyte || clamped == 0 || clamped == len_b {
+        return (if clamped == 0 { 1 } else if clamped == len_b { g.total_chars + 1 } else { clamped + 1 }, clamped)
+    }
+    let al = bytepos_to_charpos_aligned(g, clamped)
+    if al.1 == clamped {
+        return al
+    }
+    let raw = g.buf.view_of()
+    let gs = g.gap_start
+    let shift = g.gap_end - gs
+    let step = mb_char_len_at(raw, gs, shift, len_b, al.1)
+    (al.0 + 1, al.1 + step)
+}
+
+/// Same as `bytepos_to_charpos`, updating the cached `(cached_charpos, cached_bytepos)` anchor.
+@overflow(wrap)
+pub fn GapBuf.bytepos_to_charpos_cached(mut g: GapBuf, bytepos: u64) -> u64 {
+    let len_b = g.len_bytes()
+    if bytepos == 0 { return 1 }
+    if bytepos >= len_b { return g.total_chars + 1 }
+    if !g.multibyte || g.total_chars == len_b {
+        return bytepos + 1
+    }
+    if bytepos == g.cached_bytepos {
+        return g.cached_charpos
+    }
+    let res = bytepos_to_charpos_aligned(g, bytepos)
+    g.cached_charpos = res.0
+    g.cached_bytepos = res.1
+    res.0
+}
+
+// =========================================================================
+// High-Speed `forward_line` (SIMD `std.bytes.find_byte` + Lazy Line Cache)
+// =========================================================================
+
+/// Finds first `'\n'` in logical `[from .. limit_end)` using SIMD `std.bytes.find_byte`,
+/// returning its logical byte offset or `limit_end` if not found.
+@inline(always)
+@overflow(wrap)
+priv fn find_nl_forward(g: GapBuf, from: u64, limit_end: u64) -> u64 {
+    if from >= limit_end { return limit_end }
+    let raw = g.buf.view_of()
+    let gs = g.gap_start
+    if from < gs {
+        let first_end = if limit_end < gs { limit_end } else { gs }
+        let hit = std.bytes.find_byte(raw, from, first_end, '\n')
+        if hit < first_end {
+            return hit
+        }
+        if limit_end <= gs {
+            return limit_end
+        }
+        let shift = g.gap_end - gs
+        let p_end = limit_end + shift
+        let hit2 = std.bytes.find_byte(raw, g.gap_end, p_end, '\n')
+        return hit2 - shift
+    }
+    let shift = g.gap_end - gs
+    let hit = std.bytes.find_byte(raw, from + shift, limit_end + shift, '\n')
+    hit - shift
+}
+
+/// Finds last `'\n'` strictly before `pos` in logical `[limit_start .. pos)`.
+/// Returns its logical byte offset, or `NL_NOT_FOUND` if none exists.
+@inline(always)
+@overflow(wrap)
+priv fn find_nl_backward(g: GapBuf, limit_start: u64, pos: u64) -> u64 {
+    if pos <= limit_start { return NL_NOT_FOUND }
+    let raw = g.buf.view_of()
+    let gs = g.gap_start
+    let shift = g.gap_end - gs
+    let nl: u8 = '\n'
+
+    // Search post-gap tail `[max(limit_start, gs) .. pos)` first.
+    if pos > gs {
+        let low = if limit_start > gs { limit_start } else { gs }
+        let p = pos + shift
+        let p_low = low + shift
+        while p > p_low {
+            p -= 1
+            if raw[p] == nl {
+                return p - shift
+            }
+        }
+    }
+    // Search pre-gap head `[limit_start .. min(pos, gs))`.
+    if limit_start < gs {
+        let high = if pos < gs { pos } else { gs }
+        let p = high
+        while p > limit_start {
+            p -= 1
+            if raw[p] == nl {
+                return p
+            }
+        }
+    }
+    NL_NOT_FOUND
+}
+
+/// Scans newlines in physical slice `[phys_from .. phys_to)` and appends logical line starts.
+@overflow(wrap)
+priv fn scan_nl_chunk(raw: [u8], phys_from: u64, phys_to: u64, shift: u64, mut out: Vec<u64>) {
+    if phys_from >= phys_to { return }
+    let est = ((phys_to - phys_from) >> 5) + 4
+    out.reserve(est)
+    let p = phys_from
+    while p < phys_to {
+        let hit = std.bytes.find_byte(raw, p, phys_to, '\n')
+        if hit >= phys_to { break }
+        out.push((hit - shift) + 1)
+        p = hit + 1
+    }
+}
+
+/// Builds the newline line-start offset index in a single SIMD pass across the two gap halves.
+@overflow(wrap)
+pub fn GapBuf.build_line_cache(mut g: GapBuf) {
+    let out = std.mem.replace(mut g.line_starts, move Vec.new())
+    out.clear()
+    let len = g.len_bytes()
+    out.reserve((len >> 5) + 16)
+    out.push(0)
+
+    let gs = g.gap_start
+    let ge = g.gap_end
+    let shift = ge - gs
+    let total_phys = g.buf.len()
+    let raw = g.buf.view_of()
+    scan_nl_chunk(raw, 0, gs, 0, mut out)
+    scan_nl_chunk(raw, ge, total_phys, shift, mut out)
+
+    g.line_starts = out
+    g.line_cache_valid = true
+    g.last_line_byte = 0
+    g.last_line_idx = 0
+}
+
+/// Binary searches `line_starts` for the largest index `i` with `line_starts[i] <= byte_pos`.
+@inline(always)
+@overflow(wrap)
+priv fn line_index_for_byte(starts: [u64], byte_pos: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo + 1 < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if starts[mid] <= byte_pos {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Moves `n` lines from `from_byte` within `[limit_start .. limit_end]` with 1:1 GNU Emacs 32.0.50
+/// `forward-line` semantics (including non-empty final line exception).
+/// Returns `(new_bytepos, remaining_lines)`.
+@overflow(wrap)
+pub fn GapBuf.forward_line_in_range(g: GapBuf, from_byte: u64, n: i64, limit_start: u64, limit_end: u64) -> (u64, i64) {
+    let len = g.len_bytes()
+    let lo = if limit_start > len { len } else { limit_start }
+    let hi = if limit_end > len { len } else { limit_end }
+    let start = if from_byte < lo { lo } else if from_byte > hi { hi } else { from_byte }
+
+    // Fast path using prebuilt line-start index when unnarrowed.
+    if g.line_cache_valid && lo == 0 && hi == len && !g.line_starts.is_empty() {
+        let starts = g.line_starts.view_of()
+        let k = starts.len() - 1
+        let idx = if start == g.last_line_byte && g.last_line_idx <= k {
+            g.last_line_idx
+        } else {
+            line_index_for_byte(starts, start)
+        }
+        if n == 0 {
+            return (starts[idx], 0)
+        }
+        if n > 0 {
+            let nu = n.to_u64()
+            let avail = k - idx
+            if nu <= avail {
+                return (starts[idx + nu], 0)
+            }
+            let shortage = (nu - avail).to_i64()
+            if len > 0 && len != start && g.byte_at(len - 1) != '\n' {
+                return (len, shortage - 1)
+            }
+            return (len, shortage)
+        }
+        // n < 0
+        let back = 0u64 - n.to_u64()
+        if back <= idx {
+            return (starts[idx - back], 0)
+        }
+        return (0, n + idx.to_i64())
+    }
+
+    if n > 0 {
+        let p = start
+        let rem = n
+        while rem > 0 && p < hi {
+            let nl = find_nl_forward(g, p, hi)
+            if nl < hi {
+                p = nl + 1
+                rem -= 1
+            } else {
+                p = hi
+                break
+            }
+        }
+        if rem != 0 && lo < hi && p != start && g.byte_at(p - 1) != '\n' {
+            rem -= 1
+        }
+        return (p, rem)
+    }
+
+    if n == 0 {
+        let nl = find_nl_backward(g, lo, start)
+        if nl == NL_NOT_FOUND {
+            return (lo, 0)
+        }
+        return (nl + 1, 0)
+    }
+
+    // n < 0: need to cross `1 + |n|` newlines backward (1st gets to BOL of current line).
+    let back = 0u64 - n.to_u64()
+    let max_possible = start - lo
+    let p = start
+    let found: u64 = 0
+    // Cap loop iterations by `max_possible` so `back + 1` never overflows even for i64.MIN.
+    while p > lo {
+        let nl = find_nl_backward(g, lo, p)
+        if nl == NL_NOT_FOUND {
+            return (lo, n + found.to_i64())
+        }
+        found += 1
+        if found > back {
+            return (nl + 1, 0)
+        }
+        if found > max_possible {
+            return (lo, n + found.to_i64())
+        }
+        p = nl
+    }
+    (lo, n + found.to_i64())
+}
+
+/// Moves `n` lines from `from_byte` within the full buffer `[0 .. len_bytes]`.
+/// Returns `(new_bytepos, remaining_lines)`.
+@overflow(wrap)
+pub fn GapBuf.forward_line(g: GapBuf, from_byte: u64, n: i64) -> (u64, i64) {
+    g.forward_line_in_range(from_byte, n, 0, g.len_bytes())
+}
+
+/// Same as `forward_line_in_range`, building the line cache on large unnarrowed jumps
+/// and updating the O(1) sequential `(last_line_byte, last_line_idx)` cursor.
+@overflow(wrap)
+pub fn GapBuf.forward_line_cached(mut g: GapBuf, from_byte: u64, n: i64, limit_start: u64, limit_end: u64) -> (u64, i64) {
+    let len = g.len_bytes()
+    if !g.line_cache_valid && limit_start == 0 && limit_end == len && (n >= 32 || n <= -32) {
+        g.build_line_cache()
+    }
+    if g.line_cache_valid && limit_start == 0 && limit_end == len && !g.line_starts.is_empty() {
+        let start = if from_byte > len { len } else { from_byte }
+        let k = g.line_starts.len() - 1
+        let idx = if start == g.last_line_byte && g.last_line_idx <= k {
+            g.last_line_idx
+        } else {
+            line_index_for_byte(g.line_starts.view_of(), start)
+        }
+        if n == 0 {
+            let pos = g.line_starts[idx]
+            g.last_line_byte = pos
+            g.last_line_idx = idx
+            return (pos, 0)
+        }
+        if n > 0 {
+            let nu = n.to_u64()
+            let avail = k - idx
+            if nu <= avail {
+                let next_idx = idx + nu
+                let pos = g.line_starts[next_idx]
+                g.last_line_byte = pos
+                g.last_line_idx = next_idx
+                return (pos, 0)
+            }
+            let shortage = (nu - avail).to_i64()
+            g.last_line_byte = len
+            g.last_line_idx = k
+            if len > 0 && len != start && g.byte_at(len - 1) != '\n' {
+                return (len, shortage - 1)
+            }
+            return (len, shortage)
+        }
+        let back = 0u64 - n.to_u64()
+        if back <= idx {
+            let next_idx = idx - back
+            let pos = g.line_starts[next_idx]
+            g.last_line_byte = pos
+            g.last_line_idx = next_idx
+            return (pos, 0)
+        }
+        g.last_line_byte = 0
+        g.last_line_idx = 0
+        return (0, n + idx.to_i64())
+    }
+    g.forward_line_in_range(from_byte, n, limit_start, limit_end)
+}
