@@ -1,0 +1,419 @@
+namespace editor.undo
+
+/// Default GNU Emacs 32.0.50 `undo-limit` (160,000 bytes).
+pub const DEFAULT_UNDO_LIMIT: u64 = 160000
+
+/// Default GNU Emacs 32.0.50 `undo-strong-limit` (240,000 bytes).
+pub const DEFAULT_UNDO_STRONG_LIMIT: u64 = 240000
+
+/// Default GNU Emacs 32.0.50 `undo-outer-limit` (24,000,000 bytes).
+pub const DEFAULT_UNDO_OUTER_LIMIT: u64 = 24000000
+
+priv const BYTES_BOUNDARY: u64 = 16
+priv const BYTES_POINT: u64 = 16
+priv const BYTES_INSERT: u64 = 32
+priv const BYTES_DELETE_HDR: u64 = 48
+priv const BYTES_MARKER_ADJ: u64 = 32
+priv const BYTES_PROP_CHANGE: u64 = 48
+
+/// Single entry in the buffer undo log (1:1 with GNU Emacs 32.0.50 `buffer-undo-list`).
+@derive(Eq, Show)
+pub enum UndoEntry {
+    /// Undo boundary (`nil` in Emacs `buffer-undo-list`).
+    Boundary
+    /// Recorded point position (`INTEGER` in Emacs).
+    Point(u64)
+    /// Insertion of `[beg, end)` (`(BEG . END)` in Emacs).
+    Insert { beg: u64, end: u64 }
+    /// Deletion of `text` at `pos` (`(TEXT . POS)` or `(TEXT . -POS)` when `was_before_point`).
+    Delete { pos: u64, text: Vec<u8>, was_before_point: bool }
+    /// Marker relocation delta (`(MARKER . DISTANCE)` in Emacs).
+    MarkerAdj { marker_id: u32, delta: i64 }
+    /// Text-property change (`(nil PROP OLD-VAL BEG . END)` in Emacs).
+    PropChange { beg: u64, end: u64, prop: u64, old_val: u64 }
+}
+
+/// Returns the approximate byte footprint of an `UndoEntry` for `undo-limit` accounting.
+@inline(always)
+pub fn entry_bytes(e: UndoEntry) -> u64 {
+    match e {
+        .Boundary => BYTES_BOUNDARY,
+        .Point(_) => BYTES_POINT,
+        .Insert { .. } => BYTES_INSERT,
+        .Delete { text, .. } => BYTES_DELETE_HDR + text.len(),
+        .MarkerAdj { .. } => BYTES_MARKER_ADJ,
+        .PropChange { .. } => BYTES_PROP_CHANGE,
+    }
+}
+
+/// Returns the approximate byte footprint of an `UndoEntry` at `log.entries[idx]` in place
+/// without cloning non-`Copy` `Vec<u8>` payloads (zero heap allocs / zero clones).
+@inline(always)
+priv fn entry_bytes_at(log: UndoLog, idx: u64) -> u64 {
+    match log.entries[idx] {
+        .Boundary => BYTES_BOUNDARY,
+        .Point(_) => BYTES_POINT,
+        .Insert { .. } => BYTES_INSERT,
+        .Delete { text, .. } => BYTES_DELETE_HDR + text.len(),
+        .MarkerAdj { .. } => BYTES_MARKER_ADJ,
+        .PropChange { .. } => BYTES_PROP_CHANGE,
+    }
+}
+
+/// Compact ring/vec undo log with GNU Emacs 32.0.50 coalescing, `undo-boundary`,
+/// `undo-limit` / `undo-strong-limit` / `undo-outer-limit` truncation, and bounded `pop_undo_group`.
+///
+/// Entries live in `entries[head .. entries.len()]` in chronological order (oldest at `head`,
+/// newest at the back) so both push/pop and oldest-end truncation run in amortized `O(1)`
+/// without cloning deleted byte buffers.
+pub struct UndoLog {
+    priv entries: Vec<UndoEntry>
+    priv head: u64
+    pub limit: u64
+    pub strong_limit: u64
+    pub outer_limit: u64
+    priv approx_bytes: u64
+    pub disabled: bool
+}
+
+/// Creates a new `UndoLog` with explicit `undo-limit` and `undo-strong-limit` byte budgets
+/// (and `DEFAULT_UNDO_OUTER_LIMIT`, or `0` when both `limit` and `strong_limit` are `0`).
+pub fn UndoLog.new(limit: u64, strong_limit: u64) -> UndoLog {
+    let outer = if limit == 0 && strong_limit == 0 { 0 } else { DEFAULT_UNDO_OUTER_LIMIT }
+    UndoLog {
+        entries: Vec.with_capacity(64),
+        head: 0,
+        limit: limit,
+        strong_limit: strong_limit,
+        outer_limit: outer,
+        approx_bytes: 0,
+        disabled: false,
+    }
+}
+
+/// Creates a new `UndoLog` with explicit `undo-limit`, `undo-strong-limit`, and `undo-outer-limit`.
+pub fn UndoLog.with_limits(limit: u64, strong_limit: u64, outer_limit: u64) -> UndoLog {
+    UndoLog {
+        entries: Vec.with_capacity(64),
+        head: 0,
+        limit: limit,
+        strong_limit: strong_limit,
+        outer_limit: outer_limit,
+        approx_bytes: 0,
+        disabled: false,
+    }
+}
+
+/// Creates a new `UndoLog` with GNU Emacs 32.0.50 defaults (`160_000` / `240_000` / `24_000_000`).
+pub fn UndoLog.default_limits() -> UndoLog {
+    UndoLog.with_limits(DEFAULT_UNDO_LIMIT, DEFAULT_UNDO_STRONG_LIMIT, DEFAULT_UNDO_OUTER_LIMIT)
+}
+
+@inline(always)
+pub fn UndoLog.len(log: UndoLog) -> u64 {
+    if log.entries.len() > log.head { log.entries.len() - log.head } else { 0 }
+}
+
+@inline(always)
+pub fn UndoLog.is_empty(log: UndoLog) -> bool {
+    log.entries.len() <= log.head
+}
+
+@inline(always)
+pub fn UndoLog.approx_bytes(log: UndoLog) -> u64 {
+    log.approx_bytes
+}
+
+/// Disables undo recording (equivalent to `(setq buffer-undo-list t)`).
+pub fn UndoLog.disable(mut log: UndoLog) {
+    log.disabled = true
+    log.clear()
+}
+
+/// Re-enables undo recording.
+pub fn UndoLog.enable(mut log: UndoLog) {
+    log.disabled = false
+}
+
+/// Clears all recorded undo entries and resets byte accounting.
+pub fn UndoLog.clear(mut log: UndoLog) {
+    log.entries.clear()
+    log.head = 0
+    log.approx_bytes = 0
+}
+
+priv fn compact_if_needed(mut log: UndoLog) {
+    let n = log.entries.len()
+    if log.head == 0 { return }
+    if log.head >= n {
+        log.entries.clear()
+        log.head = 0
+        return
+    }
+    if log.head < 256 || log.head * 2 < n { return }
+    let live = n - log.head
+    for i in 0..live {
+        let e = std.Vec.replace(mut log.entries, log.head + i, move UndoEntry.Boundary) ?? UndoEntry.Boundary
+        let _ = std.Vec.replace(mut log.entries, i, move e) ?? UndoEntry.Boundary
+    }
+    log.entries.truncate(live)
+    log.head = 0
+}
+
+/// Records an `undo-boundary` (`nil`), suppressing consecutive duplicates and applying
+/// `truncate_to_limits()` when memory exceeds `limit` / `strong_limit`.
+pub fn UndoLog.record_boundary(mut log: UndoLog) {
+    if log.disabled { return }
+    let n = log.entries.len()
+    if n <= log.head { return }
+    if log.entries[n - 1] is .Boundary {
+        log.truncate_to_limits()
+        return
+    }
+    log.entries.push(move UndoEntry.Boundary)
+    log.approx_bytes += BYTES_BOUNDARY
+    log.truncate_to_limits()
+}
+
+/// Records a point position (`record_point` in GNU Emacs `undo.c`), skipping redundant
+/// consecutive `Point` records when no edit intervened.
+pub fn UndoLog.record_point(mut log: UndoLog, pt: u64) {
+    if log.disabled { return }
+    let n = log.entries.len()
+    if n > log.head {
+        if log.entries[n - 1] is .Point(_) {
+            return
+        }
+    }
+    log.entries.push(move UndoEntry.Point(pt))
+    log.approx_bytes += BYTES_POINT
+}
+
+/// Records insertion of `[beg, end)`, coalescing contiguous sequential insertions
+/// (`prev.end == beg`) in `O(1)` like GNU Emacs `record_insert`.
+pub fn UndoLog.record_insert(mut log: UndoLog, beg: u64, end: u64) {
+    if log.disabled || beg >= end { return }
+    let n = log.entries.len()
+    if n > log.head {
+        let last_idx = n - 1
+        let can_coalesce = match log.entries[last_idx] {
+            .Insert { end: prev_end, .. } => prev_end == beg,
+            _ => false,
+        }
+        if can_coalesce {
+            let prev = std.Vec.replace(mut log.entries, last_idx, move UndoEntry.Boundary) ?? UndoEntry.Boundary
+            match move prev {
+                .Insert { beg: prev_beg, .. } => {
+                    let _ = std.Vec.replace(mut log.entries, last_idx, move UndoEntry.Insert { beg: prev_beg, end: end }) ?? UndoEntry.Boundary
+                    return
+                },
+                other => {
+                    let _ = std.Vec.replace(mut log.entries, last_idx, move other) ?? UndoEntry.Boundary
+                },
+            }
+        }
+    }
+    log.entries.push(move UndoEntry.Insert { beg: beg, end: end })
+    log.approx_bytes += BYTES_INSERT
+}
+
+/// Records deletion of `text` at `pos` (`before_pt` indicates point was at the end of the deleted span).
+pub fn UndoLog.record_delete(mut log: UndoLog, pos: u64, text: [u8], before_pt: bool) {
+    if log.disabled || text.len() == 0 { return }
+    let owned = text.to_vec()
+    let sz = BYTES_DELETE_HDR + owned.len()
+    log.entries.push(move UndoEntry.Delete { pos: pos, text: owned, was_before_point: before_pt })
+    log.approx_bytes += sz
+}
+
+/// Zero-copy overload of `record_delete` taking an already-owned `Vec<u8>`.
+pub fn UndoLog.record_delete_vec(mut log: UndoLog, pos: u64, move text: Vec<u8>, before_pt: bool) {
+    if log.disabled || text.is_empty() { return }
+    let sz = BYTES_DELETE_HDR + text.len()
+    log.entries.push(move UndoEntry.Delete { pos: pos, text: text, was_before_point: before_pt })
+    log.approx_bytes += sz
+}
+
+/// Records a marker relocation delta for restoration during undo.
+pub fn UndoLog.record_marker_adj(mut log: UndoLog, marker_id: u32, delta: i64) {
+    if log.disabled || delta == 0 { return }
+    log.entries.push(move UndoEntry.MarkerAdj { marker_id: marker_id, delta: delta })
+    log.approx_bytes += BYTES_MARKER_ADJ
+}
+
+/// Records a text-property change on `[beg, end)` for restoration during undo.
+pub fn UndoLog.record_prop_change(mut log: UndoLog, beg: u64, end: u64, prop: u64, old_val: u64) {
+    if log.disabled || beg >= end { return }
+    log.entries.push(move UndoEntry.PropChange { beg: beg, end: end, prop: prop, old_val: old_val })
+    log.approx_bytes += BYTES_PROP_CHANGE
+}
+
+/// Truncates oldest undo groups at boundary edges to respect `limit` (`undo-limit`),
+/// `strong_limit` (`undo-strong-limit`), and `outer_limit` (`undo-outer-limit`) in
+/// exact GNU Emacs 32.0.50 `truncate_undo_list` order (`emacs/src/undo.c:311-360`):
+/// - The most recent undo group is NEVER discarded by `limit` or `strong_limit`; only
+///   `outer_limit` (when non-zero) can discard the newest group.
+/// - Older groups are kept while accumulated size is `< limit`, plus a boundary-crossing
+///   group iff total stays `<= strong_limit`.
+pub fn UndoLog.truncate_to_limits(mut log: UndoLog) {
+    if log.limit == 0 && log.strong_limit == 0 && log.outer_limit == 0 { return }
+    let eff_strong = if log.strong_limit == 0 {
+        log.limit
+    } else if log.strong_limit < log.limit {
+        log.limit
+    } else {
+        log.strong_limit
+    }
+    let fast_thresh = if log.limit > 0 {
+        log.limit
+    } else if eff_strong > 0 {
+        eff_strong
+    } else {
+        log.outer_limit
+    }
+    if log.approx_bytes <= fast_thresh && (log.outer_limit == 0 || log.approx_bytes <= log.outer_limit) {
+        return
+    }
+    let n = log.entries.len()
+    if n <= log.head {
+        log.entries.clear()
+        log.head = 0
+        log.approx_bytes = 0
+        return
+    }
+
+    // Walk newest -> oldest across boundary-delimited groups.
+    let scan = n
+    let kept_bytes: u64 = 0
+    while scan > log.head {
+        if log.entries[scan - 1] is .Boundary {
+            scan -= 1
+            kept_bytes += BYTES_BOUNDARY
+        } else {
+            break
+        }
+    }
+
+    let kept_groups: u64 = 0
+    let cut_idx = n
+    let pending_b_bytes: u64 = 0
+
+    while scan > log.head {
+        let g_start = scan
+        let g_bytes: u64 = 0
+        while g_start > log.head {
+            if log.entries[g_start - 1] is .Boundary { break }
+            g_start -= 1
+            g_bytes += entry_bytes_at(log, g_start)
+        }
+
+        let next_scan = g_start
+        let b_bytes: u64 = 0
+        while next_scan > log.head {
+            if log.entries[next_scan - 1] is .Boundary {
+                next_scan -= 1
+                b_bytes += BYTES_BOUNDARY
+            } else {
+                break
+            }
+        }
+
+        let next_total = kept_bytes + pending_b_bytes + g_bytes
+        if kept_groups == 0 {
+            if log.outer_limit > 0 && next_total > log.outer_limit {
+                break
+            }
+        } else {
+            if log.limit > 0 && kept_bytes >= log.limit {
+                break
+            }
+            if eff_strong > 0 && next_total > eff_strong {
+                break
+            }
+        }
+
+        kept_bytes = next_total
+        kept_groups += 1
+        cut_idx = g_start
+        pending_b_bytes = b_bytes
+        scan = next_scan
+    }
+
+    if kept_groups == 0 {
+        cut_idx = n
+        kept_bytes = 0
+    }
+
+    // Release dropped entries in `[head .. cut_idx)` immediately so Delete text buffers are freed.
+    if cut_idx > log.head {
+        for i in log.head..cut_idx {
+            let _ = std.Vec.replace(mut log.entries, i, move UndoEntry.Boundary) ?? UndoEntry.Boundary
+        }
+        log.head = cut_idx
+    }
+    log.approx_bytes = kept_bytes
+    compact_if_needed(mut log)
+}
+
+/// Pops one complete undo group (in newest-first `primitive-undo` execution order) into `out`
+/// up to the next `Boundary`, returning `true` iff at least one non-boundary entry was popped.
+/// Leaves the delimiting `Boundary` intact when older entries remain so subsequent edits never
+/// merge into surviving older groups.
+pub fn UndoLog.pop_undo_group(mut log: UndoLog, mut out: Vec<UndoEntry>) -> bool {
+    out.clear()
+
+    // Skip any leading boundaries at the top of the stack.
+    while log.entries.len() > log.head {
+        let last = log.entries.len() - 1
+        if log.entries[last] is .Boundary {
+            log.entries.truncate(last)
+            if log.approx_bytes >= BYTES_BOUNDARY {
+                log.approx_bytes -= BYTES_BOUNDARY
+            } else {
+                log.approx_bytes = 0
+            }
+        } else {
+            break
+        }
+    }
+
+    if log.entries.len() <= log.head {
+        log.entries.clear()
+        log.head = 0
+        log.approx_bytes = 0
+        return false
+    }
+
+    // Pop entries until hitting the delimiting boundary (or exhausting the log).
+    out.reserve(8)
+    while log.entries.len() > log.head {
+        let last = log.entries.len() - 1
+        if log.entries[last] is .Boundary {
+            // Keep the delimiting boundary when older entries remain below it.
+            if last == log.head {
+                log.entries.truncate(last)
+                if log.approx_bytes >= BYTES_BOUNDARY {
+                    log.approx_bytes -= BYTES_BOUNDARY
+                } else {
+                    log.approx_bytes = 0
+                }
+            }
+            break
+        }
+        let sz = entry_bytes_at(log, last)
+        let e = log.entries.pop() ?? break
+        if log.approx_bytes >= sz {
+            log.approx_bytes -= sz
+        } else {
+            log.approx_bytes = 0
+        }
+        out.push(move e)
+    }
+
+    if log.entries.len() <= log.head {
+        log.entries.clear()
+        log.head = 0
+        log.approx_bytes = 0
+    }
+    !out.is_empty()
+}

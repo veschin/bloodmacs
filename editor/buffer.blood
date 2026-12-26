@@ -28,7 +28,25 @@ pub struct SaveExcursionState {
     pub saved_buf: u32
 }
 
-/// Live Emacs text buffer holding gap storage, point, narrowing bounds (`begv`/`zv`), and mark.
+/// Saved state for GNU Emacs `save-restriction` (`emacs/src/editfns.c:3052-3142`).
+/// Uses zero markers on the widened fast path and two markers (`insertion_type = false / true`)
+/// when narrowed, restoring safely on the original buffer even if another buffer is current or killed.
+@derive(Copy, Eq, Show)
+pub struct SaveRestrictionState {
+    pub buf_id: u32
+    pub was_widened: bool
+    pub beg_marker: u32
+    pub end_marker: u32
+}
+
+/// Single buffer-local variable binding (`sym_id` -> Lisp `Value`).
+@derive(Copy, Eq, Show)
+pub struct LocalBinding {
+    pub sym_id: u32
+    pub val: u64
+}
+
+/// Live Emacs text buffer holding gap storage, point, narrowing bounds (`begv`/`zv`), mark, and locals.
 pub struct Buffer {
     pub id: u32
     pub name: str
@@ -43,14 +61,17 @@ pub struct Buffer {
     pub read_only: bool
     pub alive: bool
     pub mark_id: u32
+    pub locals: Vec<LocalBinding>
 }
 
-/// Registry of all buffers, current buffer selection, and the unified `MarkerPool`.
+/// Registry of all buffers, current buffer selection, buffer-local defaults, and the unified `MarkerPool`.
 pub struct BufferTable {
     pub bufs: Vec<Buffer>
     pub name_to_id: Map<str, u32>
     pub current_buf: u32
     pub markers: editor.marker.MarkerPool
+    pub default_locals: Vec<LocalBinding>
+    pub auto_local_syms: Vec<u32>
 }
 
 /// Creates a `BufferTable` initialized with the default `"*scratch*"` buffer (matching GNU Emacs).
@@ -60,6 +81,8 @@ pub fn BufferTable.new() -> BufferTable {
         name_to_id: Map.new(),
         current_buf: BUF_NONE,
         markers: editor.marker.MarkerPool.new(),
+        default_locals: Vec.new(),
+        auto_local_syms: Vec.new(),
     }
     let id = t.get_buffer_create("*scratch*")
     t.current_buf = id
@@ -73,6 +96,8 @@ pub fn BufferTable.empty() -> BufferTable {
         name_to_id: Map.new(),
         current_buf: BUF_NONE,
         markers: editor.marker.MarkerPool.new(),
+        default_locals: Vec.new(),
+        auto_local_syms: Vec.new(),
     }
 }
 
@@ -127,6 +152,7 @@ pub fn BufferTable.get_buffer_create_with_multibyte(mut table: BufferTable, name
         read_only: false,
         alive: true,
         mark_id: mark_id,
+        locals: Vec.new(),
     }
     table.bufs.push(move b)
     let key = name.clone()
@@ -177,6 +203,7 @@ pub fn BufferTable.kill_buffer(mut table: BufferTable, id: u32) -> bool {
     table.bufs[idx].alive = false
     table.bufs[idx].modified = false
     table.bufs[idx].name = ""
+    table.bufs[idx].locals.clear()
     table.bufs[idx].gap = editor.gap.GapBuf.with_capacity(0, true)
     table.bufs[idx].pt_char = 1
     table.bufs[idx].pt_byte = 0
@@ -695,4 +722,234 @@ pub fn BufferTable.set_marker(mut table: BufferTable, marker_id: u32, buf_id: u3
     let b = table.bufs[bi].gap.charpos_to_bytepos_cached(c)
     table.markers.set_pos(marker_id, buf_id, c, b)
     .Ok(())
+}
+
+// =========================================================================
+// save-restriction (1:1 with GNU Emacs editfns.c:3052-3142)
+// =========================================================================
+
+/// Captures the current buffer's narrowing bounds for `save-restriction`.
+/// Fast-paths widened buffers with zero marker allocations; otherwise allocates two markers
+/// tracking `BEGV` (`insertion_type = false`) and `ZV` (`insertion_type = true`).
+pub fn BufferTable.save_restriction_save(mut table: BufferTable) -> SaveRestrictionState {
+    if !has_live_current(table) {
+        return SaveRestrictionState {
+            buf_id: BUF_NONE,
+            was_widened: true,
+            beg_marker: editor.marker.MARKER_NONE,
+            end_marker: editor.marker.MARKER_NONE,
+        }
+    }
+    let cur = table.current_buf
+    let ci = cur.to_u64()
+    let max_c = table.bufs[ci].gap.len_chars() + 1
+    let beg_c = table.bufs[ci].begv_char
+    let zv_c = table.bufs[ci].zv_char
+    if beg_c == 1 && zv_c == max_c {
+        return SaveRestrictionState {
+            buf_id: cur,
+            was_widened: true,
+            beg_marker: editor.marker.MARKER_NONE,
+            end_marker: editor.marker.MARKER_NONE,
+        }
+    }
+    let beg_b = table.bufs[ci].begv_byte
+    let zv_b = table.bufs[ci].zv_byte
+    let bm = table.markers.alloc(cur, beg_c, beg_b, false)
+    let em = table.markers.alloc(cur, zv_c, zv_b, true)
+    SaveRestrictionState {
+        buf_id: cur,
+        was_widened: false,
+        beg_marker: bm,
+        end_marker: em,
+    }
+}
+
+/// Restores narrowing bounds saved by `save_restriction_save` onto the original saved buffer
+/// (even if another buffer is currently selected), safely no-oping if that buffer was killed,
+/// and always releasing internal markers.
+pub fn BufferTable.save_restriction_restore(mut table: BufferTable, st: SaveRestrictionState) {
+    let bm = st.beg_marker
+    let em = st.end_marker
+    let alive = st.buf_id != BUF_NONE
+        && st.buf_id.to_u64() < table.bufs.len()
+        && table.bufs[st.buf_id.to_u64()].alive
+
+    if alive {
+        let bi = st.buf_id.to_u64()
+        let max_c = table.bufs[bi].gap.len_chars() + 1
+        let max_b = table.bufs[bi].gap.len_bytes()
+        if st.was_widened {
+            table.bufs[bi].begv_char = 1
+            table.bufs[bi].begv_byte = 0
+            table.bufs[bi].zv_char = max_c
+            table.bufs[bi].zv_byte = max_b
+        } else {
+            let m1 = if bm != editor.marker.MARKER_NONE { table.markers.charpos(bm) } else { 1 }
+            let m2 = if em != editor.marker.MARKER_NONE { table.markers.charpos(em) } else { max_c }
+            let c1 = if m1 < 1 { 1 } else if m1 > max_c { max_c } else { m1 }
+            let c2 = if m2 < 1 { 1 } else if m2 > max_c { max_c } else { m2 }
+            let a = if c1 <= c2 { c1 } else { c2 }
+            let b = if c1 <= c2 { c2 } else { c1 }
+            let ab = table.bufs[bi].gap.charpos_to_bytepos_cached(a)
+            let bb = table.bufs[bi].gap.charpos_to_bytepos_cached(b)
+            table.bufs[bi].begv_char = a
+            table.bufs[bi].begv_byte = ab
+            table.bufs[bi].zv_char = b
+            table.bufs[bi].zv_byte = bb
+            if table.bufs[bi].pt_char < a {
+                table.bufs[bi].pt_char = a
+                table.bufs[bi].pt_byte = ab
+            } else if table.bufs[bi].pt_char > b {
+                table.bufs[bi].pt_char = b
+                table.bufs[bi].pt_byte = bb
+            }
+        }
+    }
+
+    if bm != editor.marker.MARKER_NONE {
+        table.markers.free(bm)
+    }
+    if em != editor.marker.MARKER_NONE {
+        table.markers.free(em)
+    }
+}
+
+// =========================================================================
+// Buffer-Local Variables (`make-local-variable`, `setq-local`, `local-variable-p`,
+// `buffer-local-value`, `kill-local-variable`, `kill-all-local-variables`)
+// =========================================================================
+
+priv fn find_local_idx(locals: Vec<LocalBinding>, sym_id: u32) -> Option<u64> {
+    for i in 0..locals.len() {
+        if locals[i].sym_id == sym_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_auto_local(table: BufferTable, sym_id: u32) -> bool {
+    for i in 0..table.auto_local_syms.len() {
+        if table.auto_local_syms[i] == sym_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the default (global) value of `sym_id` if registered via `setq_default` / `set_var`.
+pub fn BufferTable.default_value(table: BufferTable, sym_id: u32) -> Option<u64> {
+    for i in 0..table.default_locals.len() {
+        if table.default_locals[i].sym_id == sym_id {
+            return .Some(table.default_locals[i].val)
+        }
+    }
+    .None
+}
+
+/// Sets the default (global) value of `sym_id` (1:1 with GNU Emacs `setq-default`).
+pub fn BufferTable.setq_default(mut table: BufferTable, sym_id: u32, val: u64) {
+    for i in 0..table.default_locals.len() {
+        if table.default_locals[i].sym_id == sym_id {
+            table.default_locals[i].val = val
+            return
+        }
+    }
+    table.default_locals.push(LocalBinding { sym_id: sym_id, val: val })
+}
+
+/// Marks `sym_id` as automatically buffer-local when set (`make-variable-buffer-local`).
+pub fn BufferTable.make_variable_buffer_local(mut table: BufferTable, sym_id: u32) {
+    if !is_auto_local(table, sym_id) {
+        table.auto_local_syms.push(sym_id)
+    }
+}
+
+/// Makes `sym_id` buffer-local in the current buffer, copying its current default value
+/// (or `fallback_default` if no default is stored yet), returning `sym_id` (1:1 with `make-local-variable`).
+pub fn BufferTable.make_local_variable(mut table: BufferTable, sym_id: u32, fallback_default: u64) -> Result<u32, BufferError> {
+    if !has_live_current(table) { return .Err(.NoBuffer) }
+    let ci = table.current_buf.to_u64()
+    if find_local_idx(table.bufs[ci].locals, sym_id) is .Some(_) {
+        return .Ok(sym_id)
+    }
+    let init_val = table.default_value(sym_id) ?? fallback_default
+    table.bufs[ci].locals.push(LocalBinding { sym_id: sym_id, val: init_val })
+    .Ok(sym_id)
+}
+
+/// Makes `sym_id` buffer-local in the current buffer and sets its local value to `val`
+/// (1:1 with GNU Emacs `setq-local`).
+pub fn BufferTable.setq_local(mut table: BufferTable, sym_id: u32, val: u64) -> Result<u64, BufferError> {
+    if !has_live_current(table) { return .Err(.NoBuffer) }
+    let ci = table.current_buf.to_u64()
+    if find_local_idx(table.bufs[ci].locals, sym_id) is .Some(idx) {
+        table.bufs[ci].locals[idx].val = val
+        return .Ok(val)
+    }
+    table.bufs[ci].locals.push(LocalBinding { sym_id: sym_id, val: val })
+    .Ok(val)
+}
+
+/// Sets `sym_id` to `val`: updates the buffer-local binding if `sym_id` is local in the current buffer
+/// or marked auto-buffer-local, otherwise updates the default value (1:1 with `set` on buffer-local vars).
+pub fn BufferTable.set_var(mut table: BufferTable, sym_id: u32, val: u64) -> Result<u64, BufferError> {
+    if has_live_current(table) {
+        let ci = table.current_buf.to_u64()
+        if find_local_idx(table.bufs[ci].locals, sym_id) is .Some(idx) {
+            table.bufs[ci].locals[idx].val = val
+            return .Ok(val)
+        }
+        if is_auto_local(table, sym_id) {
+            table.bufs[ci].locals.push(LocalBinding { sym_id: sym_id, val: val })
+            return .Ok(val)
+        }
+    }
+    table.setq_default(sym_id, val)
+    .Ok(val)
+}
+
+/// Reports whether `sym_id` has a buffer-local binding in `buf_id` (`local-variable-p`).
+pub fn BufferTable.local_variable_p(table: BufferTable, sym_id: u32, buf_id: u32) -> bool {
+    let bi = buf_id.to_u64()
+    if bi >= table.bufs.len() || !table.bufs[bi].alive { return false }
+    find_local_idx(table.bufs[bi].locals, sym_id) is .Some(_)
+}
+
+/// Reports whether `sym_id` has a buffer-local binding in the current buffer.
+pub fn BufferTable.local_variable_p_current(table: BufferTable, sym_id: u32) -> bool {
+    if !has_live_current(table) { return false }
+    table.local_variable_p(sym_id, table.current_buf)
+}
+
+/// Returns the value of `sym_id` in `buf_id` (buffer-local binding if present, else default value),
+/// matching GNU Emacs `buffer-local-value`.
+pub fn BufferTable.buffer_local_value(table: BufferTable, sym_id: u32, buf_id: u32) -> Option<u64> {
+    let bi = buf_id.to_u64()
+    if bi >= table.bufs.len() || !table.bufs[bi].alive { return .None }
+    if find_local_idx(table.bufs[bi].locals, sym_id) is .Some(idx) {
+        return .Some(table.bufs[bi].locals[idx].val)
+    }
+    table.default_value(sym_id)
+}
+
+/// Removes the buffer-local binding of `sym_id` in the current buffer (`kill-local-variable`).
+pub fn BufferTable.kill_local_variable(mut table: BufferTable, sym_id: u32) -> Result<u32, BufferError> {
+    if !has_live_current(table) { return .Err(.NoBuffer) }
+    let ci = table.current_buf.to_u64()
+    if find_local_idx(table.bufs[ci].locals, sym_id) is .Some(idx) {
+        let last = table.bufs[ci].locals.len() - 1
+        if idx < last {
+            table.bufs[ci].locals[idx] = table.bufs[ci].locals[last]
+        }
+        table.bufs[ci].locals.truncate(last)
+    }
+    .Ok(sym_id)
+}
+
+/// Removes all buffer-local bindings in the current buffer (`kill-all-local-variables`).
+pub fn BufferTable.kill_all_local_variables(mut table: BufferTable) {
+    if !has_live_current(table) { return }
+    table.bufs[table.current_buf.to_u64()].locals.clear()
 }
