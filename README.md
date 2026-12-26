@@ -11,11 +11,11 @@
 
 | Gate | Live Measured Result | Status |
 |---|---|---|
-| `emacs/test/src/*-tests.el` (49 C-core suites) | **1 / 49 PASS** (`floatfns-tests.el` 29/29), 1 skip-only, 47 FAIL (36 expected / 189 unexpected ERT) | In progress (Phase 1–2) |
-| Elisp `subr` (`DEFUN`) wired into VM | **240 / 1,850** (core runtime only; `editor`/`os`/`text`/`ui`/`libs`/`abi` engines exist in Blood but are not yet wired into VM) | In progress (Phase 1–2) |
-| Real `emacs/lisp/loadup.el` (108 files) | **0 / 108** (`subr.el` fails: `void-function: make-keymap`) | Pending (Phase 3) |
+| `emacs/test/src/*-tests.el` (49 C-core suites) | **1 / 49 PASS** (`floatfns-tests.el` 29/29), 2 skip-only, 46 FAIL (**0 read syntax errors, 0 timeouts**; 44 expected / 233 unexpected ERT) | In progress (Phase 2) |
+| Elisp `subr` (`DEFUN`) wired into VM | **272 / 1,850** (240 core runtime + first 32 live `core.host` buffer/keymap/env subrs via unified `core/` package) | In progress (Phase 2) |
+| Real `emacs/lisp/loadup.el` (108 files) | **0 / 108** (`subr.el` progressed past `make-keymap`, now hits `void-function: define-key`) | Pending (Phase 3) |
 | Interactive `bloodmacs -nw` over live VM | Not yet wired (`cli/tty_app.blood` is currently a standalone placeholder) | Pending (Phase 4) |
-| Real unmodified Doom Emacs (`bin/doom` + `early-init.el`) | Crashes on `early-init.el` (`void-variable: system-type`) | Pending (Phase 5) |
+| Real unmodified Doom Emacs (`bin/doom` + `early-init.el`) | Progressed past `system-type` and `init-file-debug`, now hits `void-function: daemonp` | Pending (Phase 5) |
 
 ---
 
