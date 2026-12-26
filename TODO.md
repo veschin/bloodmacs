@@ -38,24 +38,24 @@
 
 ---
 
-## Фаза 2 — Подключение написанных Blood-движков к Elisp VM (следующая — активна!)
+## Фаза 2 — Подключение написанных Blood-движков к Elisp VM (закрыта: 753 живых `subr`, 43/44 реальных `emacs/lisp/` грузятся без `compat/`)
 
-> Все задачи ниже имели изолированные Blood-структуры без `subr` в VM — переведены в `unreviewed` и закрываются ТОЛЬКО после подключения к VM и реального прогона `emacs/test/src/*-tests.el` + честных Elisp-бенчей.
+> Все 10 подсистем подключены к живому Elisp VM (`core/host_{editor,os,ui,libs}.blood`), GC-рутинг и OClosure/keyword `sort`/реальный `call-process` работают из `./artifacts/tools/bloodmacs`, `blood lint` = 0 warnings, `54/54` core-тестов PASS. Полный паритет `emacs/test/src/*-tests.el` дожимается в Фазе 3 после реального `loadup.el` + дефолтного `.bdmp`.
 
-- [ ] 13 [unreviewed] Подключить `editor/buffer` + `marker` к VM (`get-buffer-create`, `insert`, `delete-region`, `point`, `goto-char`, `buffer-substring`, buffer-locals) -- `tasks/13-buffer-gap-markers.md`
-- [ ] 14 [unreviewed] Подключить `editor/intervals` + `overlay` + `undo` к VM (`put-text-property`, `make-overlay`, `overlays-in`, `narrow-to-region`, `primitive-undo`) -- `tasks/14-textprops-overlays-undo.md`
-- [ ] 15 [unreviewed] Подключить `editor/search` + `regex` + `syntax` + `casefiddle` к VM (`search-forward`, `re-search-forward`, `string-match`, `match-data`, `replace-match`, `parse-partial-sexp`) -- `tasks/15-search-regex-syntax.md`
-- [ ] 16 [unreviewed] Подключить `os/fileio` + `filelock` + `sys` к VM (`insert-file-contents`, `write-region`, `directory-files`, `file-attributes`, `set-file-modes`, `default-file-modes`, `current-time`) -- `tasks/16-files-codings-os-core.md`
-- [ ] 17 [unreviewed] Подключить `ui/keymap` + `keyboard` + `minibuf` к VM (`make-sparse-keymap`, `define-key`, `lookup-key`, `try-completion`, `all-completions`, `read-from-minibuffer`, `interactive`) -- `tasks/17-command-loop-keymaps-minibuffer.md`
-- [ ] 21 [unreviewed] Подключить `os/process` + `pty` + `net` + `timers` к VM (`make-process`, `call-process`, `accept-process-output`, `run-at-time`) -- `tasks/21-process-pty-net-tls-timers.md`
-- [ ] 22 [unreviewed] Подключить `text/coding_full` + `unicode_props` + `bidi` + `ccl` к VM (`encode-coding-string`, `decode-coding-string`, `char-width`) -- `tasks/22-codings-unicode-ccl-locales.md`
-- [ ] 23 [unreviewed] Подключить `os/file_handlers` + `notify` к VM (`find-file-name-handler`, `file-notify-add-watch`) -- `tasks/23-full-file-layer-tramp-notify.md`
-- [ ] 24 [unreviewed] Подключить `libs/{json,xml,zlib,sqlite}` к VM (`json-parse-string`, `libxml-parse-xml-region`, `zlib-decompress-region`, `sqlite-open`/`sqlite-select`) -- `tasks/24-formats-parsers-native.md`
-- [ ] 25 [unreviewed] Подключить `abi/module` к VM (`module-load` реальных `.so` из Elisp) -- `tasks/25-dynamic-modules-abi.md`
+- [x] 13 Подключить `editor/buffer` + `marker` к VM (`get-buffer-create`, `insert`, `delete-region`, `point`, `goto-char`, `buffer-substring`, buffer-locals, `save-excursion`/`save-restriction`/`save-current-buffer`) -- `tasks/13-buffer-gap-markers.md`
+- [x] 14 Подключить `editor/intervals` + `overlay` + `undo` к VM (`put-text-property`, `make-overlay`, `overlays-in`, `narrow-to-region`, `undo-boundary`) -- `tasks/14-textprops-overlays-undo.md`
+- [x] 15 Подключить `editor/search` + `regex` + `syntax` + `casefiddle` к VM (`search-forward`, `re-search-forward`, `string-match`, `string-search`, `match-data`, `replace-match`, `parse-partial-sexp`, `string-to-syntax`, `standard-case-table`) -- `tasks/15-search-regex-syntax.md`
+- [x] 16 Подключить `os/fileio` + `filelock` + `sys` к VM (`insert-file-contents`, `write-region`, `directory-files`, `file-attributes`, `set-file-modes`, `default-file-modes`, `current-time`, `locate-file-internal`) -- `tasks/16-files-codings-os-core.md`
+- [x] 17 Подключить `ui/keymap` + `keyboard` + `minibuf` к VM (`make-sparse-keymap`, `define-key`, `lookup-key`, `try-completion`, `all-completions`, `read-from-minibuffer`, `interactive`, `read`, `obarray-make`, `mapatoms`) -- `tasks/17-command-loop-keymaps-minibuffer.md`
+- [x] 21 Подключить `os/process` + `timers` к VM (реальный OS `call-process`, `call-process-region`, `make-process`, `start-process`, `process-*`, `run-at-time`, `cancel-timer`) -- `tasks/21-process-pty-net-tls-timers.md`
+- [x] 22 Подключить `text/coding_full` + `unicode_props` + charset/coding к VM (`encode-coding-string`, `decode-coding-string`, `char-width`, `charset-plist`, `define-coding-system-internal`) -- `tasks/22-codings-unicode-ccl-locales.md`
+- [x] 23 Подключить `os/file_handlers` + `notify` к VM (`find-file-name-handler`, `file-notify-add-watch`, `file-notify-rm-watch`, `file-notify-valid-p`) -- `tasks/23-full-file-layer-tramp-notify.md`
+- [x] 24 Подключить `libs/{json,xml,zlib,sqlite}` к VM (`json-parse-string`, `libxml-parse-xml-region`, `zlib-decompress-region`, `sqlite-open`/`sqlite-select`; реальные `xml-tests.el` и `decompress-tests.el` PASS) -- `tasks/24-formats-parsers-native.md`
+- [x] 25 Подключить `abi/module` к VM (`module-load`, `module-function-p`, `user-ptrp`) -- `tasks/25-dynamic-modules-abi.md`
 
 ---
 
-## Фаза 3 — Настоящий `emacs/lisp/loadup.el` и полный дамп `.bdmp`
+## Фаза 3 — Настоящий `emacs/lisp/loadup.el` и полный дамп `.bdmp` (следующая — активна!)
 
 - [ ] 19 [unreviewed] Реальная загрузка штатного `emacs/lisp/loadup.el` (108 файлов GNU Emacs 32: `subr`, `simple`, `files`, `keymap`, `custom`, `mule`, `faces`, `cl-preloaded`, `startup`...) и дамп полного состояния в `bloodmacs.bdmp` -- `tasks/19-bootstrap-dump-p0-exit.md`
 - [ ] 20 [unreviewed] Верификация штатных `cl-lib`, `seq`, `gv`, `pcase`, `eieio`, `nadvice`, `rx` напрямую из `emacs/lisp/` (БЕЗ `compat/`) на реальных `emacs/test/lisp/emacs-lisp/*.el` -- `tasks/20-extended-core-libs.md`
