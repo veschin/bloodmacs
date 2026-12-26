@@ -1,0 +1,4732 @@
+namespace packages
+
+// P1 Task 26: Native Blood + Elisp Package Ecosystem Compatibility Layer
+// Covers GNU Emacs 32.0.50 `package.el`, `loaddefs-gen.el`, `package-quickstart`,
+// `use-package`, and `straight.el` with:
+//   - Exact GNU Emacs 32.0.50 version parsing & comparison (`version-to-list`, `version<`, etc.)
+//   - Single-pass native Blood `;;;###autoload` & package header byte scanner
+//   - Atomic `loaddefs-generate` (unique sibling temp + SyncMode.Stable + rename)
+//   - Atomic transactional `install_package_atomic` (stage -> validate/compile -> loaddefs -> commit)
+//   - Fast native `activate_packages_fast` preserving external > built-in `load-path` precedence
+//   - Full `use-package` macro + `straight.el` offline local recipe compatibility
+
+@derive(Eq, Show)
+pub struct PackageReq {
+    pub name: str
+    pub min_version: str
+}
+
+@derive(Eq, Show)
+pub struct PackageMeta {
+    pub name: str
+    pub version: str
+    pub summary: str
+    pub pkg_reqs: Vec<PackageReq>
+    pub keywords: Vec<str>
+    pub url: str
+    pub no_update_autoloads: bool
+}
+
+priv struct DiscoveredPkg {
+    name: str
+    version: str
+    ver_list: Vec<i64>
+    dir: str
+    summary: str
+    pkg_reqs: Vec<PackageReq>
+    autoloads_file: str
+}
+
+priv struct DepNode {
+    name: str
+    version: str
+    ver_list: Vec<i64>
+    pkg_reqs: Vec<PackageReq>
+}
+
+// =========================================================================
+// 1. Exact GNU Emacs 32.0.50 Version Engine (Native Blood)
+// =========================================================================
+
+@inline(always)
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline(always)
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@inline(always)
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+@inline(always)
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+@inline(always)
+priv fn is_sep_prefix_char(b: u8) -> bool {
+    b == '-' || b == '.' || b == '_' || b == '+' || b == ' '
+}
+
+priv fn eq_ascii_ci(bs: [u8], start: u64, end: u64, target: [u8]) -> bool {
+    if end - start != target.len() { return false }
+    for i in 0..target.len() {
+        if to_lower_ascii(bs[start + i]) != to_lower_ascii(target[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Converts a non-numeric separator token `raw[start..end]` to its GNU Emacs 32
+/// `version-regexp-alist` negative integer priority, or trailing single letter `a..z -> 1..26`.
+priv fn classify_version_sep(raw: [u8], start: u64, end: u64, at_eof: bool) -> Option<i64> {
+    let len = end - start
+    if len == 0 { return .None }
+
+    // `^[-._+]$` -> -4 (matches GNU Emacs `version-regexp-alist` even when `version-separator` != ".")
+    if len == 1 {
+        let c = raw[start]
+        if c == '-' || c == '.' || c == '_' || c == '+' {
+            return .Some(-4)
+        }
+        if at_eof && is_ascii_alpha(c) {
+            let lo = to_lower_ascii(c)
+            let base: u8 = 'a'
+            return .Some((lo - base).to_i64() + 1)
+        }
+        return .None
+    }
+
+    // Optional single leading separator char `[-._+ ]?`
+    let wstart = start
+    if is_sep_prefix_char(raw[wstart]) {
+        wstart += 1
+    }
+    if wstart >= end {
+        return .None
+    }
+
+    if eq_ascii_ci(raw, wstart, end, b"snapshot") { return .Some(-4) }
+    if eq_ascii_ci(raw, wstart, end, b"cvs") { return .Some(-4) }
+    if eq_ascii_ci(raw, wstart, end, b"git") { return .Some(-4) }
+    if eq_ascii_ci(raw, wstart, end, b"bzr") { return .Some(-4) }
+    if eq_ascii_ci(raw, wstart, end, b"svn") { return .Some(-4) }
+    if eq_ascii_ci(raw, wstart, end, b"hg") { return .Some(-4) }
+    if eq_ascii_ci(raw, wstart, end, b"darcs") { return .Some(-4) }
+    if eq_ascii_ci(raw, wstart, end, b"unknown") { return .Some(-4) }
+    if eq_ascii_ci(raw, wstart, end, b"alpha") { return .Some(-3) }
+    if eq_ascii_ci(raw, wstart, end, b"beta") { return .Some(-2) }
+    if eq_ascii_ci(raw, wstart, end, b"pre") { return .Some(-1) }
+    if eq_ascii_ci(raw, wstart, end, b"rc") { return .Some(-1) }
+
+    // Trailing single letter with optional prefix separator (`^[-._+ ]?([a-zA-Z])$` at EOF)
+    if at_eof && end - wstart == 1 && is_ascii_alpha(raw[wstart]) {
+        let lo = to_lower_ascii(raw[wstart])
+        let base: u8 = 'a'
+        return .Some((lo - base).to_i64() + 1)
+    }
+    .None
+}
+
+/// Exact 1:1 GNU Emacs 32.0.50 `version-to-list`.
+pub fn version_to_list(ver: str) -> Result<Vec<i64>, str> {
+    let norm = if ver.starts_with(".") { "0${ver}" } else { ver.clone() }
+    let raw: [u8] = norm
+    let n = raw.len()
+    if n == 0 || !is_digit(raw[0]) {
+        return .Err("Invalid version syntax: '${ver}' (must start with a number)")
+    }
+
+    let out: Vec<i64> = Vec.with_capacity(8)
+    let i: u64 = 0
+    out.reserve(8)
+    while i < n && is_digit(raw[i]) {
+        let val: i64 = 0
+        while i < n && is_digit(raw[i]) {
+            let d = (raw[i] - '0').to_i64()
+            if val <= (std.i64.MAX - d) / 10 {
+                val = val * 10 + d
+            } else {
+                val = std.i64.MAX
+            }
+            i += 1
+        }
+        out.push(val)
+
+        if i < n && !is_digit(raw[i]) {
+            let s0 = i
+            while i < n && !is_digit(raw[i]) {
+                i += 1
+            }
+            let slen = i - s0
+            if slen == 1 && raw[s0] == '.' {
+                // Default `version-separator` "." is consumed without emitting a number.
+                continue
+            }
+            match classify_version_sep(raw, s0, i, i == n) {
+                .Some(prio) => out.push(prio),
+                .None => return .Err("Invalid version syntax: '${ver}'"),
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn first_nonzero_from(xs: [i64], start: u64) -> i64 {
+    let i = start
+    while i < xs.len() {
+        if xs[i] != 0 { return xs[i] }
+        i += 1
+    }
+    0
+}
+
+/// Exact 1:1 GNU Emacs 32.0.50 version list comparison (`-1` if `<`, `0` if `=`, `1` if `>`).
+pub fn version_list_cmp(l1: [i64], l2: [i64]) -> i32 {
+    let n1 = l1.len()
+    let n2 = l2.len()
+    let m = if n1 < n2 { n1 } else { n2 }
+    for i in 0..m {
+        if l1[i] < l2[i] { return -1 }
+        if l1[i] > l2[i] { return 1 }
+    }
+    if n1 > n2 {
+        let nz = first_nonzero_from(l1, n2)
+        if nz < 0 { return -1 }
+        if nz > 0 { return 1 }
+        return 0
+    }
+    if n2 > n1 {
+        let nz = first_nonzero_from(l2, n1)
+        if nz > 0 { return -1 }
+        if nz < 0 { return 1 }
+        return 0
+    }
+    0
+}
+
+pub fn version_lt(v1: str, v2: str) -> Result<bool, str> {
+    let l1 = version_to_list(v1)?
+    let l2 = version_to_list(v2)?
+    .Ok(version_list_cmp(l1.view_of(), l2.view_of()) < 0)
+}
+
+pub fn version_le(v1: str, v2: str) -> Result<bool, str> {
+    let l1 = version_to_list(v1)?
+    let l2 = version_to_list(v2)?
+    .Ok(version_list_cmp(l1.view_of(), l2.view_of()) <= 0)
+}
+
+pub fn version_eq(v1: str, v2: str) -> Result<bool, str> {
+    let l1 = version_to_list(v1)?
+    let l2 = version_to_list(v2)?
+    .Ok(version_list_cmp(l1.view_of(), l2.view_of()) == 0)
+}
+
+// =========================================================================
+// 2. Single-Pass Blood Scanner for Package Headers & `;;;###autoload`
+// =========================================================================
+
+priv fn slice_to_str_lossy(bs: [u8], start: u64, end: u64) -> str {
+    if start >= end || start >= bs.len() { return "" }
+    let e = if end > bs.len() { bs.len() } else { end }
+    std.text.from_utf8_lossy(bs[start..e])
+}
+
+priv fn trim_bytes_bounds(bs: [u8], s0: u64, e0: u64) -> (u64, u64) {
+    let s = s0
+    let e = e0
+    while s < e && (bs[s] == ' ' || bs[s] == '\t' || bs[s] == '\r') { s += 1 }
+    while e > s && (bs[e - 1] == ' ' || bs[e - 1] == '\t' || bs[e - 1] == '\r') { e -= 1 }
+    (s, e)
+}
+
+priv fn find_subslice(bs: [u8], start: u64, end: u64, needle: [u8]) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0 || end < start || end - start < nlen { return .None }
+    let limit = end - nlen
+    let i = start
+    while i <= limit {
+        let matched = for k in 0..nlen {
+            if bs[i + k] != needle[k] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_cookie_word_boundary(b: u8) -> bool {
+    is_ws_byte(b) || b == ';' || b == ':' || b == '-'
+}
+
+priv fn is_non_nil_local_val(src: [u8], s0: u64, e0: u64) -> bool {
+    let t = trim_bytes_bounds(src, s0, e0)
+    if t.0 >= t.1 { return false }
+    // Strip optional trailing `; comment` or `;` separator
+    let end = std.bytes.find_byte(src, t.0, t.1, ';')
+    let tv = trim_bytes_bounds(src, t.0, end)
+    if tv.0 >= tv.1 { return false }
+    // Extract first token
+    let tok_end = tv.0
+    while tok_end < tv.1 && !is_ws_byte(src[tok_end]) {
+        tok_end += 1
+    }
+    !eq_ascii_ci(src, tv.0, tok_end, b"nil")
+}
+
+priv fn has_no_update_autoloads(src: [u8]) -> bool {
+    let n = src.len()
+    if n == 0 { return false }
+    // 1. Strict `-*- ... -*-` cookie on line 1 (or line 2 after `#!`)
+    let l1_end = std.bytes.find_byte(src, 0, n, '\n')
+    let check_start: u64 = 0
+    let check_end = if l1_end > 0 && src[l1_end - 1] == '\r' { l1_end - 1 } else { l1_end }
+    if l1_end >= 2 && src[0] == '#' && src[1] == '!' && l1_end + 1 < n {
+        check_start = l1_end + 1
+        let l2_end = std.bytes.find_byte(src, check_start, n, '\n')
+        check_end = if l2_end > check_start && src[l2_end - 1] == '\r' { l2_end - 1 } else { l2_end }
+    }
+    if find_subslice(src, check_start, check_end, b"-*-") is .Some(ck0) {
+        let inner0 = ck0 + 3
+        if find_subslice(src, inner0, check_end, b"-*-") is .Some(ck1) {
+            let scan = inner0
+            while scan < ck1 {
+                match find_subslice(src, scan, ck1, b"no-update-autoloads:") {
+                    .Some(p) => {
+                        let boundary_ok = p == inner0 || is_cookie_word_boundary(src[p - 1])
+                        if boundary_ok {
+                            if is_non_nil_local_val(src, p + 20, ck1) {
+                                return true
+                            }
+                        }
+                        scan = p + 20
+                    },
+                    .None => break,
+                }
+            }
+        }
+    }
+
+    // 2. Strict `Local Variables:` ... `End:` block in the last 3000 bytes (after last `\f` if present)
+    let tail_start: u64 = if n > 3000 { n - 3000 } else { 0 }
+    // Advance past the last form-feed (`\f` = 12) in the tail window
+    let ff_pos = tail_start
+    let scan_ff = tail_start
+    while scan_ff < n {
+        if src[scan_ff] == 12 {
+            ff_pos = scan_ff + 1
+        }
+        scan_ff += 1
+    }
+    if find_subslice(src, ff_pos, n, b"Local Variables:") is .Some(lv) {
+        // Locate line start of `Local Variables:` to determine comment prefix
+        let lv_line_start = lv
+        while lv_line_start > ff_pos && src[lv_line_start - 1] != '\n' {
+            lv_line_start -= 1
+        }
+        let lv_line_end = std.bytes.find_byte(src, lv, n, '\n')
+        let pos = if lv_line_end < n { lv_line_end + 1 } else { n }
+        let found_no_update = false
+        let found_end = false
+        while pos < n {
+            let le = std.bytes.find_byte(src, pos, n, '\n')
+            let line_end = if le > pos && src[le - 1] == '\r' { le - 1 } else { le }
+            let next_pos = if le < n { le + 1 } else { n }
+            // Strip leading `;` and horizontal whitespace
+            let s = pos
+            while s < line_end && (src[s] == ';' || src[s] == ' ' || src[s] == '\t') { s += 1 }
+            let tb = trim_bytes_bounds(src, s, line_end)
+            if tb.0 < tb.1 {
+                if eq_ascii_ci(src, tb.0, if tb.0 + 4 <= tb.1 { tb.0 + 4 } else { tb.1 }, b"End:") {
+                    found_end = true
+                    break
+                }
+                if tb.1 - tb.0 >= 20 && eq_ascii_ci(src, tb.0, tb.0 + 20, b"no-update-autoloads:") {
+                    if is_non_nil_local_val(src, tb.0 + 20, tb.1) {
+                        found_no_update = true
+                    }
+                }
+            }
+            pos = next_pos
+        }
+        if found_end && found_no_update {
+            return true
+        }
+    }
+    false
+}
+
+/// Strips RCS `$Revision: ... $` wrapper from a `Version:` header value (1:1 `lm-version`).
+priv fn clean_header_version(raw_ver: str) -> str {
+    let trimmed = raw_ver.trim()
+    let bs: [u8] = trimmed
+    let n = bs.len()
+    if n >= 10 && bs[0] == 36 && eq_ascii_ci(bs, 1, 10, b"Revision:") {
+        let start: u64 = 10
+        let end = n
+        while end > start && (bs[end - 1] == ' ' || bs[end - 1] == '\t' || bs[end - 1] == 36) {
+            end -= 1
+        }
+        let tb = trim_bytes_bounds(bs, start, end)
+        return slice_to_str_lossy(bs, tb.0, tb.1)
+    }
+    trimmed
+}
+
+/// Parses `((foo "1.0") (bar "2.1"))` from a `Package-Requires:` header string.
+priv fn parse_requires_sexp(text: str) -> Vec<PackageReq> {
+    let raw: [u8] = text
+    let n = raw.len()
+    let out: Vec<PackageReq> = Vec.with_capacity(4)
+    let i: u64 = 0
+    // Skip leading whitespace and outer `(`
+    while i < n && (is_ws_byte(raw[i]) || raw[i] == '\'') { i += 1 }
+    if i < n && raw[i] == '(' { i += 1 }
+    out.reserve(4)
+    while i < n {
+        while i < n && is_ws_byte(raw[i]) { i += 1 }
+        if i >= n || raw[i] == ')' { break }
+        if raw[i] != '(' {
+            i += 1
+            continue
+        }
+        i += 1
+        while i < n && is_ws_byte(raw[i]) { i += 1 }
+        let n0 = i
+        while i < n && !is_ws_byte(raw[i]) && raw[i] != ')' && raw[i] != '(' && raw[i] != '"' {
+            i += 1
+        }
+        let dep_name = slice_to_str_lossy(raw, n0, i)
+        while i < n && is_ws_byte(raw[i]) { i += 1 }
+        let ver_str = "0"
+        if i < n && raw[i] == '"' {
+            i += 1
+            let v0 = i
+            while i < n && raw[i] != '"' {
+                if raw[i] == '\\' && i + 1 < n { i += 2 } else { i += 1 }
+            }
+            ver_str = slice_to_str_lossy(raw, v0, i)
+            if i < n && raw[i] == '"' { i += 1 }
+        }
+        // Advance to closing `)` of this pair
+        while i < n && raw[i] != ')' { i += 1 }
+        if i < n && raw[i] == ')' { i += 1 }
+        if !dep_name.is_empty() {
+            out.push(PackageReq { name: dep_name, min_version: ver_str })
+        }
+    }
+    out
+}
+
+/// Parses GNU Emacs package headers (`Version`, `Package-Version`, `Package-Requires`,
+/// `Keywords`, `URL`, summary) from `.el` bytes in a single pass.
+pub fn parse_package_headers(src: [u8], fallback_name: str) -> PackageMeta {
+    let n = src.len()
+    let name = fallback_name.clone()
+    let version = ""
+    let has_pkg_version = false
+    let summary = ""
+    let reqs_raw = ""
+    let keywords: Vec<str> = Vec.with_capacity(4)
+    let url = ""
+    let no_auto = has_no_update_autoloads(src)
+
+    let pos: u64 = 0
+    let line_idx: u64 = 0
+    let in_reqs = false
+
+    // Skip `#!` shebang line if present so the next line is parsed as the header summary line.
+    if n >= 2 && src[0] == '#' && src[1] == '!' {
+        let le0 = std.bytes.find_byte(src, 0, n, '\n')
+        pos = if le0 < n { le0 + 1 } else { n }
+    }
+
+    while pos < n {
+        let le = std.bytes.find_byte(src, pos, n, '\n')
+        let line_end = if le > pos && src[le - 1] == '\r' { le - 1 } else { le }
+        let next_pos = if le < n { le + 1 } else { n }
+
+        if line_idx == 0 {
+            // `;;; name.el --- summary -*- ... -*-`
+            if find_subslice(src, pos, line_end, b"---") is .Some(sep) {
+                let s0 = sep + 3
+                let s1 = match find_subslice(src, s0, line_end, b"-*-") {
+                    .Some(ck) => ck,
+                    .None => line_end,
+                }
+                let tb = trim_bytes_bounds(src, s0, s1)
+                summary = slice_to_str_lossy(src, tb.0, tb.1)
+            }
+            line_idx += 1
+            pos = next_pos
+            continue
+        }
+
+        // Stop scanning headers once code starts or `;;; Code:` is reached
+        let tb0 = trim_bytes_bounds(src, pos, line_end)
+        if tb0.0 < tb0.1 && src[tb0.0] == '(' {
+            break
+        }
+        if find_subslice(src, pos, line_end, b";;; Code:") is .Some(_) {
+            break
+        }
+
+        // Strip leading `;` comment characters
+        let cs = pos
+        while cs < line_end && src[cs] == ';' { cs += 1 }
+        if cs == pos {
+            in_reqs = false
+            line_idx += 1
+            pos = next_pos
+            continue
+        }
+
+        // Continuation line for multi-line `Package-Requires:`
+        if in_reqs {
+            let ctb = trim_bytes_bounds(src, cs, line_end)
+            if ctb.0 < ctb.1 && src[ctb.0] == '(' {
+                reqs_raw.push(" ")
+                reqs_raw.push(slice_to_str_lossy(src, ctb.0, ctb.1))
+                line_idx += 1
+                pos = next_pos
+                continue
+            } else {
+                in_reqs = false
+            }
+        }
+
+        let ktb = trim_bytes_bounds(src, cs, line_end)
+        if ktb.0 < ktb.1 {
+            let colon = std.bytes.find_byte(src, ktb.0, ktb.1, ':')
+            if colon < ktb.1 {
+                let val_b = trim_bytes_bounds(src, colon + 1, ktb.1)
+                if eq_ascii_ci(src, ktb.0, colon, b"Package-Version") {
+                    version = clean_header_version(slice_to_str_lossy(src, val_b.0, val_b.1))
+                    has_pkg_version = true
+                } else if eq_ascii_ci(src, ktb.0, colon, b"Version") && !has_pkg_version {
+                    version = clean_header_version(slice_to_str_lossy(src, val_b.0, val_b.1))
+                } else if eq_ascii_ci(src, ktb.0, colon, b"Package-Requires") {
+                    reqs_raw = slice_to_str_lossy(src, val_b.0, val_b.1)
+                    in_reqs = true
+                } else if eq_ascii_ci(src, ktb.0, colon, b"URL") || eq_ascii_ci(src, ktb.0, colon, b"Homepage") {
+                    url = slice_to_str_lossy(src, val_b.0, val_b.1)
+                } else if eq_ascii_ci(src, ktb.0, colon, b"Keywords") {
+                    let kw_line = slice_to_str_lossy(src, val_b.0, val_b.1)
+                    let parts = kw_line.split(",")
+                    keywords.reserve(parts.len())
+                    for p in parts {
+                        let t = p.trim()
+                        if !t.is_empty() {
+                            keywords.push(move t)
+                        }
+                    }
+                }
+            }
+        }
+
+        line_idx += 1
+        pos = next_pos
+    }
+
+    let pkg_reqs = if reqs_raw.is_empty() {
+        Vec.new()
+    } else {
+        parse_requires_sexp(reqs_raw)
+    }
+
+    PackageMeta {
+        name: name,
+        version: version,
+        summary: summary,
+        pkg_reqs: pkg_reqs,
+        keywords: keywords,
+        url: url,
+        no_update_autoloads: no_auto,
+    }
+}
+
+/// Skips whitespace and `;` comments starting at `pos` in `src`.
+priv fn skip_el_ws_comments(src: [u8], start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while i < n {
+        let b = src[i]
+        if is_ws_byte(b) {
+            i += 1
+            continue
+        }
+        if b == ';' {
+            i = std.bytes.find_byte(src, i + 1, n, '\n')
+            if i < n { i += 1 }
+            continue
+        }
+        break
+    }
+    i
+}
+
+@inline(always)
+priv fn is_sexp_delim(b: u8) -> bool {
+    is_ws_byte(b) || b == '(' || b == ')' || b == '[' || b == ']'
+        || b == '\'' || b == '`' || b == ',' || b == '@' || b == '"' || b == ';'
+}
+
+@inline(always)
+priv fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Skips an Emacs character literal starting at `pos` (`src[pos] == '?'`),
+/// handling modifiers (`?\C-)`, `?\M-\C-x`, `?\s-a`, `?\^)`), escapes (`?\(`, `?\"`),
+/// `\x...`, `\u....`, `\U........`, `\N{...}`, and octal `\012`.
+priv fn skip_char_literal(src: [u8], pos: u64) -> u64 {
+    let n = src.len()
+    let i = pos + 1
+    if i >= n { return n }
+    while i < n && src[i] == '\\' {
+        // Modifier prefixes: \C-, \M-, \S-, \H-, \A-, \s-
+        if i + 2 < n && src[i + 2] == '-' {
+            let m = src[i + 1]
+            if m == 'C' || m == 'M' || m == 'S' || m == 'H' || m == 'A' || m == 's' {
+                i += 3
+                continue
+            }
+        }
+        // Control prefix `\^`
+        if i + 1 < n && src[i + 1] == '^' {
+            i += 2
+            continue
+        }
+        // Unicode named char `\N{...}`
+        if i + 2 < n && src[i + 1] == 'N' && src[i + 2] == '{' {
+            i += 3
+            while i < n && src[i] != '}' { i += 1 }
+            if i < n { i += 1 }
+            return i
+        }
+        // Hex / Unicode escapes `\x...`, `\u....`, `\U........`
+        if i + 1 < n && (src[i + 1] == 'x' || src[i + 1] == 'u' || src[i + 1] == 'U') {
+            i += 2
+            while i < n && is_hex_digit(src[i]) { i += 1 }
+            return i
+        }
+        // Octal escape `\012`
+        if i + 1 < n && src[i + 1] >= '0' && src[i + 1] <= '7' {
+            i += 1
+            let cnt: u64 = 0
+            while i < n && cnt < 3 && src[i] >= '0' && src[i] <= '7' {
+                i += 1
+                cnt += 1
+            }
+            return i
+        }
+        // Single escaped char (`?\(`, `?\)`, `?\"`, `?\\`, `?\n`, etc.)
+        return if i + 2 <= n { i + 2 } else { n }
+    }
+    if i < n {
+        i += 1
+        // Consume UTF-8 continuation bytes if multibyte char literal
+        while i < n && (src[i] & 0xC0) == 0x80 {
+            i += 1
+        }
+    }
+    i
+}
+
+/// Scans one balanced Elisp S-expression starting at `start` (skipping leading ws/comments).
+/// Handles `#s(...)`, `#(...)`, `#[...]`, `#^[...]`, `#^^[...]`, `#n=...`, `#'`,
+/// `\` symbol escapes, and delimiter-gated `?` char literals (incl. `?\C-)`).
+/// Returns `.Some((expr_start, expr_end))` where `expr_end` is exclusive.
+priv fn scan_sexp_bounds(src: [u8], start: u64) -> Option<(u64, u64)> {
+    let n = src.len()
+    let i = skip_el_ws_comments(src, start)
+    if i >= n { return .None }
+    let s0 = i
+    // Consume prefix reader macros (`'`, `` ` ``, `,`, `,@`, `#'`, `#n=`, `#s`, `#^`, `#^^`, `#(` / `#[`)
+    while i < n {
+        let c = src[i]
+        if c == '\'' || c == '`' || c == ',' {
+            i += 1
+            if c == ',' && i < n && src[i] == '@' { i += 1 }
+            continue
+        }
+        if c == '#' && i + 1 < n {
+            let nxt = src[i + 1]
+            if nxt == '\'' {
+                i += 2
+                continue
+            }
+            if nxt == '(' || nxt == '[' {
+                i += 1
+                break
+            }
+            if (nxt == 's' || nxt == 'S') && i + 2 < n && src[i + 2] == '(' {
+                i += 2
+                break
+            }
+            if nxt == '^' {
+                if i + 2 < n && src[i + 2] == '[' {
+                    i += 2
+                    break
+                }
+                if i + 3 < n && src[i + 2] == '^' && src[i + 3] == '[' {
+                    i += 3
+                    break
+                }
+            }
+            if is_digit(nxt) {
+                let j = i + 1
+                while j < n && is_digit(src[j]) { j += 1 }
+                if j < n && src[j] == '=' {
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        break
+    }
+    if i >= n { return .None }
+
+    let b = src[i]
+    if b == '"' {
+        i += 1
+        while i < n {
+            if src[i] == '\\' && i + 1 < n {
+                i += 2
+            } else if src[i] == '"' {
+                i += 1
+                return .Some((s0, i))
+            } else {
+                i += 1
+            }
+        }
+        return .None
+    }
+    if b == '(' || b == '[' {
+        let depth: u64 = 0
+        let prev_delim = true
+        while i < n {
+            let c = src[i]
+            if c == '"' {
+                i += 1
+                while i < n {
+                    if src[i] == '\\' && i + 1 < n {
+                        i += 2
+                    } else if src[i] == '"' {
+                        i += 1
+                        break
+                    } else {
+                        i += 1
+                    }
+                }
+                prev_delim = true
+                continue
+            }
+            if c == ';' {
+                i = std.bytes.find_byte(src, i + 1, n, '\n')
+                if i < n { i += 1 }
+                prev_delim = true
+                continue
+            }
+            if c == '\\' {
+                i = if i + 1 < n { i + 2 } else { n }
+                prev_delim = false
+                continue
+            }
+            if c == '?' && prev_delim {
+                i = skip_char_literal(src, i)
+                prev_delim = false
+                continue
+            }
+            if c == '(' || c == '[' {
+                depth += 1
+                i += 1
+                prev_delim = true
+            } else if c == ')' || c == ']' {
+                if depth == 0 { return .None }
+                depth -= 1
+                i += 1
+                prev_delim = true
+                if depth == 0 {
+                    return .Some((s0, i))
+                }
+            } else {
+                prev_delim = is_sexp_delim(c)
+                i += 1
+            }
+        }
+        return .None
+    }
+    // Atom / symbol / number / char literal
+    if b == '?' {
+        return .Some((s0, skip_char_literal(src, i)))
+    }
+    while i < n {
+        let c = src[i]
+        if is_ws_byte(c) || c == '(' || c == ')' || c == '[' || c == ']' || c == '"' || c == ';' {
+            break
+        }
+        if c == '\\' && i + 1 < n {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    .Some((s0, i))
+}
+
+/// Checks whether a scanned S-exp slice `src[s..e]` starts with `(HEAD ...)` where head equals `name`.
+priv fn sexp_head_eq(src: [u8], s: u64, e: u64, name: [u8]) -> bool {
+    if s >= e || src[s] != '(' { return false }
+    let i = skip_el_ws_comments(src, s + 1)
+    if i >= e { return false }
+    let h0 = i
+    while i < e && !is_ws_byte(src[i]) && src[i] != '(' && src[i] != ')' {
+        i += 1
+    }
+    let hlen = i - h0
+    if hlen != name.len() { return false }
+    for k in 0..hlen {
+        if src[h0 + k] != name[k] { return false }
+    }
+    true
+}
+
+priv fn escape_elisp_string(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    for b in raw {
+        if b == '\\' || b == '"' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+/// Emits a shortened `(autoload 'NAME "FEATURE" [DOC] [INTERACTIVE] [TYPE])` form
+/// matching GNU Emacs `loaddefs-generate--shorten-autoload`.
+priv fn format_autoload_form(
+    sym_name: str,
+    feature: str,
+    doc_raw: Option<str>,
+    interactive: bool,
+    is_macro: bool
+) -> str {
+    let feat_esc = escape_elisp_string(feature)
+    let has_doc = doc_raw is .Some(_)
+    let doc_tok = match doc_raw {
+        .Some(d) => d,
+        .None => "nil",
+    }
+    if is_macro {
+        let int_tok = if interactive { "t" } else { "nil" }
+        return "(autoload '${sym_name} \"${feat_esc}\" ${doc_tok} ${int_tok} 'macro)"
+    }
+    if interactive {
+        return "(autoload '${sym_name} \"${feat_esc}\" ${doc_tok} t)"
+    }
+    if has_doc {
+        return "(autoload '${sym_name} \"${feat_esc}\" ${doc_tok})"
+    }
+    "(autoload '${sym_name} \"${feat_esc}\")"
+}
+
+/// Converts a single top-level form `src[f0..f1]` immediately following `;;;###autoload`
+/// into its generated autoload Elisp form(s), matching GNU Emacs 32 `loaddefs-gen.el`.
+priv fn emit_autoload_for_form(src: [u8], f0: u64, f1: u64, feature: str, mut out: Vec<str>) {
+    if f0 >= f1 || src[f0] != '(' {
+        let lit = slice_to_str_lossy(src, f0, f1)
+        if !lit.is_empty() { out.push(move lit) }
+        return
+    }
+    // Collect top-level child S-exp spans inside `( ... )` (up to 8 children is plenty!)
+    let inner_end = f1 - 1
+    let cur = f0 + 1
+    let children_s: Vec<u64> = Vec.with_capacity(8)
+    let children_e: Vec<u64> = Vec.with_capacity(8)
+    children_s.reserve(8)
+    children_e.reserve(8)
+    while children_s.len() < 8 {
+        let next_i = skip_el_ws_comments(src, cur)
+        if next_i >= inner_end { break }
+        match scan_sexp_bounds(src, next_i) {
+            .Some(sp) => {
+                if sp.1 > inner_end { break }
+                children_s.push(sp.0)
+                children_e.push(sp.1)
+                cur = sp.1
+            },
+            .None => break,
+        }
+    }
+
+    if children_s.len() < 2 {
+        out.push(slice_to_str_lossy(src, f0, f1))
+        return
+    }
+
+    let head = slice_to_str_lossy(src, children_s[0], children_e[0])
+    let name_tok = slice_to_str_lossy(src, children_s[1], children_e[1])
+
+    // 1. defun / cl-defun / defsubst / defmacro / cl-defmacro
+    if head == "defun" || head == "cl-defun" || head == "defsubst"
+        || head == "defmacro" || head == "cl-defmacro"
+    {
+        let is_macro = head == "defmacro" || head == "cl-defmacro"
+        let doc_raw: Option<str> = .None
+        let interactive = false
+        let idx: u64 = 3
+        if idx < children_s.len() && src[children_s[idx]] == '"' {
+            doc_raw = .Some(slice_to_str_lossy(src, children_s[idx], children_e[idx]))
+            idx += 1
+        }
+        // Optional `(declare ...)` then optional `(interactive ...)`
+        if idx < children_s.len() && sexp_head_eq(src, children_s[idx], children_e[idx], b"declare") {
+            idx += 1
+        }
+        if idx < children_s.len() && sexp_head_eq(src, children_s[idx], children_e[idx], b"interactive") {
+            interactive = true
+        }
+        out.push(format_autoload_form(name_tok, feature, doc_raw, interactive, is_macro))
+        return
+    }
+
+    // 2. define-minor-mode / define-globalized-minor-mode
+    if head == "define-minor-mode" || head == "define-globalized-minor-mode" {
+        let doc_raw: Option<str> = .None
+        if children_s.len() >= 3 && src[children_s[2]] == '"' {
+            doc_raw = .Some(slice_to_str_lossy(src, children_s[2], children_e[2]))
+        }
+        out.push("(defvar ${name_tok} nil)")
+        out.push(format_autoload_form(name_tok, feature, doc_raw, true, false))
+        return
+    }
+
+    // 3. define-derived-mode NAME PARENT LIGHTER [DOC] ...
+    if head == "define-derived-mode" {
+        let doc_raw: Option<str> = .None
+        if children_s.len() >= 5 && src[children_s[4]] == '"' {
+            doc_raw = .Some(slice_to_str_lossy(src, children_s[4], children_e[4]))
+        }
+        out.push(format_autoload_form(name_tok, feature, doc_raw, true, false))
+        return
+    }
+
+    // 4. defclass NAME SUPERCLASSES SLOTS [DOC] ...
+    if head == "defclass" {
+        let supers = if children_s.len() >= 3 {
+            slice_to_str_lossy(src, children_s[2], children_e[2])
+        } else {
+            "nil"
+        }
+        let doc_tok = if children_s.len() >= 5 && src[children_s[4]] == '"' {
+            slice_to_str_lossy(src, children_s[4], children_e[4])
+        } else {
+            "nil"
+        }
+        let feat_esc = escape_elisp_string(feature)
+        out.push("(eieio-defclass-autoload '${name_tok} '${supers} \"${feat_esc}\" ${doc_tok})")
+        return
+    }
+
+    // 5. defcustom NAME STD DOC ... -> `(defvar NAME STD DOC)`
+    if head == "defcustom" && children_s.len() >= 3 {
+        let std_val = slice_to_str_lossy(src, children_s[2], children_e[2])
+        if children_s.len() >= 4 && src[children_s[3]] == '"' {
+            let doc = slice_to_str_lossy(src, children_s[3], children_e[3])
+            out.push("(defvar ${name_tok} ${std_val} ${doc})")
+        } else {
+            out.push("(defvar ${name_tok} ${std_val})")
+        }
+        return
+    }
+
+    // 6. defvar / defconst / literal expressions -> copied verbatim
+    out.push(slice_to_str_lossy(src, f0, f1))
+}
+
+/// Fast single-pass Blood byte scanner over an `.el` buffer extracting all `;;;###autoload`
+/// cookies into generated Elisp autoload forms while tracking string-literal state so
+/// `;;;###autoload` inside multi-line docstrings is never treated as a cookie.
+pub fn scan_el_autoloads(src: [u8], feature: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(8)
+    if src.is_empty() || has_no_update_autoloads(src) {
+        return out
+    }
+    let n = src.len()
+    let pos: u64 = 0
+    let in_string = false
+    let cookie: [u8] = b";;;###autoload"
+
+    out.reserve(8)
+    while pos < n {
+        let le = std.bytes.find_byte(src, pos, n, '\n')
+        let line_end = if le > pos && src[le - 1] == '\r' { le - 1 } else { le }
+        let next_pos = if le < n { le + 1 } else { n }
+
+        if !in_string {
+            // Skip leading horizontal spaces/tabs
+            let ls = pos
+            while ls < line_end && (src[ls] == ' ' || src[ls] == '\t') { ls += 1 }
+
+            if line_end - ls >= 14 {
+                let matched = for k in 0..14u64 {
+                    if src[ls + k] != cookie[k] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if matched {
+                    // Check optional inline form after `;;;###autoload ` on same line
+                    let after_cookie = trim_bytes_bounds(src, ls + 14, line_end)
+                    if after_cookie.0 < after_cookie.1 && src[after_cookie.0] == '(' {
+                        if scan_sexp_bounds(src, after_cookie.0) is .Some(sp) {
+                            out.push(slice_to_str_lossy(src, sp.0, sp.1))
+                        }
+                        pos = next_pos
+                        continue
+                    }
+                    // Only match exact `;;;###autoload` (not `;;;###autoload-foo`)
+                    if ls + 14 == line_end || src[ls + 14] == ' ' || src[ls + 14] == '\t' {
+                        match scan_sexp_bounds(src, next_pos) {
+                            .Some(sp) => {
+                                emit_autoload_for_form(src, sp.0, sp.1, feature, mut out)
+                                pos = sp.1
+                                continue
+                            },
+                            .None => {
+                                pos = next_pos
+                                continue
+                            },
+                        }
+                    }
+                }
+            }
+        }
+
+        // Update string-literal state across the current line (`pos..line_end`)
+        let k = pos
+        let prev_delim = true
+        while k < line_end {
+            let c = src[k]
+            if in_string {
+                if c == '\\' {
+                    k = if k + 1 < line_end { k + 2 } else { line_end }
+                } else if c == '"' {
+                    in_string = false
+                    prev_delim = true
+                    k += 1
+                } else {
+                    k += 1
+                }
+            } else {
+                if c == ';' {
+                    break
+                } else if c == '"' {
+                    in_string = true
+                    k += 1
+                } else if c == '\\' {
+                    k = if k + 1 < line_end { k + 2 } else { line_end }
+                    prev_delim = false
+                } else if c == '?' && prev_delim {
+                    let after_ch = skip_char_literal(src, k)
+                    k = if after_ch > line_end { line_end } else { after_ch }
+                    prev_delim = false
+                } else {
+                    prev_delim = is_sexp_delim(c)
+                    k += 1
+                }
+            }
+        }
+        pos = next_pos
+    }
+    out
+}
+
+// =========================================================================
+// 3. Atomic `generate_loaddefs` & Filesystem Helpers
+// =========================================================================
+
+priv fn join_path(dir: str, rel: str) -> str {
+    let dlen = dir.len()
+    if dlen == 0 { return rel.clone() }
+    if rel.len() > 0 && rel.byte(0) == '/' { return rel.clone() }
+    if dir.byte(dlen - 1) == '/' { return "${dir}${rel}" }
+    "${dir}/${rel}"
+}
+
+priv fn strip_el_ext(name: str) -> str {
+    if name.ends_with(".el") && name.len() > 3 {
+        let stem: view str = name[0..name.len() - 3]
+        return stem.to_owned()
+    }
+    name.clone()
+}
+
+/// Recursively deletes a file or directory tree without following symlinks (best-effort cleanup).
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let st = match os_layer.fileio.file_lstat(path) {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    if st.kind is .Dir {
+        if os_layer.fileio.directory_files(path, os_layer.fileio.DirListOpts { full: true, nosort: true }) is .Ok(children) {
+            for child in children {
+                remove_tree_quiet(child)
+            }
+        }
+    }
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+priv fn should_skip_autoload_file(fname: str, out_base: str) -> bool {
+    if !fname.ends_with(".el") { return true }
+    if fname.starts_with(".") { return true }
+    if fname == out_base { return true }
+    if fname == "loaddefs.el" { return true }
+    if fname.ends_with("-autoloads.el") { return true }
+    false
+}
+
+priv fn is_pkg_descriptor_bytes(raw: [u8]) -> bool {
+    match scan_sexp_bounds(raw, 0) {
+        .Some(sp) => sexp_head_eq(raw, sp.0, sp.1, b"define-package"),
+        .None => false,
+    }
+}
+
+/// Scans all `.el` files in `dir` for `;;;###autoload` cookies and atomically writes
+/// `output_file` (temp sibling + SyncMode.Stable + rename). Returns the number of
+/// autoload forms generated.
+pub fn generate_loaddefs(dir: str, output_file: str) -> Result<u64, str> needs { std.sys.Fs } {
+    if dir.is_empty() || output_file.is_empty() {
+        return .Err("generate_loaddefs: empty dir or output_file")
+    }
+    let st = match os_layer.fileio.file_stat(dir) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("generate_loaddefs: directory not found '${dir}'"),
+    }
+    if !(st.kind is .Dir) {
+        return .Err("generate_loaddefs: not a directory '${dir}'")
+    }
+
+    let entries = match os_layer.fileio.directory_files(dir, os_layer.fileio.DirListOpts { full: false, nosort: false }) {
+        .Ok(es) => es,
+        .Err(_) => return .Err("generate_loaddefs: failed listing '${dir}'"),
+    }
+
+    let out_base = os_layer.fileio.file_name_nondirectory(output_file)
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    buf.push_str(";;; ")
+    buf.push_str(out_base)
+    buf.push_str(" --- automatically extracted autoloads (do not edit)   -*- lexical-binding: t -*-\n")
+    buf.push_str(";; Generated by Bloodmacs loaddefs-gen.\n\n")
+    buf.push_str("(when load-file-name\n")
+    buf.push_str("  (add-to-list 'load-path (directory-file-name (file-name-directory load-file-name))))\n\n")
+
+    // Scan top-level `.el` files, and also `lisp/` subdirectory if present
+    let lisp_dir = join_path(dir, "lisp")
+    let has_lisp_sub = os_layer.fileio.file_stat(lisp_dir) is .Ok(lst) && lst.kind is .Dir
+    if has_lisp_sub {
+        buf.push_str("(when load-file-name\n")
+        buf.push_str("  (add-to-list 'load-path (expand-file-name \"lisp\" (directory-file-name (file-name-directory load-file-name)))))\n\n")
+    }
+
+    let total_forms: u64 = 0
+    for fname in entries {
+        if should_skip_autoload_file(fname, out_base) {
+            continue
+        }
+        let full = join_path(dir, fname)
+        let fst = match os_layer.fileio.file_stat(full) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if !(fst.kind is .File) { continue }
+        let raw = match try std.sys.Fs.read(full) {
+            .Ok(bs) => bs,
+            .Err(_) => return .Err("generate_loaddefs: cannot read '${full}'"),
+        }
+        if fname.ends_with("-pkg.el") && is_pkg_descriptor_bytes(raw.view_of()) {
+            continue
+        }
+        let feature = strip_el_ext(fname)
+        let forms = scan_el_autoloads(raw.view_of(), feature)
+        if !forms.is_empty() {
+            buf.push_str(";;; Generated autoloads from ")
+            buf.push_str(fname)
+            buf.push_str("\n")
+            for f in forms {
+                buf.push_str(f)
+                buf.push_byte('\n')
+                total_forms += 1
+            }
+            buf.push_byte('\n')
+        }
+    }
+    if has_lisp_sub {
+        if os_layer.fileio.directory_files(lisp_dir, os_layer.fileio.DirListOpts { full: false, nosort: false }) is .Ok(sub_entries) {
+            for fname in sub_entries {
+                if should_skip_autoload_file(fname, out_base) { continue }
+                let full = join_path(lisp_dir, fname)
+                let fst = match os_layer.fileio.file_stat(full) {
+                    .Ok(s) => s,
+                    .Err(_) => continue,
+                }
+                if !(fst.kind is .File) { continue }
+                let raw = match try std.sys.Fs.read(full) {
+                    .Ok(bs) => bs,
+                    .Err(_) => return .Err("generate_loaddefs: cannot read '${full}'"),
+                }
+                let feature = strip_el_ext(fname)
+                let forms = scan_el_autoloads(raw.view_of(), feature)
+                if !forms.is_empty() {
+                    buf.push_str(";;; Generated autoloads from lisp/")
+                    buf.push_str(fname)
+                    buf.push_str("\n")
+                    for f in forms {
+                        buf.push_str(f)
+                        buf.push_byte('\n')
+                        total_forms += 1
+                    }
+                    buf.push_byte('\n')
+                }
+            }
+        }
+    }
+
+    buf.push_str(";; Local Variables:\n")
+    buf.push_str(";; version-control: never\n")
+    buf.push_str(";; no-byte-compile: t\n")
+    buf.push_str(";; no-update-autoloads: t\n")
+    buf.push_str(";; End:\n")
+    buf.push_str(";;; ")
+    buf.push_str(out_base)
+    buf.push_str(" ends here\n")
+
+    if os_layer.fileio.file_name_directory(output_file) is .Some(parent) {
+        let p_clean = os_layer.fileio.directory_file_name(parent)
+        if !p_clean.is_empty() {
+            if os_layer.fileio.make_dir_all(p_clean) is .Err(_) {
+                return .Err("generate_loaddefs: cannot create parent dir '${p_clean}'")
+            }
+        }
+    }
+
+    match os_layer.fileio.write_file_atomic(output_file, buf.view_of(), false) {
+        .Ok(_) => .Ok(total_forms),
+        .Err(_) => .Err("generate_loaddefs: atomic write failed for '${output_file}'"),
+    }
+}
+
+// =========================================================================
+// 4. VM Value Bridges (Zero-Clone Reads/Writes into `runtime.gc.Vm`)
+// =========================================================================
+
+priv fn vm_get_var(vm: runtime.gc.Vm, name: str) -> u64 {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                return vm.syms[si].val
+            }
+        }
+    }
+    runtime.value.V_NIL
+}
+
+priv fn vm_set_var(mut vm: runtime.gc.Vm, name: str, val: u64) {
+    if runtime.obarray.intern_str(mut vm, name) is .Ok(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() {
+                vm.syms[si].val = val
+                vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+            }
+        }
+    }
+}
+
+priv fn vm_extract_str(vm: runtime.gc.Vm, v: u64) -> Option<str> {
+    if !runtime.value.is_str(v) { return .None }
+    let i = runtime.value.as_idx(v)
+    if i >= vm.strings.len() || !vm.strings[i].alive { return .None }
+    .Some(std.text.from_utf8_lossy(vm.strings[i].bytes.view_of()))
+}
+
+priv fn vm_extract_sym_name(vm: runtime.gc.Vm, v: u64) -> Option<str> {
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.syms.len() {
+            return .Some(vm.syms[si].name.clone())
+        }
+    }
+    .None
+}
+
+priv fn vm_alloc_str(mut vm: runtime.gc.Vm, s: str) -> Result<u64, str> {
+    let bs: [u8] = s
+    match vm.alloc_bytes(bs, true) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err("alloc string failed: ${he.condition()}"),
+    }
+}
+
+priv fn vm_alloc_cons_e(mut vm: runtime.gc.Vm, car: u64, cdr: u64) -> Result<u64, str> {
+    match vm.alloc_cons(car, cdr) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err("alloc cons failed: ${he.condition()}"),
+    }
+}
+
+priv fn vm_intern_e(mut vm: runtime.gc.Vm, name: str) -> Result<u64, str> {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err("intern '${name}' failed: ${he.condition()}"),
+    }
+}
+
+priv fn vm_ver_list_to_lisp(mut vm: runtime.gc.Vm, vl: [i64]) -> Result<u64, str> {
+    let acc = runtime.value.V_NIL
+    let i = vl.len()
+    while i > 0 {
+        i -= 1
+        let item = match vm.alloc_int(vl[i]) {
+            .Ok(v) => v,
+            .Err(he) => return .Err("alloc int failed: ${he.condition()}"),
+        }
+        acc = vm_alloc_cons_e(mut vm, item, acc)?
+    }
+    .Ok(acc)
+}
+
+priv fn vm_extract_int_list(vm: runtime.gc.Vm, list_v: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(6)
+    let cur = list_v
+    let steps: u64 = 0
+    out.reserve(6)
+    while runtime.value.is_cons(cur) && steps < 64 {
+        let elt = vm.car_fast(cur)
+        if runtime.value.is_fix(elt) {
+            out.push(runtime.value.as_fix(elt))
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    out
+}
+
+/// Prepends `dir` to the very front of `load-path`, removing any duplicate occurrence so
+/// newer external packages ALWAYS take strict precedence over built-in directories.
+priv fn vm_prepend_load_path(mut vm: runtime.gc.Vm, dir: str) -> Result<(), str> {
+    let cur = vm_get_var(vm, "load-path")
+    let keep: Vec<u64> = Vec.with_capacity(32)
+    let p = cur
+    let steps: u64 = 0
+    keep.reserve(32)
+    while runtime.value.is_cons(p) && steps < 4096 {
+        let item = vm.car_fast(p)
+        let is_dup = match vm_extract_str(vm, item) {
+            .Some(s) => s == dir,
+            .None => false,
+        }
+        if !is_dup {
+            keep.push(item)
+        }
+        p = vm.cdr_fast(p)
+        steps += 1
+    }
+    let dir_v = vm_alloc_str(mut vm, dir)?
+    let acc = runtime.value.V_NIL
+    let i = keep.len()
+    while i > 0 {
+        i -= 1
+        acc = vm_alloc_cons_e(mut vm, keep[i], acc)?
+    }
+    let new_lp = vm_alloc_cons_e(mut vm, dir_v, acc)?
+    vm_set_var(mut vm, "load-path", new_lp)
+    .Ok(())
+}
+
+/// Allocates a GNU Emacs 32 `package-desc` record:
+/// `#s(package-desc name version summary reqs kind archive dir extras signed)`.
+priv fn vm_build_pkg_desc(
+    mut vm: runtime.gc.Vm,
+    name: str,
+    ver_list: [i64],
+    summary: str,
+    pkg_reqs: [PackageReq],
+    dir: str
+) -> Result<u64, str> {
+    let tag_sym = vm_intern_e(mut vm, "package-desc")?
+    let name_sym = vm_intern_e(mut vm, name)?
+    let ver_v = vm_ver_list_to_lisp(mut vm, ver_list)?
+    let sum_v = vm_alloc_str(mut vm, summary)?
+    let kind_sym = vm_intern_e(mut vm, "dir")?
+    let dir_v = vm_alloc_str(mut vm, dir)?
+
+    // Build `reqs`: list of `(DEP-SYM MIN-VER-LIST)`
+    let reqs_v = runtime.value.V_NIL
+    let ri = pkg_reqs.len()
+    while ri > 0 {
+        ri -= 1
+        let rsym = vm_intern_e(mut vm, pkg_reqs[ri].name)?
+        let rvl = match version_to_list(pkg_reqs[ri].min_version) {
+            .Ok(v) => v,
+            .Err(_) => {
+                let z: Vec<i64> = Vec.with_capacity(1)
+                z.push(0)
+                z
+            },
+        }
+        let rver_v = vm_ver_list_to_lisp(mut vm, rvl.view_of())?
+        let tail = vm_alloc_cons_e(mut vm, rver_v, runtime.value.V_NIL)?
+        let pair = vm_alloc_cons_e(mut vm, rsym, tail)?
+        reqs_v = vm_alloc_cons_e(mut vm, pair, reqs_v)?
+    }
+
+    let elems: Vec<u64> = Vec.with_capacity(10)
+    elems.push(tag_sym)
+    elems.push(name_sym)
+    elems.push(ver_v)
+    elems.push(sum_v)
+    elems.push(reqs_v)
+    elems.push(kind_sym)
+    elems.push(runtime.value.V_NIL) // archive
+    elems.push(dir_v)
+    elems.push(runtime.value.V_NIL) // extras
+    elems.push(runtime.value.V_NIL) // signed
+    match vm.alloc_veclike(move runtime.pool.VecLikeData.Record(elems)) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err("alloc package-desc failed: ${he.condition()}"),
+    }
+}
+
+/// Extracts version list from slot 2 of a `package-desc` record without cloning `VecLikeData`.
+priv fn vm_desc_ver_list(vm: runtime.gc.Vm, desc_v: u64) -> Vec<i64> {
+    if !runtime.value.is_veclike(desc_v) { return Vec.new() }
+    let vi = runtime.value.as_idx(desc_v)
+    if vi >= vm.veclikes.len() { return Vec.new() }
+    match vm.veclikes[vi] {
+        .Record(elems) => {
+            if elems.len() >= 3 {
+                return vm_extract_int_list(vm, elems[2])
+            }
+            Vec.new()
+        },
+        _ => Vec.new(),
+    }
+}
+
+/// Extracts directory string from slot 7 of a `package-desc` record without cloning `VecLikeData`.
+priv fn vm_desc_dir(vm: runtime.gc.Vm, desc_v: u64) -> Option<str> {
+    if !runtime.value.is_veclike(desc_v) { return .None }
+    let vi = runtime.value.as_idx(desc_v)
+    if vi >= vm.veclikes.len() { return .None }
+    match vm.veclikes[vi] {
+        .Record(elems) => {
+            if elems.len() >= 8 {
+                return vm_extract_str(vm, elems[7])
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Inserts or updates `(NAME . (DESC ...))` in `package-alist` NON-DESTRUCTIVELY
+/// (allocating a fresh alist spine so snapshots for transactional rollback are never mutated!)
+/// and keeping versions sorted newest-first.
+priv fn vm_register_pkg_alist(mut vm: runtime.gc.Vm, name: str, desc_v: u64) -> Result<(), str> {
+    vm.root_push(.Stack, desc_v)
+    let res = vm_register_pkg_alist_inner(mut vm, name, desc_v)
+    let _ = vm.root_pop(.Stack)
+    res
+}
+
+priv fn vm_register_pkg_alist_inner(mut vm: runtime.gc.Vm, name: str, desc_v: u64) -> Result<(), str> {
+    let name_sym = vm_intern_e(mut vm, name)?
+    let alist = vm_get_var(vm, "package-alist")
+    let new_vl = vm_desc_ver_list(vm, desc_v)
+    let new_dir = vm_desc_dir(vm, desc_v)
+
+    let prefix_entries: Vec<u64> = Vec.with_capacity(16)
+    let cur = alist
+    let found_entry: Option<u64> = .None
+    let tail_after = runtime.value.V_NIL
+    let steps: u64 = 0
+    prefix_entries.reserve(16)
+    while runtime.value.is_cons(cur) && steps < 8192 {
+        let entry = vm.car_fast(cur)
+        let next_cur = vm.cdr_fast(cur)
+        if runtime.value.is_cons(entry) && vm.car_fast(entry) == name_sym {
+            found_entry = .Some(entry)
+            tail_after = next_cur
+            break
+        }
+        prefix_entries.push(entry)
+        cur = next_cur
+        steps += 1
+    }
+
+    match found_entry {
+        .None => {
+            let descs = vm_alloc_cons_e(mut vm, desc_v, runtime.value.V_NIL)?
+            vm.root_push(.Stack, descs)
+            let entry_res = vm_alloc_cons_e(mut vm, name_sym, descs)
+            let _ = vm.root_pop(.Stack)
+            let entry = entry_res?
+            vm.root_push(.Stack, entry)
+            let next_res = vm_alloc_cons_e(mut vm, entry, alist)
+            let _ = vm.root_pop(.Stack)
+            let next = next_res?
+            vm_set_var(mut vm, "package-alist", next)
+            .Ok(())
+        },
+        .Some(entry) => {
+            // Collect existing descs for `name_sym`, skipping exact duplicate (same ver & dir)
+            let existing: Vec<u64> = Vec.with_capacity(8)
+            let dc = vm.cdr_fast(entry)
+            let dsteps: u64 = 0
+            existing.reserve(8)
+            while runtime.value.is_cons(dc) && dsteps < 256 {
+                let d = vm.car_fast(dc)
+                let dvl = vm_desc_ver_list(vm, d)
+                let ddir = vm_desc_dir(vm, d)
+                let same_ver = version_list_cmp(dvl.view_of(), new_vl.view_of()) == 0
+                let same_dir = match ddir {
+                    .Some(a) => match new_dir {
+                        .Some(b) => a == b,
+                        .None => false,
+                    },
+                    .None => new_dir is .None,
+                }
+                if !(same_ver && same_dir) {
+                    existing.push(d)
+                }
+                dc = vm.cdr_fast(dc)
+                dsteps += 1
+            }
+
+            // Insert `desc_v` in descending version order (newest first)
+            let merged: Vec<u64> = Vec.with_capacity(existing.len() + 1)
+            let inserted = false
+            for i in 0..existing.len() {
+                if !inserted {
+                    let evl = vm_desc_ver_list(vm, existing[i])
+                    if version_list_cmp(new_vl.view_of(), evl.view_of()) >= 0 {
+                        merged.push(desc_v)
+                        inserted = true
+                    }
+                }
+                merged.push(existing[i])
+            }
+            if !inserted {
+                merged.push(desc_v)
+            }
+
+            // Build fresh `sorted_descs` list (newest-first)
+            let sorted_descs = runtime.value.V_NIL
+            let mi = merged.len()
+            while mi > 0 {
+                mi -= 1
+                vm.root_push(.Stack, sorted_descs)
+                let cres = vm_alloc_cons_e(mut vm, merged[mi], sorted_descs)
+                let _ = vm.root_pop(.Stack)
+                sorted_descs = cres?
+            }
+
+            // Allocate brand-new `(name_sym . sorted_descs)` cell (never mutate old entry!)
+            vm.root_push(.Stack, sorted_descs)
+            let new_entry_res = vm_alloc_cons_e(mut vm, name_sym, sorted_descs)
+            let _ = vm.root_pop(.Stack)
+            let new_entry = new_entry_res?
+
+            // Rebuild outer spine non-destructively, sharing untouched `tail_after`
+            vm.root_push(.Stack, new_entry)
+            let acc_res = vm_alloc_cons_e(mut vm, new_entry, tail_after)
+            let _ = vm.root_pop(.Stack)
+            let acc = acc_res?
+            let pi = prefix_entries.len()
+            while pi > 0 {
+                pi -= 1
+                vm.root_push(.Stack, acc)
+                let cres = vm_alloc_cons_e(mut vm, prefix_entries[pi], acc)
+                let _ = vm.root_pop(.Stack)
+                acc = cres?
+            }
+            vm_set_var(mut vm, "package-alist", acc)
+            .Ok(())
+        },
+    }
+}
+
+priv fn vm_add_activated(mut vm: runtime.gc.Vm, name: str) -> Result<(), str> {
+    let name_sym = vm_intern_e(mut vm, name)?
+    let lst = vm_get_var(vm, "package-activated-list")
+    let cur = lst
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 8192 {
+        if vm.car_fast(cur) == name_sym {
+            return .Ok(())
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    let next = vm_alloc_cons_e(mut vm, name_sym, lst)?
+    vm_set_var(mut vm, "package-activated-list", next)
+    .Ok(())
+}
+
+/// Reads built-in package version list from `vm`'s `package--builtin-versions` FIRST
+/// (GNU Emacs 32 canonical table), falling back to `package--builtins`.
+priv fn vm_builtin_version(vm: runtime.gc.Vm, name: str) -> Option<Vec<i64>> {
+    if name == "emacs" {
+        return match version_to_list("32.0.50") {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+    }
+    let .Some(target_sym) = runtime.obarray.intern_soft_str(vm, name) else { return .None }
+
+    // 1. Check GNU Emacs 32 `package--builtin-versions`: ((NAME . VER-LIST) ...)
+    let bi_vers = vm_get_var(vm, "package--builtin-versions")
+    let cur_v = bi_vers
+    let steps_v: u64 = 0
+    while runtime.value.is_cons(cur_v) && steps_v < 8192 {
+        let entry = vm.car_fast(cur_v)
+        if runtime.value.is_cons(entry) && vm.car_fast(entry) == target_sym {
+            let ver_v = vm.cdr_fast(entry)
+            if runtime.value.is_cons(ver_v) {
+                return .Some(vm_extract_int_list(vm, ver_v))
+            }
+            if vm_extract_str(vm, ver_v) is .Some(vs) {
+                if version_to_list(vs) is .Ok(vl) {
+                    return .Some(vl)
+                }
+            }
+            return .None
+        }
+        cur_v = vm.cdr_fast(cur_v)
+        steps_v += 1
+    }
+
+    // 2. Fallback to `package--builtins`: ((NAME . [VER-LIST ...]) ...)
+    let builtins = vm_get_var(vm, "package--builtins")
+    let cur = builtins
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 8192 {
+        let entry = vm.car_fast(cur)
+        if runtime.value.is_cons(entry) && vm.car_fast(entry) == target_sym {
+            let vec_v = vm.cdr_fast(entry)
+            if runtime.value.is_veclike(vec_v) {
+                if vm.vec_get(vec_v, 0) is .Ok(ver_v) {
+                    if runtime.value.is_cons(ver_v) {
+                        return .Some(vm_extract_int_list(vm, ver_v))
+                    }
+                    if vm_extract_str(vm, ver_v) is .Some(vs) {
+                        if version_to_list(vs) is .Ok(vl) {
+                            return .Some(vl)
+                        }
+                    }
+                }
+            }
+            let z: Vec<i64> = Vec.with_capacity(1)
+            z.push(0)
+            return .Some(z)
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    .None
+}
+
+/// Checks `package-load-list` 1:1 with GNU Emacs 32 `package-disabled-p` (`package-activate.el:295-308`):
+/// - `(foo nil)` -> disabled (`true`)
+/// - `(foo t)` -> enabled (`false`)
+/// - `(foo "1.0")` -> held at `"1.0"` (disabled unless `ver_list == [1, 0]`)
+/// - missing entry -> disabled iff `'all` is NOT in `package-load-list`.
+priv fn vm_package_disabled(vm: runtime.gc.Vm, name: str, ver_list: [i64]) -> Result<bool, str> {
+    let load_list = vm_get_var(vm, "package-load-list")
+    let target_opt = runtime.obarray.intern_soft_str(vm, name)
+    let all_opt = runtime.obarray.intern_soft_str(vm, "all")
+    let has_all = false
+    let found_entry: Option<u64> = .None
+
+    let cur = load_list
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 8192 {
+        let item = vm.car_fast(cur)
+        if all_opt is .Some(all_sym) && item == all_sym {
+            has_all = true
+        } else if runtime.value.is_cons(item) {
+            if target_opt is .Some(tsym) && vm.car_fast(item) == tsym && found_entry is .None {
+                found_entry = .Some(item)
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+
+    match found_entry {
+        .None => .Ok(!has_all),
+        .Some(entry) => {
+            let tail = vm.cdr_fast(entry)
+            let force = if runtime.value.is_cons(tail) {
+                vm.car_fast(tail)
+            } else {
+                runtime.value.V_NIL
+            }
+            if force == runtime.value.V_NIL {
+                return .Ok(true)
+            }
+            if force == runtime.value.V_T {
+                return .Ok(false)
+            }
+            if vm_extract_str(vm, force) is .Some(held_s) {
+                let held_vl = version_to_list(held_s)?
+                return .Ok(version_list_cmp(ver_list, held_vl.view_of()) != 0)
+            }
+            .Err("Invalid element in `package-load-list'")
+        },
+    }
+}
+
+/// Collects installed packages from `vm`'s `package-alist` into `nodes` for dependency & cycle checks.
+priv fn vm_collect_alist_nodes(vm: runtime.gc.Vm, mut nodes: Vec<DepNode>) {
+    let alist = vm_get_var(vm, "package-alist")
+    let cur = alist
+    let steps: u64 = 0
+    nodes.reserve(16)
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        let entry = vm.car_fast(cur)
+        if runtime.value.is_cons(entry) {
+            if vm_extract_sym_name(vm, vm.car_fast(entry)) is .Some(pname) {
+                let descs = vm.cdr_fast(entry)
+                if runtime.value.is_cons(descs) {
+                    let desc = vm.car_fast(descs)
+                    if runtime.value.is_veclike(desc) {
+                        let vi = runtime.value.as_idx(desc)
+                        if vi < vm.veclikes.len() {
+                            match vm.veclikes[vi] {
+                                .Record(ref_elems) => {
+                                    if ref_elems.len() >= 5 {
+                                        let vl = vm_extract_int_list(vm, ref_elems[2])
+                                        let reqs: Vec<PackageReq> = Vec.with_capacity(4)
+                                        let rc = ref_elems[4]
+                                        let rsteps: u64 = 0
+                                        reqs.reserve(4)
+                                        while runtime.value.is_cons(rc) && rsteps < 128 {
+                                            let pair = vm.car_fast(rc)
+                                            if runtime.value.is_cons(pair) {
+                                                if vm_extract_sym_name(vm, vm.car_fast(pair)) is .Some(dn) {
+                                                    let dver = "0"
+                                                    let rtail = vm.cdr_fast(pair)
+                                                    if runtime.value.is_cons(rtail) {
+                                                        let rv = vm.car_fast(rtail)
+                                                        if vm_extract_str(vm, rv) is .Some(sv) {
+                                                            dver = sv
+                                                        } else if runtime.value.is_cons(rv) {
+                                                            let ivl = vm_extract_int_list(vm, rv)
+                                                            dver = join_ver_ints(ivl.view_of())
+                                                        }
+                                                    }
+                                                    reqs.push(PackageReq { name: dn, min_version: dver })
+                                                }
+                                            }
+                                            rc = vm.cdr_fast(rc)
+                                            rsteps += 1
+                                        }
+                                        nodes.push(DepNode {
+                                            name: pname,
+                                            version: join_ver_ints(vl.view_of()),
+                                            ver_list: vl,
+                                            pkg_reqs: reqs,
+                                        })
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+}
+
+priv fn join_ver_ints(vl: [i64]) -> str {
+    if vl.is_empty() { return "0" }
+    let b = std.bytes.Bytes.with_capacity(vl.len() * 4)
+    for i in 0..vl.len() {
+        let v = vl[i]
+        if v < 0 {
+            if v == -4 { b.push_str("snapshot") }
+            else if v == -3 { b.push_str("alpha") }
+            else if v == -2 { b.push_str("beta") }
+            else if v == -1 { b.push_str("pre") }
+            else { b.push_str("snapshot") }
+        } else {
+            if i > 0 && vl[i - 1] >= 0 {
+                b.push_byte('.')
+            }
+            b.push_i64(v)
+        }
+    }
+    std.bytes.Bytes.into_str(move b) ?? "0"
+}
+
+// =========================================================================
+// 5. Package Directory Discovery, Dependency Graph & Fast Activation
+// =========================================================================
+
+/// Splits `<name>-<ver>` directory name into `(name, ver, ver_list)`, finding the
+/// LEFTMOST `-<digit>` whose suffix parses as a valid Emacs version so hyphenated
+/// snapshot versions (`foo-1.2-3`, `foo-1.0-git`) and hyphenated names (`my-pkg-1.2.3`)
+/// both split accurately.
+priv fn split_pkg_dir_name(dname: str) -> Option<(str, str, Vec<i64>)> {
+    let raw: [u8] = dname
+    let n = raw.len()
+    if n < 3 { return .None }
+    let i: u64 = 1
+    while i + 1 < n {
+        if raw[i] == '-' && is_digit(raw[i + 1]) {
+            let name_v: view str = dname[0..i]
+            let ver_v: view str = dname[i + 1..n]
+            let ver_s = ver_v.to_owned()
+            if version_to_list(ver_s) is .Ok(vl) {
+                return .Some((name_v.to_owned(), ver_s, vl))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Splits `<name>-<ver>` using the package directory's `<name>.el` file to disambiguate
+/// names ending in `-<digits>` (e.g. `syn-pkg-0-1.0.0`) from hyphenated versions (`foo-1.2-3`).
+priv fn split_pkg_dir_name_in_dir(dname: str, full_dir: str) -> Option<(str, str, Vec<i64>)> needs { std.sys.Fs } {
+    let raw: [u8] = dname
+    let n = raw.len()
+    if n < 3 { return .None }
+    let i: u64 = 1
+    while i + 1 < n {
+        if raw[i] == '-' && is_digit(raw[i + 1]) {
+            let name_v: view str = dname[0..i]
+            let cand_name = name_v.to_owned()
+            let ver_v: view str = dname[i + 1..n]
+            let ver_s = ver_v.to_owned()
+            if version_to_list(ver_s) is .Ok(vl) {
+                if os_layer.fileio.file_exists(join_path(full_dir, "${cand_name}.el")) {
+                    return .Some((cand_name, ver_s, vl))
+                }
+            }
+        }
+        i += 1
+    }
+    split_pkg_dir_name(dname)
+}
+
+/// Searches `full_dir` for a `<name>-pkg.el` descriptor file and parses it if present.
+priv fn find_pkg_el_meta(full_dir: str) -> Option<PackageMeta> needs { std.sys.Fs } {
+    let entries = match os_layer.fileio.directory_files(full_dir, os_layer.fileio.DirListOpts { full: false, nosort: false }) {
+        .Ok(es) => es,
+        .Err(_) => return .None,
+    }
+    for fname in entries {
+        if fname.ends_with("-pkg.el") && !fname.starts_with(".") && fname.len() > 7 {
+            let pkg_el = join_path(full_dir, fname)
+            match try std.sys.Fs.read(pkg_el) {
+                .Ok(raw) => {
+                    let stem_v: view str = fname[0..fname.len() - 7]
+                    let m = parse_define_package_file(raw.view_of(), stem_v.to_owned(), "")
+                    if !m.name.is_empty() && !m.version.is_empty() {
+                        return .Some(m)
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+    .None
+}
+
+/// Parses a `<name>-pkg.el` file `(define-package "NAME" "VER" "SUMMARY" '((dep "ver") ...))`.
+priv fn parse_define_package_file(src: [u8], fallback_name: str, fallback_ver: str) -> PackageMeta {
+    let meta = PackageMeta {
+        name: fallback_name.clone(),
+        version: fallback_ver.clone(),
+        summary: "",
+        pkg_reqs: Vec.new(),
+        keywords: Vec.new(),
+        url: "",
+        no_update_autoloads: false,
+    }
+    if find_subslice(src, 0, src.len(), b"define-package") is .Some(dp) {
+        let cur = dp + 14
+        let parts: Vec<str> = Vec.with_capacity(4)
+        parts.reserve(4)
+        while parts.len() < 4 {
+            match scan_sexp_bounds(src, cur) {
+                .Some(sp) => {
+                    parts.push(slice_to_str_lossy(src, sp.0, sp.1))
+                    cur = sp.1
+                },
+                .None => break,
+            }
+        }
+        if parts.len() >= 1 && parts[0].len() >= 2 && parts[0].starts_with("\"") {
+            let inner: view str = parts[0][1..parts[0].len() - 1]
+            meta.name = inner.to_owned()
+        }
+        if parts.len() >= 2 && parts[1].len() >= 2 && parts[1].starts_with("\"") {
+            let inner: view str = parts[1][1..parts[1].len() - 1]
+            meta.version = inner.to_owned()
+        }
+        if parts.len() >= 3 && parts[2].len() >= 2 && parts[2].starts_with("\"") {
+            let inner: view str = parts[2][1..parts[2].len() - 1]
+            meta.summary = inner.to_owned()
+        }
+        if parts.len() >= 4 {
+            meta.pkg_reqs = parse_requires_sexp(parts[3])
+        }
+    }
+    meta
+}
+
+/// Returns indices `0..pkgs.len()` sorted by `(name asc, ver_list desc)` without cloning structs.
+priv fn sort_discovered_indices(pkgs: [DiscoveredPkg]) -> Vec<u64> {
+    let n = pkgs.len()
+    let idxs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        idxs.push(i)
+    }
+    let i: u64 = 1
+    while i < n {
+        let key = idxs[i]
+        let j = i
+        while j > 0 {
+            let prev = idxs[j - 1]
+            let swap_needed = if pkgs[key].name < pkgs[prev].name {
+                true
+            } else if pkgs[key].name == pkgs[prev].name {
+                version_list_cmp(pkgs[key].ver_list.view_of(), pkgs[prev].ver_list.view_of()) > 0
+            } else {
+                false
+            }
+            if !swap_needed { break }
+            idxs[j] = prev
+            j -= 1
+        }
+        idxs[j] = key
+        i += 1
+    }
+    idxs
+}
+
+/// Scans `pkg_dir` for `<name>-<ver>` subdirectories, PRESERVING ALL installed versions
+/// per package name (1:1 GNU Emacs `package-load-all-descriptors`).
+priv fn discover_installed_packages(pkg_dir: str) -> Result<Vec<DiscoveredPkg>, str> needs { std.sys.Fs } {
+    let entries = match os_layer.fileio.directory_files(pkg_dir, os_layer.fileio.DirListOpts { full: false, nosort: false }) {
+        .Ok(es) => es,
+        .Err(_) => return .Err("cannot list package directory '${pkg_dir}'"),
+    }
+    let found: Vec<DiscoveredPkg> = Vec.with_capacity(entries.len())
+
+    for dname in entries {
+        if dname.starts_with(".") || dname == "archives" || dname == "gnupg" {
+            continue
+        }
+        let full_dir = join_path(pkg_dir, dname)
+        let st = match os_layer.fileio.file_stat(full_dir) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if !(st.kind is .Dir) { continue }
+
+        let pname = ""
+        let pver = ""
+        let pvl: Vec<i64> = Vec.new()
+        let summary = ""
+        let reqs: Vec<PackageReq> = Vec.new()
+
+        // Prefer authoritative `<name>-pkg.el` inside directory if present
+        if find_pkg_el_meta(full_dir) is .Some(pm) {
+            if version_to_list(pm.version) is .Ok(vl) {
+                pname = pm.name
+                pver = pm.version
+                pvl = vl
+                summary = pm.summary
+                reqs = pm.pkg_reqs
+            }
+        }
+
+        if pname.is_empty() {
+            let .Some((sn, sv, svl)) = split_pkg_dir_name_in_dir(dname, full_dir) else { continue }
+            pname = sn
+            pver = sv
+            pvl = svl
+            let main_el = join_path(full_dir, "${pname}.el")
+            if os_layer.fileio.file_exists(main_el) {
+                match try std.sys.Fs.read(main_el) {
+                    .Ok(raw) => {
+                        let m = parse_package_headers(raw.view_of(), pname)
+                        summary = m.summary
+                        reqs = m.pkg_reqs
+                    },
+                    .Err(_) => {},
+                }
+            }
+        }
+
+        let autoloads = join_path(full_dir, "${pname}-autoloads.el")
+        found.push(DiscoveredPkg {
+            name: pname,
+            version: pver,
+            ver_list: pvl,
+            dir: full_dir,
+            summary: summary,
+            pkg_reqs: reqs,
+            autoloads_file: autoloads,
+        })
+    }
+    .Ok(found)
+}
+
+/// Checks if `package-alist` in `vm` already has an entry for `dep_name` with version `>= min_vl`.
+priv fn vm_alist_satisfies(vm: runtime.gc.Vm, dep_name: str, min_vl: [i64]) -> bool {
+    let .Some(tsym) = runtime.obarray.intern_soft_str(vm, dep_name) else { return false }
+    let alist = vm_get_var(vm, "package-alist")
+    let cur = alist
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 8192 {
+        let entry = vm.car_fast(cur)
+        if runtime.value.is_cons(entry) && vm.car_fast(entry) == tsym {
+            let dc = vm.cdr_fast(entry)
+            let dsteps: u64 = 0
+            while runtime.value.is_cons(dc) && dsteps < 256 {
+                let dvl = vm_desc_ver_list(vm, vm.car_fast(dc))
+                if !dvl.is_empty() && version_list_cmp(dvl.view_of(), min_vl) >= 0 {
+                    return true
+                }
+                dc = vm.cdr_fast(dc)
+                dsteps += 1
+            }
+            return false
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    false
+}
+
+/// Discovers all installed packages in `pkg_dir` and registers ALL descriptors into `package-alist`
+/// without activating them (matching `(package-initialize 'no-activate)` on disk).
+pub fn sync_packages_from_disk(mut vm: runtime.gc.Vm, pkg_dir: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let _ = register_packages_runtime(mut vm)?
+    if pkg_dir.is_empty() {
+        return .Err("sync_packages_from_disk: empty pkg_dir")
+    }
+    vm_set_var(mut vm, "package-user-dir", vm_alloc_str(mut vm, pkg_dir)?)
+    if !os_layer.fileio.file_exists(pkg_dir) {
+        return .Ok(0)
+    }
+    let pkgs = discover_installed_packages(pkg_dir)?
+    let sorted = sort_discovered_indices(pkgs.view_of())
+    let count: u64 = 0
+    for si in 0..sorted.len() {
+        let idx = sorted[si]
+        let desc_v = vm_build_pkg_desc(
+            mut vm,
+            pkgs[idx].name,
+            pkgs[idx].ver_list.view_of(),
+            pkgs[idx].summary,
+            pkgs[idx].pkg_reqs.view_of(),
+            pkgs[idx].dir
+        )?
+        vm_register_pkg_alist(mut vm, pkgs[idx].name, desc_v)?
+        count += 1
+    }
+    .Ok(count)
+}
+
+/// Checks dependency existence, minimum version, and absence of cycles across `nodes` + `vm` built-ins.
+priv fn validate_dep_graph(
+    vm: runtime.gc.Vm,
+    root_name: str,
+    nodes: [DepNode]
+) -> Result<(), str> {
+    let idx_map: Map<str, u64> = Map.new()
+    for i in 0..nodes.len() {
+        idx_map.insert(nodes[i].name.clone(), i)
+    }
+
+    // 3-color iterative/bounded DFS from `root_name`: 0=unvisited, 1=visiting, 2=done
+    let state: Vec<u8> = Vec.filled(nodes.len(), 0u8)
+    let .Some(root_idx) = idx_map.lookup(root_name) else {
+        return .Err("internal: root package '${root_name}' not in graph")
+    }
+
+    let stack_node: Vec<u64> = Vec.with_capacity(16)
+    let stack_edge: Vec<u64> = Vec.with_capacity(16)
+    state[root_idx] = 1
+    stack_node.push(root_idx)
+    stack_edge.push(0)
+
+    stack_node.reserve(32)
+    stack_edge.reserve(32)
+    while !stack_node.is_empty() {
+        let top = stack_node.len() - 1
+        let u = stack_node[top]
+        let ei = stack_edge[top]
+        if ei >= nodes[u].pkg_reqs.len() {
+            state[u] = 2
+            stack_node.truncate(top)
+            stack_edge.truncate(top)
+            continue
+        }
+        stack_edge[top] = ei + 1
+
+        let dep_name = nodes[u].pkg_reqs[ei].name.clone()
+        let min_ver = nodes[u].pkg_reqs[ei].min_version.clone()
+        let min_vl = match version_to_list(min_ver) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("invalid required version '${min_ver}' for '${dep_name}': ${e}"),
+        }
+
+        if dep_name == nodes[u].name {
+            return .Err("circular dependency: package '${dep_name}' depends on itself")
+        }
+
+        // Check installed/candidate nodes first, then built-ins (including `emacs`)
+        match idx_map.lookup(dep_name) {
+            .Some(v) => {
+                if state[v] == 1 {
+                    return .Err("circular dependency detected: '${nodes[u].name}' -> '${dep_name}'")
+                }
+                let cmp = version_list_cmp(nodes[v].ver_list.view_of(), min_vl.view_of())
+                if cmp < 0 {
+                    // Also check if built-in satisfies it
+                    let bi_ok = match vm_builtin_version(vm, dep_name) {
+                        .Some(bvl) => version_list_cmp(bvl.view_of(), min_vl.view_of()) >= 0,
+                        .None => false,
+                    }
+                    if !bi_ok {
+                        return .Err("incompatible dependency '${dep_name}': need >= ${min_ver}, found ${nodes[v].version}")
+                    }
+                }
+                if state[v] == 0 {
+                    state[v] = 1
+                    stack_node.push(v)
+                    stack_edge.push(0)
+                }
+            },
+            .None => {
+                match vm_builtin_version(vm, dep_name) {
+                    .Some(bvl) => {
+                        if version_list_cmp(bvl.view_of(), min_vl.view_of()) < 0 {
+                            return .Err("incompatible built-in dependency '${dep_name}': need >= ${min_ver}")
+                        }
+                    },
+                    .None => {
+                        return .Err("missing dependency '${dep_name}' (>= ${min_ver}) required by '${nodes[u].name}'")
+                    },
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Fast native activation of all packages in `pkg_dir`:
+/// - Discovers ALL `<name>-<ver>` directories (preserving multiple versions in `package-alist`)
+/// - Enforces strict GNU Emacs 32 priority: external beats built-in ONLY when strictly newer (`>`),
+///   equal (`<=`) keeps built-in; honors `package-load-list` disabling `(foo nil)` and version holding `(foo "1.0")`
+/// - Validates dependency existence, minimum versions, and topological ordering (deps before dependents)
+/// - Loads `<name>-autoloads.el` (generating atomically if absent)
+/// - Updates `package-user-dir`, `package-alist`, `package-activated-list`, `load-path`, `package--initialized`
+pub fn activate_packages_fast(mut vm: runtime.gc.Vm, pkg_dir: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let _ = register_packages_runtime(mut vm)?
+    if pkg_dir.is_empty() {
+        return .Err("activate_packages_fast: empty pkg_dir")
+    }
+    if !os_layer.fileio.file_exists(pkg_dir) {
+        vm_set_var(mut vm, "package-user-dir", vm_alloc_str(mut vm, pkg_dir)?)
+        vm_set_var(mut vm, "package--initialized", runtime.value.V_T)
+        return .Ok(0)
+    }
+
+    let pkgs = discover_installed_packages(pkg_dir)?
+    let n = pkgs.len()
+    vm_set_var(mut vm, "package-user-dir", vm_alloc_str(mut vm, pkg_dir)?)
+
+    if n == 0 {
+        vm_set_var(mut vm, "package--initialized", runtime.value.V_T)
+        return .Ok(0)
+    }
+
+    let sorted = sort_discovered_indices(pkgs.view_of())
+
+    // 1. Register ALL discovered versions into `package-alist` (newest-first per package)
+    for si in 0..sorted.len() {
+        let idx = sorted[si]
+        let desc_v = vm_build_pkg_desc(
+            mut vm,
+            pkgs[idx].name,
+            pkgs[idx].ver_list.view_of(),
+            pkgs[idx].summary,
+            pkgs[idx].pkg_reqs.view_of(),
+            pkgs[idx].dir
+        )?
+        vm_register_pkg_alist(mut vm, pkgs[idx].name, desc_v)?
+    }
+
+    // 2. Select per-package activatable version (newest version neither disabled nor <= built-in)
+    let chosen_idxs: Vec<u64> = Vec.with_capacity(n)
+    let chosen_map: Map<str, u64> = Map.new()
+    for si in 0..sorted.len() {
+        let idx = sorted[si]
+        let pname = pkgs[idx].name.clone()
+        if chosen_map.lookup(pname) is .Some(_) {
+            continue
+        }
+        if vm_package_disabled(vm, pname, pkgs[idx].ver_list.view_of())? {
+            continue
+        }
+        // Strict GNU Emacs 32 precedence: external beats built-in ONLY when strictly newer (`>`)!
+        if vm_builtin_version(vm, pname) is .Some(bvl) {
+            if version_list_cmp(pkgs[idx].ver_list.view_of(), bvl.view_of()) <= 0 {
+                continue
+            }
+        }
+        let pos = chosen_idxs.len()
+        chosen_idxs.push(idx)
+        chosen_map.insert(move pname, pos)
+    }
+
+    let cn = chosen_idxs.len()
+    if cn == 0 {
+        vm_set_var(mut vm, "package--initialized", runtime.value.V_T)
+        return .Ok(0)
+    }
+
+    // 3. Validate dependency existence and minimum versions for every chosen package
+    for ci in 0..cn {
+        let idx = chosen_idxs[ci]
+        for ri in 0..pkgs[idx].pkg_reqs.len() {
+            let dep_name = pkgs[idx].pkg_reqs[ri].name.clone()
+            let min_ver = pkgs[idx].pkg_reqs[ri].min_version.clone()
+            let min_vl = version_to_list(min_ver)?
+            let satisfied = match chosen_map.lookup(dep_name) {
+                .Some(dep_pos) => {
+                    let dep_idx = chosen_idxs[dep_pos]
+                    version_list_cmp(pkgs[dep_idx].ver_list.view_of(), min_vl.view_of()) >= 0
+                },
+                .None => false,
+            }
+            let bi_ok = if !satisfied {
+                match vm_builtin_version(vm, dep_name) {
+                    .Some(bvl) => version_list_cmp(bvl.view_of(), min_vl.view_of()) >= 0,
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            let alist_ok = if !satisfied && !bi_ok {
+                vm_alist_satisfies(vm, dep_name, min_vl.view_of())
+            } else {
+                false
+            }
+            if !satisfied && !bi_ok && !alist_ok {
+                return .Err("incompatible or missing dependency '${dep_name}' (>= ${min_ver}) required by '${pkgs[idx].name}'")
+            }
+        }
+    }
+
+    // 4. Topological order: activate dependencies BEFORE dependents
+    let visited: Vec<u8> = Vec.filled(cn, 0u8)
+    let order: Vec<u64> = Vec.with_capacity(cn)
+
+    for start in 0..cn {
+        if visited[start] != 0 { continue }
+        let s_node: Vec<u64> = Vec.with_capacity(8)
+        let s_edge: Vec<u64> = Vec.with_capacity(8)
+        visited[start] = 1
+        s_node.push(start)
+        s_edge.push(0)
+        s_node.reserve(16)
+        s_edge.reserve(16)
+        order.reserve(cn)
+        while !s_node.is_empty() {
+            let top = s_node.len() - 1
+            let u = s_node[top]
+            let uidx = chosen_idxs[u]
+            let ei = s_edge[top]
+            if ei >= pkgs[uidx].pkg_reqs.len() {
+                visited[u] = 2
+                order.push(uidx)
+                s_node.truncate(top)
+                s_edge.truncate(top)
+                continue
+            }
+            s_edge[top] = ei + 1
+            let dep = pkgs[uidx].pkg_reqs[ei].name.clone()
+            if chosen_map.lookup(dep) is .Some(v) {
+                if visited[v] == 1 {
+                    let vidx = chosen_idxs[v]
+                    return .Err("circular dependency detected during activation: '${pkgs[uidx].name}' -> '${pkgs[vidx].name}'")
+                }
+                if visited[v] == 0 {
+                    visited[v] = 1
+                    s_node.push(v)
+                    s_edge.push(0)
+                }
+            }
+        }
+    }
+
+    // 5. Fast path: prepend load-path and load autoloads in topological order
+    let activated: u64 = 0
+    for oi in 0..order.len() {
+        let idx = order[oi]
+        let pname = pkgs[idx].name.clone()
+
+        vm_prepend_load_path(mut vm, pkgs[idx].dir)?
+        let lisp_sub = join_path(pkgs[idx].dir, "lisp")
+        if os_layer.fileio.file_stat(lisp_sub) is .Ok(lst) && lst.kind is .Dir {
+            vm_prepend_load_path(mut vm, lisp_sub)?
+        }
+
+        let auto_path = pkgs[idx].autoloads_file.clone()
+        if !os_layer.fileio.file_exists(auto_path) {
+            let _ = generate_loaddefs(pkgs[idx].dir, auto_path)?
+        }
+        if os_layer.fileio.file_exists(auto_path) {
+            let _ = core_ext.load_el_file(mut vm, auto_path)?
+        }
+        vm_add_activated(mut vm, pname)?
+        activated += 1
+    }
+
+    vm_set_var(mut vm, "package--initialized", runtime.value.V_T)
+    .Ok(activated)
+}
+
+// =========================================================================
+// 6. Atomic Transactional Package Install (`install_package_atomic`)
+// =========================================================================
+
+priv fn is_safe_pkg_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    let raw: [u8] = name
+    // Must start with ASCII alphanumeric (prevents hidden dotfiles, flags, and Elisp reader tricks)
+    if !(is_ascii_alpha(raw[0]) || is_digit(raw[0])) { return false }
+    for b in raw {
+        let ok = is_ascii_alpha(b) || is_digit(b) || b == '-' || b == '_' || b == '.' || b == '+'
+        if !ok { return false }
+    }
+    true
+}
+
+priv struct StageAlloc {
+    dir: str
+    nonce: u64
+}
+
+/// Allocates a brand-new unique staging directory under `parent_dir`, retrying fresh nonces
+/// instead of ever reusing a pre-existing directory.
+priv fn create_unique_stage_dir(parent_dir: str, prefix: str) -> Result<StageAlloc, str> needs { std.sys.Fs } {
+    let seed = std.perf.now_ns()
+    for attempt in 0..64u64 {
+        let nonce = seed ^ (attempt * 2654435761)
+        let cand = join_path(parent_dir, "${prefix}-${nonce}")
+        if os_layer.fileio.file_lstat(cand) is .Ok(_) {
+            continue
+        }
+        if os_layer.fileio.make_dir_all(cand) is .Ok(_) {
+            return .Ok(StageAlloc { dir: cand, nonce: nonce })
+        }
+    }
+    .Err("cannot create unique staging directory under '${parent_dir}'")
+}
+
+@overflow(wrap)
+priv fn pick_unique_backup_path(parent_dir: str, prefix: str, seed_nonce: u64) -> Result<str, str> needs { std.sys.Fs } {
+    for attempt in 0..64u64 {
+        let nonce = seed_nonce ^ attempt.wrapping_mul(11400714819323198485)
+        let cand = join_path(parent_dir, "${prefix}-${nonce}")
+        if os_layer.fileio.file_lstat(cand) is .Err(_) {
+            return .Ok(cand)
+        }
+    }
+    .Err("cannot allocate unique backup path under '${parent_dir}'")
+}
+
+/// Generates a GNU Emacs `<name>-pkg.el` descriptor file for a single-file package install.
+priv fn write_pkg_el_file(stage_dir: str, meta: PackageMeta, ver_str: str) -> Result<(), str> needs { std.sys.Fs } {
+    let pkg_el = join_path(stage_dir, "${meta.name}-pkg.el")
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("(define-package \"")
+    buf.push_str(escape_elisp_string(meta.name))
+    buf.push_str("\" \"")
+    buf.push_str(escape_elisp_string(ver_str))
+    buf.push_str("\" \"")
+    let sum = if meta.summary.is_empty() { "No description available." } else { meta.summary.clone() }
+    buf.push_str(escape_elisp_string(sum))
+    buf.push_str("\"")
+    if !meta.pkg_reqs.is_empty() {
+        buf.push_str(" '(")
+        for i in 0..meta.pkg_reqs.len() {
+            if i > 0 { buf.push_byte(' ') }
+            buf.push_byte('(')
+            buf.push_str(meta.pkg_reqs[i].name)
+            buf.push_str(" \"")
+            buf.push_str(escape_elisp_string(meta.pkg_reqs[i].min_version))
+            buf.push_str("\")")
+        }
+        buf.push_byte(')')
+    }
+    buf.push_str(")\n")
+    match os_layer.fileio.write_file_atomic(pkg_el, buf.view_of(), false) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("cannot write descriptor file '${pkg_el}'"),
+    }
+}
+
+/// Recursively copies `src_dir` into `dst_dir` (preserving subdirectories like `lisp/`, `etc/`),
+/// recording all `.el` files to compile, `.el`-bearing directories, and `-pkg.el` files.
+priv fn copy_tree_collect_el(
+    src_dir: str,
+    dst_dir: str,
+    mut el_files: Vec<str>,
+    mut el_dirs: Vec<str>,
+    mut pkg_el_files: Vec<str>
+) -> Result<(), str> needs { std.sys.Fs } {
+    let entries = match os_layer.fileio.directory_files(src_dir, os_layer.fileio.DirListOpts { full: false, nosort: false }) {
+        .Ok(es) => es,
+        .Err(_) => return .Err("cannot list source package dir '${src_dir}'"),
+    }
+    let dir_has_el = false
+    for fname in entries {
+        if fname.starts_with(".") { continue }
+        let s_path = join_path(src_dir, fname)
+        let est = match os_layer.fileio.file_stat(s_path) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        let d_path = join_path(dst_dir, fname)
+        if est.kind is .Dir {
+            if os_layer.fileio.make_dir_all(d_path) is .Err(_) {
+                return .Err("cannot create staged subdirectory '${d_path}'")
+            }
+            copy_tree_collect_el(s_path, d_path, mut el_files, mut el_dirs, mut pkg_el_files)?
+            continue
+        }
+        if !(est.kind is .File) { continue }
+        let _ = copy_file_bytes(s_path, d_path)?
+        if fname.ends_with(".el") && !fname.ends_with("-autoloads.el") && !fname.ends_with("-pkg.el") {
+            el_files.push(d_path)
+            dir_has_el = true
+        } else if fname.ends_with("-pkg.el") {
+            pkg_el_files.push(d_path)
+        }
+    }
+    if dir_has_el {
+        el_dirs.push(dst_dir.clone())
+    }
+    .Ok(())
+}
+
+/// Validates every form in `src` parses cleanly from byte 0 to EOF and passes
+/// byte-compilation into `out_elc` with zero errors (`compiler.diag`).
+priv fn validate_and_compile_el(
+    mut vm: runtime.gc.Vm,
+    src_path: str,
+    src: [u8],
+    out_elc: str
+) -> Result<(), str> needs { std.sys.Fs } {
+    let opts = compiler.diag.CompileFileOptions {
+        dest_path: .Some(out_elc.clone()),
+        optimize: true,
+        error_on_warn: .Some(false),
+    }
+    let res = compiler.diag.compile_source_with_diag(mut vm, src_path, src, out_elc, opts)
+    if !res.ok || !res.emitted_elc {
+        let report = compiler.diag.format_diag_report(res.diagnostics.view_of())
+        return .Err("package compile/parse failed for '${src_path}': ${report}")
+    }
+    .Ok(())
+}
+
+/// Validates an `.el` file parses cleanly with `runtime.reader.read_from_bytes` to EOF.
+priv fn validate_el_syntax_only(mut vm: runtime.gc.Vm, src: [u8], label: str) -> Result<(), str> {
+    let n = src.len()
+    let pos: u64 = 0
+    while pos < n {
+        pos = skip_el_ws_comments(src, pos)
+        if pos >= n { break }
+        match runtime.reader.read_from_bytes(mut vm, src, pos) {
+            .Ok(pair) => {
+                if pair.1 <= pos {
+                    return .Err("${label}: reader stalled at byte ${pos}")
+                }
+                pos = pair.1
+            },
+            .Err(he) => return .Err("${label}: read error (${he.condition()})"),
+        }
+    }
+    .Ok(())
+}
+
+/// Copies a single file to `dst` using atomic sibling write.
+priv fn copy_file_bytes(src: str, dst: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let raw = match try std.sys.Fs.read(src) {
+        .Ok(bs) => bs,
+        .Err(_) => return .Err("cannot read '${src}'"),
+    }
+    match os_layer.fileio.write_file_atomic(dst, raw.view_of(), false) {
+        .Ok(_) => .Ok(raw),
+        .Err(_) => .Err("cannot write staged file '${dst}'"),
+    }
+}
+
+/// Atomic transactional package installation (supports both single `.el` files and
+/// multi-file package directories):
+/// 1. Parses headers & validates version + dependency graph (including cycles & min-versions).
+/// 2. Stages into `<pkg_dir>/.bloodmacs-stage-<name>-<nonce>`.
+/// 3. Validates & byte-compiles ALL `.el` files and generates `<name>-autoloads.el`.
+/// 4. Atomically renames staging dir into `<pkg_dir>/<name>-<ver>` ONLY when 100% valid.
+/// 5. On ANY failure, removes staging dir completely and leaves `pkg_dir`, `load-path`,
+///    `package-alist`, and `package-activated-list` 100% untouched!
+pub fn install_package_atomic(
+    mut vm: runtime.gc.Vm,
+    src_file: str,
+    pkg_dir: str
+) -> Result<str, str> needs { std.sys.Fs } {
+    let _ = register_packages_runtime(mut vm)?
+    if src_file.is_empty() || pkg_dir.is_empty() {
+        return .Err("install_package_atomic: empty src_file or pkg_dir")
+    }
+    let st = match os_layer.fileio.file_stat(src_file) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("install_package_atomic: source not found '${src_file}'"),
+    }
+
+    let is_dir_pkg = st.kind is .Dir
+    let meta = if is_dir_pkg {
+        let base_dir = os_layer.fileio.file_name_nondirectory(os_layer.fileio.directory_file_name(src_file))
+        let base_name = base_dir.clone()
+        if split_pkg_dir_name(base_dir) is .Some((sn, _, _)) {
+            base_name = move sn
+        }
+        if find_pkg_el_meta(src_file) is .Some(pm) {
+            pm
+        } else {
+            let main_el = join_path(src_file, "${base_name}.el")
+            if os_layer.fileio.file_exists(main_el) {
+                let raw = match try std.sys.Fs.read(main_el) {
+                    .Ok(bs) => bs,
+                    .Err(_) => return .Err("cannot read '${main_el}'"),
+                }
+                parse_package_headers(raw.view_of(), base_name)
+            } else {
+                return .Err("directory package '${src_file}' missing ${base_name}.el or ${base_name}-pkg.el")
+            }
+        }
+    } else {
+        if !src_file.ends_with(".el") {
+            return .Err("install_package_atomic: expected .el file or directory, got '${src_file}'")
+        }
+        let raw = match try std.sys.Fs.read(src_file) {
+            .Ok(bs) => bs,
+            .Err(_) => return .Err("cannot read '${src_file}'"),
+        }
+        let fname = os_layer.fileio.file_name_nondirectory(src_file)
+        let stem = strip_el_ext(fname)
+        parse_package_headers(raw.view_of(), stem)
+    }
+
+    if !is_safe_pkg_name(meta.name) {
+        return .Err("invalid package name '${meta.name}'")
+    }
+    let ver_str = if meta.version.is_empty() { "0.1" } else { meta.version.clone() }
+    let ver_list = version_to_list(ver_str)?
+
+    // Build combined dependency graph (existing `package-alist` + newest disk versions + new candidate)
+    let dep_nodes: Vec<DepNode> = Vec.with_capacity(32)
+    vm_collect_alist_nodes(vm, mut dep_nodes)
+    if os_layer.fileio.file_exists(pkg_dir) {
+        if discover_installed_packages(pkg_dir) is .Ok(disk_pkgs) {
+            let sorted_disk = sort_discovered_indices(disk_pkgs.view_of())
+            dep_nodes.reserve(sorted_disk.len())
+            for si in 0..sorted_disk.len() {
+                let di = sorted_disk[si]
+                let already = for i in 0..dep_nodes.len() {
+                    if dep_nodes[i].name == disk_pkgs[di].name {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !already {
+                    let reqs_copy: Vec<PackageReq> = Vec.with_capacity(disk_pkgs[di].pkg_reqs.len())
+                    for ri in 0..disk_pkgs[di].pkg_reqs.len() {
+                        reqs_copy.push(PackageReq {
+                            name: disk_pkgs[di].pkg_reqs[ri].name.clone(),
+                            min_version: disk_pkgs[di].pkg_reqs[ri].min_version.clone(),
+                        })
+                    }
+                    dep_nodes.push(DepNode {
+                        name: disk_pkgs[di].name.clone(),
+                        version: disk_pkgs[di].version.clone(),
+                        ver_list: disk_pkgs[di].ver_list.clone(),
+                        pkg_reqs: move reqs_copy,
+                    })
+                }
+            }
+        }
+    }
+    // Replace or append the candidate package node (single move of `cand_reqs`, zero redundant clone!)
+    let cand_reqs: Vec<PackageReq> = Vec.with_capacity(meta.pkg_reqs.len())
+    for i in 0..meta.pkg_reqs.len() {
+        cand_reqs.push(PackageReq {
+            name: meta.pkg_reqs[i].name.clone(),
+            min_version: meta.pkg_reqs[i].min_version.clone(),
+        })
+    }
+    let replace_idx: Option<u64> = .None
+    for i in 0..dep_nodes.len() {
+        if dep_nodes[i].name == meta.name {
+            replace_idx = .Some(i)
+            break
+        }
+    }
+    match replace_idx {
+        .Some(idx) => {
+            dep_nodes[idx] = DepNode {
+                name: meta.name.clone(),
+                version: ver_str.clone(),
+                ver_list: ver_list.clone(),
+                pkg_reqs: move cand_reqs,
+            }
+        },
+        .None => {
+            dep_nodes.push(DepNode {
+                name: meta.name.clone(),
+                version: ver_str.clone(),
+                ver_list: ver_list.clone(),
+                pkg_reqs: move cand_reqs,
+            })
+        },
+    }
+
+    // Strict pre-staging dependency + cycle validation (zero filesystem mutation on failure!)
+    validate_dep_graph(vm, meta.name, dep_nodes.view_of())?
+
+    // Create pkg_dir & unique staging directory (never reusing existing dir)
+    if os_layer.fileio.make_dir_all(pkg_dir) is .Err(_) {
+        return .Err("cannot create package directory '${pkg_dir}'")
+    }
+    let stage_alloc = create_unique_stage_dir(pkg_dir, ".bloodmacs-stage-${meta.name}")?
+    let StageAlloc { dir: stage_dir, nonce } = move stage_alloc
+
+    // Snapshot VM state and explicitly GC-root all snapshot values across staging & activation!
+    let snap_lp = vm_get_var(vm, "load-path")
+    let snap_alist = vm_get_var(vm, "package-alist")
+    let snap_act = vm_get_var(vm, "package-activated-list")
+    vm.root_push(.Stack, snap_lp)
+    vm.root_push(.Stack, snap_alist)
+    vm.root_push(.Stack, snap_act)
+
+    let res = install_package_staged_and_commit(
+        mut vm, src_file, is_dir_pkg, pkg_dir, stage_dir, nonce,
+        meta, ver_str, ver_list, snap_lp, snap_alist, snap_act
+    )
+
+    let _ = vm.root_pop(.Stack)
+    let _ = vm.root_pop(.Stack)
+    let _ = vm.root_pop(.Stack)
+    res
+}
+
+priv fn install_package_staged_and_commit(
+    mut vm: runtime.gc.Vm,
+    src_file: str,
+    is_dir_pkg: bool,
+    pkg_dir: str,
+    stage_dir: str,
+    nonce: u64,
+    meta: PackageMeta,
+    ver_str: str,
+    ver_list: Vec<i64>,
+    snap_lp: u64,
+    snap_alist: u64,
+    snap_act: u64
+) -> Result<str, str> needs { std.sys.Fs } {
+    // Stage, parse, byte-compile (with stage_dir on load-path), and generate autoloads inside `stage_dir`
+    let stage_res = stage_and_verify_pkg(mut vm, src_file, is_dir_pkg, stage_dir, meta, ver_str)
+    if stage_res is .Err(err_msg) {
+        remove_tree_quiet(stage_dir)
+        return .Err(err_msg)
+    }
+
+    // Atomic commit: rename `stage_dir` -> `final_dir` (preserving old dir as unique backup until commit succeeds)
+    let final_dir = join_path(pkg_dir, "${meta.name}-${ver_str}")
+    let backup_dir = pick_unique_backup_path(pkg_dir, ".bloodmacs-bak-${meta.name}", nonce)?
+    let had_old = os_layer.fileio.file_exists(final_dir)
+    if had_old {
+        match try std.sys.Fs.rename(final_dir, backup_dir) {
+            .Ok(_) => {},
+            .Err(_) => {
+                remove_tree_quiet(stage_dir)
+                return .Err("failed preparing atomic swap for '${final_dir}'")
+            },
+        }
+    }
+
+    match try std.sys.Fs.rename(stage_dir, final_dir) {
+        .Ok(_) => {},
+        .Err(_) => {
+            remove_tree_quiet(stage_dir)
+            if had_old {
+                match try std.sys.Fs.rename(backup_dir, final_dir) {
+                    .Ok(_) => {},
+                    .Err(_) => {},
+                }
+            }
+            return .Err("atomic rename into '${final_dir}' failed")
+        },
+    }
+
+    // Activate in VM; if loading autoloads fails, atomically roll back BOTH disk and VM state!
+    let auto_file = join_path(final_dir, "${meta.name}-autoloads.el")
+    let act_res = activate_committed_pkg(mut vm, meta.name, ver_list.view_of(), meta.summary, meta.pkg_reqs.view_of(), final_dir, auto_file)
+    if act_res is .Err(err_msg) {
+        vm_set_var(mut vm, "load-path", snap_lp)
+        vm_set_var(mut vm, "package-alist", snap_alist)
+        vm_set_var(mut vm, "package-activated-list", snap_act)
+        remove_tree_quiet(final_dir)
+        if had_old {
+            match try std.sys.Fs.rename(backup_dir, final_dir) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+        return .Err(err_msg)
+    }
+
+    if had_old {
+        remove_tree_quiet(backup_dir)
+    }
+    .Ok(final_dir)
+}
+
+priv fn compile_staged_files_with_lp(
+    mut vm: runtime.gc.Vm,
+    stage_dir: str,
+    el_files: [str],
+    el_dirs: [str]
+) -> Result<(), str> needs { std.sys.Fs } {
+    let orig_lp = vm_get_var(vm, "load-path")
+    vm.root_push(.Stack, orig_lp)
+    let res = compile_staged_files_inner(mut vm, stage_dir, el_files, el_dirs)
+    vm_set_var(mut vm, "load-path", orig_lp)
+    let _ = vm.root_pop(.Stack)
+    res
+}
+
+priv fn compile_staged_files_inner(
+    mut vm: runtime.gc.Vm,
+    stage_dir: str,
+    el_files: [str],
+    el_dirs: [str]
+) -> Result<(), str> needs { std.sys.Fs } {
+    vm_prepend_load_path(mut vm, stage_dir)?
+    for i in 0..el_dirs.len() {
+        if el_dirs[i] != stage_dir {
+            vm_prepend_load_path(mut vm, el_dirs[i])?
+        }
+    }
+    for i in 0..el_files.len() {
+        let d_path = el_files[i].clone()
+        let raw = match try std.sys.Fs.read(d_path) {
+            .Ok(bs) => bs,
+            .Err(_) => return .Err("cannot read staged file '${d_path}'"),
+        }
+        let stem = strip_el_ext(d_path)
+        let elc_path = "${stem}.elc"
+        validate_and_compile_el(mut vm, d_path, raw.view_of(), elc_path)?
+    }
+    .Ok(())
+}
+
+priv fn stage_and_verify_pkg(
+    mut vm: runtime.gc.Vm,
+    src_file: str,
+    is_dir_pkg: bool,
+    stage_dir: str,
+    meta: PackageMeta,
+    ver_str: str
+) -> Result<(), str> needs { std.sys.Fs } {
+    let el_files: Vec<str> = Vec.with_capacity(8)
+    let el_dirs: Vec<str> = Vec.with_capacity(4)
+    let pkg_el_files: Vec<str> = Vec.with_capacity(2)
+
+    if is_dir_pkg {
+        copy_tree_collect_el(src_file, stage_dir, mut el_files, mut el_dirs, mut pkg_el_files)?
+        if el_files.is_empty() {
+            return .Err("directory package '${src_file}' contains no .el files")
+        }
+        for i in 0..pkg_el_files.len() {
+            let p_path = pkg_el_files[i].clone()
+            let raw = match try std.sys.Fs.read(p_path) {
+                .Ok(bs) => bs,
+                .Err(_) => return .Err("cannot read staged descriptor '${p_path}'"),
+            }
+            validate_el_syntax_only(mut vm, raw.view_of(), p_path)?
+        }
+    } else {
+        let d_path = join_path(stage_dir, "${meta.name}.el")
+        let _ = copy_file_bytes(src_file, d_path)?
+        el_files.push(d_path)
+        // Generate `<name>-pkg.el` descriptor for single-file installs (1:1 GNU Emacs `package.el`)
+        write_pkg_el_file(stage_dir, meta, ver_str)?
+    }
+
+    // Compile all `.el` files with `stage_dir` (and any `.el`-bearing subdirs) temporarily on `load-path`
+    compile_staged_files_with_lp(mut vm, stage_dir, el_files.view_of(), el_dirs.view_of())?
+
+    let auto_path = join_path(stage_dir, "${meta.name}-autoloads.el")
+    let _ = generate_loaddefs(stage_dir, auto_path)?
+    let auto_raw = match try std.sys.Fs.read(auto_path) {
+        .Ok(bs) => bs,
+        .Err(_) => return .Err("cannot verify generated autoloads '${auto_path}'"),
+    }
+    validate_el_syntax_only(mut vm, auto_raw.view_of(), auto_path)?
+    .Ok(())
+}
+
+priv fn activate_committed_pkg(
+    mut vm: runtime.gc.Vm,
+    name: str,
+    ver_list: [i64],
+    summary: str,
+    reqs: [PackageReq],
+    final_dir: str,
+    auto_file: str
+) -> Result<(), str> needs { std.sys.Fs } {
+    let desc_v = vm_build_pkg_desc(mut vm, name, ver_list, summary, reqs, final_dir)?
+    vm_register_pkg_alist(mut vm, name, desc_v)?
+    vm_prepend_load_path(mut vm, final_dir)?
+    let lisp_sub = join_path(final_dir, "lisp")
+    if os_layer.fileio.file_stat(lisp_sub) is .Ok(lst) && lst.kind is .Dir {
+        vm_prepend_load_path(mut vm, lisp_sub)?
+    }
+    if os_layer.fileio.file_exists(auto_file) {
+        let _ = core_ext.load_el_file(mut vm, auto_file)?
+    }
+    vm_add_activated(mut vm, name)?
+    .Ok(())
+}
+
+@derive(Copy, Eq, Show)
+pub struct DeletePkgOpts {
+    pub force: bool
+    pub nosave: bool
+}
+
+/// Deletes an installed package version from disk and updates `package-alist`, `load-path`,
+/// `package-activated-list`, and `package-selected-packages` (keeping `pkg_name` in
+/// activated/selected lists when another installed version remains).
+pub fn delete_package_atomic(
+    mut vm: runtime.gc.Vm,
+    pkg_name: str,
+    ver_opt: Option<str>,
+    opts: DeletePkgOpts
+) -> Result<(), str> needs { std.sys.Fs } {
+    let _ = register_packages_runtime(mut vm)?
+    if !is_safe_pkg_name(pkg_name) {
+        return .Err("delete_package_atomic: invalid package name '${pkg_name}'")
+    }
+    let has_target_vl = false
+    let target_vl: Vec<i64> = Vec.new()
+    if ver_opt is .Some(vs) {
+        target_vl = version_to_list(vs)?
+        has_target_vl = true
+    }
+    let .Some(name_sym) = runtime.obarray.intern_soft_str(vm, pkg_name) else {
+        return .Err("Package not installed: '${pkg_name}'")
+    }
+    let alist = vm_get_var(vm, "package-alist")
+    let cur = alist
+    let found_desc: Option<u64> = .None
+    let remaining_cnt: u64 = 0
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 8192 {
+        let entry = vm.car_fast(cur)
+        if runtime.value.is_cons(entry) && vm.car_fast(entry) == name_sym {
+            let dc = vm.cdr_fast(entry)
+            let dsteps: u64 = 0
+            while runtime.value.is_cons(dc) && dsteps < 256 {
+                let d = vm.car_fast(dc)
+                let is_match = if found_desc is .Some(_) {
+                    false
+                } else if !has_target_vl {
+                    true
+                } else {
+                    let dvl = vm_desc_ver_list(vm, d)
+                    version_list_cmp(dvl.view_of(), target_vl.view_of()) == 0
+                }
+                if is_match {
+                    found_desc = .Some(d)
+                } else {
+                    remaining_cnt += 1
+                }
+                dc = vm.cdr_fast(dc)
+                dsteps += 1
+            }
+            break
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    let .Some(desc_v) = found_desc else {
+        return .Err("Package not installed: '${pkg_name}'")
+    }
+
+    // Refuse deletion if another package depends on `pkg_name` and no remaining version satisfies it
+    if !opts.force && remaining_cnt == 0 {
+        let nodes: Vec<DepNode> = Vec.with_capacity(32)
+        vm_collect_alist_nodes(vm, mut nodes)
+        for i in 0..nodes.len() {
+            if nodes[i].name != pkg_name {
+                for ri in 0..nodes[i].pkg_reqs.len() {
+                    if nodes[i].pkg_reqs[ri].name == pkg_name {
+                        return .Err("Cannot delete '${pkg_name}', required by '${nodes[i].name}'")
+                    }
+                }
+            }
+        }
+    }
+
+    // Delete package directory on disk
+    let dir_opt = vm_desc_dir(vm, desc_v)
+    if dir_opt is .Some(dir_path) {
+        if !dir_path.is_empty() && os_layer.fileio.file_exists(dir_path) {
+            remove_tree_quiet(dir_path)
+        }
+    }
+
+    // Update VM state via Elisp `package-delete` (non-destructive alist update, preserves activated/selected if remaining_cnt > 0)
+    let force_tok = if opts.force { "t" } else { "nil" }
+    let nosave_tok = if opts.nosave { "t" } else { "nil" }
+    let pkg_esc = escape_elisp_string(pkg_name)
+    let expr = match ver_opt {
+        .Some(vs) => {
+            let v_esc = escape_elisp_string(vs)
+            "(let* ((target-vl (version-to-list \"${v_esc}\")) (descs (cdr (assq (intern \"${pkg_esc}\") package-alist))) (d (cl-find-if (lambda (x) (version-list-= (package-desc-version x) target-vl)) descs))) (when d (package-delete d ${force_tok} ${nosave_tok})) t)"
+        },
+        .None => "(package-delete (intern \"${pkg_esc}\") ${force_tok} ${nosave_tok})",
+    }
+    let _ = core_ext.eval_prin1(mut vm, expr)?
+    .Ok(())
+}
+
+/// Generates an atomic `package-quickstart.el` aggregating `load-path` and ALL full
+/// S-expression autoload forms (including multi-line docstrings, `auto-mode-alist`,
+/// `custom-autoload`, `put`, `defalias`, `register-definition-prefixes`) across `pkg_dir`,
+/// wrapped in `(let* ((load-file-name ...) (load-true-file-name load-file-name)) ...)`.
+pub fn refresh_quickstart_file(pkg_dir: str, out_file: str) -> Result<u64, str> needs { std.sys.Fs } {
+    if pkg_dir.is_empty() || out_file.is_empty() {
+        return .Err("refresh_quickstart_file: empty path")
+    }
+    let pkgs = discover_installed_packages(pkg_dir)?
+    let sorted = sort_discovered_indices(pkgs.view_of())
+
+    // Pick newest version per distinct package name
+    let newest_idxs: Vec<u64> = Vec.with_capacity(pkgs.len())
+    let seen_names: Map<str, u64> = Map.new()
+    for si in 0..sorted.len() {
+        let idx = sorted[si]
+        let pname = pkgs[idx].name.clone()
+        if seen_names.lookup(pname) is .None {
+            let pos = newest_idxs.len()
+            newest_idxs.push(idx)
+            seen_names.insert(move pname, pos)
+        }
+    }
+
+    // Topological order so dependencies appear before dependents in quickstart
+    let cn = newest_idxs.len()
+    let visited: Vec<u8> = Vec.filled(cn, 0u8)
+    let order: Vec<u64> = Vec.with_capacity(cn)
+    for start in 0..cn {
+        if visited[start] != 0 { continue }
+        let s_node: Vec<u64> = Vec.with_capacity(8)
+        let s_edge: Vec<u64> = Vec.with_capacity(8)
+        visited[start] = 1
+        s_node.push(start)
+        s_edge.push(0)
+        s_node.reserve(16)
+        s_edge.reserve(16)
+        order.reserve(cn)
+        while !s_node.is_empty() {
+            let top = s_node.len() - 1
+            let u = s_node[top]
+            let uidx = newest_idxs[u]
+            let ei = s_edge[top]
+            if ei >= pkgs[uidx].pkg_reqs.len() {
+                visited[u] = 2
+                order.push(uidx)
+                s_node.truncate(top)
+                s_edge.truncate(top)
+                continue
+            }
+            s_edge[top] = ei + 1
+            let dep = pkgs[uidx].pkg_reqs[ei].name.clone()
+            if seen_names.lookup(dep) is .Some(v) && visited[v] == 0 {
+                visited[v] = 1
+                s_node.push(v)
+                s_edge.push(0)
+            }
+        }
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(order.len() * 512 + 512)
+    buf.push_str(";;; package-quickstart.el --- quickstart package activation -*- lexical-binding: t -*-\n")
+    buf.push_str(";; Generated by Bloodmacs package-quickstart-refresh.\n\n")
+
+    let count: u64 = 0
+    for oi in 0..order.len() {
+        let idx = order[oi]
+        let dir_esc = escape_elisp_string(pkgs[idx].dir)
+        buf.push_str("(add-to-list 'load-path \"")
+        buf.push_str(dir_esc)
+        buf.push_str("\")\n")
+
+        let auto_path = pkgs[idx].autoloads_file.clone()
+        if !os_layer.fileio.file_exists(auto_path) {
+            let _ = generate_loaddefs(pkgs[idx].dir, auto_path)?
+        }
+        match try std.sys.Fs.read(auto_path) {
+            .Ok(raw) => {
+                let raw_v = raw.view_of()
+                let auto_esc = escape_elisp_string(auto_path)
+                buf.push_str("(let* ((load-file-name \"")
+                buf.push_str(auto_esc)
+                buf.push_str("\")\n       (load-true-file-name load-file-name))\n")
+                let pos: u64 = 0
+                let n = raw_v.len()
+                while pos < n {
+                    match scan_sexp_bounds(raw_v, pos) {
+                        .Some(sp) => {
+                            buf.push_bytes(raw_v[sp.0..sp.1])
+                            buf.push_byte('\n')
+                            pos = sp.1
+                        },
+                        .None => break,
+                    }
+                }
+                buf.push_str(")\n")
+            },
+            .Err(_) => {},
+        }
+        buf.push_str("(add-to-list 'package-activated-list '")
+        buf.push_str(pkgs[idx].name)
+        buf.push_str(")\n\n")
+        count += 1
+    }
+    buf.push_str("(setq package--initialized t)\n")
+
+    match os_layer.fileio.write_file_atomic(out_file, buf.view_of(), false) {
+        .Ok(_) => .Ok(count),
+        .Err(_) => .Err("refresh_quickstart_file: atomic write failed for '${out_file}'"),
+    }
+}
+
+/// Atomic offline `straight.el` build for a local repository:
+/// stages `<build_root>/.straight-stage-<pkg>-<nonce>`, copies files/subdirs from `repo_dir`,
+/// validates & byte-compiles every `.el` (with stage_dir on `load-path`), generates `<pkg>-autoloads.el`,
+/// atomically commits `<build_root>/<pkg>`, prepends to `load-path`, loads autoloads, and registers in
+/// `straight--built-packages`. On ANY error, cleans up staging dir and leaves `build_root`, `load-path`,
+/// and VM untouched.
+pub fn straight_build_local_repo_atomic(
+    mut vm: runtime.gc.Vm,
+    pkg_name: str,
+    repo_dir: str,
+    build_root: str
+) -> Result<str, str> needs { std.sys.Fs } {
+    let _ = register_packages_runtime(mut vm)?
+    if !is_safe_pkg_name(pkg_name) || repo_dir.is_empty() || build_root.is_empty() {
+        return .Err("straight_build_local_repo_atomic: invalid arguments")
+    }
+    let st = match os_layer.fileio.file_stat(repo_dir) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("straight: local repo not found '${repo_dir}'"),
+    }
+    if !(st.kind is .Dir) {
+        return .Err("straight: local repo is not a directory '${repo_dir}'")
+    }
+    if os_layer.fileio.make_dir_all(build_root) is .Err(_) {
+        return .Err("straight: cannot create build_root '${build_root}'")
+    }
+
+    let stage_alloc = create_unique_stage_dir(build_root, ".straight-stage-${pkg_name}")?
+    let StageAlloc { dir: stage_dir, nonce } = move stage_alloc
+    let snap_lp = vm_get_var(vm, "load-path")
+    vm.root_push(.Stack, snap_lp)
+
+    let res = straight_build_staged_and_commit(
+        mut vm,
+        StraightPaths { pkg_name: pkg_name.clone(), repo_dir: repo_dir.clone(), build_root: build_root.clone(), stage_dir: stage_dir.clone() },
+        nonce,
+        snap_lp
+    )
+    let _ = vm.root_pop(.Stack)
+    res
+}
+
+priv struct StraightPaths {
+    pkg_name: str
+    repo_dir: str
+    build_root: str
+    stage_dir: str
+}
+
+priv fn straight_build_staged_and_commit(
+    mut vm: runtime.gc.Vm,
+    sp: StraightPaths,
+    nonce: u64,
+    snap_lp: u64
+) -> Result<str, str> needs { std.sys.Fs } {
+    let pkg_name = sp.pkg_name
+    let repo_dir = sp.repo_dir
+    let build_root = sp.build_root
+    let stage_dir = sp.stage_dir
+    let dummy_meta = PackageMeta {
+        name: pkg_name.clone(),
+        version: "0.1",
+        summary: "",
+        pkg_reqs: Vec.new(),
+        keywords: Vec.new(),
+        url: "",
+        no_update_autoloads: false,
+    }
+    if stage_and_verify_pkg(mut vm, repo_dir, true, stage_dir, dummy_meta, "0.1") is .Err(msg) {
+        remove_tree_quiet(stage_dir)
+        return .Err(msg)
+    }
+
+    let final_dir = join_path(build_root, pkg_name)
+    let backup_dir = pick_unique_backup_path(build_root, ".straight-bak-${pkg_name}", nonce)?
+    let had_old = os_layer.fileio.file_exists(final_dir)
+    if had_old {
+        match try std.sys.Fs.rename(final_dir, backup_dir) {
+            .Ok(_) => {},
+            .Err(_) => {
+                remove_tree_quiet(stage_dir)
+                return .Err("straight: failed swap setup for '${final_dir}'")
+            },
+        }
+    }
+    match try std.sys.Fs.rename(stage_dir, final_dir) {
+        .Ok(_) => {},
+        .Err(_) => {
+            remove_tree_quiet(stage_dir)
+            if had_old {
+                match try std.sys.Fs.rename(backup_dir, final_dir) {
+                    .Ok(_) => {},
+                    .Err(_) => {},
+                }
+            }
+            return .Err("straight: atomic rename failed for '${final_dir}'")
+        },
+    }
+
+    let prep = vm_prepend_load_path(mut vm, final_dir)
+    let auto_file = join_path(final_dir, "${pkg_name}-autoloads.el")
+    let load_ok = if prep is .Ok(_) && os_layer.fileio.file_exists(auto_file) {
+        core_ext.load_el_file(mut vm, auto_file) is .Ok(_)
+    } else {
+        prep is .Ok(_)
+    }
+    if !load_ok {
+        vm_set_var(mut vm, "load-path", snap_lp)
+        remove_tree_quiet(final_dir)
+        if had_old {
+            match try std.sys.Fs.rename(backup_dir, final_dir) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+        return .Err("straight: failed loading autoloads for '${pkg_name}'")
+    }
+
+    let pkg_esc = escape_elisp_string(pkg_name)
+    let dir_esc = escape_elisp_string(final_dir)
+    if core_ext.eval_prin1(mut vm, "(puthash (intern \"${pkg_esc}\") \"${dir_esc}\" straight--built-packages)") is .Err(eval_err) {
+        vm_set_var(mut vm, "load-path", snap_lp)
+        remove_tree_quiet(final_dir)
+        if had_old {
+            match try std.sys.Fs.rename(backup_dir, final_dir) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+        return .Err("straight: failed registering built package '${pkg_name}': ${eval_err}")
+    }
+
+    if had_old { remove_tree_quiet(backup_dir) }
+    .Ok(final_dir)
+}
+
+// =========================================================================
+// 7. Pure-Elisp Runtime Bridge (`version`, `package.el`, `use-package`, `straight.el`)
+// =========================================================================
+
+priv const BRIDGE_VERSION_ELISP: str = r##";;; -*- lexical-binding: t; -*-
+
+(defvar version-separator ".")
+
+(defconst version-regexp-alist
+  '(("^[-._+ ]?snapshot$"                                 . -4)
+    ("^[-._+]$"                                           . -4)
+    ("^[-._+ ]?\\(cvs\\|git\\|bzr\\|svn\\|hg\\|darcs\\)$" . -4)
+    ("^[-._+ ]?unknown$"                                  . -4)
+    ("^[-._+ ]?alpha$"                                    . -3)
+    ("^[-._+ ]?beta$"                                     . -2)
+    ("^[-._+ ]?\\(pre\\|rc\\)$"                           . -1)))
+
+(defun version--digit-p (c)
+  (and (>= c ?0) (<= c ?9)))
+
+(defun version--alpha-p (c)
+  (or (and (>= c ?a) (<= c ?z))
+      (and (>= c ?A) (<= c ?Z))))
+
+(defun version--sep-prefix-p (c)
+  (or (= c ?-) (= c ?.) (= c ?_) (= c ?+) (= c ?\ )))
+
+(defun version--classify-sep (s at-eof)
+  (let ((len (length s)))
+    (cond
+     ((= len 0) nil)
+     ((= len 1)
+      (let ((c (aref s 0)))
+        (cond
+         ((or (= c ?-) (= c ?.) (= c ?_) (= c ?+)) -4)
+         ((and at-eof (version--alpha-p c))
+          (- (aref (downcase s) 0) ?a -1))
+         (t nil))))
+     (t
+      (let* ((w (if (version--sep-prefix-p (aref s 0))
+                    (downcase (substring s 1))
+                  (downcase s))))
+        (cond
+         ((member w '("snapshot" "cvs" "git" "bzr" "svn" "hg" "darcs" "unknown")) -4)
+         ((string= w "alpha") -3)
+         ((string= w "beta") -2)
+         ((or (string= w "pre") (string= w "rc")) -1)
+         ((and at-eof (= (length w) 1) (version--alpha-p (aref w 0)))
+          (- (aref w 0) ?a -1))
+         (t nil)))))))
+
+(defun version-to-list (ver)
+  (unless (stringp ver)
+    (error "Version must be a string"))
+  (let* ((sep (or version-separator "."))
+         (sver (if (and (>= (length ver) (length sep))
+                        (string-equal (substring ver 0 (length sep)) sep))
+                   (concat "0" ver)
+                 ver))
+         (n (length sver)))
+    (unless (and (> n 0) (version--digit-p (aref sver 0)))
+      (error "Invalid version syntax: `%s' (must start with a number)" ver))
+    (let ((i 0)
+          (lst nil))
+      (while (and (< i n) (version--digit-p (aref sver i)))
+        (let ((d0 i))
+          (while (and (< i n) (version--digit-p (aref sver i)))
+            (setq i (1+ i)))
+          (push (string-to-number (substring sver d0 i)) lst))
+        (when (and (< i n) (not (version--digit-p (aref sver i))))
+          (let ((s0 i))
+            (while (and (< i n) (not (version--digit-p (aref sver i))))
+              (setq i (1+ i)))
+            (let ((tok (substring sver s0 i)))
+              (unless (string= tok sep)
+                (let ((prio (version--classify-sep tok (= i n))))
+                  (if prio
+                      (push prio lst)
+                    (error "Invalid version syntax: `%s'" ver))))))))
+      (nreverse lst))))
+
+(defun version-list-not-zero (lst)
+  (while (and lst (zerop (car lst)))
+    (setq lst (cdr lst)))
+  (if lst (car lst) 0))
+
+(defun version-list-< (l1 l2)
+  (while (and l1 l2 (= (car l1) (car l2)))
+    (setq l1 (cdr l1) l2 (cdr l2)))
+  (cond
+   ((and l1 l2) (< (car l1) (car l2)))
+   ((and (null l1) (null l2)) nil)
+   (l1 (minusp (version-list-not-zero l1)))
+   (t (plusp (version-list-not-zero l2)))))
+
+(defun version-list-= (l1 l2)
+  (while (and l1 l2 (= (car l1) (car l2)))
+    (setq l1 (cdr l1) l2 (cdr l2)))
+  (cond
+   ((and l1 l2) nil)
+   ((and (null l1) (null l2)) t)
+   (l1 (zerop (version-list-not-zero l1)))
+   (t (zerop (version-list-not-zero l2)))))
+
+(defun version-list-<= (l1 l2)
+  (while (and l1 l2 (= (car l1) (car l2)))
+    (setq l1 (cdr l1) l2 (cdr l2)))
+  (cond
+   ((and l1 l2) (< (car l1) (car l2)))
+   ((and (null l1) (null l2)) t)
+   (l1 (<= (version-list-not-zero l1) 0))
+   (t (<= 0 (version-list-not-zero l2)))))
+
+(defun version< (v1 v2)
+  (version-list-< (version-to-list v1) (version-to-list v2)))
+
+(defun version<= (v1 v2)
+  (version-list-<= (version-to-list v1) (version-to-list v2)))
+
+(defun version= (v1 v2)
+  (version-list-= (version-to-list v1) (version-to-list v2)))
+
+(defun package-version-join (vlist)
+  (if (null vlist)
+      ""
+    (when (< (car vlist) 0)
+      (error "Invalid version list `%s'" vlist))
+    (let ((out "")
+          (prev-nonneg nil))
+      (dolist (x vlist)
+        (cond
+         ((< x -4)
+          (error "Invalid version list `%s'" vlist))
+         ((< x 0)
+          (unless prev-nonneg
+            (error "Invalid version list `%s'" vlist))
+          (setq out (concat out (cond ((= x -4) "snapshot")
+                                      ((= x -3) "alpha")
+                                      ((= x -2) "beta")
+                                      ((= x -1) "pre"))))
+          (setq prev-nonneg nil))
+         (t
+          (setq out (concat out (if prev-nonneg "." "") (number-to-string x)))
+          (setq prev-nonneg t))))
+      out)))
+"##
+
+priv const BRIDGE_PACKAGE_ELISP: str = r##";;; -*- lexical-binding: t; -*-
+
+;; Guarded compatibility definitions for custom/mode/keymap/timer primitives so real
+;; packages (`defgroup`, `defcustom`, `define-minor-mode`, `define-derived-mode`,
+;; `use-package :bind`, etc.) never hit `void-function`, while composing cleanly
+;; with later full editor layers.
+
+(unless (fboundp 'user-error)
+  (define-error 'user-error "User error" 'error)
+  (defun user-error (format &rest args)
+    (signal 'user-error (list (apply #'format format args)))))
+
+(unless (fboundp 'display-warning)
+  (defvar warning-log nil)
+  (defun display-warning (type message &optional level _buffer-name)
+    (push (list type (or level :warning) message) warning-log)
+    (message "Warning (%s): %s" type message)))
+
+(unless (fboundp 'run-with-idle-timer)
+  (defvar bloodmacs--idle-timers nil)
+  (defun run-with-idle-timer (secs repeat function &rest args)
+    (let ((entry (list secs repeat function args)))
+      (push entry bloodmacs--idle-timers)
+      entry)))
+
+(unless (fboundp 'defgroup)
+  (defmacro defgroup (symbol _members _doc &rest _args)
+    `(progn
+       (put ',symbol 'custom-group t)
+       ',symbol)))
+
+(unless (fboundp 'defcustom)
+  (defmacro defcustom (symbol standard &optional doc &rest _args)
+    `(progn
+       (defvar ,symbol ,standard ,doc)
+       (put ',symbol 'standard-value (list (lambda () ,standard)))
+       ',symbol)))
+
+(unless (fboundp 'custom-autoload)
+  (defun custom-autoload (symbol load &optional noset)
+    (put symbol 'custom-autoload (if noset (list load 'noset) load))
+    symbol))
+
+(unless (boundp 'major-mode)
+  (defvar major-mode 'fundamental-mode))
+(unless (boundp 'mode-name)
+  (defvar mode-name "Fundamental"))
+
+(unless (fboundp 'make-sparse-keymap)
+  (defun make-sparse-keymap (&optional string)
+    (if string (list 'keymap string) (list 'keymap))))
+
+(unless (boundp 'global-map)
+  (defvar global-map (make-sparse-keymap)))
+
+(unless (boundp 'override-global-map)
+  (defvar override-global-map (make-sparse-keymap)))
+
+(unless (fboundp 'kbd)
+  (defun kbd (keys) keys))
+
+(unless (fboundp 'define-key)
+  (defun define-key (keymap key def &optional remove)
+    (unless (and (consp keymap) (eq (car keymap) 'keymap))
+      (error "Wrong type argument: keymapp, %S" keymap))
+    (let ((cell (assoc key (cdr keymap))))
+      (cond
+       (remove
+        (when cell (setcdr keymap (delq cell (cdr keymap)))))
+       (cell
+        (setcdr cell def))
+       (t
+        (setcdr keymap (cons (cons key def) (cdr keymap))))))
+    def))
+
+(unless (fboundp 'lookup-key)
+  (defun lookup-key (keymap key &optional _accept-default)
+    (when (and (consp keymap) (eq (car keymap) 'keymap))
+      (let ((cell (assoc key (cdr keymap))))
+        (when cell (cdr cell))))))
+
+(unless (fboundp 'prog-mode)
+  (defvar prog-mode-hook nil)
+  (defvar prog-mode-map (make-sparse-keymap))
+  (defun prog-mode ()
+    (interactive)
+    (setq major-mode 'prog-mode
+          mode-name "Prog")
+    (run-hooks 'prog-mode-hook)))
+
+(unless (fboundp 'define-minor-mode)
+  (defmacro define-minor-mode (mode doc &rest body)
+    (let* ((rest body)
+           (init-val nil)
+           (hook-sym (intern (concat (symbol-name mode) "-hook")))
+           (map-sym (intern (concat (symbol-name mode) "-map"))))
+      (unless (stringp doc)
+        (setq rest (cons doc body)
+              doc nil))
+      (while (and rest (keywordp (car rest)))
+        (let ((kw (pop rest))
+              (val (pop rest)))
+          (when (eq kw :init-value)
+            (setq init-val val))))
+      `(progn
+         (defvar ,mode ,init-val ,doc)
+         (defvar ,hook-sym nil)
+         (defvar ,map-sym (make-sparse-keymap))
+         (defun ,mode (&optional arg)
+           ,@(when doc (list doc))
+           (interactive)
+           (setq ,mode
+                 (cond
+                  ((or (null arg) (eq arg 'toggle)) (not ,mode))
+                  ((numberp arg) (> arg 0))
+                  (t (not (null arg)))))
+           ,@rest
+           (run-hooks ',hook-sym)
+           ,mode)))))
+
+(unless (fboundp 'define-globalized-minor-mode)
+  (defmacro define-globalized-minor-mode (global-mode mode turn-on &rest body)
+    (let* ((rest body)
+           (doc nil)
+           (hook-sym (intern (concat (symbol-name global-mode) "-hook"))))
+      (when (and rest (stringp (car rest)))
+        (setq doc (pop rest)))
+      (while (and rest (keywordp (car rest)))
+        (pop rest)
+        (when rest (pop rest)))
+      `(progn
+         (defvar ,global-mode nil ,doc)
+         (defvar ,hook-sym nil)
+         (defun ,global-mode (&optional arg)
+           ,@(when doc (list doc))
+           (interactive)
+           (setq ,global-mode
+                 (cond
+                  ((or (null arg) (eq arg 'toggle)) (not ,global-mode))
+                  ((numberp arg) (> arg 0))
+                  (t (not (null arg)))))
+           (when (and ,global-mode (fboundp ',turn-on))
+             (funcall ',turn-on))
+           ,@rest
+           (run-hooks ',hook-sym)
+           ,global-mode)))))
+
+(unless (fboundp 'define-derived-mode)
+  (defmacro define-derived-mode (child parent name &optional docstring &rest body)
+    (let* ((rest body)
+           (doc (when (stringp docstring) docstring))
+           (hook-sym (intern (concat (symbol-name child) "-hook")))
+           (map-sym (intern (concat (symbol-name child) "-map"))))
+      (unless (or (null docstring) (stringp docstring))
+        (setq rest (cons docstring body)))
+      (while (and rest (keywordp (car rest)))
+        (pop rest)
+        (when rest (pop rest)))
+      `(progn
+         (defvar ,hook-sym nil)
+         (defvar ,map-sym (make-sparse-keymap))
+         (put ',child 'derived-mode-parent ',parent)
+         (defun ,child ()
+           ,@(when doc (list doc))
+           (interactive)
+           (when (and ',parent (fboundp ',parent))
+             (funcall ',parent))
+           (setq major-mode ',child
+                 mode-name ,name)
+           ,@rest
+           (run-hooks ',hook-sym))))))
+
+(defvar user-emacs-directory "~/.emacs.d/")
+(defvar auto-mode-alist nil)
+(defvar interpreter-mode-alist nil)
+(defvar magic-mode-alist nil)
+(defvar magic-fallback-mode-alist nil)
+(defvar definition-prefixes (make-hash-table :test 'equal))
+(defvar autoload-compute-prefixes t)
+(defvar generated-autoload-file nil)
+(defvar no-update-autoloads nil)
+
+(defvar package-user-dir (expand-file-name "elpa" user-emacs-directory))
+(defvar package-directory-list nil)
+(defvar package-alist nil)
+(defvar package-archive-contents nil)
+(defvar package-activated-list nil)
+(defvar package--builtin-versions nil)
+(defvar package--builtins nil)
+(defvar package--initialized nil)
+(defvar package--activated nil)
+(defvar package-load-list '(all))
+(defvar package-selected-packages nil)
+(defvar package-archives '(("gnu" . "https://elpa.gnu.org/packages/")))
+(defvar package-pinned-packages nil)
+(defvar package-enable-at-startup t)
+(defvar package-quickstart nil)
+(defvar package-quickstart-file (expand-file-name "package-quickstart.el" user-emacs-directory))
+(defvar package--quickstart-cache nil)
+(defvar package-install-upgrade-built-in nil)
+
+(defun register-definition-prefixes (file prefixes)
+  (dolist (p prefixes)
+    (let ((cur (gethash p definition-prefixes)))
+      (unless (member file cur)
+        (puthash p (cons file cur) definition-prefixes)))))
+
+(defun eieio-defclass-autoload (cname superclasses filename &optional doc)
+  (put cname 'eieio-class-autoload (list superclasses filename doc))
+  (autoload cname filename doc))
+
+(defun file-name-as-directory (file)
+  (cond
+   ((string-empty-p file) "./")
+   ((string-suffix-p "/" file) file)
+   (t (concat file "/"))))
+
+(defun directory-file-name (dir)
+  (let ((n (length dir)))
+    (if (or (= n 0) (string= dir "/") (string= dir "//"))
+        dir
+      (while (and (> n 1) (= (aref dir (1- n)) ?/))
+        (setq n (1- n)))
+      (substring dir 0 n))))
+
+(defun file-name-sans-extension (filename)
+  (let* ((nd (file-name-nondirectory filename))
+         (dir (or (file-name-directory filename) ""))
+         (i (1- (length nd)))
+         (dot nil))
+    (while (and (> i 0) (null dot))
+      (when (= (aref nd i) ?.)
+        (setq dot i))
+      (setq i (1- i)))
+    (if dot
+        (concat dir (substring nd 0 dot))
+      filename)))
+
+(defun file-name-base (&optional filename)
+  (file-name-sans-extension (file-name-nondirectory (or filename ""))))
+
+(defun locate-library (library &optional nosuffix path _interactive)
+  (locate-file library
+               (or path load-path)
+               (if nosuffix '("") '(".elc" ".el" ""))))
+
+(cl-defstruct (package-desc
+               (:constructor package-desc-create)
+               (:constructor package-desc--create))
+  name
+  version
+  (summary "No description available.")
+  reqs
+  kind
+  archive
+  dir
+  extras
+  signed)
+
+(defun package-desc-from-define (name-string version-string &optional summary requirements &rest rest-plist)
+  (let* ((raw-reqs (if (eq 'quote (car-safe requirements))
+                       (cadr requirements)
+                     requirements))
+         (reqs (mapcar (lambda (r)
+                         (list (if (symbolp (car r)) (car r) (intern (car r)))
+                               (if (stringp (cadr r))
+                                   (version-to-list (cadr r))
+                                 (or (cadr r) '(0)))))
+                       raw-reqs))
+         (ver (cond
+               ((eq (car-safe version-string) 'vc)
+                (version-to-list (cdr version-string)))
+               ((stringp version-string)
+                (version-to-list version-string))
+               (t version-string)))
+         (extras nil)
+         (pl rest-plist))
+    (while pl
+      (let ((k (car pl))
+            (v (cadr pl)))
+        (unless (memq k '(:kind :archive))
+          (when v
+            (push (cons k (if (eq (car-safe v) 'quote) (cadr v) v)) extras))))
+      (setq pl (cddr pl)))
+    (package-desc-create
+     :name (if (symbolp name-string) name-string (intern name-string))
+     :version ver
+     :summary (or summary "No description available.")
+     :reqs reqs
+     :kind (plist-get rest-plist :kind)
+     :archive (plist-get rest-plist :archive)
+     :dir (plist-get rest-plist :dir)
+     :extras extras)))
+
+(defun define-package (name-string version-string &optional summary requirements &rest rest-plist)
+  (let ((desc (apply #'package-desc-from-define
+                     name-string version-string summary requirements rest-plist)))
+    (when (and (null (package-desc-dir desc))
+               (stringp load-file-name)
+               (file-name-directory load-file-name))
+      (setf (package-desc-dir desc)
+            (directory-file-name (file-name-directory load-file-name))))
+    (package--register-desc desc)
+    desc))
+
+(defun package-desc-full-name (pkg-desc)
+  (format "%s-%s"
+          (package-desc-name pkg-desc)
+          (package-version-join (package-desc-version pkg-desc))))
+
+(defun package--normalize-version (ver)
+  (cond
+   ((null ver) nil)
+   ((stringp ver) (version-to-list ver))
+   ((listp ver) ver)
+   (t (error "Invalid version: %S" ver))))
+
+(defun package--builtin-version (pkg-name)
+  (if (eq pkg-name 'emacs)
+      (version-to-list emacs-version)
+    (let ((biv (assq pkg-name package--builtin-versions)))
+      (if biv
+          (if (stringp (cdr biv)) (version-to-list (cdr biv)) (cdr biv))
+        (let ((bi (assq pkg-name package--builtins)))
+          (when bi
+            (if (vectorp (cdr bi))
+                (let ((raw-v (aref (cdr bi) 0)))
+                  (if (stringp raw-v) (version-to-list raw-v) raw-v))
+              '(0))))))))
+
+(defun package-built-in-p (package &optional min-version)
+  (if (package-desc-p package)
+      (eq 'builtin (package-desc-dir package))
+    (let ((min-vl (package--normalize-version min-version)))
+      (if (eq package 'emacs)
+          (let ((ev (version-to-list emacs-version)))
+            (if min-vl (version-list-<= min-vl ev) t))
+        (let ((biv (assq package package--builtin-versions)))
+          (cond
+           (biv
+            (let ((bvl (if (stringp (cdr biv)) (version-to-list (cdr biv)) (cdr biv))))
+              (if min-vl (version-list-<= min-vl bvl) t)))
+           (t
+            (let ((bi (assq package package--builtins)))
+              (cond
+               ((null bi) nil)
+               ((vectorp (cdr bi))
+                (let* ((raw-v (aref (cdr bi) 0))
+                       (bvl (if (stringp raw-v) (version-to-list raw-v) raw-v)))
+                  (if min-vl (version-list-<= min-vl bvl) t)))
+               ((remove 0 min-vl) nil)
+               (t t))))))))))
+
+(defun package-disabled-p (pkg-name version)
+  (let ((force (assq pkg-name package-load-list)))
+    (cond
+     ((null force) (not (memq 'all package-load-list)))
+     ((null (setq force (cadr force))) t)
+     ((eq force t) nil)
+     ((stringp force)
+      (unless (version-list-= version (version-to-list force))
+        force))
+     (t (error "Invalid element in `package-load-list'")))))
+
+(defun package-installed-p (package &optional min-version)
+  (cond
+   ((package-desc-p package)
+    (let ((dir (package-desc-dir package)))
+      (cond
+       ((eq 'builtin dir) t)
+       ((stringp dir) (file-exists-p dir))
+       (t
+        (let* ((name (package-desc-name package))
+               (ver (package-desc-version package))
+               (descs (cdr (assq name package-alist)))
+               (found nil))
+          (dolist (d descs)
+            (when (version-list-= (package-desc-version d) ver)
+              (setq found t)))
+          found)))))
+   ((and (not package--initialized)
+         (null min-version)
+         package-activated-list)
+    (or (not (null (memq package package-activated-list)))
+        (package-built-in-p package nil)))
+   (t
+    (let* ((min-vl (package--normalize-version min-version))
+           (descs (cdr (assq package package-alist)))
+           (ok nil))
+      (dolist (d descs)
+        (when (or (null min-vl)
+                  (version-list-<= min-vl (package-desc-version d)))
+          (setq ok t)))
+      (or ok (package-built-in-p package min-vl))))))
+
+(defun package--sort-desc-list (descs)
+  (sort (copy-sequence descs)
+        (lambda (a b)
+          (version-list-< (package-desc-version b)
+                          (package-desc-version a)))))
+
+(defun package--register-desc (pkg-desc)
+  (let* ((name (package-desc-name pkg-desc))
+         (ver (package-desc-version pkg-desc))
+         (dir (package-desc-dir pkg-desc))
+         (cell (assq name package-alist)))
+    (if cell
+        (let* ((filtered
+                (cl-remove-if
+                 (lambda (d)
+                   (and (version-list-= (package-desc-version d) ver)
+                        (equal (package-desc-dir d) dir)))
+                 (cdr cell)))
+               (sorted (package--sort-desc-list (cons pkg-desc filtered)))
+               (new-cell (cons name sorted))
+               (new-alist nil))
+          (dolist (c package-alist)
+            (push (if (eq c cell) new-cell c) new-alist))
+          (setq package-alist (nreverse new-alist)))
+      (push (list name pkg-desc) package-alist))
+    pkg-desc))
+
+(defun package--prepend-load-path (dir)
+  (when (and (stringp dir) (not (string-empty-p dir)))
+    (setq load-path (cons dir (delete dir (copy-sequence load-path))))))
+
+(defun package--split-dir-name (dname)
+  (let ((n (length dname))
+        (i 1)
+        (res nil))
+    (while (and (< (1+ i) n) (null res))
+      (when (and (= (aref dname i) ?-)
+                 (version--digit-p (aref dname (1+ i))))
+        (let ((ver-str (substring dname (1+ i))))
+          (condition-case nil
+              (let ((vl (version-to-list ver-str)))
+                (setq res (list (substring dname 0 i) ver-str vl)))
+            (error nil))))
+      (setq i (1+ i)))
+    res))
+
+(defun package-load-descriptor (pkg-dir)
+  (when (and (stringp pkg-dir) (file-directory-p pkg-dir))
+    (let* ((clean-dir (directory-file-name pkg-dir))
+           (base (file-name-nondirectory clean-dir))
+           (parsed (package--split-dir-name base))
+           (pname (if parsed (car parsed) base))
+           (pkg-file (expand-file-name (format "%s-pkg.el" pname) clean-dir)))
+      (cond
+       ((file-exists-p pkg-file)
+        (load pkg-file nil t)
+        (car (cdr (assq (intern pname) package-alist))))
+       (parsed
+        (let ((main-el (expand-file-name (format "%s.el" pname) clean-dir)))
+          (when (file-exists-p main-el)
+            (let ((desc (package-desc-create
+                         :name (intern pname)
+                         :version (nth 2 parsed)
+                         :kind 'dir
+                         :dir clean-dir)))
+              (package--register-desc desc)
+              desc))))))))
+
+(defun package-load-all-descriptors ()
+  (when (fboundp 'directory-files)
+    (dolist (dir (cons package-user-dir package-directory-list))
+      (when (and (stringp dir) (file-directory-p dir))
+        (dolist (sub (directory-files dir t))
+          (let ((nd (file-name-nondirectory sub)))
+            (when (and (not (string-prefix-p "." nd))
+                       (not (member nd '("archives" "gnupg")))
+                       (file-directory-p sub))
+              (package-load-descriptor sub)))))))
+  ;; Keep every entry in `package-alist` sorted newest-version-first (non-destructively).
+  (setq package-alist
+        (mapcar (lambda (cell)
+                  (if (consp (cdr cell))
+                      (cons (car cell) (package--sort-desc-list (cdr cell)))
+                    cell))
+                package-alist))
+  package-alist)
+
+(defun package-activate-1 (pkg-desc &optional _reload _deps)
+  (let* ((name (package-desc-name pkg-desc))
+         (dir (package-desc-dir pkg-desc))
+         (orig-lp (copy-sequence load-path))
+         (orig-act (copy-sequence package-activated-list))
+         (ok nil))
+    (unwind-protect
+        (progn
+          (when (and (stringp dir) (not (string-empty-p dir)))
+            (package--prepend-load-path dir)
+            (let ((lisp-sub (expand-file-name "lisp" dir)))
+              (when (file-directory-p lisp-sub)
+                (package--prepend-load-path lisp-sub)))
+            (let ((auto-file (expand-file-name (format "%s-autoloads.el" name) dir)))
+              (when (file-exists-p auto-file)
+                (load auto-file nil t))))
+          (unless (memq name package-activated-list)
+            (push name package-activated-list))
+          (setq ok t)
+          t)
+      (unless ok
+        (setq load-path orig-lp
+              package-activated-list orig-act)))))
+
+(defun package--get-activatable-pkg (pkg-name)
+  (let ((descs (package--sort-desc-list (cdr (assq pkg-name package-alist))))
+        (chosen nil))
+    (dolist (desc descs)
+      (when (null chosen)
+        (let ((ver (package-desc-version desc)))
+          ;; 1:1 GNU Emacs 32 `package-activate.el:403-405`:
+          ;; Skip if disabled/not matching held version OR if built-in is >= this version!
+          (unless (or (package-disabled-p pkg-name ver)
+                      (package-built-in-p pkg-name ver))
+            (setq chosen desc)))))
+    chosen))
+
+(defun package--activate-with-seen (package force seen)
+  (when (memq package seen)
+    (error "Circular package dependency involving `%s'" package))
+  (let ((ext-desc (package--get-activatable-pkg package)))
+    (cond
+     ((null ext-desc)
+      (package-built-in-p package))
+     ((and (not force) (memq package package-activated-list))
+      t)
+     (t
+      (let ((next-seen (cons package seen)))
+        (dolist (req (package-desc-reqs ext-desc))
+          (let ((dep (car req))
+                (min-v (package--normalize-version (cadr req))))
+            (if (eq dep 'emacs)
+                (when (and min-v (not (package-built-in-p 'emacs min-v)))
+                  (error "Package `%s' requires Emacs >= %s"
+                         package (package-version-join min-v)))
+              (unless (package-installed-p dep min-v)
+                (error "Package `%s' requires `%s' >= %s"
+                       package dep (package-version-join min-v)))
+              (package--activate-with-seen dep nil next-seen))))
+        (package-activate-1 ext-desc force))))))
+
+(defun package-activate (package &optional force)
+  (package--activate-with-seen package force nil))
+
+(defun package-activate-all ()
+  (setq package--activated t)
+  (if (and package-quickstart
+           (null package-activated-list)
+           (stringp package-quickstart-file)
+           (file-readable-p package-quickstart-file))
+      (progn
+        (load package-quickstart-file nil t)
+        (setq package--initialized t)
+        package-activated-list)
+    (package-load-all-descriptors)
+    (dolist (cell package-alist)
+      (package-activate (car cell)))
+    package-activated-list))
+
+(defun package-initialize (&optional no-activate)
+  (when (fboundp 'directory-files)
+    (setq package-alist nil))
+  (package-load-all-descriptors)
+  (setq package--initialized t)
+  (unless no-activate
+    (package-activate-all))
+  nil)
+
+(defun package-compute-transaction (packages requirements &optional seen)
+  (let ((tx (copy-sequence packages)))
+    (dolist (req requirements)
+      (let* ((name (car req))
+             (min-vl (package--normalize-version (cadr req)))
+             (already (cl-find name tx :key #'package-desc-name)))
+        (when (memq name seen)
+          (error "Circular dependency detected involving `%s'" name))
+        (when already
+          (if (or (null min-vl)
+                  (version-list-<= min-vl (package-desc-version already)))
+              ;; Move `already` earlier (along with its dependencies) so deps precede dependents.
+              (progn
+                (setq tx (delq already tx))
+                (setq tx (package-compute-transaction
+                          (cons already tx)
+                          (package-desc-reqs already)
+                          (cons name seen))))
+            (error "Need package `%s-%s', but only %s is being installed"
+                   name (package-version-join min-vl)
+                   (package-version-join (package-desc-version already)))))
+        (unless (or already (package-installed-p name min-vl))
+          (let* ((cands (cdr (assq name package-archive-contents)))
+                 (chosen nil))
+            (dolist (d cands)
+              (when (and (null chosen)
+                         (not (package-disabled-p name (package-desc-version d)))
+                         (or (null min-vl)
+                             (version-list-<= min-vl (package-desc-version d))))
+                (setq chosen d)))
+            (unless chosen
+              (error "Package `%s-%s' is unavailable"
+                     name (if min-vl (package-version-join min-vl) "0")))
+            (setq tx (package-compute-transaction
+                      (cons chosen tx)
+                      (package-desc-reqs chosen)
+                      (cons name seen)))))))
+    tx))
+
+(defun package-install (pkg &optional dont-select)
+  (let* ((orig-alist (copy-alist package-alist))
+         (orig-lp (copy-sequence load-path))
+         (orig-act (copy-sequence package-activated-list))
+         (orig-sel (copy-sequence package-selected-packages))
+         (ok nil)
+         (name (if (package-desc-p pkg) (package-desc-name pkg) pkg)))
+    (unwind-protect
+        (progn
+          (when (and (not package-install-upgrade-built-in)
+                     (package-installed-p pkg))
+            (setq ok t))
+          (unless ok
+            (let ((tx (if (package-desc-p pkg)
+                          (package-compute-transaction (list pkg) (package-desc-reqs pkg) (list name))
+                        (package-compute-transaction nil (list (list pkg)) nil))))
+              ;; `tx` already places dependencies BEFORE dependents — do NOT reverse!
+              (dolist (d tx)
+                (package--register-desc d)
+                (package-activate (package-desc-name d) t)))
+            (unless (or dont-select (memq name package-selected-packages))
+              (push name package-selected-packages))
+            (setq ok t))
+          name)
+      (unless ok
+        (setq package-alist orig-alist
+              load-path orig-lp
+              package-activated-list orig-act
+              package-selected-packages orig-sel)))))
+
+(defun package-install-file (file)
+  (unless (and (stringp file) (file-exists-p file))
+    (error "Package file does not exist: %s" file))
+  (let* ((orig-alist (copy-alist package-alist))
+         (orig-lp (copy-sequence load-path))
+         (orig-act (copy-sequence package-activated-list))
+         (ok nil)
+         (is-dir (file-directory-p file))
+         (clean (directory-file-name file))
+         (base (if is-dir (file-name-nondirectory clean) (file-name-base file)))
+         (parsed (package--split-dir-name base))
+         (name (intern (if parsed (car parsed) base)))
+         (ver (if parsed (nth 2 parsed) '(0 1)))
+         (dir (if is-dir clean
+                (let ((d (or (file-name-directory file) default-directory)))
+                  (when d (directory-file-name d)))))
+         (desc (package-desc-create
+                :name name
+                :version ver
+                :kind (if is-dir 'dir 'single)
+                :dir dir)))
+    (unwind-protect
+        (progn
+          (if is-dir
+              (let ((pkg-el (expand-file-name (format "%s-pkg.el" name) clean))
+                    (main-el (expand-file-name (format "%s.el" name) clean)))
+                (cond
+                 ((file-exists-p pkg-el)
+                  (load pkg-el nil t)
+                  (setq desc (or (car (cdr (assq name package-alist))) desc)))
+                 ((file-exists-p main-el)
+                  (load main-el nil t)
+                  (package--register-desc desc))
+                 (t (error "Directory package missing %s-pkg.el or %s.el" name name))))
+            (load file nil t)
+            (package--register-desc desc))
+          (package-activate-1 desc t)
+          (setq ok t)
+          desc)
+      (unless ok
+        (setq package-alist orig-alist
+              load-path orig-lp
+              package-activated-list orig-act)))))
+
+(defun package-delete (pkg-desc &optional force nosave)
+  (let* ((desc (if (package-desc-p pkg-desc)
+                   pkg-desc
+                 (car (cdr (assq pkg-desc package-alist)))))
+         (name (when desc (package-desc-name desc))))
+    (unless desc
+      (error "Package not installed: %S" pkg-desc))
+    (let* ((cell (assq name package-alist))
+           (remaining (when cell (remove desc (cdr cell)))))
+      (unless force
+        (dolist (other-cell package-alist)
+          (unless (eq (car other-cell) name)
+            (dolist (other (cdr other-cell))
+              (let ((req (assq name (package-desc-reqs other))))
+                (when req
+                  (let ((min-v (package--normalize-version (cadr req)))
+                        (still-ok nil))
+                    (dolist (rem remaining)
+                      (when (or (null min-v)
+                                (version-list-<= min-v (package-desc-version rem)))
+                        (setq still-ok t)))
+                    (unless still-ok
+                      (error "Cannot delete `%s', required by `%s'"
+                             name (package-desc-name other))))))))))
+      ;; Delete directory on disk when host `delete-directory` is available
+      (let ((dir (package-desc-dir desc)))
+        (when (and (stringp dir) (file-exists-p dir) (fboundp 'delete-directory))
+          (delete-directory dir t))
+        (when (stringp dir)
+          (setq load-path (delete dir (copy-sequence load-path)))))
+      ;; Non-destructive update of `package-alist`
+      (if remaining
+          (setq package-alist
+                (mapcar (lambda (c) (if (eq c cell) (cons name remaining) c))
+                        package-alist))
+        (setq package-alist (remq cell package-alist))
+        (setq package-activated-list (remq name package-activated-list))
+        (unless nosave
+          (setq package-selected-packages (remq name package-selected-packages)))))
+    nil))
+
+(defun package-quickstart-refresh ()
+  (package-load-all-descriptors)
+  (let ((entries nil)
+        (lines nil))
+    (dolist (cell package-alist)
+      (let ((desc (package--get-activatable-pkg (car cell))))
+        (when desc
+          (push (list (package-desc-name desc)
+                      (package-desc-version desc)
+                      (package-desc-dir desc))
+                entries)
+          (when (stringp (package-desc-dir desc))
+            (push (format "(add-to-list 'load-path %S)\n(add-to-list 'package-activated-list '%s)\n"
+                          (package-desc-dir desc) (package-desc-name desc))
+                  lines)))))
+    (setq package--quickstart-cache (nreverse entries))
+    (when (and (fboundp 'write-region)
+               (stringp package-quickstart-file)
+               (not (string-empty-p package-quickstart-file)))
+      (let ((content (concat
+                      ";;; package-quickstart.el -*- lexical-binding: t -*-\n"
+                      (apply #'concat (nreverse lines))
+                      "(setq package--initialized t)\n")))
+        (write-region content nil package-quickstart-file nil 'silent)))
+    package--quickstart-cache))
+
+(defun loaddefs-generate--shorten-autoload (form)
+  (let ((rev (reverse form)))
+    (while (and (> (length rev) 3) (null (car rev)))
+      (setq rev (cdr rev)))
+    (nreverse rev)))
+
+(defun loaddefs-generate--make-autoload (form load-name &optional _file)
+  (let ((head (car-safe form)))
+    (cond
+     ((memq head '(defun cl-defun defsubst defmacro cl-defmacro))
+      (let* ((is-macro (memq head '(defmacro cl-defmacro)))
+             (name (nth 1 form))
+             (rest (nthcdr 3 form))
+             (doc (when (stringp (car rest)) (pop rest)))
+             (_ (when (eq (car-safe (car rest)) 'declare) (pop rest)))
+             (inter (eq (car-safe (car rest)) 'interactive)))
+        (loaddefs-generate--shorten-autoload
+         (list 'autoload (list 'quote name) load-name doc inter (when is-macro ''macro)))))
+     ((memq head '(define-minor-mode define-globalized-minor-mode))
+      (let ((name (nth 1 form))
+            (doc (when (stringp (nth 2 form)) (nth 2 form))))
+        (list 'progn
+              (list 'defvar name nil)
+              (loaddefs-generate--shorten-autoload
+               (list 'autoload (list 'quote name) load-name doc t)))))
+     ((eq head 'define-derived-mode)
+      (let ((name (nth 1 form))
+            (doc (when (stringp (nth 4 form)) (nth 4 form))))
+        (loaddefs-generate--shorten-autoload
+         (list 'autoload (list 'quote name) load-name doc t))))
+     ((eq head 'defclass)
+      (list 'eieio-defclass-autoload (list 'quote (nth 1 form))
+            (list 'quote (nth 2 form)) load-name
+            (when (stringp (nth 4 form)) (nth 4 form))))
+     ((eq head 'defcustom)
+      (if (stringp (nth 3 form))
+          (list 'defvar (nth 1 form) (nth 2 form) (nth 3 form))
+        (list 'defvar (nth 1 form) (nth 2 form))))
+     (t form))))
+
+(defun loaddefs-generate (dir output-file &optional _excluded _extra _include _generate-full)
+  (unless (and (stringp dir) (file-directory-p dir))
+    (error "loaddefs-generate: directory does not exist: %S" dir))
+  (unless (and (stringp output-file) (not (string-empty-p output-file)))
+    (error "loaddefs-generate: invalid output-file: %S" output-file))
+  (if (and (fboundp 'write-region) (fboundp 'directory-files))
+      (let ((hdr (concat
+                  ";;; " (file-name-nondirectory output-file)
+                  " --- automatically extracted autoloads -*- lexical-binding: t -*-\n"
+                  "(when load-file-name\n"
+                  "  (add-to-list 'load-path (directory-file-name (file-name-directory load-file-name))))\n")))
+        (write-region hdr nil output-file nil 'silent)
+        output-file)
+    (list :dir dir :output-file output-file :status 'ready)))
+
+(defun package-generate-autoloads (name pkg-dir)
+  (loaddefs-generate pkg-dir (expand-file-name (format "%s-autoloads.el" name) pkg-dir)))
+
+(provide 'package)
+(provide 'loaddefs-gen)
+"##
+
+priv const BRIDGE_USE_PACKAGE_ELISP: str = r##";;; -*- lexical-binding: t; -*-
+
+(defvar use-package-always-defer nil)
+(defvar use-package-always-demand nil)
+(defvar use-package-always-ensure nil)
+(defvar use-package-expand-minimally nil)
+(defvar use-package-ignore-unknown-keywords nil)
+(defvar use-package-verbose nil)
+(defvar use-package-hook-name-suffix "-hook")
+(defvar use-package--bindings nil)
+
+(defconst use-package-keywords
+  '(:pin :ensure :straight :disabled :load-path :requires :defines :functions
+    :preface :if :when :unless :no-require :catch :after :custom :bind :bind*
+    :interpreter :mode :magic :magic-fallback :hook :commands :autoload
+    :init :defer :demand :config))
+
+(defun use-package--as-string (x)
+  (if (symbolp x) (symbol-name x) x))
+
+(defun use-package--as-symbol (x)
+  (if (stringp x) (intern x) x))
+
+(defun use-package--as-mode (x)
+  (let ((s (use-package--as-string x)))
+    (intern (if (string-suffix-p "-mode" s) s (concat s "-mode")))))
+
+(defun use-package--normalize-hook-sym (sym)
+  (let ((s (use-package--as-string sym)))
+    (cond
+     ((null use-package-hook-name-suffix) (intern s))
+     ((string-suffix-p use-package-hook-name-suffix s) (intern s))
+     ;; 1:1 GNU Emacs 32 `use-package-core.el:1387-1396`:
+     ;; Already-bound non-mode hooks (e.g. `find-file-functions`) stay untouched.
+     ((and (boundp sym) (not (string-suffix-p "-mode" s))) sym)
+     (t (intern (concat s use-package-hook-name-suffix))))))
+
+(defun use-package--lambda-form-p (x)
+  (or (and (consp x) (eq (car x) 'lambda))
+      (and (consp x)
+           (memq (car x) '(quote function))
+           (consp (cadr x))
+           (eq (car (cadr x)) 'lambda))))
+
+(defun use-package--unwrap-fn (x)
+  (if (and (consp x) (memq (car x) '(quote function)))
+      (cadr x)
+    x))
+
+(defun use-package--split-args (args)
+  (let ((cur args)
+        (alist nil))
+    (while cur
+      (let ((kw (pop cur))
+            (vals nil))
+        (unless (keywordp kw)
+          (error "use-package: expected keyword, got %S" kw))
+        (while (and cur (not (keywordp (car cur))))
+          (push (pop cur) vals))
+        (setq vals (nreverse vals))
+        (if (memq kw use-package-keywords)
+            (let ((cell (assq kw alist)))
+              (if cell
+                  (setcdr cell (append (cdr cell) vals))
+                (push (cons kw vals) alist)))
+          (if use-package-ignore-unknown-keywords
+              (display-warning 'use-package (format "Unrecognized keyword: %s" kw))
+            (error "Unrecognized keyword: %s" kw)))))
+    (nreverse alist)))
+
+(defun use-package--wrap-after (spec body-form)
+  (cond
+   ((symbolp spec)
+    `(eval-after-load ',spec (lambda () ,body-form)))
+   ((stringp spec)
+    `(eval-after-load ,spec (lambda () ,body-form)))
+   ((and (consp spec) (memq (car spec) '(:all :and)))
+    (let ((res body-form))
+      (dolist (s (reverse (cdr spec)))
+        (setq res (use-package--wrap-after s res)))
+      res))
+   ((and (consp spec) (memq (car spec) '(:any :or)))
+    ;; Dynamic-binding-safe memoization (matches GNU Emacs `use-package-memoize` using `defvar`)
+    (let ((fired (gensym "up-any-")))
+      `(progn
+         (defvar ,fired nil)
+         ,@(mapcar (lambda (s)
+                     (use-package--wrap-after
+                      s
+                      `(unless ,fired (setq ,fired t) ,body-form)))
+                   (cdr spec)))))
+   ((consp spec)
+    (let ((res body-form))
+      (dolist (s (reverse spec))
+        (setq res (use-package--wrap-after s res)))
+      res))
+   (t body-form)))
+
+(defun use-package--expand-binds (name-sym name-str bind-args override-p)
+  (let ((forms nil)
+        (cur-map (if override-p 'override-global-map 'global-map))
+        (flat nil))
+    ;; Flatten outer list if user passed `((k . fn) ...)`
+    (dolist (item bind-args)
+      (if (and (consp item)
+               (or (consp (car item)) (keywordp (car item))))
+          (setq flat (append flat item))
+        (setq flat (append flat (list item)))))
+    (while flat
+      (let ((el (pop flat)))
+        (cond
+         ((eq el :map)
+          (setq cur-map (pop flat)))
+         ((and (consp el) (or (stringp (car el)) (vectorp (car el))))
+          (let* ((key (car el))
+                 (cmd (use-package--unwrap-fn (cdr el)))
+                 (key-expr (if (stringp key) `(kbd ,key) key))
+                 (val-expr (if (symbolp cmd) `',cmd cmd)))
+            (when (and (symbolp cmd) (not (null cmd)))
+              (push `(unless (fboundp ',cmd)
+                       (autoload #',cmd ,name-str nil t))
+                    forms))
+            (push `(if (boundp ',cur-map)
+                       (define-key ,cur-map ,key-expr ,val-expr)
+                     (eval-after-load ',name-sym
+                       (lambda ()
+                         (when (boundp ',cur-map)
+                           (define-key ,cur-map ,key-expr ,val-expr)))))
+                  forms)
+            (push `(push (list ',cur-map ,key ',cmd) use-package--bindings)
+                  forms))))))
+    (nreverse forms)))
+
+(defun use-package--expand-alist-modes (name-sym name-str alist-sym mode-args)
+  (let ((forms nil)
+        (flat nil)
+        (def-mode (use-package--as-mode name-sym)))
+    (dolist (m mode-args)
+      (if (and (consp m) (not (stringp (car m))))
+          (setq flat (append flat m))
+        (setq flat (append flat (list m)))))
+    (dolist (item flat)
+      (cond
+       ((stringp item)
+        (push `(unless (fboundp ',def-mode) (autoload #',def-mode ,name-str nil t)) forms)
+        (push `(add-to-list ',alist-sym '(,item . ,def-mode)) forms))
+       ((and (consp item) (stringp (car item)))
+        (let ((pat (car item))
+              (fn (use-package--unwrap-fn (cdr item))))
+          (when (and (symbolp fn) (not (null fn)))
+            (push `(unless (fboundp ',fn) (autoload #',fn ,name-str nil t)) forms))
+          (push `(add-to-list ',alist-sym '(,pat . ,fn)) forms)))))
+    (nreverse forms)))
+
+(defun use-package--expand-hooks (name-sym name-str hook-args)
+  (let ((forms nil)
+        (has-sym-autoload nil)
+        (flat nil)
+        (def-fn (use-package--as-mode name-sym)))
+    (dolist (h hook-args)
+      (if (and (consp h)
+               (not (use-package--lambda-form-p (cdr h)))
+               (not (and (consp (cdr h)) (memq (car (cdr h)) '(quote function))))
+               (or (consp (car h)) (and (symbolp (car h)) (consp (cdr h)))))
+          (if (and (consp (car h))
+                   (or (symbolp (cdr h))
+                       (use-package--lambda-form-p (cdr h))
+                       (and (consp (cdr h)) (memq (car (cdr h)) '(quote function)))))
+              (setq flat (append flat (list h)))
+            (setq flat (append flat h)))
+        (setq flat (append flat (list h)))))
+    (dolist (item flat)
+      (cond
+       ((symbolp item)
+        (let ((hsym (use-package--normalize-hook-sym item)))
+          (setq has-sym-autoload t)
+          (push `(unless (fboundp ',def-fn) (autoload #',def-fn ,name-str nil t)) forms)
+          (push `(add-hook ',hsym #',def-fn) forms)))
+       ((and (consp item) (symbolp (car item)))
+        (let* ((hsym (use-package--normalize-hook-sym (car item)))
+               (fn (use-package--unwrap-fn (cdr item))))
+          (if (and (symbolp fn) (not (null fn)))
+              (progn
+                (setq has-sym-autoload t)
+                (push `(unless (fboundp ',fn) (autoload #',fn ,name-str nil t)) forms)
+                (push `(add-hook ',hsym #',fn) forms))
+            (push `(add-hook ',hsym ,fn) forms))))
+       ((and (consp item) (consp (car item)))
+        (let ((fn (use-package--unwrap-fn (cdr item))))
+          (if (and (symbolp fn) (not (null fn)))
+              (progn
+                (setq has-sym-autoload t)
+                (push `(unless (fboundp ',fn) (autoload #',fn ,name-str nil t)) forms)
+                (dolist (h (car item))
+                  (let ((hsym (use-package--normalize-hook-sym h)))
+                    (push `(add-hook ',hsym #',fn) forms))))
+            (dolist (h (car item))
+              (let ((hsym (use-package--normalize-hook-sym h)))
+                (push `(add-hook ',hsym ,fn) forms))))))))
+    (cons has-sym-autoload (nreverse forms))))
+
+(defun use-package--expand-autoloads (name-str cmd-args interactive-p)
+  (let ((forms nil)
+        (syms nil))
+    (dolist (c cmd-args)
+      (if (listp c)
+          (setq syms (append syms c))
+        (setq syms (append syms (list c)))))
+    (dolist (s syms)
+      (when (symbolp s)
+        (push (if interactive-p
+                  `(unless (fboundp ',s)
+                     (autoload #',s ,name-str nil t))
+                `(unless (fboundp ',s)
+                   (autoload #',s ,name-str)))
+              forms)))
+    (nreverse forms)))
+
+(defun use-package--expand-custom (custom-args)
+  (let ((forms nil)
+        (items (if (and (= (length custom-args) 1)
+                        (consp (car custom-args))
+                        (consp (caar custom-args)))
+                   (car custom-args)
+                 custom-args)))
+    (dolist (entry items)
+      (when (consp entry)
+        (let ((var (car entry))
+              (val (cadr entry)))
+          (push `(set ',var ,val) forms))))
+    (nreverse forms)))
+
+(defun use-package--flatten-syms (args)
+  (let ((out nil))
+    (dolist (a args)
+      (if (listp a)
+          (setq out (append out a))
+        (setq out (append out (list a)))))
+    out))
+
+(defmacro use-package (name &rest args)
+  ;; 1. Validate package name is an unquoted symbol (1:1 `use-package-core.el:1906-1914`)
+  (when (stringp name)
+    (user-error "String where there should be a symbol.  Try this instead: `(use-package %s ...)'" name))
+  (when (and (consp name) (eq (car name) 'quote))
+    (user-error "Quoted symbol where it should be unquoted.  Try this instead: `(use-package %s ...)'"
+                (symbol-name (cadr name))))
+  (unless (symbolp name)
+    (user-error "Package name must be a symbol, got %S" name))
+
+  ;; 2. `:disabled` is checked FIRST before parsing body (even if body has unknown keywords!)
+  (if (memq :disabled args)
+      nil
+    (let* ((kv (use-package--split-args args))
+           (name-sym name)
+           (name-str (symbol-name name))
+           ;; Pre-preface keywords (outside `:if` / `:when` / `:unless`, exact `use-package-keywords` order!)
+           (pin-cell (assq :pin kv))
+           (ensure-cell (assq :ensure kv))
+           (straight-cell (assq :straight kv))
+           (load-path-args (cdr (assq :load-path kv)))
+           (requires-syms (use-package--flatten-syms (cdr (assq :requires kv))))
+           (defines-forms (mapcar (lambda (d) `(defvar ,d))
+                                  (use-package--flatten-syms (cdr (assq :defines kv)))))
+           (functions-forms (mapcar (lambda (f) `(declare-function ,f ,name-str))
+                                    (use-package--flatten-syms (cdr (assq :functions kv)))))
+           (preface-forms (cdr (assq :preface kv)))
+           (if-cell (assq :if kv))
+           (when-cell (assq :when kv))
+           (unless-cell (assq :unless kv))
+           (catch-cell (assq :catch kv))
+           (after-cell (assq :after kv))
+           (custom-args (cdr (assq :custom kv)))
+           (bind-args (cdr (assq :bind kv)))
+           (bind-star-args (cdr (assq :bind* kv)))
+           (interp-args (cdr (assq :interpreter kv)))
+           (mode-args (cdr (assq :mode kv)))
+           (magic-args (cdr (assq :magic kv)))
+           (magic-fb-args (cdr (assq :magic-fallback kv)))
+           (hook-res (use-package--expand-hooks name-sym name-str (cdr (assq :hook kv))))
+           (hook-implies-defer (car hook-res))
+           (hook-forms (cdr hook-res))
+           (cmd-args (cdr (assq :commands kv)))
+           (auto-args (cdr (assq :autoload kv)))
+           (init-forms (cdr (assq :init kv)))
+           (config-forms (cdr (assq :config kv)))
+           (no-req-cell (assq :no-require kv))
+           (no-req (and no-req-cell (or (null (cdr no-req-cell)) (car (cdr no-req-cell)))))
+           (demand-cell (assq :demand kv))
+           (demand (or (and demand-cell (or (null (cdr demand-cell)) (car (cdr demand-cell))))
+                       (and use-package-always-demand (not (assq :defer kv)))))
+           (defer-cell (assq :defer kv))
+           (defer-val (when defer-cell (if (null (cdr defer-cell)) t (car (cdr defer-cell)))))
+           (explicit-defer (not (null defer-val)))
+           (implicit-defer (or cmd-args auto-args bind-args bind-star-args
+                               interp-args mode-args magic-args magic-fb-args
+                               hook-implies-defer
+                               (and use-package-always-defer (not demand-cell))))
+           (deferred (and (not demand) (or explicit-defer implicit-defer)))
+           (outer-pre nil)
+           (after-body nil))
+
+      ;; :pin, :ensure, :straight, :load-path run BEFORE :preface and OUTSIDE :if/:when/:unless!
+      (when (and pin-cell (cdr pin-cell))
+        (let ((arch (use-package--as-string (car (cdr pin-cell)))))
+          (push `(add-to-list 'package-pinned-packages '(,name-sym . ,arch)) outer-pre)))
+      (let ((ens (if ensure-cell
+                     (if (null (cdr ensure-cell)) t (car (cdr ensure-cell)))
+                   (and use-package-always-ensure (not load-path-args) use-package-always-ensure))))
+        (when ens
+          (let ((pkg-to-install (if (eq ens t) name-sym ens)))
+            (push `(unless (package-installed-p ',pkg-to-install)
+                     (package-install ',pkg-to-install))
+                  outer-pre))))
+      (when straight-cell
+        (let ((st (if (null (cdr straight-cell)) t (car (cdr straight-cell)))))
+          (when st
+            (let ((recipe (if (eq st t) `',name-sym `',st)))
+              (push `(straight-use-package ,recipe) outer-pre)))))
+      (dolist (lp load-path-args)
+        (dolist (p (if (listp lp) lp (list lp)))
+          (push `(add-to-list 'load-path (expand-file-name ,p user-emacs-directory)) outer-pre)))
+
+      ;; Inner forms (live inside :after, :catch, and :if/:when/:unless)
+      (dolist (f (use-package--expand-custom custom-args)) (push f after-body))
+      (dolist (f (use-package--expand-autoloads name-str cmd-args t)) (push f after-body))
+      (dolist (f (use-package--expand-autoloads name-str auto-args nil)) (push f after-body))
+      (dolist (f (use-package--expand-binds name-sym name-str bind-args nil)) (push f after-body))
+      (dolist (f (use-package--expand-binds name-sym name-str bind-star-args t)) (push f after-body))
+      (dolist (f (use-package--expand-alist-modes name-sym name-str 'interpreter-mode-alist interp-args)) (push f after-body))
+      (dolist (f (use-package--expand-alist-modes name-sym name-str 'auto-mode-alist mode-args)) (push f after-body))
+      (dolist (f (use-package--expand-alist-modes name-sym name-str 'magic-mode-alist magic-args)) (push f after-body))
+      (dolist (f (use-package--expand-alist-modes name-sym name-str 'magic-fallback-mode-alist magic-fb-args)) (push f after-body))
+      (dolist (f hook-forms) (push f after-body))
+      (dolist (f init-forms) (push f after-body))
+      ;; Numeric `:defer N` schedules idle-timer load
+      (when (and deferred (numberp defer-val))
+        (push `(run-with-idle-timer ,defer-val nil #'require ',name-sym nil t) after-body))
+
+      (let* ((cfg-block (if config-forms `(progn ,@config-forms t) t))
+             (load-and-cfg
+              (cond
+               (deferred
+                (if config-forms
+                    `(eval-after-load ',name-sym (lambda () ,@config-forms t))
+                  t))
+               (no-req
+                cfg-block)
+               (t
+                `(when (require ',name-sym nil t)
+                   ,@config-forms
+                   t)))))
+        (push load-and-cfg after-body))
+
+      (let* ((after-list (nreverse after-body))
+             (after-progn (if (= (length after-list) 1) (car after-list) `(progn ,@after-list)))
+             (wrapped-after
+              (if (and after-cell (cdr after-cell))
+                  (let ((after-spec (if (= (length (cdr after-cell)) 1)
+                                        (car (cdr after-cell))
+                                      (cdr after-cell))))
+                    (use-package--wrap-after after-spec after-progn))
+                after-progn))
+             ;; `:catch` wrapping
+             (caught
+              (if catch-cell
+                  (let ((cval (if (null (cdr catch-cell)) t (car (cdr catch-cell)))))
+                    (cond
+                     ((null cval) wrapped-after)
+                     ((eq cval t)
+                      `(condition-case err
+                           ,wrapped-after
+                         (error
+                          (display-warning 'use-package
+                                           (format "%s: %s" ',name-sym (error-message-string err))
+                                           :error)
+                          nil)))
+                     (t
+                      `(condition-case err
+                           ,wrapped-after
+                         (error (funcall ,cval ',name-sym err))))))
+                wrapped-after))
+             ;; `:if` / `:when` / `:unless` wrapping
+             (conds nil))
+        (when (and if-cell (cdr if-cell))
+          (dolist (c (cdr if-cell)) (push c conds)))
+        (when (and when-cell (cdr when-cell))
+          (dolist (c (cdr when-cell)) (push c conds)))
+        (when (and unless-cell (cdr unless-cell))
+          (dolist (c (cdr unless-cell)) (push `(not ,c) conds)))
+        (let* ((guarded
+                (if conds
+                    (let ((pred (if (= (length conds) 1) (car conds) `(and ,@(nreverse conds)))))
+                      `(when ,pred ,caught))
+                  caught))
+               ;; `:defines`, `:functions`, `:preface` run before `:if`, inside `:requires`
+               (preface-wrapped (if preface-forms `((eval-and-compile ,@preface-forms)) nil))
+               (inner-block (append defines-forms functions-forms preface-wrapped (list guarded)))
+               (inner-expr (if (= (length inner-block) 1) (car inner-block) `(progn ,@inner-block)))
+               ;; `:requires` wraps `:defines` / `:functions` / `:preface` / `:if` / body
+               (req-guarded
+                (if requires-syms
+                    (let ((req-pred (if (= (length requires-syms) 1)
+                                        `(featurep ',(car requires-syms))
+                                      `(not (member nil (mapcar #'featurep ',requires-syms))))))
+                      `(when ,req-pred ,inner-expr))
+                  inner-expr))
+               (top (append (nreverse outer-pre) (list req-guarded))))
+          (if (= (length top) 1)
+              (car top)
+            `(progn ,@top)))))))
+
+(provide 'use-package)
+"##
+
+priv const BRIDGE_STRAIGHT_ELISP: str = r##";;; -*- lexical-binding: t; -*-
+
+(defvar straight-base-dir user-emacs-directory)
+(defvar straight-build-dir "build")
+(defvar straight-repos-dir "repos")
+(defvar straight--recipe-cache (make-hash-table :test 'equal))
+(defvar straight--override-recipes (make-hash-table :test 'equal))
+(defvar straight--built-packages (make-hash-table :test 'eq))
+
+(defun straight--join-segments (base segs)
+  (let ((acc base))
+    (dolist (s segs)
+      (when (and s (not (string-empty-p (format "%s" s))))
+        (setq acc (expand-file-name (format "%s" s) (file-name-as-directory acc)))))
+    acc))
+
+(defun straight-build-dir (&rest segments)
+  (let ((root (expand-file-name straight-build-dir
+                                (expand-file-name "straight" straight-base-dir))))
+    (straight--join-segments root segments)))
+
+(defun straight--build-dir (&rest segments)
+  (apply #'straight-build-dir segments))
+
+(defun straight-repos-dir (&rest segments)
+  (let ((root (expand-file-name straight-repos-dir
+                                (expand-file-name "straight" straight-base-dir))))
+    (straight--join-segments root segments)))
+
+(defun straight--repos-dir (&rest segments)
+  (apply #'straight-repos-dir segments))
+
+(defun straight--merge-plists (base override)
+  (let ((res (copy-sequence base))
+        (pl override))
+    (while pl
+      (let ((k (car pl))
+            (v (cadr pl)))
+        (setq res (plist-put res k v)))
+      (setq pl (cddr pl)))
+    res))
+
+(defun straight--normalize-recipe (melpa-style-recipe)
+  (cond
+   ((symbolp melpa-style-recipe)
+    (list :package (symbol-name melpa-style-recipe) :sym melpa-style-recipe))
+   ((stringp melpa-style-recipe)
+    (list :package melpa-style-recipe :sym (intern melpa-style-recipe)))
+   ((and (consp melpa-style-recipe) (symbolp (car melpa-style-recipe)))
+    (let* ((sym (car melpa-style-recipe))
+           (plist (cdr melpa-style-recipe)))
+      (append (list :package (symbol-name sym) :sym sym) plist)))
+   (t (error "straight: invalid recipe %S" melpa-style-recipe))))
+
+(defun straight-register-package (melpa-style-recipe)
+  (let* ((norm (straight--normalize-recipe melpa-style-recipe))
+         (pkg (plist-get norm :package))
+         (prev (gethash pkg straight--recipe-cache))
+         (merged (if prev (straight--merge-plists prev norm) norm)))
+    (puthash pkg merged straight--recipe-cache)
+    merged))
+
+(defun straight-override-recipe (melpa-style-recipe)
+  (let* ((norm (straight--normalize-recipe melpa-style-recipe))
+         (pkg (plist-get norm :package))
+         (prev (gethash pkg straight--override-recipes))
+         (merged (if prev (straight--merge-plists prev norm) norm)))
+    (puthash pkg merged straight--override-recipes)
+    merged))
+
+(defun straight-use-package (melpa-style-recipe &optional _no-clone _no-build _cause)
+  (let* ((base (straight--normalize-recipe melpa-style-recipe))
+         (pkg (plist-get base :package))
+         (cached (gethash pkg straight--recipe-cache))
+         (override (gethash pkg straight--override-recipes))
+         ;; Merge plists preserving non-overridden keys (`cached` <- `base` <- `override`)
+         (step1 (if cached (straight--merge-plists cached base) base))
+         (recipe (if override (straight--merge-plists step1 override) step1))
+         (sym (plist-get recipe :sym))
+         (raw-local (plist-get recipe :local-repo))
+         (local-repo (when (stringp raw-local)
+                       (if (string-prefix-p "/" raw-local)
+                           raw-local
+                         (straight-repos-dir raw-local))))
+         (default-bdir (straight-build-dir pkg))
+         (bdir (or (plist-get recipe :build-dir)
+                   (cond
+                    ((and local-repo (file-directory-p local-repo)) local-repo)
+                    ((file-directory-p default-bdir) default-bdir)
+                    (t default-bdir))))
+         (orig-lp (copy-sequence load-path))
+         (orig-built (gethash sym straight--built-packages))
+         (ok nil))
+    (puthash pkg recipe straight--recipe-cache)
+    (if (eq (plist-get recipe :type) 'built-in)
+        t
+      (unwind-protect
+          (progn
+            (unless (and (stringp bdir) (file-directory-p bdir))
+              (error "straight: build/local directory does not exist for `%s': %s" pkg bdir))
+            (package--prepend-load-path bdir)
+            (let ((lisp-sub (expand-file-name "lisp" bdir)))
+              (when (file-directory-p lisp-sub)
+                (package--prepend-load-path lisp-sub)))
+            (let ((auto-file (expand-file-name (format "%s-autoloads.el" pkg) bdir))
+                  (main-file (expand-file-name (format "%s.el" pkg) bdir)))
+              (cond
+               ((file-exists-p auto-file)
+                (load auto-file nil t))
+               ((file-exists-p main-file)
+                (load main-file nil t))
+               (t
+                (error "straight: no %s-autoloads.el or %s.el in %s" pkg pkg bdir))))
+            (puthash sym bdir straight--built-packages)
+            (setq ok t)
+            t)
+        (unless ok
+          (setq load-path orig-lp)
+          (if orig-built
+              (puthash sym orig-built straight--built-packages)
+            (remhash sym straight--built-packages)))))))
+
+(provide 'straight)
+(provide 'bloodmacs-packages)
+"##
+
+priv fn eval_section(mut vm: runtime.gc.Vm, label: str, code: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let src: [u8] = code
+    core_ext.eval_elisp_forms(mut vm, src, label)
+}
+
+/// Registers the full P1 Task 26 package ecosystem runtime (`version-*`, `package.el`,
+/// `loaddefs-gen`, `use-package`, `straight.el`) into `vm` (idempotent).
+pub fn register_packages_runtime(mut vm: runtime.gc.Vm) -> Result<u64, str> needs { std.sys.Fs } {
+    if runtime.obarray.intern_soft_str(vm, "bloodmacs-packages") is .Some(feat) {
+        if runtime.obarray.intern_soft_str(vm, "features") is .Some(fsym) {
+            if runtime.obarray.symbol_value(vm, fsym) is .Ok(flist) {
+                let cur = flist
+                let steps: u64 = 0
+                while runtime.value.is_cons(cur) && steps < 4096 {
+                    if vm.car_fast(cur) == feat {
+                        return .Ok(0)
+                    }
+                    cur = vm.cdr_fast(cur)
+                    steps += 1
+                }
+            }
+        }
+    }
+
+    let total: u64 = 0
+    total += core_ext.register_core_ext(mut vm)?
+    total += eval_section(mut vm, "packages:version", BRIDGE_VERSION_ELISP)?
+    total += eval_section(mut vm, "packages:package", BRIDGE_PACKAGE_ELISP)?
+    total += eval_section(mut vm, "packages:use-package", BRIDGE_USE_PACKAGE_ELISP)?
+    total += eval_section(mut vm, "packages:straight", BRIDGE_STRAIGHT_ELISP)?
+    .Ok(total)
+}

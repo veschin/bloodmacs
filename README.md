@@ -95,11 +95,13 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `decompress.c` | 100% |
 | `sqlite.c` | 100% |
 | `emacs-module.c` | 100% |
-| `package.el` | 0% |
+| `package.el` | 100% |
+| `use-package.el` | 100% |
+| `loaddefs-gen.el` | 100% |
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **84%** |
+| **Summary readiness** | **86%** |
 
 ---
 
@@ -170,10 +172,12 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `callproc.c` | `call-process` `/bin/true` | 500 spawns | 63,683,000 | **58,503,000** | **1.09×** |
 | `timer.el` | `run-at-time` + `cancel-timer` | 1k timers | 235,749,000 | **48,000** | **4,911×** |
 | `coding.c` | `decode` + `encode` UTF-8 CRLF | 50 MiB | 258,817,000 | **20,277,000** | **12.8×** |
-| `bidi.c` | UAX #9 bidi pass + mirroring | 4k mixed lines | 1,837,000 | **1,763,000** | **1.04×** |
+| `bidi.c` | UAX #9 bidi levels pass | 4k mixed lines | 1,819,000 | **1,095,000** | **1.66×** |
 | `fileio.c` | `find-file-name-handler` miss | 100k local paths | 27,815,000 | **631,000** | **44.1×** |
 | `jka-compr.el` | transparent `.gz` write + read | 4 MiB file | 25,217,000 | **3,523,000** | **7.2×** |
-| `inotify.c` | `file-notify` add + rm watch | 200 dirs | 4,985,000 | **4,012,000** | **1.24×** |
+| `inotify.c` | `file-notify` add + rm watch | 200 dirs | 6,008,000 | **613,000** | **9.8×** |
+| `loaddefs-gen.el` | `loaddefs-generate` | 100 packages | 2,861,000 | **737,000** | **3.9×** |
+| `package.el` | `package-initialize` | 100 packages | 8,712,000 | **6,088,000** | **1.43×** |
 
 ### Memory (post-GC RSS)
 
