@@ -40,7 +40,7 @@
 
 ## P1 — MVP-4: экосистема, ABI-модули, немодифицированный Doom Emacs и порт горячего ядра Lisp
 
-- [ ] 20 Расширенные библиотеки Elisp (`cl-lib`, `seq`, `gv`, `pcase`, `eieio`, `nadvice`, `rx`) -- `tasks/20-extended-core-libs.md` -- G19 -> G20 -- `scenarios/20-extended-core-libs.feature`
+- [x] 20 Расширенные библиотеки Elisp (`cl-lib`, `seq`, `gv`, `pcase`, `eieio`, `nadvice`, `rx`) -- `tasks/20-extended-core-libs.md` -- G19 -> G20 -- `scenarios/20-extended-core-libs.feature`
 - [ ] 21 Процессы, PTY (`pkg/pty`), пайпы, сокеты (`Poll`/`Uring`), системный TLS и таймеры -- `tasks/21-process-pty-net-tls-timers.md` -- G19 -> G21 -- `scenarios/21-process-pty-net-tls-timers.feature`
 - [ ] 22 Полные кодировки, Unicode (`bidi`/normalization/categories), CCL и локали -- `tasks/22-codings-unicode-ccl-locales.md` -- G20 -> G22 -- `scenarios/22-codings-unicode-ccl-locales.feature`
 - [ ] 23 Полный файловый слой: `file-name-handlers`, TRAMP-примитивы, `file-notify` и архивы -- `tasks/23-full-file-layer-tramp-notify.md` -- G21, G22 -> G23 -- `scenarios/23-full-file-layer-tramp-notify.feature`
