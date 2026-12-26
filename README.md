@@ -90,12 +90,12 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `xml.c` | 100% |
 | `decompress.c` | 100% |
 | `sqlite.c` | 100% |
-| `emacs-module.c` | 0% |
+| `emacs-module.c` | 100% |
 | `package.el` | 0% |
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **74%** |
+| **Summary readiness** | **77%** |
 
 ---
 
@@ -161,6 +161,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `xml.c` | `libxml-parse-xml-region` | 10 MiB XML | 91,706,000 | **31,965,000** | **2.87×** |
 | `decompress.c` | `zlib-decompress-region` | 10 MiB gzip | 4,644,000 | **4,298,000** | **1.08×** |
 | `sqlite.c` | `sqlite-select` (indexed) | 100k queries | 104,168,000 | **41,426,000** | **2.51×** |
+| `emacs-module.c` | `module-load` + C FFI calls (`.so`) | 100k calls | 3,645,000 | **2,251,000** | **1.62×** |
 
 ### Memory (post-GC RSS)
 

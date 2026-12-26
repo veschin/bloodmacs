@@ -1,0 +1,1193 @@
+namespace abi.module
+
+// GNU Emacs 32.0.50 Dynamic Module Registry, Safe ELF64 Binary & GPL Symbol
+// Verification (`plugin_is_GPL_compatible`, `emacs_module_init`), Real C FFI
+// `dlopen`/`dlsym`/`dlclose` + Re-Entrant Fiber RPC Execution, `module-load` /
+// `module-function-p` / `user-ptrp` Bridge, and 1:1 Oracle Error Conditions.
+
+// =========================================================================
+// Structured Module Error Types & GNU Emacs 32 Condition Hierarchy
+// =========================================================================
+
+@derive(Eq, Show)
+pub enum ModuleError {
+    OpenFailed { path: str, detail: str }
+    NotGplCompatible { path: str }
+    MissingInit { path: str }
+    InitFailed { path: str, code: i64 }
+    InvalidAbi { path: str, size: i64 }
+    InvalidRef { raw: u64 }
+    OutOfMemory
+    ArityMismatch { min_arity: i64, max_arity: i64, got: i64 }
+    NotModuleFunction { got: u64 }
+    NotUserPtr { got: u64 }
+}
+
+pub fn ModuleError.condition(e: ModuleError) -> str {
+    match e {
+        .OpenFailed { .. } => "module-open-failed",
+        .NotGplCompatible { .. } => "module-not-gpl-compatible",
+        .MissingInit { .. } => "missing-module-init-function",
+        .InitFailed { .. } => "module-init-failed",
+        .InvalidAbi { .. } => "module-load-failed",
+        .InvalidRef { .. } => "error",
+        .OutOfMemory => "module-out-of-memory",
+        .ArityMismatch { .. } => "wrong-number-of-arguments",
+        .NotModuleFunction { .. } => "wrong-type-argument",
+        .NotUserPtr { .. } => "wrong-type-argument",
+    }
+}
+
+priv fn intern_v(mut vm: runtime.gc.Vm, name: str) -> u64 {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(v) => v,
+        .Err(_) => runtime.value.V_NIL,
+    }
+}
+
+priv fn plist_has_key(vm: runtime.gc.Vm, pl: u64, key: u64) -> bool {
+    let cur = pl
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 256 {
+        if vm.car_fast(cur) == key { return true }
+        let next = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(next) { break }
+        cur = vm.cdr_fast(next)
+        steps += 1
+    }
+    false
+}
+
+priv fn set_error_conditions(mut vm: runtime.gc.Vm, sym_name: str, cond_names: [str], msg: str) {
+    let sym = intern_v(mut vm, sym_name)
+    let .Some(sid) = runtime.symbol.sym_id_of(sym) else { return }
+    let ec_key = runtime.symbol.sym_val_of(runtime.symbol.SYM_ERROR_CONDITIONS)
+    if plist_has_key(vm, vm.syms[sid.to_u64()].plist, ec_key) {
+        return
+    }
+    let list = runtime.value.V_NIL
+    let i = cond_names.len()
+    while i > 0 {
+        i -= 1
+        let cv = intern_v(mut vm, cond_names[i])
+        list = match vm.alloc_cons(cv, list) {
+            .Ok(c) => c,
+            .Err(_) => return,
+        }
+    }
+    let msg_v = match vm.alloc_bytes(msg, true) {
+        .Ok(s) => s,
+        .Err(_) => runtime.value.V_NIL,
+    }
+    let em_key = intern_v(mut vm, "error-message")
+    let pl = vm.syms[sid.to_u64()].plist
+    pl = match vm.alloc_cons(msg_v, pl) { .Ok(c) => c, .Err(_) => return }
+    pl = match vm.alloc_cons(em_key, pl) { .Ok(c) => c, .Err(_) => return }
+    pl = match vm.alloc_cons(list, pl) { .Ok(c) => c, .Err(_) => return }
+    pl = match vm.alloc_cons(ec_key, pl) { .Ok(c) => c, .Err(_) => return }
+    vm.syms[sid.to_u64()].plist = pl
+}
+
+/// Registers GNU Emacs 32 dynamic-module error condition hierarchy (`emacs-module.c:syms_of_module`).
+pub fn init_module_error_symbols(mut vm: runtime.gc.Vm) {
+    set_error_conditions(mut vm, "module-out-of-memory", ["module-out-of-memory", "error"], "Module out of memory")
+    set_error_conditions(mut vm, "module-load-failed", ["module-load-failed", "error"], "Module load failed")
+    set_error_conditions(mut vm, "module-open-failed", ["module-open-failed", "module-load-failed", "error"], "Module could not be opened")
+    set_error_conditions(mut vm, "module-not-gpl-compatible", ["module-not-gpl-compatible", "module-load-failed", "error"], "Module is not GPL compatible")
+    set_error_conditions(mut vm, "missing-module-init-function", ["missing-module-init-function", "module-load-failed", "error"], "Module does not export an initialization function")
+    set_error_conditions(mut vm, "module-init-failed", ["module-init-failed", "module-load-failed", "error"], "Module initialization failed")
+    set_error_conditions(mut vm, "invalid-arity", ["invalid-arity", "error"], "Invalid function arity")
+    set_error_conditions(mut vm, "memory-buffer-too-small", ["memory-buffer-too-small", "error"], "Memory buffer too small")
+    let _ = intern_v(mut vm, "module-function-p")
+    let _ = intern_v(mut vm, "user-ptrp")
+    let _ = intern_v(mut vm, "unicode-string-p")
+    let _ = intern_v(mut vm, "overflow-error")
+    let _ = intern_v(mut vm, "canvasp")
+    let _ = intern_v(mut vm, "processp")
+}
+
+/// Converts a `ModuleError` into the exact GNU Emacs 32 `runtime.control.Control.Signal`.
+pub fn module_error_to_control(mut vm: runtime.gc.Vm, err: ModuleError) -> runtime.control.Control {
+    let cond_sym = intern_v(mut vm, err.condition())
+    let sid = match runtime.symbol.sym_id_of(cond_sym) {
+        .Some(id) => id,
+        .None => runtime.symbol.SYM_ERROR,
+    }
+    match err {
+        .OpenFailed { path, detail } => {
+            let pv = match vm.alloc_bytes(path, true) { .Ok(s) => s, .Err(_) => runtime.value.V_NIL }
+            let dv = match vm.alloc_bytes(detail, true) { .Ok(s) => s, .Err(_) => runtime.value.V_NIL }
+            let t = match vm.alloc_cons(dv, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+            let data = match vm.alloc_cons(pv, t) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+            .Signal { sym: sid, data: data }
+        },
+        .NotGplCompatible { path } => {
+            let pv = match vm.alloc_bytes(path, true) { .Ok(s) => s, .Err(_) => runtime.value.V_NIL }
+            let data = match vm.alloc_cons(pv, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+            .Signal { sym: sid, data: data }
+        },
+        .MissingInit { path } => {
+            let pv = match vm.alloc_bytes(path, true) { .Ok(s) => s, .Err(_) => runtime.value.V_NIL }
+            let data = match vm.alloc_cons(pv, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+            .Signal { sym: sid, data: data }
+        },
+        .InitFailed { path, code } => {
+            let pv = match vm.alloc_bytes(path, true) { .Ok(s) => s, .Err(_) => runtime.value.V_NIL }
+            let cv = match vm.alloc_int(code) { .Ok(n) => n, .Err(_) => runtime.value.V_NIL }
+            let t = match vm.alloc_cons(cv, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+            let data = match vm.alloc_cons(pv, t) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+            .Signal { sym: sid, data: data }
+        },
+        .InvalidAbi { path, size } => {
+            let pv = match vm.alloc_bytes(path, true) { .Ok(s) => s, .Err(_) => runtime.value.V_NIL }
+            let sv = match vm.alloc_int(size) { .Ok(n) => n, .Err(_) => runtime.value.V_NIL }
+            let t = match vm.alloc_cons(sv, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+            let data = match vm.alloc_cons(pv, t) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+            .Signal { sym: sid, data: data }
+        },
+        .InvalidRef { raw } => {
+            let rv = runtime.value.mk_fix((raw & 2305843009213693951).to_i64())
+            let data = match vm.alloc_cons(rv, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+            .Signal { sym: sid, data: data }
+        },
+        .OutOfMemory => .Signal { sym: sid, data: runtime.value.V_NIL },
+        .ArityMismatch { got, .. } => {
+            let gv = match vm.alloc_int(got) { .Ok(n) => n, .Err(_) => runtime.value.V_NIL }
+            let data = match vm.alloc_cons(gv, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+            .Signal { sym: sid, data: data }
+        },
+        .NotModuleFunction { got } => {
+            let p = intern_v(mut vm, "module-function-p")
+            let tail = match vm.alloc_cons(got, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+            let data = match vm.alloc_cons(p, tail) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+            .Signal { sym: sid, data: data }
+        },
+        .NotUserPtr { got } => {
+            let p = intern_v(mut vm, "user-ptrp")
+            let tail = match vm.alloc_cons(got, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+            let data = match vm.alloc_cons(p, tail) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+            .Signal { sym: sid, data: data }
+        },
+    }
+}
+
+// =========================================================================
+// Safe Bounds-Checked ELF64 Shared Object & GPL Symbol Inspector
+// =========================================================================
+
+pub const GPL_SYMBOL_NAME: str = "plugin_is_GPL_compatible"
+pub const INIT_SYMBOL_NAME: str = "emacs_module_init"
+
+pub struct ElfModuleInfo {
+    pub path: str
+    pub has_gpl_symbol: bool
+    pub has_init_symbol: bool
+    pub is_shared_object: bool
+    pub symbol_count: u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_u16_le(bs: [u8], off: u64) -> u16 {
+    bs[off].to_u16() | (bs[off + 1].to_u16() << 8)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_u32_le(bs: [u8], off: u64) -> u32 {
+    bs[off].to_u32()
+        | (bs[off + 1].to_u32() << 8)
+        | (bs[off + 2].to_u32() << 16)
+        | (bs[off + 3].to_u32() << 24)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_u64_le(bs: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(bs, off).to_u64()
+    let hi = read_u32_le(bs, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn cstr_eq_at(bs: [u8], off: u64, limit: u64, target: str) -> bool {
+    let tlen = target.len()
+    if off > limit || tlen > limit - off { return false }
+    for i in 0..tlen {
+        if bs[off + i] != target.byte(i) { return false }
+    }
+    if off + tlen >= limit { return false }
+    bs[off + tlen] == 0
+}
+
+/// Pure, crash-free ELF64 shared-object validator checking magic, class, endianness,
+/// `ET_DYN` type, supported `e_machine`, bounds-safe `SHT_DYNSYM` dynamic symbol tables
+/// with `STV_DEFAULT`/`STV_PROTECTED` visibility, `plugin_is_GPL_compatible`, and `emacs_module_init`.
+pub fn inspect_elf64_bytes(path: str, bs: [u8]) -> Result<ElfModuleInfo, ModuleError> {
+    let len = bs.len()
+    if len < 64 {
+        return .Err(.OpenFailed { path: path.clone(), detail: "file too short for ELF64 header" })
+    }
+    if bs[0] != 127 || bs[1] != 69 || bs[2] != 76 || bs[3] != 70 {
+        return .Err(.OpenFailed { path: path.clone(), detail: "invalid ELF magic" })
+    }
+    if bs[4] != 2 || bs[5] != 1 {
+        return .Err(.OpenFailed { path: path.clone(), detail: "unsupported ELF class or endianness (expected ELF64 LSB)" })
+    }
+    let e_type = read_u16_le(bs, 16)
+    if e_type != 3 {
+        return .Err(.OpenFailed { path: path.clone(), detail: "ELF binary is not a shared object (ET_DYN)" })
+    }
+    let e_machine = read_u16_le(bs, 18)
+    // Accept EM_X86_64 (62) or EM_AARCH64 (183)
+    if e_machine != 62 && e_machine != 183 {
+        return .Err(.OpenFailed { path: path.clone(), detail: "unsupported ELF e_machine architecture" })
+    }
+    let e_shoff = read_u64_le(bs, 40)
+    let e_shentsize = read_u16_le(bs, 58).to_u64()
+    let e_shnum = read_u16_le(bs, 60).to_u64()
+    if e_shoff == 0 || e_shnum == 0 || e_shentsize < 64 {
+        return .Err(.OpenFailed { path: path.clone(), detail: "missing or corrupt ELF section headers" })
+    }
+    // Overflow-safe table bounds check
+    if e_shoff > len || e_shnum > (len - e_shoff) / e_shentsize {
+        return .Err(.OpenFailed { path: path.clone(), detail: "ELF section header table out of bounds" })
+    }
+
+    let has_gpl = false
+    let has_init = false
+    let sym_total: u64 = 0
+
+    for si in 0..e_shnum {
+        let sh_off = e_shoff + si * e_shentsize
+        let sh_type = read_u32_le(bs, sh_off + 4)
+        // ONLY scan SHT_DYNSYM (11): symbols visible to runtime `dlsym`!
+        if sh_type != 11 { continue }
+        let sym_off = read_u64_le(bs, sh_off + 24)
+        let sym_size = read_u64_le(bs, sh_off + 32)
+        let sh_link = read_u32_le(bs, sh_off + 40).to_u64()
+        let sym_entsize = read_u64_le(bs, sh_off + 56)
+        if sym_entsize < 24 || sh_link >= e_shnum {
+            return .Err(.OpenFailed { path: path.clone(), detail: "corrupt ELF dynamic symbol table section" })
+        }
+        if sym_off > len || sym_size > len - sym_off {
+            return .Err(.OpenFailed { path: path.clone(), detail: "ELF dynamic symbol table exceeds file bounds" })
+        }
+        let str_sh_off = e_shoff + sh_link * e_shentsize
+        let str_sh_type = read_u32_le(bs, str_sh_off + 4)
+        let str_off = read_u64_le(bs, str_sh_off + 24)
+        let str_size = read_u64_le(bs, str_sh_off + 32)
+        if str_sh_type != 3 || str_off > len || str_size > len - str_off {
+            return .Err(.OpenFailed { path: path.clone(), detail: "corrupt ELF dynamic string table section" })
+        }
+        let str_end = str_off + str_size
+        let count = sym_size / sym_entsize
+        for k in 0..count {
+            let ent = sym_off + k * sym_entsize
+            let st_name = read_u32_le(bs, ent).to_u64()
+            let st_info = bs[ent + 4]
+            let st_other = bs[ent + 5]
+            let st_shndx = read_u16_le(bs, ent + 6)
+            let bind = st_info >> 4
+            let vis = st_other & 3
+            // Defined exported global (1) or weak (2) symbol with STV_DEFAULT (0) or STV_PROTECTED (3)
+            if st_shndx != 0 && (bind == 1 || bind == 2) && (vis == 0 || vis == 3) {
+                sym_total += 1
+                if st_name < str_size {
+                    let name_off = str_off + st_name
+                    if cstr_eq_at(bs, name_off, str_end, GPL_SYMBOL_NAME) {
+                        has_gpl = true
+                    } else if cstr_eq_at(bs, name_off, str_end, INIT_SYMBOL_NAME) {
+                        has_init = true
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_gpl {
+        return .Err(.NotGplCompatible { path: path.clone() })
+    }
+    if !has_init {
+        return .Err(.MissingInit { path: path.clone() })
+    }
+    .Ok(ElfModuleInfo {
+        path: path.clone(),
+        has_gpl_symbol: true,
+        has_init_symbol: true,
+        is_shared_object: true,
+        symbol_count: sym_total,
+    })
+}
+
+/// Loads and validates a `.so` module file on disk via `std.sys.Fs` before any native FFI load.
+pub fn inspect_elf64_file(path: str) -> Result<ElfModuleInfo, ModuleError> needs { std.sys.Fs } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err(.OpenFailed { path: path.clone(), detail: "cannot read module file" }),
+    }
+    inspect_elf64_bytes(path, bytes.view_of())
+}
+
+// =========================================================================
+// Dynamic Module Descriptor, Loaded Entry & `ModuleRegistry`
+// =========================================================================
+
+pub struct ModuleDescriptor {
+    pub path: str
+    pub name: str
+    pub has_gpl_symbol: bool
+    pub has_init_symbol: bool
+    pub runtime_size: i64
+    pub env_version_size: i64
+}
+
+pub fn ModuleDescriptor.valid(path: str, name: str) -> ModuleDescriptor {
+    ModuleDescriptor {
+        path: path.clone(),
+        name: name.clone(),
+        has_gpl_symbol: true,
+        has_init_symbol: true,
+        runtime_size: abi.env.EMACS_RUNTIME_SIZE,
+        env_version_size: abi.env.EMACS_ENV_32_SIZE,
+    }
+}
+
+pub struct LoadedModule {
+    pub id: u64
+    pub path: str
+    pub name: str
+    pub abi_version: u32
+    pub dl_handle: u64
+    pub init_fn_ptr: u64
+    pub loaded: bool
+    pub call_count: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ModuleCallInfo {
+    pub fn_id: u64
+    pub data: u64
+    pub frame_id: u64
+}
+
+pub struct ModuleRegistry {
+    pub env: abi.env.ModuleEnv
+    pub modules: Vec<LoadedModule>
+    pub path_index: Map<str, u64>
+    call_args_buf: Vec<abi.env.EmacsValue>
+    call_args_raw: Vec<u64>
+    rpc_slot: abi.bridge.BmRpcState
+    fiber_depth: u32
+    active_load_module_id: u64
+}
+
+pub fn ModuleRegistry.new(mut vm: runtime.gc.Vm) -> ModuleRegistry {
+    init_module_error_symbols(mut vm)
+    ModuleRegistry {
+        env: abi.env.ModuleEnv.new(mut vm),
+        modules: Vec.with_capacity(16),
+        path_index: Map.new(),
+        call_args_buf: Vec.with_capacity(16),
+        call_args_raw: Vec.with_capacity(16),
+        rpc_slot: abi.bridge.BmRpcState.zero(),
+        fiber_depth: 0,
+        active_load_module_id: std.u64.MAX,
+    }
+}
+
+/// Validates GPL compatibility, init symbol presence, `emacs_runtime` size, and `emacs_env` ABI version.
+pub fn ModuleRegistry.validate_descriptor(desc: ModuleDescriptor) -> Result<u32, ModuleError> {
+    if !desc.has_gpl_symbol {
+        return .Err(.NotGplCompatible { path: desc.path.clone() })
+    }
+    if !desc.has_init_symbol {
+        return .Err(.MissingInit { path: desc.path.clone() })
+    }
+    if desc.runtime_size < abi.env.EMACS_RUNTIME_SIZE {
+        return .Err(.InvalidAbi { path: desc.path.clone(), size: desc.runtime_size })
+    }
+    let .Some(abi_ver) = abi.env.abi_version_for_size(desc.env_version_size) else {
+        return .Err(.InvalidAbi { path: desc.path.clone(), size: desc.env_version_size })
+    }
+    .Ok(abi_ver)
+}
+
+/// Inspects an on-disk `.so` file (`module-load` pre-flight check) using safe ELF64 parsing.
+pub fn ModuleRegistry.load_file(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    path: str
+) -> Result<ElfModuleInfo, ModuleError> needs { std.sys.Fs } {
+    let _ = reg.modules.len()
+    let _ = vm.live_count()
+    inspect_elf64_file(path)
+}
+
+priv fn quit_pending_now(vm: runtime.gc.Vm) -> bool {
+    vm.syms[runtime.symbol.SYM_QUIT_FLAG.to_u64()].val != runtime.value.V_NIL
+        && vm.syms[runtime.symbol.SYM_INHIBIT_QUIT.to_u64()].val == runtime.value.V_NIL
+}
+
+/// Executes the full GNU Emacs 32 `module-load` + `emacs_module_init` lifecycle (Blood closure init):
+pub fn ModuleRegistry.load_with_init(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    desc: ModuleDescriptor,
+    init_fn: (mut abi.env.ModuleEnv, mut runtime.gc.Vm, abi.env.EmacsRuntimeRaw) -> i64
+) -> Result<u64, ModuleError> {
+    let abi_ver = ModuleRegistry.validate_descriptor(desc)?
+    let rt = abi.env.EmacsRuntimeRaw.new(0, 0)
+    reg.env.abi_raw.size = desc.env_version_size
+    let _ = reg.env.push_local_frame()
+    reg.env.push_nle_frame(mut vm)
+    let rc = init_fn(mut reg.env, mut vm, rt)
+    let pending = reg.env.non_local_exit_check()
+    let quit_now = quit_pending_now(vm)
+    reg.env.pop_nle_frame(mut vm)
+    let _ = reg.env.pop_local_frame(mut vm)
+    if quit_now {
+        vm.syms[runtime.symbol.SYM_QUIT_FLAG.to_u64()].val = runtime.value.V_NIL
+        return .Err(.InitFailed { path: desc.path.clone(), code: -2 })
+    }
+    if rc != 0 {
+        return .Err(.InitFailed { path: desc.path.clone(), code: rc })
+    }
+    if pending != .Return {
+        return .Err(.InitFailed { path: desc.path.clone(), code: -1 })
+    }
+    let id = reg.modules.len()
+    reg.modules.push(LoadedModule {
+        id: id,
+        path: desc.path.clone(),
+        name: desc.name.clone(),
+        abi_version: abi_ver,
+        dl_handle: 0,
+        init_fn_ptr: 0,
+        loaded: true,
+        call_count: 0,
+    })
+    reg.path_index.insert(desc.path.clone(), id)
+    .Ok(id)
+}
+
+/// Bridge for `module-load` returning a Lisp `runtime.control.Control` (1:1 `emacs-module.c:Fmodule_load`).
+pub fn ModuleRegistry.module_load_control(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    desc: ModuleDescriptor,
+    init_fn: (mut abi.env.ModuleEnv, mut runtime.gc.Vm, abi.env.EmacsRuntimeRaw) -> i64
+) -> runtime.control.Control {
+    let abi_ver = match ModuleRegistry.validate_descriptor(desc) {
+        .Ok(v) => v,
+        .Err(e) => return module_error_to_control(mut vm, e),
+    }
+    let rt = abi.env.EmacsRuntimeRaw.new(0, 0)
+    reg.env.abi_raw.size = desc.env_version_size
+    let _ = reg.env.push_local_frame()
+    reg.env.push_nle_frame(mut vm)
+    let rc = init_fn(mut reg.env, mut vm, rt)
+    if quit_pending_now(vm) {
+        vm.syms[runtime.symbol.SYM_QUIT_FLAG.to_u64()].val = runtime.value.V_NIL
+        reg.env.pop_nle_frame(mut vm)
+        let _ = reg.env.pop_local_frame(mut vm)
+        return .Quit
+    }
+    if rc != 0 {
+        reg.env.pop_nle_frame(mut vm)
+        let _ = reg.env.pop_local_frame(mut vm)
+        return module_error_to_control(mut vm, .InitFailed { path: desc.path.clone(), code: rc })
+    }
+    if reg.env.non_local_exit_check() != .Return {
+        let ctrl = reg.env.take_exit_control(mut vm, abi.env.EMACS_VALUE_NULL)
+        reg.env.pop_nle_frame(mut vm)
+        let _ = reg.env.pop_local_frame(mut vm)
+        return ctrl
+    }
+    reg.env.pop_nle_frame(mut vm)
+    let _ = reg.env.pop_local_frame(mut vm)
+    let id = reg.modules.len()
+    reg.modules.push(LoadedModule {
+        id: id,
+        path: desc.path.clone(),
+        name: desc.name.clone(),
+        abi_version: abi_ver,
+        dl_handle: 0,
+        init_fn_ptr: 0,
+        loaded: true,
+        call_count: 0,
+    })
+    reg.path_index.insert(desc.path.clone(), id)
+    .Ok(runtime.value.V_T)
+}
+
+// =========================================================================
+// REAL C FFI: `dlopen`/`dlsym` + Re-Entrant Fiber RPC Dispatcher
+// =========================================================================
+
+priv fn read_c_bytes(ptr: u64, len: u64) -> Vec<u8> needs { abi.bridge.AbiBridge } {
+    if ptr == 0 || len == 0 { return Vec.new() }
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    abi.bridge.AbiBridge.copy_from_c(ptr, mut out.view_of_mut())
+    out
+}
+
+priv fn read_c_str_owned(ptr: u64) -> Option<str> needs { abi.bridge.AbiBridge } {
+    if ptr == 0 { return .None }
+    let len = abi.bridge.AbiBridge.cstr_len(ptr)
+    if len == 0 { return .Some("") }
+    let buf = read_c_bytes(ptr, len)
+    try {
+        .Some(std.text.from_utf8(buf)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn sync_rpc_from_env(reg: ModuleRegistry, vm: runtime.gc.Vm, mut rpc: abi.bridge.BmRpcState) {
+    rpc.locals_len = reg.env.refs.local_active_len
+    rpc.locals_cap = reg.env.refs.locals.len()
+    rpc.pending_exit = reg.env.pending_exit.to_i32()
+    rpc.quit_pending = if reg.env.should_quit(vm) { 1 } else { 0 }
+}
+
+/// Dispatches a single cold RPC request yielded by C `emacs_env` vtable back into safe Blood `ModuleEnv`.
+/// Supports arbitrary re-entrancy (`ModA -> env->funcall -> Lisp -> ModB`) across fiber nesting depths!
+priv fn dispatch_c_rpc(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    mut rpc: abi.bridge.BmRpcState
+) needs { std.sys.Fs, abi.bridge.AbiBridge } {
+    // Sync any fast-path local handles allocated by C before this yield
+    reg.env.refs.local_active_len = rpc.locals_len
+    let op = rpc.op
+    if op == abi.bridge.BM_RPC_MAKE_GLOBAL_REF {
+        let h = abi.env.EmacsValue { raw: rpc.a0 }
+        rpc.r0 = match reg.env.make_global_ref(mut vm, h) {
+            .Ok(g) => g.raw,
+            .Err(_) => 0,
+        }
+    } else if op == abi.bridge.BM_RPC_FREE_GLOBAL_REF {
+        let g = abi.env.EmacsValue { raw: rpc.a0 }
+        let _ = reg.env.free_global_ref(mut vm, g)
+    } else if op == abi.bridge.BM_RPC_NLE_CLEAR {
+        reg.env.non_local_exit_clear(mut vm)
+    } else if op == abi.bridge.BM_RPC_NLE_GET {
+        let info = reg.env.non_local_exit_get(mut vm)
+        rpc.ri0 = info.kind.to_i32()
+        rpc.r0 = info.symbol.raw
+        rpc.r1 = info.data.raw
+    } else if op == abi.bridge.BM_RPC_NLE_SIGNAL {
+        reg.env.non_local_exit_signal(mut vm, abi.env.EmacsValue { raw: rpc.a0 }, abi.env.EmacsValue { raw: rpc.a1 })
+    } else if op == abi.bridge.BM_RPC_NLE_THROW {
+        reg.env.non_local_exit_throw(mut vm, abi.env.EmacsValue { raw: rpc.a0 }, abi.env.EmacsValue { raw: rpc.a1 })
+    } else if op == abi.bridge.BM_RPC_MAKE_FUNCTION {
+        let doc_opt: Option<str> = if rpc.a1 != 0 {
+            match read_c_str_owned(rpc.a1) {
+                .Some(s) => .Some(s),
+                .None => {
+                    let _ = reg.env.make_string(mut vm, [255u8])
+                    rpc.r0 = 0
+                    reg.env.refs.ensure_local_slack(64)
+                    sync_rpc_from_env(reg, vm, mut rpc)
+                    return
+                },
+            }
+        } else {
+            .None
+        }
+        let h = reg.env.make_function_ext(mut vm, rpc.s0, rpc.s1, rpc.a0, doc_opt, rpc.a2, reg.active_load_module_id, true)
+        rpc.r0 = h.raw
+    } else if op == abi.bridge.BM_RPC_FUNCALL {
+        let fn_h = abi.env.EmacsValue { raw: rpc.a0 }
+        let nargs_i = rpc.s0
+        let nargs: u64 = if nargs_i > 0 { nargs_i.to_u64() } else { 0 }
+        let fn_v_res = reg.env.resolve_ref(fn_h)
+        if fn_v_res is .Err(_) {
+            let _ = reg.env.funcall(mut vm, fn_h, [])
+            rpc.r0 = 0
+        } else {
+            let fn_v = match fn_v_res { .Ok(v) => v, .Err(_) => runtime.value.V_NIL }
+            // Resolve symbol indirection to check if callee is a C module function (re-entrant!)
+            let resolved_fn = if runtime.symbol.sym_id_of(fn_v) is .Some(fsid) {
+                let fi = fsid.to_u64()
+                if fi < vm.syms.len() && (vm.syms[fi].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                    vm.syms[fi].func
+                } else {
+                    fn_v
+                }
+            } else {
+                fn_v
+            }
+            if reg.env.module_function_id(vm, resolved_fn) is .Some(slot_id) && reg.env.functions[slot_id].is_c_fn {
+                // Direct re-entrant C module -> C module call via next fiber depth!
+                let lisp_args: Vec<u64> = Vec.with_capacity(nargs)
+                let ok_args = for k in 0..nargs {
+                    let ah = abi.env.EmacsValue { raw: abi.bridge.AbiBridge.read_u64_at(rpc.a1, k) }
+                    match reg.env.resolve_ref(ah) {
+                        .Ok(av) => lisp_args.push(av),
+                        .Err(_) => {
+                            let _ = reg.env.funcall(mut vm, fn_h, [ah])
+                            break false
+                        },
+                    }
+                } else {
+                    true
+                }
+                if ok_args {
+                    let ctrl = reg.call_c_module_fn(mut vm, resolved_fn, lisp_args.view_of())
+                    match ctrl {
+                        .Ok(res) => { rpc.r0 = reg.env.alloc_local(mut vm, res).raw },
+                        .Signal { sym, data } => {
+                            reg.env.set_signal_raw_from_control(mut vm, sym, data)
+                            rpc.r0 = 0
+                        },
+                        .Throw { tag, val } => {
+                            reg.env.set_throw_raw_from_control(mut vm, tag, val)
+                            rpc.r0 = 0
+                        },
+                        .Quit => {
+                            reg.env.set_signal_raw_from_control(mut vm, runtime.symbol.SYM_QUIT, runtime.value.V_NIL)
+                            rpc.r0 = 0
+                        },
+                        .Exit(code) => {
+                            let cv = match vm.alloc_int(code.to_i64()) { .Ok(x) => x, .Err(_) => runtime.value.V_NIL }
+                            reg.env.set_signal_raw_from_control(mut vm, runtime.symbol.SYM_ERROR, cv)
+                            rpc.r0 = 0
+                        },
+                    }
+                } else {
+                    rpc.r0 = 0
+                }
+            } else {
+                let cargs: Vec<abi.env.EmacsValue> = Vec.with_capacity(nargs)
+                for k in 0..nargs {
+                    cargs.push(abi.env.EmacsValue { raw: abi.bridge.AbiBridge.read_u64_at(rpc.a1, k) })
+                }
+                let ret_h = reg.env.funcall(mut vm, fn_h, cargs.view_of())
+                rpc.r0 = ret_h.raw
+            }
+        }
+    } else if op == abi.bridge.BM_RPC_INTERN {
+        let name = read_c_str_owned(rpc.a0) ?? ""
+        rpc.r0 = reg.env.intern(mut vm, name).raw
+    } else if op == abi.bridge.BM_RPC_TYPE_OF {
+        rpc.r0 = reg.env.type_of(mut vm, abi.env.EmacsValue { raw: rpc.a0 }).raw
+    } else if op == abi.bridge.BM_RPC_IS_NOT_NIL {
+        rpc.ri0 = if reg.env.is_not_nil(mut vm, abi.env.EmacsValue { raw: rpc.a0 }) { 1 } else { 0 }
+    } else if op == abi.bridge.BM_RPC_EQ {
+        rpc.ri0 = if reg.env.eq(mut vm, abi.env.EmacsValue { raw: rpc.a0 }, abi.env.EmacsValue { raw: rpc.a1 }) { 1 } else { 0 }
+    } else if op == abi.bridge.BM_RPC_EXTRACT_INTEGER {
+        rpc.rs0 = reg.env.extract_integer(mut vm, abi.env.EmacsValue { raw: rpc.a0 })
+    } else if op == abi.bridge.BM_RPC_MAKE_INTEGER {
+        rpc.r0 = reg.env.make_integer(mut vm, rpc.s0).raw
+    } else if op == abi.bridge.BM_RPC_EXTRACT_FLOAT {
+        rpc.rf0 = reg.env.extract_float(mut vm, abi.env.EmacsValue { raw: rpc.a0 })
+    } else if op == abi.bridge.BM_RPC_MAKE_FLOAT {
+        rpc.r0 = reg.env.make_float(mut vm, rpc.f0).raw
+    } else if op == abi.bridge.BM_RPC_COPY_STRING_CONTENTS {
+        let write_buf = rpc.a1 != 0
+        let cap: u64 = if rpc.s0 > 0 { rpc.s0.to_u64() } else { 0 }
+        let cp = reg.env.copy_string_contents(mut vm, abi.env.EmacsValue { raw: rpc.a0 }, cap, write_buf)
+        rpc.rs0 = cp.required_len.to_i64()
+        rpc.ri0 = if cp.ok { 1 } else { 0 }
+        if cp.ok && write_buf && !cp.data.is_empty() {
+            abi.bridge.AbiBridge.copy_to_c(rpc.a1, cp.data.view_of())
+        }
+    } else if op == abi.bridge.BM_RPC_MAKE_STRING {
+        if rpc.s0 < 0 {
+            let ov_sym = reg.env.intern(mut vm, "overflow-error")
+            let len_h = reg.env.make_integer(mut vm, rpc.s0)
+            reg.env.non_local_exit_signal(mut vm, ov_sym, len_h)
+            rpc.r0 = 0
+        } else {
+            let len: u64 = rpc.s0.to_u64()
+            let bs = read_c_bytes(rpc.a0, len)
+            rpc.r0 = reg.env.make_string(mut vm, bs.view_of()).raw
+        }
+    } else if op == abi.bridge.BM_RPC_MAKE_USER_PTR {
+        rpc.r0 = reg.env.make_user_ptr_ext(mut vm, rpc.a0, rpc.a1, true).raw
+    } else if op == abi.bridge.BM_RPC_GET_USER_PTR {
+        rpc.r0 = reg.env.get_user_ptr(mut vm, abi.env.EmacsValue { raw: rpc.a0 })
+    } else if op == abi.bridge.BM_RPC_SET_USER_PTR {
+        reg.env.set_user_ptr(mut vm, abi.env.EmacsValue { raw: rpc.a0 }, rpc.a1)
+    } else if op == abi.bridge.BM_RPC_GET_USER_FINALIZER {
+        rpc.r0 = reg.env.get_user_finalizer(mut vm, abi.env.EmacsValue { raw: rpc.a0 })
+    } else if op == abi.bridge.BM_RPC_SET_USER_FINALIZER {
+        reg.env.set_user_finalizer_ext(mut vm, abi.env.EmacsValue { raw: rpc.a0 }, rpc.a1, true)
+    } else if op == abi.bridge.BM_RPC_VEC_GET {
+        rpc.r0 = reg.env.vec_get(mut vm, abi.env.EmacsValue { raw: rpc.a0 }, rpc.s0).raw
+    } else if op == abi.bridge.BM_RPC_VEC_SET {
+        reg.env.vec_set(mut vm, abi.env.EmacsValue { raw: rpc.a0 }, rpc.s0, abi.env.EmacsValue { raw: rpc.a1 })
+    } else if op == abi.bridge.BM_RPC_VEC_SIZE {
+        rpc.rs0 = reg.env.vec_size(mut vm, abi.env.EmacsValue { raw: rpc.a0 })
+    } else if op == abi.bridge.BM_RPC_PROCESS_INPUT {
+        rpc.ri0 = reg.env.process_input(mut vm)
+    } else if op == abi.bridge.BM_RPC_EXTRACT_TIME {
+        let ts = reg.env.extract_time(mut vm, abi.env.EmacsValue { raw: rpc.a0 }, rpc.s0, rpc.s1)
+        rpc.rs0 = ts.tv_sec
+        rpc.rs1 = ts.tv_nsec
+    } else if op == abi.bridge.BM_RPC_MAKE_TIME {
+        let ts = abi.env.EmacsTimespec { tv_sec: rpc.s0, tv_nsec: rpc.s1 }
+        rpc.r0 = reg.env.make_time(mut vm, ts).raw
+    } else if op == abi.bridge.BM_RPC_EXTRACT_BIG_INTEGER {
+        let ext = reg.env.extract_big_integer(mut vm, abi.env.EmacsValue { raw: rpc.a0 })
+        match ext {
+            .Some(pair) => {
+                let sign = pair.0
+                let limbs = pair.1
+                let need = limbs.len()
+                if rpc.a1 != 0 { abi.bridge.AbiBridge.write_i32(rpc.a1, sign) }
+                if rpc.a2 != 0 { abi.bridge.AbiBridge.write_i64(rpc.a2, need.to_i64()) }
+                if rpc.a3 == 0 || rpc.a2 == 0 {
+                    rpc.ri0 = 1
+                } else {
+                    let cap: u64 = if rpc.s0 > 0 { rpc.s0.to_u64() } else { 0 }
+                    if cap < need {
+                        let sym_mbs = reg.env.intern(mut vm, "memory-buffer-too-small")
+                        let cap_h = reg.env.make_integer(mut vm, rpc.s0)
+                        reg.env.non_local_exit_signal(mut vm, sym_mbs, cap_h)
+                        rpc.ri0 = 0
+                    } else {
+                        for k in 0..need {
+                            abi.bridge.AbiBridge.write_u64_at(rpc.a3, k, limbs[k])
+                        }
+                        rpc.ri0 = 1
+                    }
+                }
+            },
+            .None => { rpc.ri0 = 0 },
+        }
+    } else if op == abi.bridge.BM_RPC_MAKE_BIG_INTEGER {
+        let sign = rpc.s0.to_i32()
+        let cnt: u64 = if rpc.s1 > 0 { rpc.s1.to_u64() } else { 0 }
+        let limbs: Vec<u64> = Vec.with_capacity(cnt)
+        for k in 0..cnt {
+            limbs.push(abi.bridge.AbiBridge.read_u64_at(rpc.a0, k))
+        }
+        rpc.r0 = reg.env.make_big_integer(mut vm, sign, limbs.view_of()).raw
+    } else if op == abi.bridge.BM_RPC_GET_FUNCTION_FINALIZER {
+        rpc.r0 = reg.env.get_function_finalizer(mut vm, abi.env.EmacsValue { raw: rpc.a0 })
+    } else if op == abi.bridge.BM_RPC_SET_FUNCTION_FINALIZER {
+        reg.env.set_function_finalizer_ext(mut vm, abi.env.EmacsValue { raw: rpc.a0 }, rpc.a1, true)
+    } else if op == abi.bridge.BM_RPC_OPEN_CHANNEL {
+        rpc.ri0 = reg.env.open_channel(mut vm, abi.env.EmacsValue { raw: rpc.a0 })
+    } else if op == abi.bridge.BM_RPC_MAKE_INTERACTIVE {
+        reg.env.make_interactive(mut vm, abi.env.EmacsValue { raw: rpc.a0 }, abi.env.EmacsValue { raw: rpc.a1 })
+    } else if op == abi.bridge.BM_RPC_MAKE_UNIBYTE_STRING {
+        if rpc.s0 < 0 {
+            let ov_sym = reg.env.intern(mut vm, "overflow-error")
+            let len_h = reg.env.make_integer(mut vm, rpc.s0)
+            reg.env.non_local_exit_signal(mut vm, ov_sym, len_h)
+            rpc.r0 = 0
+        } else {
+            let len: u64 = rpc.s0.to_u64()
+            let bs = read_c_bytes(rpc.a0, len)
+            rpc.r0 = reg.env.make_unibyte_string(mut vm, bs.view_of()).raw
+        }
+    } else if op == abi.bridge.BM_RPC_CANVAS_DATA {
+        rpc.r0 = reg.env.canvas_data(mut vm, abi.env.EmacsValue { raw: rpc.a0 })
+    }
+    reg.env.refs.ensure_local_slack(64)
+    sync_rpc_from_env(reg, vm, mut rpc)
+}
+
+/// Real native `.so` dynamic module loader (`dlopen` + `dlsym` + `emacs_module_init(&rt)`):
+/// 1. Pre-flight ELF64 `SHT_DYNSYM` + GPL + init validation (never crashes on truncated/corrupt files).
+/// 2. Calls real `dlopen(path, RTLD_NOW | RTLD_LOCAL)` and `dlsym` for `plugin_is_GPL_compatible` & `emacs_module_init`.
+/// 3. Populates `env.abi_raw` with live C vtable pointers and invokes real C `emacs_module_init(&rt)` on a re-entrant fiber.
+/// 4. Unconditionally cleans up local refs, checks `quit-flag`, and `dlclose`s on failure.
+pub fn ModuleRegistry.load_so(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    path: str
+) -> Result<u64, ModuleError> needs { std.sys.Fs, abi.bridge.AbiBridge } {
+    let _ = inspect_elf64_file(path)?
+    let handle: u64 = 0
+    let gpl_ptr: u64 = 0
+    let init_ptr: u64 = 0
+    let err_buf: Vec<u8> = Vec.filled(512, 0u8)
+    let err_len: u64 = 0
+    let dl_rc = abi.bridge.AbiBridge.dlopen_module(
+        path,
+        mut handle,
+        mut gpl_ptr,
+        mut init_ptr,
+        mut err_buf.view_of_mut(),
+        mut err_len
+    )
+    if dl_rc == -2 {
+        return .Err(.NotGplCompatible { path: path.clone() })
+    }
+    if dl_rc == -3 {
+        return .Err(.MissingInit { path: path.clone() })
+    }
+    if dl_rc != 0 || handle == 0 || init_ptr == 0 {
+        let detail = if err_len > 0 && err_len <= err_buf.len() {
+            err_buf.truncate(err_len)
+            try { std.text.from_utf8(err_buf)? } catch { std.Malformed { .. } => "dlopen failed" }
+        } else {
+            "dlopen failed"
+        }
+        return .Err(.OpenFailed { path: path.clone(), detail: detail })
+    }
+    let _ = gpl_ptr
+    reg.env.populate_abi_raw()
+
+    let mod_id = reg.modules.len()
+    reg.modules.push(LoadedModule {
+        id: mod_id,
+        path: path.clone(),
+        name: path.clone(),
+        abi_version: 32,
+        dl_handle: handle,
+        init_fn_ptr: init_ptr,
+        loaded: false,
+        call_count: 0,
+    })
+
+    let prev_mod_id = reg.active_load_module_id
+    reg.active_load_module_id = mod_id
+    let depth = reg.fiber_depth
+    reg.fiber_depth = depth + 1
+
+    let _ = reg.env.push_local_frame()
+    reg.env.push_nle_frame(mut vm)
+    reg.env.refs.ensure_local_slack(64)
+
+    let rpc = abi.bridge.BmRpcState.zero()
+    sync_rpc_from_env(reg, vm, mut rpc)
+    let start_rc = abi.bridge.AbiBridge.fiber_init_start(depth, init_ptr, mut rpc, mut reg.env.refs.locals.view_of_mut())
+    if start_rc == 0 {
+        while rpc.op != abi.bridge.BM_RPC_DONE {
+            dispatch_c_rpc(mut reg, mut vm, mut rpc)
+            let res_rc = abi.bridge.AbiBridge.fiber_resume(depth, mut rpc, mut reg.env.refs.locals.view_of_mut())
+            if res_rc != 0 { break }
+        }
+    }
+    reg.env.refs.local_active_len = rpc.locals_len
+    let init_rc = rpc.ri0.to_i64()
+    let pending = reg.env.non_local_exit_check()
+    let quit_now = quit_pending_now(vm)
+    reg.env.pop_nle_frame(mut vm)
+    let _ = reg.env.pop_local_frame(mut vm)
+    reg.fiber_depth = depth
+    reg.active_load_module_id = prev_mod_id
+
+    if start_rc != 0 || quit_now || init_rc != 0 || pending != .Return {
+        let _ = abi.bridge.AbiBridge.dlclose_module(handle)
+        reg.modules.truncate(mod_id)
+        if quit_now {
+            vm.syms[runtime.symbol.SYM_QUIT_FLAG.to_u64()].val = runtime.value.V_NIL
+            return .Err(.InitFailed { path: path.clone(), code: -2 })
+        }
+        let code = if init_rc != 0 { init_rc } else { -1 }
+        return .Err(.InitFailed { path: path.clone(), code: code })
+    }
+
+    reg.modules[mod_id].loaded = true
+    reg.path_index.insert(path.clone(), mod_id)
+    .Ok(mod_id)
+}
+
+/// Real native `module-load` returning a Lisp `Control` (1:1 `emacs-module.c:Fmodule_load`).
+pub fn ModuleRegistry.module_load_so_control(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    path: str
+) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
+    if quit_pending_now(vm) {
+        vm.syms[runtime.symbol.SYM_QUIT_FLAG.to_u64()].val = runtime.value.V_NIL
+        return .Quit
+    }
+    match reg.load_so(mut vm, path) {
+        .Ok(_) => .Ok(runtime.value.V_T),
+        .Err(.InitFailed { code: -2, .. }) => .Quit,
+        .Err(e) => module_error_to_control(mut vm, e),
+    }
+}
+
+/// Invokes a real C `emacs_function` pointer registered by a `dlopen`'d `.so` module!
+/// Fast-path fixnum/handle functions execute with ZERO RPC yields and ZERO heap allocations!
+/// Re-entrant calls (`ModA -> env->funcall -> Lisp/ModB`) seamlessly nest on `fiber_depth + 1`.
+pub fn ModuleRegistry.call_c_module_fn(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    func_val: u64,
+    lisp_args: [u64]
+) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
+    let .Some(slot_id) = reg.env.module_function_id(vm, func_val) else {
+        return .Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: func_val }
+    }
+    let entry = reg.env.functions[slot_id]
+    let nargs = lisp_args.len().to_i64()
+    if !(entry.min_arity <= nargs && (entry.max_arity < 0 || nargs <= entry.max_arity)) {
+        let n_v = match vm.alloc_int(nargs) { .Ok(x) => x, .Err(_) => runtime.value.V_NIL }
+        let tail = match vm.alloc_cons(n_v, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+        let d = match vm.alloc_cons(func_val, tail) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: d }
+    }
+    if entry.module_id < reg.modules.len() {
+        reg.modules[entry.module_id].call_count += 1
+    }
+
+    let depth = reg.fiber_depth
+    let n = lisp_args.len()
+    let had_nle = reg.env.pending_exit != .Return
+
+    // Fast path: top-level call (`depth == 0`), <= 8 immediate/fixnum args, no active NLE
+    if depth == 0 && n <= 8 && !had_nle {
+        let all_imm = for i in 0..n {
+            let v = lisp_args[i]
+            if (v & 3) != 2 && (v & 7) >= 3 {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_imm {
+            reg.fiber_depth = 1
+            let base = reg.env.refs.local_active_len
+            reg.env.refs.ensure_local_slack(n + 64)
+            let stack_args: [u64; 8] = [0; 8]
+            for i in 0..n {
+                stack_args[i] = reg.env.refs.alloc_local_fast(mut vm, lisp_args[i]).raw
+            }
+            reg.rpc_slot.op = 0
+            reg.rpc_slot.locals_len = reg.env.refs.local_active_len
+            reg.rpc_slot.locals_cap = reg.env.refs.locals.len()
+            reg.rpc_slot.pending_exit = 0
+            reg.rpc_slot.quit_pending = if quit_pending_now(vm) { 1 } else { 0 }
+            let start_rc = abi.bridge.AbiBridge.fiber_call_start(
+                0,
+                entry.fn_id,
+                entry.data,
+                stack_args,
+                nargs,
+                mut reg.rpc_slot,
+                mut reg.env.refs.locals.view_of_mut()
+            )
+            if start_rc == 0 && reg.rpc_slot.op == abi.bridge.BM_RPC_DONE {
+                reg.env.refs.local_active_len = reg.rpc_slot.locals_len
+                let ret_raw = reg.rpc_slot.r0
+                if !quit_pending_now(vm) && reg.env.pending_exit == .Return && ret_raw != 0 {
+                    let rv = reg.env.refs.resolve_fast(abi.env.EmacsValue { raw: ret_raw })
+                    reg.env.refs.pop_locals_fast(base)
+                    reg.fiber_depth = 0
+                    if rv != runtime.value.V_UNBOUND {
+                        return .Ok(rv)
+                    }
+                    return .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
+                }
+                let ctrl = reg.env.take_exit_control(mut vm, abi.env.EmacsValue { raw: ret_raw })
+                reg.env.refs.pop_locals_fast(base)
+                reg.fiber_depth = 0
+                return ctrl
+            }
+            // Fell into cold RPC mid-call: promote frame cleanly and finish RPC loop
+            let _ = reg.env.push_local_frame()
+            // Adjust newly pushed frame base down to `base`? Just pop both after RPC!
+            let rpc = std.mem.replace(mut reg.rpc_slot, abi.bridge.BmRpcState.zero())
+            if start_rc == 0 {
+                while rpc.op != abi.bridge.BM_RPC_DONE {
+                    dispatch_c_rpc(mut reg, mut vm, mut rpc)
+                    let res_rc = abi.bridge.AbiBridge.fiber_resume(0, mut rpc, mut reg.env.refs.locals.view_of_mut())
+                    if res_rc != 0 { break }
+                }
+            }
+            reg.env.refs.local_active_len = rpc.locals_len
+            let ret_raw = rpc.r0
+            reg.rpc_slot = rpc
+            let ctrl: runtime.control.Control = if start_rc != 0 {
+                .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
+            } else {
+                reg.env.take_exit_control(mut vm, abi.env.EmacsValue { raw: ret_raw })
+            }
+            let _ = reg.env.pop_local_frame(mut vm)
+            reg.env.refs.pop_locals_fast(base)
+            reg.fiber_depth = 0
+            return ctrl
+        }
+    }
+
+    reg.fiber_depth = depth + 1
+    let _ = reg.env.push_local_frame()
+    if had_nle {
+        reg.env.push_nle_frame(mut vm)
+    }
+
+    let rpc = abi.bridge.BmRpcState.zero()
+    let args_raw = std.mem.replace(mut reg.call_args_raw, Vec.new())
+    args_raw.clear()
+    for i in 0..n {
+        args_raw.push(reg.env.alloc_local(mut vm, lisp_args[i]).raw)
+    }
+    reg.env.refs.ensure_local_slack(64)
+    sync_rpc_from_env(reg, vm, mut rpc)
+    let start_rc = abi.bridge.AbiBridge.fiber_call_start(
+        depth,
+        entry.fn_id,
+        entry.data,
+        args_raw.view_of(),
+        nargs,
+        mut rpc,
+        mut reg.env.refs.locals.view_of_mut()
+    )
+    if start_rc == 0 && rpc.op != abi.bridge.BM_RPC_DONE {
+        while rpc.op != abi.bridge.BM_RPC_DONE {
+            dispatch_c_rpc(mut reg, mut vm, mut rpc)
+            let res_rc = abi.bridge.AbiBridge.fiber_resume(depth, mut rpc, mut reg.env.refs.locals.view_of_mut())
+            if res_rc != 0 { break }
+        }
+    }
+    reg.call_args_raw = args_raw
+    reg.env.refs.local_active_len = rpc.locals_len
+    let ret_raw = rpc.r0
+    let ctrl: runtime.control.Control = if start_rc != 0 {
+        .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
+    } else {
+        reg.env.take_exit_control(mut vm, abi.env.EmacsValue { raw: ret_raw })
+    }
+    if had_nle {
+        reg.env.pop_nle_frame(mut vm)
+    }
+    let _ = reg.env.pop_local_frame(mut vm)
+    reg.fiber_depth = depth
+    ctrl
+}
+
+// =========================================================================
+// Blood-Closure Module Call Helpers (Testing & Embedded Modules)
+// =========================================================================
+
+pub fn ModuleRegistry.begin_module_call(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    func_val: u64,
+    lisp_args: [u64]
+) -> Result<(ModuleCallInfo, Vec<abi.env.EmacsValue>), runtime.control.Control> {
+    let .Some(slot_id) = reg.env.module_function_id(vm, func_val) else {
+        return .Err(.Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: func_val })
+    }
+    let entry = reg.env.functions[slot_id]
+    let nargs = lisp_args.len().to_i64()
+    if !(entry.min_arity <= nargs && (entry.max_arity < 0 || nargs <= entry.max_arity)) {
+        let n_v = match vm.alloc_int(nargs) { .Ok(x) => x, .Err(_) => runtime.value.V_NIL }
+        let tail = match vm.alloc_cons(n_v, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+        let d = match vm.alloc_cons(func_val, tail) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+        return .Err(.Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: d })
+    }
+    if entry.module_id < reg.modules.len() {
+        reg.modules[entry.module_id].call_count += 1
+    }
+    let fid = reg.env.push_local_frame()
+    reg.env.push_nle_frame(mut vm)
+    let args_h: Vec<abi.env.EmacsValue> = Vec.with_capacity(lisp_args.len())
+    for i in 0..lisp_args.len() {
+        args_h.push(reg.env.alloc_local(mut vm, lisp_args[i]))
+    }
+    .Ok((ModuleCallInfo { fn_id: entry.fn_id, data: entry.data, frame_id: fid }, args_h))
+}
+
+pub fn ModuleRegistry.finish_module_call(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    info: ModuleCallInfo,
+    ret_val: abi.env.EmacsValue
+) -> runtime.control.Control {
+    let _ = info.frame_id
+    let ctrl = reg.env.take_exit_control(mut vm, ret_val)
+    reg.env.pop_nle_frame(mut vm)
+    let _ = reg.env.pop_local_frame(mut vm)
+    ctrl
+}
+
+pub fn ModuleRegistry.call_module_fn(
+    mut reg: ModuleRegistry,
+    mut vm: runtime.gc.Vm,
+    func_val: u64,
+    lisp_args: [u64],
+    invoke: (mut abi.env.ModuleEnv, mut runtime.gc.Vm, u64, [abi.env.EmacsValue], u64) -> abi.env.EmacsValue
+) -> runtime.control.Control {
+    let .Some(slot_id) = reg.env.module_function_id(vm, func_val) else {
+        return .Signal { sym: runtime.symbol.SYM_INVALID_FUNCTION, data: func_val }
+    }
+    let entry = reg.env.functions[slot_id]
+    let nargs = lisp_args.len().to_i64()
+    if !(entry.min_arity <= nargs && (entry.max_arity < 0 || nargs <= entry.max_arity)) {
+        let n_v = match vm.alloc_int(nargs) { .Ok(x) => x, .Err(_) => runtime.value.V_NIL }
+        let tail = match vm.alloc_cons(n_v, runtime.value.V_NIL) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+        let d = match vm.alloc_cons(func_val, tail) { .Ok(c) => c, .Err(_) => runtime.value.V_NIL }
+        return .Signal { sym: runtime.symbol.SYM_WRONG_NUMBER_OF_ARGUMENTS, data: d }
+    }
+    if entry.module_id < reg.modules.len() {
+        reg.modules[entry.module_id].call_count += 1
+    }
+    let _ = reg.env.push_local_frame()
+    reg.env.push_nle_frame(mut vm)
+    let args_buf = std.mem.replace(mut reg.call_args_buf, Vec.new())
+    args_buf.clear()
+    let n = lisp_args.len()
+    for i in 0..n {
+        args_buf.push(reg.env.alloc_local(mut vm, lisp_args[i]))
+    }
+    let ret = invoke(mut reg.env, mut vm, entry.fn_id, args_buf.view_of(), entry.data)
+    reg.call_args_buf = args_buf
+    let ctrl = reg.env.take_exit_control(mut vm, ret)
+    reg.env.pop_nle_frame(mut vm)
+    let _ = reg.env.pop_local_frame(mut vm)
+    ctrl
+}
+
+// =========================================================================
+// Elisp Predicates, Introspection & Clean Shutdown
+// =========================================================================
+
+pub fn ModuleRegistry.module_function_p(reg: ModuleRegistry, vm: runtime.gc.Vm, v: u64) -> bool {
+    reg.env.is_module_function_val(vm, v)
+}
+
+pub fn ModuleRegistry.user_ptr_p(reg: ModuleRegistry, vm: runtime.gc.Vm, v: u64) -> bool {
+    reg.env.is_user_ptr_val(vm, v)
+}
+
+pub fn ModuleRegistry.module_function_arity(reg: ModuleRegistry, vm: runtime.gc.Vm, v: u64) -> Option<(i64, i64)> {
+    let .Some(id) = reg.env.module_function_id(vm, v) else { return .None }
+    .Some((reg.env.functions[id].min_arity, reg.env.functions[id].max_arity))
+}
+
+pub fn ModuleRegistry.module_function_doc(reg: ModuleRegistry, vm: runtime.gc.Vm, v: u64) -> Option<u64> {
+    reg.env.module_function_doc(vm, v)
+}
+
+pub fn ModuleRegistry.is_loaded(reg: ModuleRegistry, path: str) -> bool {
+    reg.path_index.contains(path)
+}
+
+pub fn ModuleRegistry.loaded_count(reg: ModuleRegistry) -> u64 {
+    reg.modules.len()
+}
+
+pub fn ModuleRegistry.close_all(mut reg: ModuleRegistry, mut vm: runtime.gc.Vm) -> u64 {
+    while reg.env.refs.frame_depth() > 0 {
+        let _ = reg.env.pop_local_frame(mut vm)
+    }
+    reg.env.finalize_all_on_close(vm)
+}
+
+/// Native shutdown: runs all pending C + Blood finalizers BEFORE `dlclose`ing every loaded `.so` handle!
+pub fn ModuleRegistry.close_all_native(mut reg: ModuleRegistry, mut vm: runtime.gc.Vm) -> u64 needs { abi.bridge.AbiBridge } {
+    while reg.env.refs.frame_depth() > 0 {
+        let _ = reg.env.pop_local_frame(mut vm)
+    }
+    let count = reg.env.finalize_all_on_close_native(mut vm)
+    for i in 0..reg.modules.len() {
+        let h = reg.modules[i].dl_handle
+        if h != 0 {
+            let _ = abi.bridge.AbiBridge.dlclose_module(h)
+            reg.modules[i].dl_handle = 0
+            reg.modules[i].loaded = false
+        }
+    }
+    count
+}

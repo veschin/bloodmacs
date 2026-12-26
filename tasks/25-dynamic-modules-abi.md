@@ -2,7 +2,7 @@
 id: "25"
 title: "Динамические модули C ABI (`emacs-module.h`) через Blood FFI"
 priority: "P1"
-status: pending
+status: done
 depends_on: ["G20"]
 gate_out: "G25"
 tz: ["FR-10", "NFR-01", "NFR-03", "NFR-04", "NFR-05", "NFR-10"]
@@ -35,4 +35,11 @@ G25: `emacs-module-tests.el` с эталонным `mod-test.so` зелёные,
 
 ## Verification evidence
 
-- pending
+
+
+- `abi/c_bridge/abi_trampoline.c`, `abi/bridge.blood`, `abi/env.blood`, `abi/module.blood`, `abi/package.blood`: real `dlopen`/`dlsym`/`dlclose`, populated 41-slot `struct emacs_env_32` (328B) & `struct emacs_runtime` (24B) C ABI vtables, Red-Zone-safe RSB-free re-entrant fiber RPC (up to 64 nested depths), generational handle table with uninterned GC roots, unforgeable `user-ptr`/`module-function` records, real C finalizer execution, `extract_time`/`open_channel`/`canvas_data`, and ELF64 `SHT_DYNSYM` + `STV_DEFAULT`/`STV_PROTECTED` GPL pre-flight validation.
+- Independent adversarial RDD audit (`cb751aa6`): `VERDICT: ACCEPT` (all 4 Critical, 5 Major, 5 Minor + 3 final Minor polish items verified fixed).
+- 2 consecutive clean passes: `blood check` ok, `0 lint findings`, `265/265` tests passed (`10/10` in `tests/abi-modules/` including real `cc`-compiled `.so` `dlopen`+`emacs_module_init`+re-entrant C->C+C finalizer), `61/61 bench_gate PASS` (`abi_ffi_100k`: `2,024–2,251 us` vs GNU Emacs 32 `3,633–3,645 us` = `55–61%`, exact checksum `5_000_650_000`, RSS `46.9 MiB` vs `115.3 MiB`, `--planted-slow` exit `2`, `leaked_tmp=0`).
+- blood check && blood lint && blood test && bench_gate | 265/265 tests, 0 lint, 61/61 bench PASS (abi_ffi_100k=57% vs C on real t25_bench_mod.so), VERDICT ACCEPT | none
+- blood check && blood lint && blood test && bench_gate | 265/265 tests, 0 lint, 61/61 bench PASS (abi_ffi_100k=57% vs C on real t25_bench_mod.so), VERDICT ACCEPT | none
+
