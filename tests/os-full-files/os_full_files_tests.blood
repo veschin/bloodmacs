@@ -1,0 +1,1226 @@
+namespace os_full_files_tests
+
+// TDD Bad-Paths-First + Happy-Path + Differential Oracle Test Suite for Task 23
+// (`tasks/23-full-file-layer-tramp-notify.md`, `scenarios/23-full-file-layer-tramp-notify.feature`)
+
+priv const EM_BIN: str = "artifacts/oracle/install/bin/emacs"
+
+priv struct EmacsRes {
+    code: i32
+    stdout: str
+    stderr: str
+}
+
+priv fn run_emacs(expr: str) -> EmacsRes needs { std.sys.Process } {
+    let cmd = std.sys.command(EM_BIN)
+    cmd.args.push("-Q")
+    cmd.args.push("--batch")
+    cmd.args.push("--eval")
+    cmd.args.push(expr.clone())
+    try {
+        let out = std.sys.Process.run(cmd)?
+        EmacsRes { code: 0, stdout: out.stdout, stderr: out.stderr }
+    } catch {
+        std.sys.Nonzero { output } => {
+            let c: i32 = match output.status {
+                .Code { code } => code.to_i32(),
+                _ => -1,
+            }
+            EmacsRes { code: c, stdout: output.stdout, stderr: output.stderr }
+        },
+        std.sys.IoError { .. } => EmacsRes { code: -2, stdout: "<io-error>", stderr: "io-error" },
+    }
+}
+
+priv fn count_open_fds() -> u64 needs { std.sys.Fs } {
+    match os_layer.fileio.directory_files("/proc/self/fd", os_layer.fileio.DirListOpts { full: false, nosort: true }) {
+        .Ok(entries) => entries.len(),
+        .Err(_) => 0,
+    }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn assert_read_raw_eq(path: str, expected: [u8]) needs { std.sys.Fs } {
+    let got: Vec<u8> = match os_layer.fileio.read_file_raw(path) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new()
+        },
+    }
+    assert bytes_eq(got.view_of(), expected)
+}
+
+priv fn assert_jka_read_eq(path: str, expected: [u8]) needs { std.sys.Fs } {
+    let got: Vec<u8> = match os_layer.file_handlers.jka_compr_read_file(path, os_layer.file_handlers.DEFAULT_MAX_DECOMPRESS_BYTES) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new()
+        },
+    }
+    assert bytes_eq(got.view_of(), expected)
+}
+
+priv fn has_event_action(
+    events: Vec<os_layer.notify.NotifyEvent>,
+    desc: os_layer.notify.WatchDescriptor,
+    action: os_layer.notify.NotifyAction,
+    file_suffix: str
+) -> bool {
+    for i in 0..events.len() {
+        if events[i].descriptor == desc
+            && events[i].action == action
+            && events[i].file.ends_with(file_suffix)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_rename_event(
+    events: Vec<os_layer.notify.NotifyEvent>,
+    desc: os_layer.notify.WatchDescriptor,
+    from_suffix: str,
+    to_suffix: str
+) -> bool {
+    for i in 0..events.len() {
+        if events[i].descriptor == desc
+            && events[i].action == .Renamed
+            && events[i].file.ends_with(from_suffix)
+        {
+            if events[i].file1 is .Some(f1) {
+                if f1.ends_with(to_suffix) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Helper simulating a buggy recursive handler that forgets to bind `inhibit-file-name-operation`.
+priv fn runaway_recursive_dispatch(
+    mut reg: os_layer.file_handlers.FileHandlerRegistry,
+    path: str,
+    op: str
+) -> Result<u64, os_layer.file_handlers.HandlerError> {
+    if reg.find_file_name_handler(path, op) is .Some(_) {
+        match reg.enter_dispatch(path, op) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(e),
+        }
+        let res = runaway_recursive_dispatch(mut reg, path, op)
+        reg.leave_dispatch()
+        return res
+    }
+    .Ok(1u64)
+}
+
+/// Helper simulating a well-behaved re-entrant handler that binds `inhibit-file-name-operation`
+/// and records every handler invoked along the chain.
+priv fn trace_handler_chain(
+    mut reg: os_layer.file_handlers.FileHandlerRegistry,
+    path: str,
+    op: str,
+    mut trace: Vec<str>
+) -> Result<u64, os_layer.file_handlers.HandlerError> {
+    if reg.find_file_name_handler(path, op) is .Some(handler) {
+        match reg.enter_dispatch(path, op) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(e),
+        }
+        trace.push(handler.clone())
+        reg.push_inhibit(handler, op)
+        let res = trace_handler_chain(mut reg, path, op, mut trace)
+        reg.pop_inhibit()
+        reg.leave_dispatch()
+        res
+    } else {
+        trace.push("<primitive>")
+        .Ok(trace.len())
+    }
+}
+
+// =========================================================================
+// BAD PATH 1: Re-entrant file-name-handler with `inhibit-file-name-operation`
+// (no infinite recursion, preserves other handlers, operation-scoped 1:1 Emacs 32)
+// =========================================================================
+
+test "bad: re-entrant file-name-handler respects inhibit-file-name-operation without recursion or skipping other handlers" {
+    let reg = os_layer.file_handlers.FileHandlerRegistry.default_emacs()
+    let remote_gz = "/ssh:alice@example.com:/tmp/report.gz"
+
+    // 1. Both TRAMP (pos 0) and jka-compr (pos 34) match: GNU Emacs picks greatest match_pos -> jka-compr FIRST!
+    assert reg.find_file_name_handler(remote_gz, "insert-file-contents") == .Some(os_layer.file_handlers.HANDLER_JKA_COMPR)
+
+    // 2. Inside jka-compr-handler, inhibiting jka-compr for "insert-file-contents":
+    //    - MUST skip jka-compr-handler (no infinite recursion!)
+    //    - MUST STILL invoke tramp-file-name-handler (never skips other handlers!)
+    //    - MUST NOT inhibit jka-compr-handler for a DIFFERENT jka-compr operation ("write-region")!
+    //    - `"file-exists-p"` is NOT in GNU Emacs 32 `jka-compr-handler` `'operations` -> skips jka-compr!
+    reg.push_inhibit(os_layer.file_handlers.HANDLER_JKA_COMPR, "insert-file-contents")
+    assert reg.find_file_name_handler(remote_gz, "insert-file-contents") == .Some(os_layer.file_handlers.HANDLER_TRAMP)
+    assert reg.find_file_name_handler("/tmp/local.gz", "insert-file-contents") is .None
+    assert reg.find_file_name_handler(remote_gz, "write-region") == .Some(os_layer.file_handlers.HANDLER_JKA_COMPR)
+    assert reg.find_file_name_handler("/tmp/local.gz", "write-region") == .Some(os_layer.file_handlers.HANDLER_JKA_COMPR)
+    assert reg.find_file_name_handler(remote_gz, "file-exists-p") == .Some(os_layer.file_handlers.HANDLER_TRAMP)
+    assert reg.find_file_name_handler("/tmp/local.gz", "file-exists-p") is .None
+
+    // 3. Nested inhibit inside tramp-file-name-handler chains BOTH handlers for "insert-file-contents":
+    //    now both jka-compr and tramp are inhibited -> returns .None (raw primitive).
+    reg.push_inhibit(os_layer.file_handlers.HANDLER_TRAMP, "insert-file-contents")
+    assert reg.find_file_name_handler(remote_gz, "insert-file-contents") is .None
+    // Still does NOT inhibit either handler for a different operation!
+    assert reg.find_file_name_handler(remote_gz, "write-region") == .Some(os_layer.file_handlers.HANDLER_JKA_COMPR)
+    assert reg.find_file_name_handler(remote_gz, "file-exists-p") == .Some(os_layer.file_handlers.HANDLER_TRAMP)
+
+    // 4. Popping frames restores outer inhibit state cleanly!
+    reg.pop_inhibit()
+    assert reg.find_file_name_handler(remote_gz, "insert-file-contents") == .Some(os_layer.file_handlers.HANDLER_TRAMP)
+    reg.pop_inhibit()
+    assert reg.find_file_name_handler(remote_gz, "insert-file-contents") == .Some(os_layer.file_handlers.HANDLER_JKA_COMPR)
+
+    // 5. Full re-entrant dispatch trace proves exact chain: jka-compr -> tramp -> <primitive>
+    let trace: Vec<str> = Vec.with_capacity(4)
+    let ok_res = trace_handler_chain(mut reg, remote_gz, "insert-file-contents", mut trace)
+    assert ok_res is .Ok(_)
+    assert trace.len() == 3
+    assert trace[0] == os_layer.file_handlers.HANDLER_JKA_COMPR
+    assert trace[1] == os_layer.file_handlers.HANDLER_TRAMP
+    assert trace[2] == "<primitive>"
+    assert reg.dispatch_depth == 0
+
+    // 6. Buggy handler that omits `inhibit-file-name-operation` fails with RecursionLimit (never blows stack!)
+    let bad_res = runaway_recursive_dispatch(mut reg, "/tmp/loop.gz", "insert-file-contents")
+    assert match bad_res {
+        .Err(.RecursionLimit { depth, .. }) => depth == os_layer.file_handlers.MAX_DISPATCH_DEPTH,
+        _ => false,
+    }
+    assert reg.dispatch_depth == 0
+
+    // 6b. `dispatch_file_op` routes matched paths to `on_handler` and local paths to `on_primitive`
+    let h_res = os_layer.file_handlers.dispatch_file_op(
+        mut reg,
+        "/tmp/doc.gz",
+        "insert-file-contents",
+        { _r, h => .Ok(h.clone()) },
+        { _r => .Ok("<local>") }
+    )
+    assert h_res == .Ok(os_layer.file_handlers.HANDLER_JKA_COMPR)
+    let p_res = os_layer.file_handlers.dispatch_file_op(
+        mut reg,
+        "/tmp/plain.txt",
+        "insert-file-contents",
+        { _r, h => .Ok(h.clone()) },
+        { _r => .Ok("<local>") }
+    )
+    assert p_res == .Ok("<local>")
+
+    // 7. Internal global-bypass helper suppresses ALL handlers for that operation only
+    reg.inhibit_operation_globally("write-region")
+    assert reg.find_file_name_handler(remote_gz, "write-region") is .None
+    assert reg.find_file_name_handler(remote_gz, "insert-file-contents") == .Some(os_layer.file_handlers.HANDLER_JKA_COMPR)
+    reg.clear_global_inhibit_operations()
+    assert reg.find_file_name_handler(remote_gz, "write-region") == .Some(os_layer.file_handlers.HANDLER_JKA_COMPR)
+
+    // Verify all 5 GNU Emacs 32 `jka-compr-handler` `'operations` match, while non-listed ops skip it!
+    assert reg.find_file_name_handler("/tmp/a.gz", "byte-compiler-base-file-name") == .Some(os_layer.file_handlers.HANDLER_JKA_COMPR)
+    assert reg.find_file_name_handler("/tmp/a.gz", "write-region") == .Some(os_layer.file_handlers.HANDLER_JKA_COMPR)
+    assert reg.find_file_name_handler("/tmp/a.gz", "insert-file-contents") == .Some(os_layer.file_handlers.HANDLER_JKA_COMPR)
+    assert reg.find_file_name_handler("/tmp/a.gz", "file-local-copy") == .Some(os_layer.file_handlers.HANDLER_JKA_COMPR)
+    assert reg.find_file_name_handler("/tmp/a.gz", "load") == .Some(os_layer.file_handlers.HANDLER_JKA_COMPR)
+    assert reg.find_file_name_handler("/tmp/a.gz", "file-exists-p") is .None
+    assert reg.find_file_name_handler("/tmp/a.gz", "file-attributes") is .None
+
+    // 8. Differential oracle check vs GNU Emacs 32.0.50 `find-file-name-handler`
+    provide { std.sys.Host } {
+        let em = run_emacs(
+            "(let ((file-name-handler-alist (list (cons \"\\\\.gz\\\\'\" 'h-gz) (cons \"^/mock:\" 'h-mock)))) (let* ((a (find-file-name-handler \"/mock:host:/a.gz\" 'insert-file-contents)) (b (let ((inhibit-file-name-handlers '(h-gz)) (inhibit-file-name-operation 'insert-file-contents)) (find-file-name-handler \"/mock:host:/a.gz\" 'insert-file-contents))) (c (let ((inhibit-file-name-handlers '(h-gz)) (inhibit-file-name-operation 'insert-file-contents)) (find-file-name-handler \"/mock:host:/a.gz\" 'file-exists-p))) (d (let ((inhibit-file-name-handlers '(h-mock h-gz)) (inhibit-file-name-operation 'insert-file-contents)) (find-file-name-handler \"/mock:host:/a.gz\" 'insert-file-contents)))) (princ (format \"%S|%S|%S|%S\" a b c d))))",
+        )
+        assert em.code == 0
+        assert em.stdout == "h-gz|h-mock|h-gz|nil"
+    }
+}
+
+// =========================================================================
+// BAD PATH 2: 1,000 file-notify watches + deleting watched directory ->
+// 0 FD leaks, `stopped` event emitted, and invalid watches rejected cleanly
+// =========================================================================
+
+test "bad: 1000 file-notify watches and deleting watched directory emit stopped and leak 0 FDs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t23-bad2-notify-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+
+        let dir_a = "${root}/dir_a"
+        let dir_b = "${root}/dir_b"
+        let dir_del = "${root}/dir_del"
+        assert os_layer.fileio.make_dir_all(dir_a) is .Ok(_)
+        assert os_layer.fileio.make_dir_all(dir_b) is .Ok(_)
+        assert os_layer.fileio.make_dir_all(dir_del) is .Ok(_)
+
+        let fd_before = count_open_fds()
+        assert fd_before > 0
+
+        let mgr = os_layer.notify.FileNotifyManager.new()
+        defer mgr.close()
+        assert !mgr.is_fd_open()
+
+        // 1. Failing `add_watch` on missing directory or invalid flags MUST NOT leak any FD!
+        assert mgr.add_watch("${root}/does-not-exist/sub", os_layer.notify.WATCH_CHANGE) is .Err(.DirNotFound { .. })
+        assert mgr.add_watch(dir_a, 0) is .Err(.InvalidFlags)
+        assert !mgr.is_fd_open()
+        assert count_open_fds() == fd_before
+
+        // 2. Add 1,000 simultaneous watches across dir_a (400), dir_b (400), dir_del (200)
+        let keep_descs: Vec<os_layer.notify.WatchDescriptor> = Vec.with_capacity(800)
+        let del_descs: Vec<os_layer.notify.WatchDescriptor> = Vec.with_capacity(200)
+
+        for _ in 0..400u64 {
+            let d = match os_layer.notify.file_notify_add_watch(mut mgr, dir_a, os_layer.notify.WATCH_CHANGE) {
+                .Ok(wd) => wd,
+                .Err(_) => {
+                    assert false
+                    os_layer.notify.WatchDescriptor { slot: 0, generation: 0 }
+                },
+            }
+            keep_descs.push(d)
+        }
+        for _ in 0..400u64 {
+            let d = match os_layer.notify.file_notify_add_watch(mut mgr, dir_b, os_layer.notify.WATCH_ALL) {
+                .Ok(wd) => wd,
+                .Err(_) => {
+                    assert false
+                    os_layer.notify.WatchDescriptor { slot: 0, generation: 0 }
+                },
+            }
+            keep_descs.push(d)
+        }
+        for _ in 0..200u64 {
+            let d = match os_layer.notify.file_notify_add_watch(mut mgr, dir_del, os_layer.notify.WATCH_CHANGE) {
+                .Ok(wd) => wd,
+                .Err(_) => {
+                    assert false
+                    os_layer.notify.WatchDescriptor { slot: 0, generation: 0 }
+                },
+            }
+            del_descs.push(d)
+        }
+
+        assert mgr.active_watch_count() == 1000
+        assert mgr.kernel_wd_count() == 3
+        assert mgr.is_fd_open()
+        // Shared inotify + epoll uses at most 2 FDs for all 1,000 watches (NEVER 1,000 FDs!)
+        let fd_during = count_open_fds()
+        assert fd_during <= fd_before + 2
+
+        // 3. Delete watched directory `dir_del` -> kernel fires IN_DELETE_SELF + IN_IGNORED
+        assert os_layer.fileio.delete_file(dir_del) is .Ok(_)
+
+        let evs: Vec<os_layer.notify.NotifyEvent> = match os_layer.notify.file_notify_poll_events(mut mgr, 200) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        // Every single one of the 200 watches on `dir_del` must have received `.Stopped` and become invalid!
+        let stopped_count: u64 = 0
+        for i in 0..evs.len() {
+            if evs[i].action == .Stopped && evs[i].file.ends_with("dir_del") {
+                stopped_count += 1
+            }
+        }
+        assert stopped_count == 200
+        for i in 0..del_descs.len() {
+            assert !os_layer.notify.file_notify_valid_p(mgr, del_descs[i])
+            // Duplicate rm_watch on already-stopped watch is a safe no-op returning false
+            assert !os_layer.notify.file_notify_rm_watch(mut mgr, del_descs[i])
+        }
+        assert mgr.active_watch_count() == 800
+        assert mgr.kernel_wd_count() == 2
+
+        // 4. Remove all remaining 800 watches -> kernel FDs auto-close immediately -> 0 FD leaks!
+        for i in 0..keep_descs.len() {
+            assert os_layer.notify.file_notify_valid_p(mgr, keep_descs[i])
+            assert os_layer.notify.file_notify_rm_watch(mut mgr, keep_descs[i])
+            assert !os_layer.notify.file_notify_valid_p(mgr, keep_descs[i])
+        }
+        assert mgr.active_watch_count() == 0
+        assert mgr.kernel_wd_count() == 0
+        assert !mgr.is_fd_open()
+
+        let fd_after = count_open_fds()
+        assert fd_after == fd_before
+
+        // 5. Verify synthetic `.Stopped` events were queued by `rm_watch`
+        let stop_evs: Vec<os_layer.notify.NotifyEvent> = match os_layer.notify.file_notify_poll_events(mut mgr, 0) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert stop_evs.len() == 800
+        assert stop_evs[0].action == .Stopped
+        assert stop_evs[799].action == .Stopped
+    }
+}
+
+test "bad: parse_raw_inotify_events safely handles truncated, zero-len, and oversized wire headers" {
+    // Empty and short (< 16B) buffers return 0 events without trapping
+    assert os_layer.notify.parse_raw_inotify_events(b"").is_empty()
+    assert os_layer.notify.parse_raw_inotify_events(b"\x01\x00\x00\x00").is_empty()
+
+    // Header claiming len = 1000 when only 16 bytes exist -> safely rejected
+    let bad = std.bytes.Bytes.with_capacity(16)
+    bad.push_u32_le(1u32)
+    bad.push_u32_le(os_layer.notify.IN_CREATE)
+    bad.push_u32_le(0u32)
+    bad.push_u32_le(1000u32)
+    assert os_layer.notify.parse_raw_inotify_events(bad.view_of()).is_empty()
+
+    // Valid event with NUL-padded name followed by truncated trailing garbage -> parses valid event cleanly
+    let mixed = std.bytes.Bytes.with_capacity(32)
+    mixed.push_u32_le(7u32)
+    mixed.push_u32_le(os_layer.notify.IN_CREATE)
+    mixed.push_u32_le(99u32)
+    mixed.push_u32_le(8u32)
+    mixed.push_str("a.el")
+    mixed.push_byte(0u8)
+    mixed.push_byte(0u8)
+    mixed.push_byte(0u8)
+    mixed.push_byte(0u8)
+    // Truncated 4-byte trailer
+    mixed.push_u32_le(9u32)
+    let parsed = os_layer.notify.parse_raw_inotify_events(mixed.view_of())
+    assert parsed.len() == 1
+    assert parsed[0].wd == 7
+    assert parsed[0].mask == os_layer.notify.IN_CREATE
+    assert parsed[0].cookie == 99
+    assert parsed[0].name == "a.el"
+}
+
+// =========================================================================
+// BAD PATH 3: Failed compression or mid-write error through `jka-compr`
+// leaves original `.gz` archive & backup 100% intact with 0 orphan temp files
+// =========================================================================
+
+test "bad: failed compression, broken channel, and corrupt archive leave original .gz intact" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t23-bad3-jka-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dpath = dir.path()
+
+        let gz_path = "${dpath}/precious.txt.gz"
+        let orig_plain: [u8] = b"precious-v1-content\nline-two-must-survive\n"
+
+        // Seed original valid `.gz` archive
+        assert os_layer.file_handlers.jka_compr_write_file_atomic(gz_path, orig_plain, 6, false) is .Ok(_)
+        let orig_raw: Vec<u8> = match os_layer.fileio.read_file_raw(gz_path) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert os_layer.file_handlers.jka_compr_has_magic(orig_raw.view_of(), .Gzip)
+        assert_jka_read_eq(gz_path, orig_plain)
+
+        // 1. Invalid compression level fails cleanly BEFORE touching disk
+        let bad_lvl = os_layer.file_handlers.jka_compr_write_file_atomic(gz_path, b"corrupt-new", 99, true)
+        assert bad_lvl is .Err(.CompressionFailed { .. })
+        assert_read_raw_eq(gz_path, orig_raw.view_of())
+        assert_jka_read_eq(gz_path, orig_plain)
+
+        // 2. Simulated mid-stream compression/channel failure via encoder hook leaves original untouched
+        let broken = os_layer.file_handlers.jka_compr_write_file_with_encoder(
+            gz_path,
+            b"half-written-stream-payload",
+            true,
+            { _in => .Err(.CompressionFailed { path: gz_path.clone(), reason: "channel closed mid-write" }) }
+        )
+        assert broken is .Err(.CompressionFailed { .. })
+        assert_read_raw_eq(gz_path, orig_raw.view_of())
+        assert_jka_read_eq(gz_path, orig_plain)
+
+        // Verify 0 orphan temp files exist in the directory
+        let entries: Vec<str> = match os_layer.fileio.directory_files(dpath, os_layer.fileio.DirListOpts { full: false, nosort: false }) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert entries.len() == 1
+        assert entries[0] == "precious.txt.gz"
+
+        // 3. Reading a corrupt/truncated `.gz` file returns `.DecompressionFailed` without panicking
+        let corrupt_gz = "${dpath}/corrupt.gz"
+        assert os_layer.fileio.write_file_atomic(corrupt_gz, b"\x1f\x8b\x08\x00\xde\xad\xbe\xef", false) is .Ok(_)
+        assert os_layer.file_handlers.jka_compr_read_file(corrupt_gz, 65536) is .Err(.DecompressionFailed { .. })
+    }
+}
+
+test "bad: SimFs deterministic ENOSPC and EIO during jka-compr atomic write preserve original .gz and backup" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let gz = "/archive.txt.gz"
+        let v0: [u8] = b"backup-v0-payload"
+        let v1: [u8] = b"original-v1-archive-payload"
+        assert os_layer.file_handlers.jka_compr_write_file_atomic(gz, v0, 6, false) is .Ok(_)
+        assert os_layer.file_handlers.jka_compr_write_file_atomic(gz, v1, 6, true) is .Ok(_)
+        assert_jka_read_eq(gz, v1)
+        assert_jka_read_eq("${gz}~", v0)
+
+        let orig_bytes: Vec<u8> = match os_layer.fileio.read_file_raw(gz) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        let bak_bytes: Vec<u8> = match os_layer.fileio.read_file_raw("${gz}~") {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+
+        // Build an incompressible-ish 256B payload and cap disk tightly to trigger real ENOSPC mid-write!
+        let big_plain: Vec<u8> = Vec.with_capacity(256)
+        for i in 0..256u64 {
+            big_plain.push(((i * 73 + 19) & 255).to_u8())
+        }
+        let tight_cap = orig_bytes.len() + bak_bytes.len() + 16
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0,
+            space: tight_cap,
+            eintr_mask: 0,
+            read_eio_at: 0,
+            meta_eio_at: 0,
+            short_write_at: 0,
+            drop_dirty_on_sync_eio: false,
+            ordered_volatile: false,
+            subsector_tear: false,
+        })
+        assert os_layer.file_handlers.jka_compr_write_file_atomic(gz, big_plain.view_of(), 6, true) is .Err(.Io(_))
+
+        // Clear fault cap and verify BOTH original `.gz` and backup `.gz~` are byte-identical + 0 temp leftovers!
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0,
+            space: 0,
+            eintr_mask: 0,
+            read_eio_at: 0,
+            meta_eio_at: 0,
+            short_write_at: 0,
+            drop_dirty_on_sync_eio: false,
+            ordered_volatile: false,
+            subsector_tear: false,
+        })
+        assert_read_raw_eq(gz, orig_bytes.view_of())
+        assert_read_raw_eq("${gz}~", bak_bytes.view_of())
+        assert_jka_read_eq(gz, v1)
+        assert_jka_read_eq("${gz}~", v0)
+
+        let root_entries: Vec<str> = match os_layer.fileio.directory_files("/", os_layer.fileio.DirListOpts { full: false, nosort: false }) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert root_entries.len() == 2
+    }
+}
+
+// =========================================================================
+// HAPPY PATH 1: Handler dispatch order, operations filter, fast local path & miss-cache
+// =========================================================================
+
+test "happy: handler dispatch order (latest match wins, tie keeps earlier), operations filter, and miss-cache" {
+    let reg = os_layer.file_handlers.FileHandlerRegistry.new()
+
+    // Two entries matching at same offset 0 -> earlier entry MUST win!
+    reg.register_pattern("^/virt:", "h-second")
+    reg.register_pattern("^/virt:", "h-first")
+    assert reg.find_file_name_handler("/virt:foo", "file-exists-p") == .Some("h-first")
+
+    // Later match offset (pos 10) beats offset 0 even when appended after!
+    reg.append_entry(".special", .Suffix, "h-suffix", Vec.new())
+    assert reg.find_file_name_handler("/virt:foo.special", "file-exists-p") == .Some("h-suffix")
+
+    // Operations filter: handler restricted to ["file-exists-p"] only triggers for that operation!
+    let ops: Vec<str> = Vec.with_capacity(1)
+    ops.push("file-exists-p")
+    reg.register_with_ops(".only", .Suffix, "h-only-exists", move ops)
+    assert reg.find_file_name_handler("/tmp/a.only", "file-exists-p") == .Some("h-only-exists")
+    assert reg.find_file_name_handler("/tmp/a.only", "insert-file-contents") is .None
+
+    // Fast zero-alloc local path miss on default Emacs registry
+    let dreg = os_layer.file_handlers.FileHandlerRegistry.default_emacs()
+    assert dreg.find_file_name_handler("/home/veschin/work/bloodmacs/os/fileio.blood", "insert-file-contents") is .None
+    assert dreg.find_file_name_handler("relative/path/file.el", "file-exists-p") is .None
+    assert dreg.find_file_name_handler("/tmp/2026-12-26T10:00:00.log", "file-exists-p") is .None
+    // Quoted `/:/ssh:host:/a` triggers `file-name-non-special`, NOT TRAMP!
+    assert dreg.find_file_name_handler("/:/ssh:host:/a", "file-exists-p") == .Some(os_layer.file_handlers.HANDLER_NON_SPECIAL)
+
+    // Custom regex registry populates collision-free miss-cache & invalidates on alist mutation!
+    let rreg = os_layer.file_handlers.FileHandlerRegistry.new()
+    rreg.register_pattern(r"\.\(foo\|bar\)\'", "h-regex")
+    assert rreg.find_file_name_handler("/tmp/test.foo", "file-exists-p") == .Some("h-regex")
+    assert rreg.find_file_name_handler("/tmp/test.bar", "file-exists-p") == .Some("h-regex")
+    assert rreg.cache_hits == 0
+    assert rreg.find_file_name_handler("/tmp/plain.txt", "file-exists-p") is .None
+    assert rreg.cache_hits == 0
+    // Second lookup of same local path hits miss-cache!
+    assert rreg.find_file_name_handler("/tmp/plain.txt", "file-exists-p") is .None
+    assert rreg.cache_hits == 1
+    // Mutating the registry bumps `epoch`, immediately invalidating stale misses!
+    rreg.register_pattern(r"\.txt\'", "h-txt")
+    assert rreg.find_file_name_handler("/tmp/plain.txt", "file-exists-p") == .Some("h-txt")
+
+    // Prefix/Suffix-only fast registries also populate the miss-cache (`use_cache` includes `has_other_fast`)!
+    let preg = os_layer.file_handlers.FileHandlerRegistry.new()
+    preg.register_pattern(r"\`/custom:", "h-custom")
+    assert preg.find_file_name_handler("/custom:abc", "file-exists-p") == .Some("h-custom")
+    assert preg.find_file_name_handler("/tmp/not-custom", "file-exists-p") is .None
+    assert preg.cache_hits == 0
+    assert preg.find_file_name_handler("/tmp/not-custom", "file-exists-p") is .None
+    assert preg.cache_hits == 1
+
+    // Regex engine & `classify_pattern` edge cases:
+    // - Unclosed `\(` never falsely matches
+    assert os_layer.file_handlers.match_handler_regex(r"\(abc", "abc") is .None
+    assert os_layer.file_handlers.match_handler_regex(r"\(abc", "a") is .None
+    // - `[...]` containing `)` inside `\(...\)` does not prematurely close the group
+    assert os_layer.file_handlers.match_handler_regex(r"\([)]\)x", ")x") == .Some(0)
+    // - Multiline `^` / `$` vs buffer-only `\`` / `\'`
+    assert os_layer.file_handlers.match_handler_regex("^bar", "foo\nbar") == .Some(4)
+    assert os_layer.file_handlers.match_handler_regex(r"\`bar", "foo\nbar") is .None
+    assert os_layer.file_handlers.match_handler_regex("foo$", "foo\nbar") == .Some(0)
+    assert os_layer.file_handlers.match_handler_regex(r"foo\'", "foo\nbar") is .None
+    // - `^` pattern registered in alist keeps multiline semantics (NOT folded to `.Prefix`)
+    let mlreg = os_layer.file_handlers.FileHandlerRegistry.new()
+    mlreg.register_pattern("^/ml:", "h-ml")
+    assert mlreg.find_file_name_handler("line1\n/ml:abc", "file-exists-p") == .Some("h-ml")
+    // - Non-allowlisted escape (`\B`) is NOT folded to a literal `"B"`
+    let esreg = os_layer.file_handlers.FileHandlerRegistry.new()
+    esreg.register_pattern(r"\Bfoo", "h-esc")
+    assert esreg.find_file_name_handler("/tmp/plain", "file-exists-p") is .None
+    // - Interval repetition `\{m,n\}` and non-greedy `*?` / `+?` / `??`
+    assert os_layer.file_handlers.match_handler_regex(r"\`a\{2,3\}b\'", "ab") is .None
+    assert os_layer.file_handlers.match_handler_regex(r"\`a\{2,3\}b\'", "aab") == .Some(0)
+    assert os_layer.file_handlers.match_handler_regex(r"\`a\{2,3\}b\'", "aaab") == .Some(0)
+    assert os_layer.file_handlers.match_handler_regex(r"\`a\{2,3\}b\'", "aaaab") is .None
+    assert os_layer.file_handlers.match_handler_regex(r"\`\(ab\)\{2\}c\'", "ababc") == .Some(0)
+    assert os_layer.file_handlers.match_handler_regex(r"\`a.*?b\'", "axbyb") == .Some(0)
+    assert os_layer.file_handlers.match_handler_regex(r"\`a.+?b\'", "ab") is .None
+    assert os_layer.file_handlers.match_handler_regex(r"\`a.+?b\'", "axb") == .Some(0)
+    assert os_layer.file_handlers.match_handler_regex(r"\`a??b\'", "b") == .Some(0)
+    assert os_layer.file_handlers.match_handler_regex(r"\`a??b\'", "ab") == .Some(0)
+}
+
+// =========================================================================
+// HAPPY PATH 2: TRAMP syntax parser (single-hop, multi-hop |, IPv6, defaults, file-remote-p)
+// =========================================================================
+
+test "happy: TRAMP dissection, multi-hop parsing, IPv6, user%domain, defaults, file-remote-p, and quoting" {
+    // 1. Standard remote path with user, host, port
+    let p1 = "/ssh:alice@example.com#2222:/var/log/syslog"
+    assert os_layer.file_handlers.is_tramp_file_name(p1)
+    let d1 = match os_layer.file_handlers.tramp_dissect_file_name(p1) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            os_layer.file_handlers.TrampFileName {
+                method: "", user: "", domain: "", host: "", port: "", localname: "", hop: "", hops: Vec.new()
+            }
+        },
+    }
+    assert d1.method == "ssh"
+    assert d1.user == "alice"
+    assert d1.domain == ""
+    assert d1.host == "example.com"
+    assert d1.port == "2222"
+    assert d1.localname == "/var/log/syslog"
+    assert d1.hop == ""
+    assert d1.hops.is_empty()
+    assert os_layer.file_handlers.tramp_make_file_name(d1, true) == p1
+
+    assert os_layer.file_handlers.file_remote_p(p1, .All) == .Some("/ssh:alice@example.com#2222:")
+    assert os_layer.file_handlers.file_remote_p(p1, .Method) == .Some("ssh")
+    assert os_layer.file_handlers.file_remote_p(p1, .User) == .Some("alice")
+    assert os_layer.file_handlers.file_remote_p(p1, .Host) == .Some("example.com#2222")
+    assert os_layer.file_handlers.file_remote_p(p1, .Localname) == .Some("/var/log/syslog")
+    assert os_layer.file_handlers.file_remote_p(p1, .Hop) is .None
+    assert os_layer.file_handlers.file_local_name(p1) == "/var/log/syslog"
+
+    // 2. Multi-hop TRAMP path (3 hops: ssh -> ssh -> sudo)
+    let mh = "/ssh:jump@bastion.net#2200|ssh:ops@app1|sudo:root@db.internal:/etc/pg.conf"
+    assert os_layer.file_handlers.is_tramp_file_name(mh)
+    let dm = match os_layer.file_handlers.tramp_dissect_file_name(mh) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            os_layer.file_handlers.TrampFileName {
+                method: "", user: "", domain: "", host: "", port: "", localname: "", hop: "", hops: Vec.new()
+            }
+        },
+    }
+    assert dm.method == "sudo"
+    assert dm.user == "root"
+    assert dm.host == "db.internal"
+    assert dm.localname == "/etc/pg.conf"
+    assert dm.hop == "ssh:jump@bastion.net#2200|ssh:ops@app1|"
+    assert dm.hops.len() == 2
+    assert dm.hops[0].method == "ssh" && dm.hops[0].user == "jump" && dm.hops[0].host == "bastion.net" && dm.hops[0].port == "2200"
+    assert dm.hops[1].method == "ssh" && dm.hops[1].user == "ops" && dm.hops[1].host == "app1" && dm.hops[1].port == ""
+    assert os_layer.file_handlers.file_remote_p(mh, .Hop) == .Some("ssh:jump@bastion.net#2200|ssh:ops@app1|")
+    assert os_layer.file_handlers.tramp_make_file_name(dm, true) == mh
+
+    // 3. IPv6 host + port and SMB user%domain
+    let ipv6 = "/ssh:admin@[::1]#2222:/etc/hosts"
+    let dv6 = match os_layer.file_handlers.tramp_dissect_file_name(ipv6) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            os_layer.file_handlers.TrampFileName {
+                method: "", user: "", domain: "", host: "", port: "", localname: "", hop: "", hops: Vec.new()
+            }
+        },
+    }
+    assert dv6.host == "::1"
+    assert dv6.port == "2222"
+    assert os_layer.file_handlers.tramp_make_file_name(dv6, true) == ipv6
+    assert os_layer.file_handlers.file_remote_p(ipv6, .Host) == .Some("[::1]#2222")
+
+    let smb = "/smb:bob%CORP@filesrv:/share/doc.txt"
+    assert os_layer.file_handlers.file_remote_p(smb, .User) == .Some("bob%CORP")
+
+    // 4. Default expansion (`/sudo::/etc/hosts`, `/-:box:/tmp/a`) in both `tramp_dissect_with_defaults` and `file_remote_p`
+    let def_sudo = match os_layer.file_handlers.tramp_dissect_with_defaults("/sudo::/etc/hosts", os_layer.file_handlers.TrampDefaults { method: "ssh", user: "oleg", host: "workstation" }) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            os_layer.file_handlers.TrampFileName {
+                method: "", user: "", domain: "", host: "", port: "", localname: "", hop: "", hops: Vec.new()
+            }
+        },
+    }
+    assert def_sudo.method == "sudo" && def_sudo.user == "root" && def_sudo.host == "workstation" && def_sudo.localname == "/etc/hosts"
+    assert os_layer.file_handlers.file_remote_p("/sudo::/etc/hosts", .Method) == .Some("sudo")
+    assert os_layer.file_handlers.file_remote_p("/sudo::/etc/hosts", .User) == .Some("root")
+    assert os_layer.file_handlers.file_remote_p("/sudo::/etc/hosts", .Host) == .Some("localhost")
+    assert os_layer.file_handlers.file_remote_p("/sudo::/etc/hosts", .All) == .Some("/sudo:root@localhost:")
+    assert os_layer.file_handlers.file_remote_p_with_defaults("/sudo::/etc/hosts", .All, "scp", "", "mybox") == .Some("/sudo:root@mybox:")
+
+    let def_dash = match os_layer.file_handlers.tramp_dissect_with_defaults("/-:box:/tmp/a", os_layer.file_handlers.TrampDefaults { method: "scp", user: "oleg", host: "workstation" }) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            os_layer.file_handlers.TrampFileName {
+                method: "", user: "", domain: "", host: "", port: "", localname: "", hop: "", hops: Vec.new()
+            }
+        },
+    }
+    assert def_dash.method == "scp" && def_dash.user == "oleg" && def_dash.host == "box"
+    assert os_layer.file_handlers.file_remote_p("/-:box:/tmp/a", .Method) == .Some("scp")
+    assert os_layer.file_handlers.file_remote_p("/-:box:/tmp/a", .All) == .Some("/scp:box:")
+
+    // 5. Non-TRAMP & malformed TRAMP paths MUST return false / .None / .Err
+    assert !os_layer.file_handlers.is_tramp_file_name("/home/user/file.txt")
+    assert !os_layer.file_handlers.is_tramp_file_name("ssh:host:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("//ssh:host:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/:/ssh:host:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/tmp/dir:1/file.txt")
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:only-one-colon")
+    // Strict GNU Emacs 32 `tramp-method-regexp` (`-` or >= 2 ASCII alnum, no `_`/`-` in multi-char methods, all hops)
+    assert !os_layer.file_handlers.is_tramp_file_name("/c:host:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/my_ssh:host:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/my-ssh:host:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:h1|c:h2:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:h1|bad_m:h2:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:h1|bad-m:h2:/file")
+    // Strict `#port`, host, user%domain, and no `\r`/`\n` in localname
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:host#:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:host#abc:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:#22:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:user@#22:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:[::1]#abc:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:[]#22:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:@host:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:%DOM@host:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:user%@host:/file")
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:host:/tmp/a\nb")
+    assert !os_layer.file_handlers.is_tramp_file_name("/ssh:host:/tmp/a\rb")
+    assert os_layer.file_handlers.tramp_dissect_file_name("/my_ssh:host:/file") is .Err(.InvalidTrampPath { .. })
+    assert os_layer.file_handlers.tramp_dissect_file_name("/ssh:host#abc:/file") is .Err(.InvalidTrampPath { .. })
+    assert os_layer.file_handlers.file_remote_p("/home/user/file.txt", .All) is .None
+    assert os_layer.file_handlers.file_local_name("/home/user/file.txt") == "/home/user/file.txt"
+
+    // 6. `/:` file-name quoting (`file_name_unquote("/:") -> "/"`, and `top` flag for remote localname!)
+    assert !os_layer.file_handlers.file_name_quoted_p("/tmp/a")
+    assert os_layer.file_handlers.file_name_quote("/tmp/a") == "/:/tmp/a"
+    assert os_layer.file_handlers.file_name_quote("/:/tmp/a") == "/:/tmp/a"
+    assert os_layer.file_handlers.file_name_quoted_p("/:/tmp/a")
+    assert os_layer.file_handlers.file_name_unquote("/:/tmp/a") == "/tmp/a"
+    assert os_layer.file_handlers.file_name_unquote("/tmp/a") == "/tmp/a"
+    assert os_layer.file_handlers.file_name_unquote("/:") == "/"
+    assert os_layer.file_handlers.file_name_unquote_ext("/:", true) == "/"
+    assert os_layer.file_handlers.file_name_quote_ext("/ssh:host:/tmp/a", false) == "/ssh:host:/:/tmp/a"
+    assert os_layer.file_handlers.file_name_quoted_p_ext("/ssh:host:/:/tmp/a", false)
+    assert !os_layer.file_handlers.file_name_quoted_p_ext("/ssh:host:/:/tmp/a", true)
+    assert os_layer.file_handlers.file_name_unquote_ext("/ssh:host:/:/tmp/a", false) == "/ssh:host:/tmp/a"
+    assert os_layer.file_handlers.file_name_unquote_ext("/ssh:host:/:", false) == "/ssh:host:/"
+    assert os_layer.file_handlers.file_name_quote_ext("/ssh:host:/tmp/a", true) == "/:/ssh:host:/tmp/a"
+    assert os_layer.file_handlers.file_name_quoted_p_ext("/:/ssh:host:/tmp/a", true)
+    assert os_layer.file_handlers.file_name_unquote_ext("/:/ssh:host:/tmp/a", true) == "/ssh:host:/tmp/a"
+}
+
+// =========================================================================
+// HAPPY PATH 3: `jka-compr` `.gz` / `.zst` round-trip, Emacs 32 interop, & POSIX modes/ACL
+// =========================================================================
+
+test "happy: jka-compr .gz and .zst round-trip, handler dispatch, Emacs 32 gzip interop, and POSIX modes/ACL" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t23-happy-jka-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dpath = dir.path()
+
+        assert os_layer.file_handlers.jka_compr_strip_extension("/tmp/init.el.gz") == "/tmp/init.el"
+        assert os_layer.file_handlers.jka_compr_strip_extension("/tmp/init.el.z") == "/tmp/init.el"
+        assert os_layer.file_handlers.jka_compr_strip_extension("/tmp/init.el.lz") == "/tmp/init.el"
+        assert os_layer.file_handlers.jka_compr_strip_extension("/tmp/init.el.lzma") == "/tmp/init.el"
+        assert os_layer.file_handlers.jka_compr_strip_extension("/tmp/init.el.dz") == "/tmp/init.el"
+        assert os_layer.file_handlers.jka_compr_strip_extension("/tmp/notes.org.zst") == "/tmp/notes.org"
+        assert os_layer.file_handlers.jka_compr_strip_extension("/tmp/pkg.tgz") == "/tmp/pkg.tgz"
+
+        // Backup & version suffix detection (`.gz~`, `.gz.~123~`, `.gz.~HEAD~1~`, `.z`)
+        assert os_layer.file_handlers.jka_compr_is_compressed_path("/tmp/doc.txt.gz~")
+        assert os_layer.file_handlers.jka_compr_is_compressed_path("/tmp/doc.txt.gz.~123~")
+        assert os_layer.file_handlers.jka_compr_is_compressed_path("/tmp/doc.txt.gz.~HEAD~1~")
+        assert os_layer.file_handlers.jka_compr_detect_format("/tmp/doc.txt.gz~") == .Gzip
+        assert os_layer.file_handlers.jka_compr_detect_format("/tmp/doc.txt.gz.~HEAD~1~") == .Gzip
+        assert os_layer.file_handlers.jka_compr_detect_format("/tmp/doc.txt.z") == .Gzip
+        assert os_layer.file_handlers.jka_compr_detect_format("/tmp/doc.txt.zst~") == .Zstd
+
+        // 1. Repetitive 32 KiB payload round-trip through `.gz` and `.zst` via `FileHandlerRegistry`!
+        let big = std.bytes.Bytes.with_capacity(32768)
+        for _ in 0..512u64 {
+            big.push_str("Bloodmacs Task 23 jka-compr UTF-8 Привет мир 🚀 0123456789\n")
+        }
+        let gz_file = "${dpath}/big.txt.gz"
+        let zst_file = "${dpath}/big.txt.zst"
+        let reg = os_layer.file_handlers.FileHandlerRegistry.default_emacs()
+
+        assert os_layer.file_handlers.write_file_with_handlers(mut reg, gz_file, big.view_of(), false) is .Ok(_)
+        assert os_layer.file_handlers.write_file_with_handlers(mut reg, zst_file, big.view_of(), false) is .Ok(_)
+        assert os_layer.file_handlers.file_exists_with_handlers(mut reg, gz_file) == .Ok(true)
+        assert os_layer.file_handlers.file_exists_with_handlers(mut reg, "/:${gz_file}") == .Ok(true)
+
+        // Verify actual compression happened on disk (compressed < 10% of 32 KiB!)
+        let gz_disk: Vec<u8> = match os_layer.fileio.read_file_raw(gz_file) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert gz_disk.len() < 2048
+        assert os_layer.file_handlers.jka_compr_has_magic(gz_disk.view_of(), .Gzip)
+
+        // Transparently read back via handler registry (and via `/:` quoted path -> raw gzip bytes!)
+        let read_gz: Vec<u8> = match os_layer.file_handlers.read_file_with_handlers(mut reg, gz_file) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert bytes_eq(read_gz.view_of(), big.view_of())
+
+        let read_zst: Vec<u8> = match os_layer.file_handlers.read_file_with_handlers(mut reg, zst_file) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert bytes_eq(read_zst.view_of(), big.view_of())
+
+        // Reading `/:`-quoted `.gz` matches GNU Emacs 32 1:1: `\.gz$` wins by higher match_pos,
+        // `jka-compr` inhibits itself and delegates raw read to `file-name-non-special` (which strips `/:`),
+        // returning decompressed `big`! When `jka-compr` is inhibited, `file-name-non-special` returns RAW gzip bytes!
+        assert reg.find_file_name_handler("/:${gz_file}", "insert-file-contents") == .Some(os_layer.file_handlers.HANDLER_JKA_COMPR)
+        let quoted_decompressed: Vec<u8> = match os_layer.file_handlers.read_file_with_handlers(mut reg, "/:${gz_file}") {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert bytes_eq(quoted_decompressed.view_of(), big.view_of())
+
+        reg.push_inhibit(os_layer.file_handlers.HANDLER_JKA_COMPR, "insert-file-contents")
+        let quoted_raw: Vec<u8> = match os_layer.file_handlers.read_file_with_handlers(mut reg, "/:${gz_file}") {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        reg.pop_inhibit()
+        assert os_layer.file_handlers.jka_compr_has_magic(quoted_raw.view_of(), .Gzip)
+        assert bytes_eq(quoted_raw.view_of(), gz_disk.view_of())
+
+        // Unsupported compression format (e.g. `.xz`) fails with `.UnsupportedFormat` (never returns raw bytes)!
+        let xz_file = "${dpath}/unsupported.txt.xz"
+        assert os_layer.fileio.write_file_atomic(xz_file, b"\xfd7zXZ\x00", false) is .Ok(_)
+        assert os_layer.file_handlers.read_file_with_handlers(mut reg, xz_file) is .Err(.UnsupportedFormat { .. })
+
+        // Double-compression magic guard: writing already-gzipped bytes to `.gz` does NOT double-compress!
+        let dbl_gz = "${dpath}/already-compressed.txt.gz"
+        assert os_layer.file_handlers.write_file_with_handlers(mut reg, dbl_gz, gz_disk.view_of(), false) is .Ok(_)
+        assert_read_raw_eq(dbl_gz, gz_disk.view_of())
+        let dbl_read: Vec<u8> = match os_layer.file_handlers.read_file_with_handlers(mut reg, dbl_gz) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert bytes_eq(dbl_read.view_of(), big.view_of())
+
+        // 2. Bidirectional GNU Emacs 32 oracle interop with `auto-compression-mode`!
+        let interop_gz = "${dpath}/interop.txt.gz"
+        assert os_layer.file_handlers.jka_compr_write_file_atomic(interop_gz, b"hello-from-bloodmacs\n", 6, false) is .Ok(_)
+        let em_read = run_emacs(
+            "(progn (auto-compression-mode 1) (with-temp-buffer (insert-file-contents \"${interop_gz}\") (princ (buffer-string))))",
+        )
+        assert em_read.code == 0
+        assert em_read.stdout == "hello-from-bloodmacs\n"
+
+        // Have GNU Emacs 32 write a `.gz` file and read it back via Bloodmacs `jka_compr_read_file`!
+        let em_gz = "${dpath}/from-emacs.txt.gz"
+        let em_write = run_emacs(
+            "(progn (auto-compression-mode 1) (with-temp-buffer (insert \"hello-from-emacs-32\\n\") (write-region (point-min) (point-max) \"${em_gz}\" nil 'quiet)) (princ \"ok\"))",
+        )
+        assert em_write.code == 0
+        assert em_write.stdout == "ok"
+        assert_jka_read_eq(em_gz, b"hello-from-emacs-32\n")
+
+        // 3. POSIX `file_modes`, `set_file_modes` (`fchmod`), `file_modes_number_to_symbolic`,
+        //    `chmod_path`, `chown_path`, ACL (`#effective:`, replacement, `copy_file_acl`), and `xattr`
+        let mode_file = "${dpath}/perms.txt"
+        let copy_file = "${dpath}/perms-copy.txt"
+        let mode_dir = "${dpath}/perms-dir"
+        assert os_layer.fileio.write_file_atomic(mode_file, b"mode-test", false) is .Ok(_)
+        assert os_layer.fileio.write_file_atomic(copy_file, b"copy-test", false) is .Ok(_)
+        assert os_layer.fileio.make_dir_all(mode_dir) is .Ok(_)
+
+        assert os_layer.file_handlers.set_file_modes(mode_file, 416u32) is .Ok(_) // 0640
+        assert os_layer.file_handlers.file_modes(mode_file) == .Ok(416u32)
+        assert os_layer.file_handlers.format_mode_octal(493u32) == "0755"
+        assert os_layer.file_handlers.format_mode_symbolic(493u32) == "rwxr-xr-x"
+        assert os_layer.file_handlers.format_mode_symbolic(416u32) == "rw-r-----"
+        assert os_layer.file_handlers.format_mode_symbolic(4095u32) == "rwsrwsrwt"
+        // 10-char Emacs `file-modes-number-to-symbolic`
+        assert os_layer.file_handlers.file_modes_number_to_symbolic(493u32, .None) == "-rwxr-xr-x"
+        assert os_layer.file_handlers.file_modes_number_to_symbolic(16877u32, .None) == "drwxr-xr-x"
+        assert os_layer.file_handlers.file_modes_number_to_symbolic(493u32, .Some('d')) == "drwxr-xr-x"
+        assert os_layer.file_handlers.file_modes_number_to_symbolic(493u32, .Some('l')) == "lrwxr-xr-x"
+        assert os_layer.file_handlers.file_modes_number_to_symbolic(4095u32, .None) == "-rwsrwsrwt"
+
+        // `chmod_path` on directory (exercises `chmod` fallback when `open` returns `IsDir`)
+        assert os_layer.file_handlers.chmod_path(mode_dir, 448u32) is .Ok(_) // 0700
+        assert os_layer.file_handlers.file_modes(mode_dir) == .Ok(448u32)
+        assert os_layer.file_handlers.chmod_path(mode_dir, 493u32) is .Ok(_) // restore 0755
+
+        // `chown_path`: rejects invalid specs, accepts current owner no-op
+        assert os_layer.file_handlers.chown_path(mode_file, "") is .Err(.Io(_))
+        assert os_layer.file_handlers.chown_path(mode_file, "-bad") is .Err(.Io(_))
+        let me = os_layer.sys.user_login_name()
+        if me != "unknown" {
+            assert os_layer.file_handlers.chown_path(mode_file, me) is .Ok(_)
+        }
+
+        // `copy_file_acl` & `set_file_acl` (including `#effective:...` comments)
+        assert os_layer.file_handlers.copy_file_acl(mode_file, copy_file) is .Ok(_)
+        assert os_layer.file_handlers.file_modes(copy_file) == .Ok(416u32)
+        let acl_str = match os_layer.file_handlers.get_file_acl(mode_file) {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                ""
+            },
+        }
+        assert acl_str.contains("user::rw-")
+        assert os_layer.file_handlers.set_file_acl(copy_file, "user::rwx\ngroup::r-x\t#effective:r-x\nother::r-x\n") is .Ok(_)
+        assert os_layer.file_handlers.file_modes(copy_file) == .Ok(493u32)
+
+        // Extended attributes (`xattr`): invalid names rejected; literal `0x...` / `0s...` round-trip when FS supports xattr
+        assert os_layer.file_handlers.set_xattr(mode_file, "", "v") is .Err(.Io(_))
+        assert os_layer.file_handlers.set_xattr(mode_file, "-bad", "v") is .Err(.Io(_))
+        assert os_layer.file_handlers.get_xattr(mode_file, "-bad") is .Err(.Io(_))
+        assert os_layer.file_handlers.remove_xattr(mode_file, "") is .Err(.Io(_))
+        if os_layer.file_handlers.set_xattr(mode_file, "user.bloodmacs.hex", "0xdeadbeef") is .Ok(_) {
+            assert os_layer.file_handlers.get_xattr(mode_file, "user.bloodmacs.hex") == .Ok("0xdeadbeef")
+            assert os_layer.file_handlers.set_xattr(mode_file, "user.bloodmacs.b64", "0sYWJj") is .Ok(_)
+            assert os_layer.file_handlers.get_xattr(mode_file, "user.bloodmacs.b64") == .Ok("0sYWJj")
+            assert os_layer.file_handlers.remove_xattr(mode_file, "user.bloodmacs.hex") is .Ok(_)
+            assert os_layer.file_handlers.remove_xattr(mode_file, "user.bloodmacs.b64") is .Ok(_)
+        }
+    }
+}
+
+// =========================================================================
+// HAPPY PATH 4: Live Linux `inotify` create, modify, attrib, rename, delete in TempDir
+// =========================================================================
+
+test "happy: live Linux inotify create, modify, attribute-changed, rename, and delete events in TempDir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t23-happy-notify-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+
+        let fd_before = count_open_fds()
+        let mgr = os_layer.notify.FileNotifyManager.new()
+        defer mgr.close()
+
+        let watched_file = "${root}/target.txt"
+        let other_file = "${root}/other.txt"
+        let renamed_file = "${root}/renamed.txt"
+
+        // Watch both the directory (change + attribute-change) and a specific target file (change)
+        let dir_desc = match os_layer.notify.file_notify_add_watch(mut mgr, root, os_layer.notify.WATCH_ALL) {
+            .Ok(d) => d,
+            .Err(_) => {
+                assert false
+                os_layer.notify.WatchDescriptor { slot: 0, generation: 0 }
+            },
+        }
+        let file_desc = match os_layer.notify.file_notify_add_watch(mut mgr, watched_file, os_layer.notify.WATCH_CHANGE) {
+            .Ok(d) => d,
+            .Err(_) => {
+                assert false
+                os_layer.notify.WatchDescriptor { slot: 0, generation: 0 }
+            },
+        }
+        assert os_layer.notify.file_notify_valid_p(mgr, dir_desc)
+        assert os_layer.notify.file_notify_valid_p(mgr, file_desc)
+
+        // 1. Create `target.txt` and `other.txt`
+        assert os_layer.fileio.write_file_direct(watched_file, b"hello\n") is .Ok(_)
+        assert os_layer.fileio.write_file_direct(other_file, b"other\n") is .Ok(_)
+        let ev1: Vec<os_layer.notify.NotifyEvent> = match os_layer.notify.file_notify_poll_events(mut mgr, 200) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert has_event_action(ev1, dir_desc, .Created, "target.txt")
+        assert has_event_action(ev1, file_desc, .Created, "target.txt")
+        assert has_event_action(ev1, dir_desc, .Created, "other.txt")
+        // File watch MUST filter out unrelated sibling `other.txt`!
+        assert !has_event_action(ev1, file_desc, .Created, "other.txt")
+
+        // 2. Modify `target.txt` + chmod `target.txt` (attribute-changed)
+        assert os_layer.fileio.write_file_direct(watched_file, b"modified-payload\n") is .Ok(_)
+        assert os_layer.file_handlers.set_file_modes(watched_file, 416u32) is .Ok(_)
+        let ev2: Vec<os_layer.notify.NotifyEvent> = match os_layer.notify.file_notify_poll_events(mut mgr, 200) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert has_event_action(ev2, dir_desc, .Changed, "target.txt")
+        assert has_event_action(ev2, file_desc, .Changed, "target.txt")
+        assert has_event_action(ev2, dir_desc, .AttributeChanged, "target.txt")
+        // File watch only requested WATCH_CHANGE, NOT WATCH_ATTRIBUTE_CHANGE!
+        assert !has_event_action(ev2, file_desc, .AttributeChanged, "target.txt")
+
+        // 3. Rename `other.txt` -> `renamed.txt`
+        std.sys.Fs.rename(other_file, renamed_file)?
+        let ev3: Vec<os_layer.notify.NotifyEvent> = match os_layer.notify.file_notify_poll_events(mut mgr, 200) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert has_rename_event(ev3, dir_desc, "other.txt", "renamed.txt")
+
+        // 4. Delete `renamed.txt` and `target.txt`
+        assert os_layer.fileio.delete_file(renamed_file) is .Ok(_)
+        assert os_layer.fileio.delete_file(watched_file) is .Ok(_)
+        let ev4: Vec<os_layer.notify.NotifyEvent> = match os_layer.notify.file_notify_poll_events(mut mgr, 200) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert has_event_action(ev4, dir_desc, .Deleted, "renamed.txt")
+        assert has_event_action(ev4, dir_desc, .Deleted, "target.txt")
+        assert has_event_action(ev4, file_desc, .Deleted, "target.txt")
+        // Deleting the watched file automatically stops `file_desc`, while `dir_desc` remains valid!
+        assert has_event_action(ev4, file_desc, .Stopped, "target.txt")
+        assert !os_layer.notify.file_notify_valid_p(mgr, file_desc)
+        assert os_layer.notify.file_notify_valid_p(mgr, dir_desc)
+
+        // 5. Cleanup releases all kernel FDs cleanly
+        assert os_layer.notify.file_notify_rm_watch(mut mgr, dir_desc)
+        assert !mgr.is_fd_open()
+        assert count_open_fds() == fd_before
+    }
+}
+
+test "happy: notify cross-dir rename, backup rename, unpaired move-out, parent-dir move, /: quoting, and IN_Q_OVERFLOW" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm-t23-notify-edge-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+
+        let dir_a = "${root}/dir_a"
+        let dir_b = "${root}/dir_b"
+        let dir_unwatched = "${root}/dir_unwatched"
+        let dir_parent = "${root}/parent_sub"
+        let dir_parent_moved = "${root}/parent_sub_moved"
+        assert os_layer.fileio.make_dir_all(dir_a) is .Ok(_)
+        assert os_layer.fileio.make_dir_all(dir_b) is .Ok(_)
+        assert os_layer.fileio.make_dir_all(dir_unwatched) is .Ok(_)
+        assert os_layer.fileio.make_dir_all(dir_parent) is .Ok(_)
+
+        let mgr = os_layer.notify.FileNotifyManager.new()
+        defer mgr.close()
+
+        // Watch `dir_a` using `/:` quoted path + `..` canonicalization!
+        let wd_a = match os_layer.notify.file_notify_add_watch(mut mgr, "/:${root}/dir_a/../dir_a", os_layer.notify.WATCH_CHANGE) {
+            .Ok(d) => d,
+            .Err(_) => {
+                assert false
+                os_layer.notify.WatchDescriptor { slot: 0, generation: 0 }
+            },
+        }
+        let wd_b = match os_layer.notify.file_notify_add_watch(mut mgr, dir_b, os_layer.notify.WATCH_CHANGE) {
+            .Ok(d) => d,
+            .Err(_) => {
+                assert false
+                os_layer.notify.WatchDescriptor { slot: 0, generation: 0 }
+            },
+        }
+
+        // 1. Cross-directory rename: `dir_a/x.txt` -> `dir_b/y.txt` emits `.Renamed` on BOTH watches!
+        let xa = "${dir_a}/x.txt"
+        let yb = "${dir_b}/y.txt"
+        assert os_layer.fileio.write_file_direct(xa, b"cross") is .Ok(_)
+        let _ = os_layer.notify.file_notify_poll_events(mut mgr, 100)
+        std.sys.Fs.rename(xa, yb)?
+        let ev_cross: Vec<os_layer.notify.NotifyEvent> = match os_layer.notify.file_notify_poll_events(mut mgr, 200) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert has_rename_event(ev_cross, wd_a, "x.txt", "y.txt")
+        assert has_rename_event(ev_cross, wd_b, "x.txt", "y.txt")
+
+        // 2. Backup rename: renaming watched file `doc.txt` -> `doc.txt~` MUST keep file watch valid!
+        let doc = "${dir_a}/doc.txt"
+        let doc_bak = "${dir_a}/doc.txt~"
+        assert os_layer.fileio.write_file_direct(doc, b"v1") is .Ok(_)
+        let wd_doc = match os_layer.notify.file_notify_add_watch(mut mgr, doc, os_layer.notify.WATCH_CHANGE) {
+            .Ok(d) => d,
+            .Err(_) => {
+                assert false
+                os_layer.notify.WatchDescriptor { slot: 0, generation: 0 }
+            },
+        }
+        let _ = os_layer.notify.file_notify_poll_events(mut mgr, 50)
+        std.sys.Fs.rename(doc, doc_bak)?
+        let ev_bak: Vec<os_layer.notify.NotifyEvent> = match os_layer.notify.file_notify_poll_events(mut mgr, 200) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert has_rename_event(ev_bak, wd_doc, "doc.txt", "doc.txt~")
+        assert os_layer.notify.file_notify_valid_p(mgr, wd_doc)
+
+        // 3. Unpaired rename (moved out to unwatched dir): `dir_a/leave.txt` -> `dir_unwatched/leave.txt` => `.Deleted`!
+        let leave_src = "${dir_a}/leave.txt"
+        let leave_dst = "${dir_unwatched}/leave.txt"
+        assert os_layer.fileio.write_file_direct(leave_src, b"bye") is .Ok(_)
+        let _ = os_layer.notify.file_notify_poll_events(mut mgr, 100)
+        std.sys.Fs.rename(leave_src, leave_dst)?
+        let ev_out: Vec<os_layer.notify.NotifyEvent> = match os_layer.notify.file_notify_poll_events(mut mgr, 200) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert has_event_action(ev_out, wd_a, .Deleted, "leave.txt")
+
+        // 4. Parent-dir move (`IN_MOVE_SELF`) stops the directory watch, but MUST NOT falsely delete/retire a file watch!
+        let sub_file = "${dir_parent}/keep.txt"
+        assert os_layer.fileio.write_file_direct(sub_file, b"stay") is .Ok(_)
+        let wd_pdir = match os_layer.notify.file_notify_add_watch(mut mgr, dir_parent, os_layer.notify.WATCH_CHANGE) {
+            .Ok(d) => d,
+            .Err(_) => {
+                assert false
+                os_layer.notify.WatchDescriptor { slot: 0, generation: 0 }
+            },
+        }
+        let wd_pfile = match os_layer.notify.file_notify_add_watch(mut mgr, sub_file, os_layer.notify.WATCH_CHANGE) {
+            .Ok(d) => d,
+            .Err(_) => {
+                assert false
+                os_layer.notify.WatchDescriptor { slot: 0, generation: 0 }
+            },
+        }
+        std.sys.Fs.rename(dir_parent, dir_parent_moved)?
+        let ev_pmove: Vec<os_layer.notify.NotifyEvent> = match os_layer.notify.file_notify_poll_events(mut mgr, 200) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                Vec.new()
+            },
+        }
+        assert has_event_action(ev_pmove, wd_pdir, .Deleted, "parent_sub")
+        assert !os_layer.notify.file_notify_valid_p(mgr, wd_pdir)
+        assert !has_event_action(ev_pmove, wd_pfile, .Deleted, "keep.txt")
+        assert os_layer.notify.file_notify_valid_p(mgr, wd_pfile)
+
+        // 5. `IN_Q_OVERFLOW` with `wd == -1` increments `overflow_count` cleanly
+        assert mgr.overflow_count() == 0
+        let ov_evs: Vec<os_layer.notify.RawInotifyEvent> = Vec.with_capacity(1)
+        ov_evs.push(os_layer.notify.RawInotifyEvent {
+            wd: -1,
+            mask: os_layer.notify.IN_Q_OVERFLOW,
+            cookie: 0,
+            name: "",
+        })
+        let _ = mgr.feed_raw_events(move ov_evs)
+        assert mgr.overflow_count() == 1
+    }
+}

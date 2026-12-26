@@ -1,0 +1,829 @@
+namespace os_layer.notify
+
+// Native Linux `inotify` file notification layer matching GNU Emacs 32.0.50
+// (`emacs/src/inotify.c` + `emacs/lisp/filenotify.el`):
+// - Uses Blood's native `std.sys.pal_watch_linux_*` (`inotify_init1(IN_NONBLOCK|IN_CLOEXEC)` +
+//   `epoll_create1(EPOLL_CLOEXEC)`), requiring ZERO extra FFI capabilities!
+// - Shares ONE kernel `inotify` instance across all active watches (even 1,000+ watches!).
+// - Lazily opens `ifd`/`ep` on first `add_watch` and AUTOMATICALLY closes both FDs as soon as
+//   the last active watch is removed via `rm_watch`, `rm_all_watches`, `IN_IGNORED`, or `close` ->
+//   guaranteed 0 leaked inotify/epoll FDs!
+// - Exposes 1:1 Emacs event types: `Created`, `Deleted`, `Changed`, `Renamed`, `AttributeChanged`, `Stopped`.
+
+// Linux `<sys/inotify.h>` event mask constants
+pub const IN_ACCESS: u32 = 0x00000001
+pub const IN_MODIFY: u32 = 0x00000002
+pub const IN_ATTRIB: u32 = 0x00000004
+pub const IN_CLOSE_WRITE: u32 = 0x00000008
+pub const IN_CLOSE_NOWRITE: u32 = 0x00000010
+pub const IN_OPEN: u32 = 0x00000020
+pub const IN_MOVED_FROM: u32 = 0x00000040
+pub const IN_MOVED_TO: u32 = 0x00000080
+pub const IN_CREATE: u32 = 0x00000100
+pub const IN_DELETE: u32 = 0x00000200
+pub const IN_DELETE_SELF: u32 = 0x00000400
+pub const IN_MOVE_SELF: u32 = 0x00000800
+pub const IN_UNMOUNT: u32 = 0x00002000
+pub const IN_Q_OVERFLOW: u32 = 0x00004000
+pub const IN_IGNORED: u32 = 0x00008000
+pub const IN_ONLYDIR: u32 = 0x01000000
+pub const IN_DONT_FOLLOW: u32 = 0x02000000
+pub const IN_EXCL_UNLINK: u32 = 0x04000000
+pub const IN_MASK_ADD: u32 = 0x20000000
+pub const IN_ISDIR: u32 = 0x40000000
+
+// Emacs `file-notify-add-watch` flags (`'change` and `'attribute-change`)
+pub const WATCH_CHANGE: u32 = 1
+pub const WATCH_ATTRIBUTE_CHANGE: u32 = 2
+pub const WATCH_ALL: u32 = 3
+
+priv const INOTIFY_CHANGE_MASK: u32 = IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MODIFY | IN_MOVE_SELF | IN_MOVED_FROM | IN_MOVED_TO
+priv const INOTIFY_ALWAYS_EVENTS: u32 = IN_IGNORED | IN_UNMOUNT | IN_Q_OVERFLOW
+priv const READ_BUF_BYTES: u64 = 16384
+priv const INOTIFY_HDR_BYTES: u64 = 16
+
+// =========================================================================
+// Public Types
+// =========================================================================
+
+/// Unique generation-tagged handle returned by `file-notify-add-watch` (8 bytes, `Copy`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct WatchDescriptor {
+    pub slot: u32
+    pub generation: u32
+}
+
+/// 1:1 GNU Emacs `filenotify.el` event actions.
+@derive(Copy, Eq, Show)
+pub enum NotifyAction {
+    Created
+    Deleted
+    Changed
+    Renamed
+    AttributeChanged
+    Stopped
+}
+
+/// One high-level Emacs file-notify event `(DESCRIPTOR ACTION FILE [FILE1])`.
+@derive(Eq, Show)
+pub struct NotifyEvent {
+    pub descriptor: WatchDescriptor
+    pub action: NotifyAction
+    pub file: str
+    pub file1: Option<str>
+}
+
+/// One decoded kernel `struct inotify_event` record.
+@derive(Eq, Show)
+pub struct RawInotifyEvent {
+    pub wd: i32
+    pub mask: u32
+    pub cookie: u32
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub enum NotifyError {
+    Unsupported
+    InvalidFlags
+    DirNotFound { path: str }
+    InvalidDescriptor
+    AddWatchFailed { path: str }
+    Io(std.sys.IoError)
+}
+
+priv struct WatchSlot {
+    alive: bool
+    generation: u32
+    wd: i32
+    mask: u32
+    flags: u32
+    directory: str
+    has_filename: bool
+    filename: str
+    abs_target: str
+}
+
+priv struct PendingRename {
+    descriptor: WatchDescriptor
+    from_file: str
+    cookie: u32
+}
+
+/// Manages one shared Linux `inotify` + `epoll` instance and all logical Emacs watches.
+/// Automatically closes the OS descriptors whenever `active_watch_count` reaches 0 or `close()` is called.
+pub struct FileNotifyManager {
+    priv ifd: i32
+    priv ep: i32
+    priv slots: Vec<WatchSlot>
+    priv free_slots: Vec<u32>
+    priv wd_to_slots: Map<i32, Vec<u32>>
+    priv active_count: u64
+    priv overflow_count: u64
+    priv pending_events: Vec<NotifyEvent>
+    priv pending_renames: Vec<PendingRename>
+    priv read_buf: std.bytes.Bytes
+}
+
+// =========================================================================
+// Pure `struct inotify_event` Wire Parser
+// =========================================================================
+
+/// Decodes a raw Linux `inotify` read buffer into `RawInotifyEvent` records.
+/// Safely stops on truncated headers or overflowing `len` fields (never traps OOB!).
+pub fn parse_raw_inotify_events(buf: [u8]) -> Vec<RawInotifyEvent> {
+    let n = buf.len()
+    let est = if n >= INOTIFY_HDR_BYTES { n / 32 + 1 } else { 0 }
+    let out: Vec<RawInotifyEvent> = Vec.with_capacity(est)
+    out.reserve(est)
+    let off: u64 = 0
+    while off + INOTIFY_HDR_BYTES <= n {
+        let wd = std.bytes.load_i32_le(buf, off)
+        let mask = std.bytes.load_u32_le(buf, off + 4)
+        let cookie = std.bytes.load_u32_le(buf, off + 8)
+        let name_len = std.bytes.load_u32_le(buf, off + 12).to_u64()
+        let next_off = off + INOTIFY_HDR_BYTES + name_len
+        if next_off > n || next_off < off + INOTIFY_HDR_BYTES {
+            break
+        }
+        let name: str = if name_len > 0 {
+            let name_start = off + INOTIFY_HDR_BYTES
+            let nul = std.bytes.find_byte(buf, name_start, next_off, 0u8)
+            if nul > name_start {
+                std.text.from_utf8_lossy(buf[name_start..nul])
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+        out.push(RawInotifyEvent {
+            wd: wd,
+            mask: mask,
+            cookie: cookie,
+            name: move name,
+        })
+        off = next_off
+    }
+    out
+}
+
+/// Converts Emacs `WATCH_CHANGE | WATCH_ATTRIBUTE_CHANGE` flags to the Linux inotify mask.
+pub fn flags_to_inotify_mask(flags: u32) -> u32 {
+    let m: u32 = 0
+    if (flags & WATCH_CHANGE) != 0 {
+        m = m | INOTIFY_CHANGE_MASK
+    }
+    if (flags & WATCH_ATTRIBUTE_CHANGE) != 0 {
+        m = m | IN_ATTRIB
+    }
+    m
+}
+
+// =========================================================================
+// Internal Watch Lifecycle & Event Helpers
+// =========================================================================
+
+priv fn join_watch_path(dir: str, name: str) -> str {
+    if name.is_empty() {
+        return dir.clone()
+    }
+    if dir == "/" {
+        return "/${name}"
+    }
+    "${dir}/${name}"
+}
+
+priv fn is_backup_name(path: str) -> bool {
+    let raw: [u8] = path
+    raw.len() > 0 && raw[raw.len() - 1] == '~'
+}
+
+priv fn close_kernel_fds_if_empty(mut mgr: FileNotifyManager) needs { std.sys.Fs } {
+    if mgr.active_count == 0 && (mgr.ifd >= 0 || mgr.ep >= 0) {
+        std.sys.pal_watch_linux_close(mgr.ifd, mgr.ep)
+        mgr.ifd = -1
+        mgr.ep = -1
+    }
+}
+
+priv fn detach_slot_from_wd(mut mgr: FileNotifyManager, wd: i32, slot: u32, kernel_already_removed: bool) needs { std.sys.Fs } {
+    if mgr.wd_to_slots.remove(wd) is .Some(list) {
+        let kept: Vec<u32> = Vec.with_capacity(list.len())
+        for i in 0..list.len() {
+            let s = list[i]
+            if s != slot {
+                kept.push(s)
+            }
+        }
+        if kept.is_empty() {
+            if !kernel_already_removed && mgr.ifd >= 0 {
+                std.sys.pal_watch_linux_rm_watch(mgr.ifd, wd)
+            }
+        } else {
+            mgr.wd_to_slots.insert(wd, move kept)
+        }
+    }
+}
+
+priv fn retire_slot_internal(
+    mut mgr: FileNotifyManager,
+    slot_idx: u32,
+    kernel_already_removed: bool,
+    emit_to_out: bool,
+    mut out: Vec<NotifyEvent>
+) needs { std.sys.Fs } {
+    let idx = slot_idx.to_u64()
+    if idx >= mgr.slots.len() || !mgr.slots[idx].alive {
+        return
+    }
+    let desc = WatchDescriptor {
+        slot: slot_idx,
+        generation: mgr.slots[idx].generation,
+    }
+    let wd = mgr.slots[idx].wd
+    let abs_target = mgr.slots[idx].abs_target.clone()
+
+    mgr.slots[idx].alive = false
+    mgr.slots[idx].generation = mgr.slots[idx].generation.wrapping_add(1)
+    mgr.slots[idx].wd = -1
+    mgr.slots[idx].directory = ""
+    mgr.slots[idx].has_filename = false
+    mgr.slots[idx].filename = ""
+    mgr.slots[idx].abs_target = ""
+    mgr.free_slots.push(slot_idx)
+    if mgr.active_count > 0 {
+        mgr.active_count -= 1
+    }
+
+    detach_slot_from_wd(mut mgr, wd, slot_idx, kernel_already_removed)
+
+    let stopped_ev = NotifyEvent {
+        descriptor: desc,
+        action: .Stopped,
+        file: move abs_target,
+        file1: .None,
+    }
+    if emit_to_out {
+        out.push(move stopped_ev)
+    } else {
+        mgr.pending_events.push(move stopped_ev)
+    }
+
+    close_kernel_fds_if_empty(mut mgr)
+}
+
+priv fn watch_wants_file(mgr: FileNotifyManager, idx: u64, file: str, file1: Option<str>) -> bool {
+    if !mgr.slots[idx].has_filename {
+        return true
+    }
+    let target_base = mgr.slots[idx].filename
+    if os_layer.fileio.file_name_nondirectory(file) == target_base {
+        return true
+    }
+    if file1 is .Some(f1) {
+        if os_layer.fileio.file_name_nondirectory(f1) == target_base {
+            return true
+        }
+    }
+    false
+}
+
+priv fn flush_pending_renames_except(
+    mut mgr: FileNotifyManager,
+    keep_cookie: u32,
+    mut out: Vec<NotifyEvent>
+) needs { std.sys.Fs } {
+    if mgr.pending_renames.is_empty() {
+        return
+    }
+    let old = std.mem.replace(mut mgr.pending_renames, Vec.new())
+    let kept: Vec<PendingRename> = Vec.with_capacity(old.len())
+    for pr in move old {
+        if keep_cookie != 0 && pr.cookie == keep_cookie {
+            kept.push(move pr)
+        } else {
+            let PendingRename { descriptor, from_file, .. } = move pr
+            let idx = descriptor.slot.to_u64()
+            if idx < mgr.slots.len() && mgr.slots[idx].alive && mgr.slots[idx].generation == descriptor.generation {
+                if watch_wants_file(mgr, idx, from_file, .None) {
+                    let should_stop = from_file == mgr.slots[idx].abs_target
+                    out.push(NotifyEvent {
+                        descriptor: descriptor,
+                        action: .Deleted,
+                        file: from_file,
+                        file1: .None,
+                    })
+                    if should_stop {
+                        retire_slot_internal(mut mgr, descriptor.slot, false, true, mut out)
+                    }
+                }
+            }
+        }
+    }
+    mgr.pending_renames = kept
+}
+
+priv fn flush_all_pending_renames(mut mgr: FileNotifyManager, mut out: Vec<NotifyEvent>) needs { std.sys.Fs } {
+    flush_pending_renames_except(mut mgr, 0, mut out)
+}
+
+priv fn emit_for_watch(
+    mut mgr: FileNotifyManager,
+    slot_idx: u32,
+    action: NotifyAction,
+    file: str,
+    file1: Option<str>,
+    mut out: Vec<NotifyEvent>
+) needs { std.sys.Fs } {
+    let idx = slot_idx.to_u64()
+    if idx >= mgr.slots.len() || !mgr.slots[idx].alive {
+        return
+    }
+    let desc = WatchDescriptor {
+        slot: slot_idx,
+        generation: mgr.slots[idx].generation,
+    }
+    let is_stopped = action is .Stopped
+    if !is_stopped && !watch_wants_file(mgr, idx, file, file1) {
+        return
+    }
+    let should_stop = if is_stopped {
+        true
+    } else if action is .Deleted {
+        file == mgr.slots[idx].abs_target
+    } else if action is .Renamed {
+        let is_bak = match file1 {
+            .Some(f1) => is_backup_name(f1),
+            .None => false,
+        }
+        !is_bak && file == mgr.slots[idx].abs_target
+    } else {
+        false
+    }
+
+    if is_stopped {
+        retire_slot_internal(mut mgr, slot_idx, true, true, mut out)
+        return
+    }
+    out.push(NotifyEvent {
+        descriptor: desc,
+        action: action,
+        file: file.clone(),
+        file1: file1.clone(),
+    })
+    if should_stop {
+        flush_all_pending_renames(mut mgr, mut out)
+        retire_slot_internal(mut mgr, slot_idx, false, true, mut out)
+    }
+}
+
+priv fn process_raw_event(mut mgr: FileNotifyManager, ev: RawInotifyEvent, mut out: Vec<NotifyEvent>) needs { std.sys.Fs } {
+    let wd = ev.wd
+    let mask = ev.mask
+    let cookie = ev.cookie
+
+    // Track kernel queue overflow (`IN_Q_OVERFLOW`, typically delivered with `wd == -1`).
+    if (mask & IN_Q_OVERFLOW) != 0 {
+        mgr.overflow_count += 1
+        flush_all_pending_renames(mut mgr, mut out)
+        if wd == -1 {
+            return
+        }
+    }
+
+    // Copy the small `Vec<u32>` of slot ids watching `wd` so retiring slots never aliases `wd_to_slots`.
+    let slot_ids: Vec<u32> = match mgr.wd_to_slots.get_view(wd) {
+        .Some(view_ids) => {
+            let copy: Vec<u32> = Vec.with_capacity(view_ids.len())
+            for i in 0..view_ids.len() {
+                copy.push(view_ids[i])
+            }
+            copy
+        },
+        .None => return,
+    }
+
+    // Handle `IN_IGNORED` / `IN_UNMOUNT` (kernel already retired `wd`):
+    // emit `.Stopped` for every still-live watch on this `wd` and close kernel FDs if none left!
+    if (mask & (IN_IGNORED | IN_UNMOUNT)) != 0 {
+        flush_all_pending_renames(mut mgr, mut out)
+        for i in 0..slot_ids.len() {
+            retire_slot_internal(mut mgr, slot_ids[i], true, true, mut out)
+        }
+        // Ensure `wd` entry is gone even if all slots were already retired.
+        let _ = mgr.wd_to_slots.remove(wd)
+        close_kernel_fds_if_empty(mut mgr)
+        return
+    }
+
+    // Flush any pending renames whose cookie does not match this event (1:1 `filenotify.el:262`).
+    let is_move_event = (mask & (IN_MOVED_FROM | IN_MOVED_TO)) != 0 && cookie != 0
+    if is_move_event {
+        flush_pending_renames_except(mut mgr, cookie, mut out)
+    } else {
+        flush_all_pending_renames(mut mgr, mut out)
+    }
+
+    // Handle `IN_MOVED_TO` across all watches (pairing with all matching `pending_renames` for `cookie`).
+    if (mask & IN_MOVED_TO) != 0 {
+        let matched = std.mem.replace(mut mgr.pending_renames, Vec.new())
+        let has_match = !matched.is_empty() && cookie != 0
+        if has_match {
+            // Emit `.Renamed` for each pending source watch that is NOT in `slot_ids` (cross-dir rename),
+            // and for each target watch in `slot_ids` matching the source!
+            let from_sample = matched[0].from_file.clone()
+            for p in 0..matched.len() {
+                let pdesc = matched[p].descriptor
+                let in_target = for t in 0..slot_ids.len() {
+                    if slot_ids[t] == pdesc.slot {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !in_target {
+                    let target_dir = if !slot_ids.is_empty() && slot_ids[0].to_u64() < mgr.slots.len() {
+                        mgr.slots[slot_ids[0].to_u64()].directory.clone()
+                    } else {
+                        ""
+                    }
+                    let to_file = join_watch_path(target_dir, ev.name)
+                    emit_for_watch(mut mgr, pdesc.slot, .Renamed, matched[p].from_file.clone(), .Some(to_file), mut out)
+                }
+            }
+            for i in 0..slot_ids.len() {
+                let slot_idx = slot_ids[i]
+                let idx = slot_idx.to_u64()
+                if idx >= mgr.slots.len() || !mgr.slots[idx].alive {
+                    continue
+                }
+                if (mgr.slots[idx].mask & IN_MOVED_TO) == 0 {
+                    continue
+                }
+                let to_file = join_watch_path(mgr.slots[idx].directory, ev.name)
+                emit_for_watch(mut mgr, slot_idx, .Renamed, from_sample, .Some(to_file), mut out)
+            }
+        } else {
+            for i in 0..slot_ids.len() {
+                let slot_idx = slot_ids[i]
+                let idx = slot_idx.to_u64()
+                if idx >= mgr.slots.len() || !mgr.slots[idx].alive {
+                    continue
+                }
+                if (mgr.slots[idx].mask & IN_MOVED_TO) == 0 {
+                    continue
+                }
+                let full_file = join_watch_path(mgr.slots[idx].directory, ev.name)
+                emit_for_watch(mut mgr, slot_idx, .Created, full_file, .None, mut out)
+            }
+        }
+    }
+
+    for i in 0..slot_ids.len() {
+        let slot_idx = slot_ids[i]
+        let idx = slot_idx.to_u64()
+        if idx >= mgr.slots.len() || !mgr.slots[idx].alive {
+            continue
+        }
+        let wmask = mgr.slots[idx].mask
+        if (wmask & mask) == 0 && (mask & INOTIFY_ALWAYS_EVENTS) == 0 {
+            continue
+        }
+        let full_file = join_watch_path(mgr.slots[idx].directory, ev.name)
+        let desc = WatchDescriptor {
+            slot: slot_idx,
+            generation: mgr.slots[idx].generation,
+        }
+
+        if (mask & IN_CREATE) != 0 {
+            emit_for_watch(mut mgr, slot_idx, .Created, full_file, .None, mut out)
+        }
+        if (mask & IN_MODIFY) != 0 {
+            emit_for_watch(mut mgr, slot_idx, .Changed, full_file, .None, mut out)
+        }
+        if (mask & IN_ATTRIB) != 0 {
+            emit_for_watch(mut mgr, slot_idx, .AttributeChanged, full_file, .None, mut out)
+        }
+        if (mask & (IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF)) != 0 {
+            // Use `full_file` (`mgr.slots[idx].directory` when `ev.name` is empty): for directory
+            // watches `full_file == abs_target` (stops watch), while for file watches a parent
+            // directory move (`IN_MOVE_SELF`) does NOT falsely delete or retire the file watch!
+            emit_for_watch(mut mgr, slot_idx, .Deleted, full_file, .None, mut out)
+        }
+        if (mask & IN_MOVED_FROM) != 0 {
+            mgr.pending_renames.push(PendingRename {
+                descriptor: desc,
+                from_file: full_file.clone(),
+                cookie: cookie,
+            })
+        }
+    }
+}
+
+priv fn read_inotify_chunk(ifd: i32, mut buf: std.bytes.Bytes) -> i64 needs { std.sys.Fs } {
+    let cap = buf.len()
+    let slice = buf.slice_mut(0, cap)
+    std.sys.pal_watch_linux_read(ifd, mut slice)
+}
+
+// =========================================================================
+// Public `FileNotifyManager` API
+// =========================================================================
+
+pub fn FileNotifyManager.new() -> FileNotifyManager {
+    let buf = std.bytes.Bytes.with_capacity(READ_BUF_BYTES)
+    buf.resize(READ_BUF_BYTES, 0u8)
+    FileNotifyManager {
+        ifd: -1,
+        ep: -1,
+        slots: Vec.with_capacity(16),
+        free_slots: Vec.with_capacity(16),
+        wd_to_slots: Map.new(),
+        active_count: 0,
+        overflow_count: 0,
+        pending_events: Vec.with_capacity(16),
+        pending_renames: Vec.with_capacity(4),
+        read_buf: buf,
+    }
+}
+
+/// Returns `true` iff the kernel `inotify` instance is currently allocated (1:1 `inotify-allocated-p`).
+pub fn FileNotifyManager.is_fd_open(mgr: FileNotifyManager) -> bool {
+    mgr.ifd >= 0
+}
+
+pub fn FileNotifyManager.active_watch_count(mgr: FileNotifyManager) -> u64 {
+    mgr.active_count
+}
+
+pub fn FileNotifyManager.kernel_wd_count(mgr: FileNotifyManager) -> u64 {
+    mgr.wd_to_slots.len()
+}
+
+/// Returns the number of kernel `IN_Q_OVERFLOW` notifications observed on this inotify instance.
+pub fn FileNotifyManager.overflow_count(mgr: FileNotifyManager) -> u64 {
+    mgr.overflow_count
+}
+
+/// Feeds decoded `RawInotifyEvent`s directly through the manager's state machine (useful for
+/// deterministic wire-level testing of `IN_Q_OVERFLOW` and edge cases).
+pub fn FileNotifyManager.feed_raw_events(
+    mut mgr: FileNotifyManager,
+    move events: Vec<RawInotifyEvent>
+) -> Vec<NotifyEvent> needs { std.sys.Fs } {
+    let out: Vec<NotifyEvent> = Vec.with_capacity(events.len())
+    for ev in move events {
+        process_raw_event(mut mgr, ev, mut out)
+    }
+    out
+}
+
+/// Adds a file or directory watch (1:1 GNU Emacs `file-notify-add-watch`).
+/// Multiple watches on the same directory share one kernel `wd` with unique `WatchDescriptor`s.
+pub fn FileNotifyManager.add_watch(
+    mut mgr: FileNotifyManager,
+    path: str,
+    flags: u32
+) -> Result<WatchDescriptor, NotifyError> needs { std.sys.Fs } {
+    if flags == 0 || (flags & (WATCH_ALL ^ 0xFFFFFFFFu32)) != 0 {
+        return .Err(.InvalidFlags)
+    }
+    if !std.sys.allows_native_watch() {
+        return .Err(.Unsupported)
+    }
+
+    // Unquote `/:` and expand relative / non-canonical paths (1:1 `filenotify.el:436,462`).
+    let unquoted = os_layer.file_handlers.file_name_unquote_ext(path, true)
+    let abs_path: str = if !unquoted.is_empty() && unquoted.byte(0) == '/' {
+        os_layer.fileio.expand_file_name(unquoted, "/", "/")
+    } else {
+        let cwd = match try std.sys.Fs.resolve(".") {
+            .Ok(c) => c,
+            .Err(_) => "/",
+        }
+        os_layer.fileio.expand_file_name(unquoted, cwd, "/")
+    }
+
+    // Determine watched directory and optional relative filename (1:1 `filenotify.el:440-467`).
+    let is_dir = match os_layer.fileio.file_stat(abs_path) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+    let dir: str = if is_dir {
+        os_layer.fileio.directory_file_name(abs_path)
+    } else {
+        match os_layer.fileio.file_name_directory(abs_path) {
+            .Some(d) => os_layer.fileio.directory_file_name(d),
+            .None => "/",
+        }
+    }
+    let has_fname = !is_dir
+    let fname: str = if is_dir { "" } else { os_layer.fileio.file_name_nondirectory(abs_path) }
+
+    // Verify watched directory exists and is a directory!
+    let dir_ok = match os_layer.fileio.file_stat(dir) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+    if !dir_ok {
+        return .Err(.DirNotFound { path: dir })
+    }
+
+    // Lazily open the single shared inotify + epoll instance.
+    if mgr.ifd < 0 {
+        let handles = match try std.sys.pal_watch_linux_open() {
+            .Ok(h) => h,
+            .Err(e) => return .Err(.Io(e)),
+        }
+        mgr.ifd = handles.ifd
+        mgr.ep = handles.ep
+    }
+
+    let imask = flags_to_inotify_mask(flags)
+    let kernel_mask = imask | IN_DONT_FOLLOW | IN_EXCL_UNLINK | IN_MASK_ADD
+    let dir_bytes: [u8] = dir
+    let wd = std.sys.pal_watch_linux_add_watch(mgr.ifd, dir_bytes, kernel_mask)
+    if wd < 0 {
+        // Never leak `ifd`/`ep` if the first `add_watch` failed!
+        close_kernel_fds_if_empty(mut mgr)
+        return .Err(.AddWatchFailed { path: dir })
+    }
+
+    let abs_target = if has_fname {
+        join_watch_path(dir, fname)
+    } else {
+        dir.clone()
+    }
+
+    // Allocate or reuse a WatchSlot (generation counter prevents stale-handle ABA).
+    let slot_idx: u32 = match try mgr.free_slots.pop() {
+        .Ok(reused) => {
+            let idx = reused.to_u64()
+            mgr.slots[idx].alive = true
+            mgr.slots[idx].wd = wd
+            mgr.slots[idx].mask = imask
+            mgr.slots[idx].flags = flags
+            mgr.slots[idx].directory = dir
+            mgr.slots[idx].has_filename = has_fname
+            mgr.slots[idx].filename = fname
+            mgr.slots[idx].abs_target = abs_target
+            reused
+        },
+        .Err(_) => {
+            let new_idx = mgr.slots.len().to_u32()
+            mgr.slots.push(WatchSlot {
+                alive: true,
+                generation: 1,
+                wd: wd,
+                mask: imask,
+                flags: flags,
+                directory: dir,
+                has_filename: has_fname,
+                filename: fname,
+                abs_target: abs_target,
+            })
+            new_idx
+        },
+    }
+
+    let gen = mgr.slots[slot_idx.to_u64()].generation
+    if mgr.wd_to_slots.remove(wd) is .Some(list) {
+        list.push(slot_idx)
+        mgr.wd_to_slots.insert(wd, move list)
+    } else {
+        let list: Vec<u32> = Vec.with_capacity(2)
+        list.push(slot_idx)
+        mgr.wd_to_slots.insert(wd, move list)
+    }
+    mgr.active_count += 1
+
+    .Ok(WatchDescriptor { slot: slot_idx, generation: gen })
+}
+
+/// Checks whether `desc` is still active (1:1 GNU Emacs `file-notify-valid-p`).
+pub fn FileNotifyManager.valid_p(mgr: FileNotifyManager, desc: WatchDescriptor) -> bool {
+    let idx = desc.slot.to_u64()
+    idx < mgr.slots.len() && mgr.slots[idx].alive && mgr.slots[idx].generation == desc.generation
+}
+
+/// Removes an active watch (1:1 GNU Emacs `file-notify-rm-watch`), emitting a synthetic
+/// `.Stopped` event and closing the kernel `inotify`/`epoll` FDs immediately when the last
+/// watch is removed. Returns `true` if the watch was active, `false` if already invalid.
+pub fn FileNotifyManager.rm_watch(mut mgr: FileNotifyManager, desc: WatchDescriptor) -> bool needs { std.sys.Fs } {
+    if !mgr.valid_p(desc) {
+        return false
+    }
+    let dummy_out: Vec<NotifyEvent> = Vec.new()
+    retire_slot_internal(mut mgr, desc.slot, false, false, mut dummy_out)
+    true
+}
+
+/// Removes all active watches and guarantees closing the kernel `inotify`/`epoll` FDs.
+pub fn FileNotifyManager.rm_all_watches(mut mgr: FileNotifyManager) needs { std.sys.Fs } {
+    let dummy_out: Vec<NotifyEvent> = Vec.new()
+    for i in 0..mgr.slots.len() {
+        if mgr.slots[i].alive {
+            retire_slot_internal(mut mgr, i.to_u32(), false, false, mut dummy_out)
+        }
+    }
+    mgr.wd_to_slots.clear()
+    mgr.active_count = 0
+    close_kernel_fds_if_empty(mut mgr)
+}
+
+/// Polls ready kernel `inotify` events (waiting up to `timeout_ms` via `epoll` when `timeout_ms > 0`
+/// and no synthetic events are already queued), translating them 1:1 into Emacs `NotifyEvent`s.
+pub fn FileNotifyManager.poll_events(
+    mut mgr: FileNotifyManager,
+    timeout_ms: i32
+) -> Result<Vec<NotifyEvent>, NotifyError> needs { std.sys.Fs } {
+    let out = std.mem.replace(mut mgr.pending_events, Vec.new())
+
+    if mgr.ifd < 0 {
+        return .Ok(out)
+    }
+
+    if timeout_ms > 0 && out.is_empty() {
+        match try std.sys.pal_watch_linux_wait(mgr.ep, timeout_ms) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(.Io(e)),
+        }
+    }
+
+    // Drain all queued kernel inotify bytes using the reusable `read_buf` (0 per-poll allocs!).
+    let buf = std.mem.replace(mut mgr.read_buf, std.bytes.Bytes.new())
+    if buf.len() < READ_BUF_BYTES {
+        buf.resize(READ_BUF_BYTES, 0u8)
+    }
+    let reads: u32 = 0
+    let drained = false
+    while mgr.ifd >= 0 && reads < 64 {
+        let n = read_inotify_chunk(mgr.ifd, mut buf)
+        if n <= 0 {
+            drained = true
+            break
+        }
+        reads += 1
+        let raw_events = parse_raw_inotify_events(buf.view_of()[0..n.to_u64()])
+        for ev in move raw_events {
+            process_raw_event(mut mgr, ev, mut out)
+        }
+    }
+    if mgr.ifd < 0 {
+        drained = true
+    }
+    mgr.read_buf = buf
+
+    // Flush any unpaired `MOVED_FROM` (e.g. file moved out of watched dir) as `.Deleted`
+    // ONLY when the kernel buffer drained (`n <= 0`), never when capped at 64 reads!
+    if drained {
+        flush_all_pending_renames(mut mgr, mut out)
+    }
+
+    .Ok(out)
+}
+
+/// Shuts down the manager completely, releasing all watches, pending queues, and kernel FDs.
+/// Safe to call multiple times (idempotent; ideal for `defer mgr.close()`).
+pub fn FileNotifyManager.close(mut mgr: FileNotifyManager) needs { std.sys.Fs } {
+    mgr.rm_all_watches()
+    mgr.pending_events.clear()
+    mgr.pending_renames.clear()
+    if mgr.ifd >= 0 || mgr.ep >= 0 {
+        std.sys.pal_watch_linux_close(mgr.ifd, mgr.ep)
+        mgr.ifd = -1
+        mgr.ep = -1
+    }
+}
+
+// =========================================================================
+// Emacs-Named Free-Function Wrappers (`file-notify-*`)
+// =========================================================================
+
+pub fn file_notify_add_watch(
+    mut mgr: FileNotifyManager,
+    path: str,
+    flags: u32
+) -> Result<WatchDescriptor, NotifyError> needs { std.sys.Fs } {
+    mgr.add_watch(path, flags)
+}
+
+pub fn file_notify_rm_watch(mut mgr: FileNotifyManager, desc: WatchDescriptor) -> bool needs { std.sys.Fs } {
+    mgr.rm_watch(desc)
+}
+
+pub fn file_notify_valid_p(mgr: FileNotifyManager, desc: WatchDescriptor) -> bool {
+    mgr.valid_p(desc)
+}
+
+pub fn file_notify_poll_events(
+    mut mgr: FileNotifyManager,
+    timeout_ms: i32
+) -> Result<Vec<NotifyEvent>, NotifyError> needs { std.sys.Fs } {
+    mgr.poll_events(timeout_ms)
+}
+
+pub fn file_notify_rm_all_watches(mut mgr: FileNotifyManager) needs { std.sys.Fs } {
+    mgr.rm_all_watches()
+}

@@ -1,0 +1,2623 @@
+namespace os_layer.file_handlers
+
+// Full GNU Emacs 32.0.50 file-name-handler layer:
+// - `file-name-handler-alist` dispatch (`find-file-name-handler`) with exact `match_pos > pos`
+//   tie-breaking, `operations` property filtering, `inhibit-file-name-handlers`,
+//   and `inhibit-file-name-operation` semantics (`emacs/src/fileio.c`), plus an internal
+//   per-operation global-bypass helper (`file_name_inhibit_operations`).
+// - O(1) zero-allocation fast-reject for ordinary local paths + collision-free direct-mapped
+//   miss-cache for custom regex entries (0 regression on ordinary `fileio`!).
+// - Built-in TRAMP syntax parser (`tramp-dissect-file-name`, multi-hop `|`, IPv6 `[...]`,
+//   `user%domain@host#port`, `file-remote-p`, `file-local-name`, `/:` quoting).
+// - Built-in `jka-compr` handler (`.gz` & `.zst` transparent read/write via native `std.compress`)
+//   with atomic sibling temp + `fsync` + `rename` so compression errors or mid-write aborts
+//   NEVER corrupt the original archive.
+// - POSIX permissions (`file-modes`, `set-file-modes` via `fchmod`), `chmod`/`chown`, ACL, and xattr.
+
+pub const MAX_DISPATCH_DEPTH: u32 = 64
+pub const DEFAULT_MAX_DECOMPRESS_BYTES: u64 = 268_435_456
+pub const HANDLER_NON_SPECIAL: str = "file-name-non-special"
+pub const HANDLER_JKA_COMPR: str = "jka-compr-handler"
+pub const HANDLER_TRAMP: str = "tramp-file-name-handler"
+
+priv const MISS_CACHE_SLOTS: u64 = 64
+priv const MISS_CACHE_MASK: u64 = 63
+priv const MAX_REGEX_STEPS: u64 = 16384
+
+// =========================================================================
+// Error & Core Data Types
+// =========================================================================
+
+@derive(Eq, Show)
+pub enum HandlerError {
+    RecursionLimit { filename: str, operation: str, depth: u32 }
+    NoHandler { filename: str, operation: str }
+    InvalidTrampPath { path: str }
+    Io(std.sys.IoError)
+    CompressionFailed { path: str, reason: str }
+    DecompressionFailed { path: str, reason: str }
+    UnsupportedFormat { path: str }
+    ProcessFailed { program: str, code: i32, stderr: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum HandlerPatternKind {
+    QuotedNonSpecial
+    Tramp
+    JkaCompr
+    Prefix
+    Suffix
+    Exact
+    Substring
+    Regex
+}
+
+pub struct FileHandlerEntry {
+    pub pattern: str
+    pub kind: HandlerPatternKind
+    pub handler: str
+    pub operations: Vec<str>
+}
+
+pub struct InhibitFrame {
+    pub prev_handlers: Vec<str>
+    pub prev_has_operation: bool
+    pub prev_operation: str
+}
+
+pub struct FileHandlerRegistry {
+    pub entries: Vec<FileHandlerEntry>
+    pub inhibit_handlers: Vec<str>
+    pub has_inhibit_operation: bool
+    pub inhibit_operation: str
+    pub file_name_inhibit_operations: Vec<str>
+    priv inhibit_stack: Vec<InhibitFrame>
+    pub dispatch_depth: u32
+    pub max_dispatch_depth: u32
+    pub epoch: u64
+    priv all_fast_entries: bool
+    priv has_quoted: bool
+    priv has_tramp: bool
+    priv has_jka: bool
+    priv has_other_fast: bool
+    priv miss_hashes: Vec<u64>
+    priv miss_epochs: Vec<u64>
+    priv miss_paths: Vec<str>
+    priv miss_ops: Vec<str>
+    pub cache_hits: u64
+}
+
+// =========================================================================
+// Byte & Pattern Matching Helpers (Pure, Zero-Dep, Zero-Alloc)
+// =========================================================================
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_starts_with(hay: [u8], prefix: [u8]) -> bool {
+    if hay.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if hay[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_ends_with(hay: [u8], suffix: [u8]) -> bool {
+    if hay.len() < suffix.len() {
+        return false
+    }
+    let off = hay.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if hay[off + i] != suffix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_find_sub(hay: [u8], needle: [u8]) -> Option<u64> {
+    let n = needle.len()
+    let h = hay.len()
+    if n == 0 {
+        return .Some(0)
+    }
+    if n > h {
+        return .None
+    }
+    let first = needle[0]
+    let limit = h - n + 1
+    let pos: u64 = 0
+    while pos < limit {
+        let hit = std.bytes.find_byte(hay, pos, limit, first)
+        if hit >= limit {
+            return .None
+        }
+        let ok = for j in 1..n {
+            if hay[hit + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(hit)
+        }
+        pos = hit + 1
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn fnv1a_pair(a: [u8], b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..a.len() {
+        h = (h ^ a[i].to_u64()) * 1099511628211
+    }
+    h = (h ^ 0xFFu64) * 1099511628211
+    for i in 0..b.len() {
+        h = (h ^ b[i].to_u64()) * 1099511628211
+    }
+    if h == 0 { 1 } else { h }
+}
+
+priv fn str_vec_contains(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Checks GNU Emacs 32 `tramp-method-regexp`: `"-"` or `>= 2` ASCII alphanumerics (`[A-Za-z0-9]{2,}`).
+priv fn is_valid_tramp_method(raw: [u8]) -> bool {
+    let n = raw.len()
+    if n == 1 {
+        return raw[0] == '-'
+    }
+    if n < 2 {
+        return false
+    }
+    for i in 0..n {
+        if !is_ascii_alnum(raw[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks whether a byte belongs to the `[-[:alnum:]:#@^._]` body class of Emacs `file-name-version-regexp`.
+priv fn is_version_body_byte(b: u8) -> bool {
+    is_ascii_alnum(b)
+        || b == '-'
+        || b == ':'
+        || b == '#'
+        || b == '@'
+        || b == '^'
+        || b == '.'
+        || b == '_'
+}
+
+/// Strips GNU Emacs `file-name-version-regexp` from the end of `raw`, returning the effective length
+/// (`file-name-sans-versions`): matches both plain trailing `~` AND `.~[-[:alnum:]:#@^._]+(?:~[0-9]+)?~`
+/// (taking the leftmost match at the end of `raw`, 1:1 with `emacs/lisp/files.el:5598`).
+priv fn sans_versions_len(raw: [u8]) -> u64 {
+    let n = raw.len()
+    if n == 0 || raw[n - 1] != '~' {
+        return n
+    }
+    let end = n - 1
+    // First try branch 2 with optional `~[0-9]+` before the final `~` (e.g. `.~HEAD~1~`, `.~.~1~`).
+    let d_start = end
+    while d_start > 0 && is_ascii_digit(raw[d_start - 1]) {
+        d_start -= 1
+    }
+    if d_start < end && d_start >= 1 && raw[d_start - 1] == '~' {
+        let body_end = d_start - 1
+        let p = body_end
+        while p > 0 && is_version_body_byte(raw[p - 1]) {
+            p -= 1
+        }
+        if p < body_end && p >= 2 && raw[p - 1] == '~' && raw[p - 2] == '.' {
+            return p - 2
+        }
+    }
+    // Next try branch 2 without optional `~[0-9]+` (e.g. `.~123~`, `.~v1.2-rc1~`).
+    let p = end
+    while p > 0 && is_version_body_byte(raw[p - 1]) {
+        p -= 1
+    }
+    if p < end && p >= 2 && raw[p - 1] == '~' && raw[p - 2] == '.' {
+        return p - 2
+    }
+    // Branch 1: plain trailing backup `~`.
+    end
+}
+
+/// Returns `.Some(match_start)` if `raw` ends with a `jka-compr` compressed extension
+/// (1:1 with `jka-cmpr-hook.el` `jka-compr-compression-info-list`).
+priv fn match_jka_compr_pos(raw: [u8]) -> Option<u64> {
+    let n = sans_versions_len(raw)
+    if n < 2 {
+        return .None
+    }
+    let last = raw[n - 1]
+    // O(1) fast-reject on final byte before checking suffixes!
+    if last != 'z' && last != 'Z' && last != '2' && last != 'a' && last != 't' {
+        return .None
+    }
+    let trimmed = raw[..n]
+    if last == 'z' {
+        if bytes_ends_with(trimmed, b".gz") { return .Some(n - 3) }
+        if bytes_ends_with(trimmed, b".tgz") { return .Some(n - 4) }
+        if bytes_ends_with(trimmed, b".svgz") { return .Some(n - 5) }
+        if bytes_ends_with(trimmed, b".sifz") { return .Some(n - 5) }
+        if bytes_ends_with(trimmed, b".xz") { return .Some(n - 3) }
+        if bytes_ends_with(trimmed, b".txz") { return .Some(n - 4) }
+        if bytes_ends_with(trimmed, b".lz") { return .Some(n - 3) }
+        if bytes_ends_with(trimmed, b".dz") { return .Some(n - 3) }
+        if bytes_ends_with(trimmed, b".tbz") { return .Some(n - 4) }
+        if bytes_ends_with(trimmed, b".z") { return .Some(n - 2) }
+    } else if last == 'Z' {
+        if bytes_ends_with(trimmed, b".Z") { return .Some(n - 2) }
+    } else if last == '2' {
+        if bytes_ends_with(trimmed, b".bz2") { return .Some(n - 4) }
+        if bytes_ends_with(trimmed, b".tbz2") { return .Some(n - 5) }
+    } else if last == 'a' {
+        if bytes_ends_with(trimmed, b".lzma") { return .Some(n - 5) }
+    } else if last == 't' {
+        if bytes_ends_with(trimmed, b".zst") { return .Some(n - 4) }
+        if bytes_ends_with(trimmed, b".tzst") { return .Some(n - 5) }
+    }
+    .None
+}
+
+/// O(1) prefix check: returns `true` iff `raw` starts with GNU Emacs non-special quote `"/:""`.
+priv fn is_quoted_non_special_bytes(raw: [u8]) -> bool {
+    raw.len() >= 2 && raw[0] == '/' && raw[1] == ':'
+}
+
+/// Validates one TRAMP hop segment `raw[start..end]` (`method:[user[%domain]@][host[#port]]`)
+/// with ZERO allocations, enforcing GNU Emacs 32 rules:
+/// - `method` is `"-"` or `>= 2` ASCII alphanumerics (`[A-Za-z0-9]{2,}`).
+/// - No `\r` or `\n` inside the segment.
+/// - Non-empty `user` before `@`; if `%` is present, non-empty `user` and non-empty `domain`.
+/// - If `#port` is present, non-empty `host` and non-empty numeric `port` (`[0-9]+`).
+priv fn validate_tramp_segment_bytes(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    let colon = std.bytes.find_byte(raw, start, end, ':')
+    if colon <= start || colon >= end {
+        return false
+    }
+    if !is_valid_tramp_method(raw[start..colon]) {
+        return false
+    }
+    let rest_start = colon + 1
+    // Reject `\r`/`\n` and find the LAST `@`.
+    let at_pos = end
+    for i in rest_start..end {
+        let c = raw[i]
+        if c == '\r' || c == '\n' {
+            return false
+        }
+        if c == '@' {
+            at_pos = i
+        }
+    }
+
+    let host_start = rest_start
+    if at_pos < end {
+        if at_pos == rest_start {
+            return false
+        }
+        let pct = std.bytes.find_byte(raw, rest_start, at_pos, '%')
+        if pct < at_pos {
+            if pct == rest_start || pct + 1 >= at_pos {
+                return false
+            }
+        }
+        host_start = at_pos + 1
+    }
+
+    if host_start < end {
+        if raw[host_start] == '[' {
+            let rb = std.bytes.find_byte(raw, host_start + 1, end, ']')
+            if rb >= end {
+                return false
+            }
+            if rb + 1 < end {
+                if raw[rb + 1] != '#' || rb == host_start + 1 {
+                    return false
+                }
+                let p_start = rb + 2
+                if p_start >= end {
+                    return false
+                }
+                for p in p_start..end {
+                    if !is_ascii_digit(raw[p]) {
+                        return false
+                    }
+                }
+            }
+        } else {
+            let hash = std.bytes.find_byte(raw, host_start, end, '#')
+            if hash < end {
+                if hash == host_start || hash + 1 >= end {
+                    return false
+                }
+                for p in (hash + 1)..end {
+                    if !is_ascii_digit(raw[p]) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Fast-path TRAMP syntax predicate enforcing GNU Emacs 32 `tramp-method-regexp`,
+/// host/port, user%domain, multi-hop `|`, and no `\r`/`\n` in localname, while rejecting
+/// ordinary local paths in O(first_segment_len) with ZERO allocations!
+priv fn match_tramp_bytes(raw: [u8]) -> bool {
+    let n = raw.len()
+    // Minimum valid TRAMP path is e.g. `/-::` (4 bytes).
+    if n < 4 || raw[0] != '/' {
+        return false
+    }
+    let b1 = raw[1]
+    // Reject `//...` and `/:...` immediately.
+    if b1 == '/' || b1 == ':' {
+        return false
+    }
+    // Fast-reject first method token: must be `"-"` or `[A-Za-z0-9]{2,}` followed immediately by `':'`.
+    // For ordinary local paths like `/home/user/file.txt`, stops at `'/'` -> instant false!
+    let first_colon: u64 = 1
+    if b1 == '-' {
+        if raw[2] != ':' {
+            return false
+        }
+        first_colon = 2
+    } else {
+        while first_colon < n {
+            let c = raw[first_colon]
+            if c == ':' {
+                break
+            }
+            if !is_ascii_alnum(c) {
+                return false
+            }
+            first_colon += 1
+        }
+        if first_colon < 3 || first_colon >= n || raw[first_colon] != ':' {
+            return false
+        }
+    }
+
+    // Walk all `|`-separated hops until the closing `':'` before `localname`, validating each hop.
+    let seg_start: u64 = 1
+    let seen_method_colon = true
+    let in_brackets = false
+    let local_colon: u64 = n
+    let j = first_colon + 1
+    while j < n {
+        let c = raw[j]
+        if c == '\r' || c == '\n' {
+            return false
+        }
+        if c == '[' {
+            in_brackets = true
+        } else if c == ']' {
+            in_brackets = false
+        } else if c == '/' && !in_brackets {
+            return false
+        } else if c == ':' && !in_brackets {
+            if !seen_method_colon {
+                seen_method_colon = true
+            } else {
+                if !validate_tramp_segment_bytes(raw, seg_start, j) {
+                    return false
+                }
+                local_colon = j
+                break
+            }
+        } else if c == '|' && !in_brackets {
+            if !seen_method_colon || !validate_tramp_segment_bytes(raw, seg_start, j) {
+                return false
+            }
+            seg_start = j + 1
+            seen_method_colon = false
+        }
+        j += 1
+    }
+    if local_colon >= n {
+        return false
+    }
+    // Reject `\r` / `\n` in `localname`.
+    for k in (local_colon + 1)..n {
+        if raw[k] == '\r' || raw[k] == '\n' {
+            return false
+        }
+    }
+    true
+}
+
+// =========================================================================
+// Lightweight Emacs-Style Regex Matcher (for Custom `file-name-handler-alist` Entries)
+// Supports: ^, \`, $, \', ., *, +, ?, [...], [^...], \|, \(...\), \(?:...\), \X escapes.
+// =========================================================================
+
+priv fn match_char_class(pat: [u8], pos: u64, ch: u8) -> (bool, u64) {
+    let n = pat.len()
+    let i = pos + 1
+    if i >= n {
+        return (false, n)
+    }
+    let neg = false
+    if pat[i] == '^' {
+        neg = true
+        i += 1
+    }
+    let matched = false
+    let first = true
+    while i < n {
+        if !first && pat[i] == ']' {
+            return (if neg { !matched } else { matched }, i + 1)
+        }
+        first = false
+        let lo = pat[i]
+        if i + 2 < n && pat[i + 1] == '-' && pat[i + 2] != ']' {
+            let hi = pat[i + 2]
+            if ch >= lo && ch <= hi {
+                matched = true
+            }
+            i += 3
+        } else {
+            if ch == lo {
+                matched = true
+            }
+            i += 1
+        }
+    }
+    (false, n)
+}
+
+/// Finds the end of one regex atom starting at `p` in `pat[0..p_end]`.
+/// Returns `(atom_end, is_valid)` where `is_valid` is `false` for unclosed `[` or `\(` or trailing `\`.
+priv fn regex_atom_end(pat: [u8], p: u64, p_end: u64) -> (u64, bool) {
+    if p >= p_end {
+        return (p_end, false)
+    }
+    let b = pat[p]
+    if b == '[' {
+        let i = p + 1
+        if i < p_end && pat[i] == '^' {
+            i += 1
+        }
+        if i < p_end && pat[i] == ']' {
+            i += 1
+        }
+        while i < p_end && pat[i] != ']' {
+            i += 1
+        }
+        if i < p_end { (i + 1, true) } else { (p_end, false) }
+    } else if b == '\\' {
+        if p + 1 >= p_end {
+            return (p_end, false)
+        }
+        if pat[p + 1] == '(' {
+            // Scan to matching `\)`, skipping `[...]` character classes!
+            let depth: u32 = 1
+            let i = p + 2
+            while i < p_end && depth > 0 {
+                if pat[i] == '[' {
+                    i += 1
+                    if i < p_end && pat[i] == '^' { i += 1 }
+                    if i < p_end && pat[i] == ']' { i += 1 }
+                    while i < p_end && pat[i] != ']' {
+                        i += 1
+                    }
+                    if i < p_end { i += 1 }
+                } else if pat[i] == '\\' && i + 1 < p_end {
+                    if pat[i + 1] == '(' {
+                        depth += 1
+                    } else if pat[i + 1] == ')' {
+                        depth -= 1
+                    }
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            (i, depth == 0)
+        } else {
+            (p + 2, true)
+        }
+    } else {
+        (p + 1, true)
+    }
+}
+
+/// Parses an Emacs interval repetition quantifier `\{m\}`, `\{m,\}`, `\{,n\}`, or `\{m,n\}`
+/// starting at `pos` (`pat[pos..pos+2] == "\{"`).
+/// Returns `.Some((min_rep, max_rep, next_pos))` on valid syntax, `.None` otherwise.
+priv fn parse_interval_quant(pat: [u8], pos: u64, p_end: u64) -> Option<(u64, u64, u64)> {
+    if pos + 2 > p_end || pat[pos] != '\\' || pat[pos + 1] != '{' {
+        return .None
+    }
+    let q = pos + 2
+    let min_val: u64 = 0
+    let has_min = false
+    while q < p_end && is_ascii_digit(pat[q]) {
+        has_min = true
+        let d = (pat[q] - '0').to_u64()
+        if min_val < 1_000_000 {
+            min_val = min_val * 10 + d
+        }
+        q += 1
+    }
+    if q < p_end && pat[q] == ',' {
+        q += 1
+        let max_val: u64 = 0
+        let has_max = false
+        while q < p_end && is_ascii_digit(pat[q]) {
+            has_max = true
+            let d = (pat[q] - '0').to_u64()
+            if max_val < 1_000_000 {
+                max_val = max_val * 10 + d
+            }
+            q += 1
+        }
+        if q + 1 < p_end && pat[q] == '\\' && pat[q + 1] == '}' {
+            if !has_min && !has_max {
+                return .None
+            }
+            let hi = if has_max { max_val } else { std.u64.MAX }
+            if min_val > hi {
+                return .None
+            }
+            return .Some((min_val, hi, q + 2))
+        }
+        return .None
+    }
+    if has_min && q + 1 < p_end && pat[q] == '\\' && pat[q + 1] == '}' {
+        return .Some((min_val, min_val, q + 2))
+    }
+    .None
+}
+
+/// Finds top-level `\|` split points within `pat[p_start..p_end]`.
+priv fn find_top_level_alt(pat: [u8], p_start: u64, p_end: u64) -> Option<u64> {
+    let depth: u32 = 0
+    let in_class = false
+    let i = p_start
+    while i < p_end {
+        if in_class {
+            if pat[i] == ']' {
+                in_class = false
+            }
+            i += 1
+        } else if pat[i] == '[' {
+            in_class = true
+            i += 1
+            if i < p_end && pat[i] == '^' { i += 1 }
+            if i < p_end && pat[i] == ']' { i += 1 }
+        } else if pat[i] == '\\' && i + 1 < p_end {
+            let nxt = pat[i + 1]
+            if nxt == '(' {
+                depth += 1
+            } else if nxt == ')' && depth > 0 {
+                depth -= 1
+            } else if nxt == '|' && depth == 0 {
+                return .Some(i)
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Matches `pat[p_start..p_end]` at `text[t_pos..]` with bounded step budget `steps`.
+/// Returns `.Some(end_t_pos)` on match, `.None` on failure.
+priv fn regex_match_sub(
+    pat: [u8],
+    p_start: u64,
+    p_end: u64,
+    text: [u8],
+    t_pos: u64,
+    mut steps: u64
+) -> Option<u64> {
+    if steps >= MAX_REGEX_STEPS {
+        return .None
+    }
+    steps += 1
+
+    // Handle top-level alternation `A\|B`.
+    if find_top_level_alt(pat, p_start, p_end) is .Some(alt_pos) {
+        if regex_match_sub(pat, p_start, alt_pos, text, t_pos, mut steps) is .Some(end_pos) {
+            return .Some(end_pos)
+        }
+        return regex_match_sub(pat, alt_pos + 2, p_end, text, t_pos, mut steps)
+    }
+
+    if p_start >= p_end {
+        return .Some(t_pos)
+    }
+
+    // Anchors: `^`, `\``, `$`, `\'`
+    let b = pat[p_start]
+    if b == '^' {
+        if t_pos == 0 || (t_pos > 0 && text[t_pos - 1] == '\n') {
+            return regex_match_sub(pat, p_start + 1, p_end, text, t_pos, mut steps)
+        }
+        return .None
+    }
+    if b == '$' {
+        if t_pos == text.len() || text[t_pos] == '\n' {
+            return regex_match_sub(pat, p_start + 1, p_end, text, t_pos, mut steps)
+        }
+        return .None
+    }
+    if b == '\\' && p_start + 1 < p_end {
+        let esc = pat[p_start + 1]
+        if esc == '`' {
+            if t_pos == 0 {
+                return regex_match_sub(pat, p_start + 2, p_end, text, t_pos, mut steps)
+            }
+            return .None
+        }
+        if esc == '\'' {
+            if t_pos == text.len() {
+                return regex_match_sub(pat, p_start + 2, p_end, text, t_pos, mut steps)
+            }
+            return .None
+        }
+    }
+
+    let atom_info = regex_atom_end(pat, p_start, p_end)
+    let atom_end = atom_info.0
+    if !atom_info.1 {
+        return .None
+    }
+    let min_rep: u64 = 1
+    let max_rep: u64 = 1
+    let lazy = false
+    let rest_start = atom_end
+    if atom_end < p_end {
+        let q = pat[atom_end]
+        if q == '*' {
+            min_rep = 0
+            max_rep = std.u64.MAX
+            rest_start = atom_end + 1
+            if rest_start < p_end && pat[rest_start] == '?' {
+                lazy = true
+                rest_start += 1
+            }
+        } else if q == '+' {
+            min_rep = 1
+            max_rep = std.u64.MAX
+            rest_start = atom_end + 1
+            if rest_start < p_end && pat[rest_start] == '?' {
+                lazy = true
+                rest_start += 1
+            }
+        } else if q == '?' {
+            min_rep = 0
+            max_rep = 1
+            rest_start = atom_end + 1
+            if rest_start < p_end && pat[rest_start] == '?' {
+                lazy = true
+                rest_start += 1
+            }
+        } else if q == '\\' && atom_end + 1 < p_end && pat[atom_end + 1] == '{' {
+            if parse_interval_quant(pat, atom_end, p_end) is .Some(iv) {
+                min_rep = iv.0
+                max_rep = iv.1
+                rest_start = iv.2
+            } else {
+                return .None
+            }
+        }
+    }
+
+    // Group atom `\(...\)` or `\(?:...\)` (guaranteed properly closed by `atom_info.1`).
+    let is_group = b == '\\'
+        && p_start + 1 < atom_end
+        && pat[p_start + 1] == '('
+        && atom_end >= p_start + 4
+        && pat[atom_end - 2] == '\\'
+        && pat[atom_end - 1] == ')'
+    if is_group {
+        let inner_start = p_start + 2
+        let inner_end = atom_end - 2
+        if inner_start + 1 < inner_end && pat[inner_start] == '?' && pat[inner_start + 1] == ':' {
+            inner_start += 2
+        }
+        if min_rep == 1 && max_rep == 1 {
+            if regex_match_sub(pat, inner_start, inner_end, text, t_pos, mut steps) is .Some(mid) {
+                return regex_match_sub(pat, rest_start, p_end, text, mid, mut steps)
+            }
+            return .None
+        }
+        let positions: Vec<u64> = Vec.with_capacity(16)
+        positions.reserve(16)
+        if min_rep == 0 {
+            positions.push(t_pos)
+        }
+        let cur = t_pos
+        let rep: u64 = 0
+        while rep < max_rep && steps < MAX_REGEX_STEPS {
+            if regex_match_sub(pat, inner_start, inner_end, text, cur, mut steps) is .Some(nxt) {
+                rep += 1
+                if rep >= min_rep {
+                    positions.push(nxt)
+                }
+                if nxt == cur {
+                    if rep < min_rep {
+                        positions.push(cur)
+                    }
+                    break
+                }
+                cur = nxt
+            } else {
+                break
+            }
+        }
+        if lazy {
+            for k in 0..positions.len() {
+                if regex_match_sub(pat, rest_start, p_end, text, positions[k], mut steps) is .Some(done) {
+                    return .Some(done)
+                }
+            }
+        } else {
+            let k = positions.len()
+            while k > 0 {
+                k -= 1
+                if regex_match_sub(pat, rest_start, p_end, text, positions[k], mut steps) is .Some(done) {
+                    return .Some(done)
+                }
+            }
+        }
+        return .None
+    }
+
+    // Single-byte atom (`.`, `[...]`, `\X`, or literal byte)
+    if min_rep == 1 && max_rep == 1 {
+        if t_pos >= text.len() {
+            return .None
+        }
+        if !regex_match_single_atom(pat, p_start, atom_end, text[t_pos]) {
+            return .None
+        }
+        return regex_match_sub(pat, rest_start, p_end, text, t_pos + 1, mut steps)
+    }
+    let avail = text.len() - t_pos
+    let max_count = if max_rep < avail { max_rep } else { avail }
+    let matched_count: u64 = 0
+    while matched_count < max_count && regex_match_single_atom(pat, p_start, atom_end, text[t_pos + matched_count]) {
+        matched_count += 1
+    }
+    if matched_count < min_rep {
+        return .None
+    }
+    if lazy {
+        for cnt in min_rep..=matched_count {
+            if regex_match_sub(pat, rest_start, p_end, text, t_pos + cnt, mut steps) is .Some(done) {
+                return .Some(done)
+            }
+        }
+        return .None
+    }
+    let cnt = matched_count
+    loop {
+        if regex_match_sub(pat, rest_start, p_end, text, t_pos + cnt, mut steps) is .Some(done) {
+            return .Some(done)
+        }
+        if cnt == min_rep {
+            break
+        }
+        cnt -= 1
+    }
+    .None
+}
+
+priv fn regex_match_single_atom(pat: [u8], p_start: u64, atom_end: u64, ch: u8) -> bool {
+    let b = pat[p_start]
+    if b == '.' {
+        return ch != '\n'
+    }
+    if b == '[' {
+        let r = match_char_class(pat, p_start, ch)
+        return r.0
+    }
+    if b == '\\' && p_start + 1 < atom_end {
+        return ch == pat[p_start + 1]
+    }
+    ch == b
+}
+
+/// Searches `filename` for the earliest start offset matching Emacs-style `pattern`.
+pub fn match_handler_regex(pattern: str, filename: str) -> Option<u64> {
+    let pat: [u8] = pattern
+    let text: [u8] = filename
+    let pn = pat.len()
+    let tn = text.len()
+    if pn == 0 {
+        return .Some(0)
+    }
+    // Only cap `limit = 1` for buffer-start anchor `\`` (NOT multiline `^`, which can match after `\n`!).
+    let anchored_start = (pn >= 2 && pat[0] == '\\' && pat[1] == '`')
+        && (find_top_level_alt(pat, 0, pn) is .None)
+    let limit = if anchored_start { 1 } else { tn + 1 }
+    for start in 0..limit {
+        let steps: u64 = 0
+        if regex_match_sub(pat, 0, pn, text, start, mut steps) is .Some(_) {
+            return .Some(start)
+        }
+    }
+    .None
+}
+
+/// Matches a `FileHandlerEntry` against `filename` and returns its match start offset
+/// (1:1 with GNU Emacs `fast_string_match` in `Ffind_file_name_handler`).
+priv fn match_entry_pos(kind: HandlerPatternKind, pattern: str, filename: str) -> Option<u64> {
+    let raw: [u8] = filename
+    match kind {
+        .QuotedNonSpecial => if is_quoted_non_special_bytes(raw) { .Some(0) } else { .None },
+        .Tramp => if match_tramp_bytes(raw) { .Some(0) } else { .None },
+        .JkaCompr => match_jka_compr_pos(raw),
+        .Prefix => {
+            let p: [u8] = pattern
+            if bytes_starts_with(raw, p) { .Some(0) } else { .None }
+        },
+        .Suffix => {
+            let s: [u8] = pattern
+            if bytes_ends_with(raw, s) { .Some(raw.len() - s.len()) } else { .None }
+        },
+        .Exact => {
+            let e: [u8] = pattern
+            if bytes_equal(raw, e) { .Some(0) } else { .None }
+        },
+        .Substring => {
+            let sub: [u8] = pattern
+            bytes_find_sub(raw, sub)
+        },
+        .Regex => match_handler_regex(pattern, filename),
+    }
+}
+
+/// Allowlist of Emacs regex backslash escapes that always denote a single literal byte.
+priv fn is_literal_safe_escape(b: u8) -> bool {
+    b == '.' || b == '*' || b == '+' || b == '?'
+        || b == '[' || b == ']' || b == '^' || b == '$'
+        || b == '\\' || b == '/' || b == ':' || b == '-'
+}
+
+/// Auto-classifies a simple Emacs regex pattern into a fast `HandlerPatternKind` when possible.
+/// Only folds buffer anchors `\`` / `\'` (never multiline `^` / `$`) and only unescapes bytes
+/// in `is_literal_safe_escape`.
+priv fn classify_pattern(pattern: str) -> (HandlerPatternKind, str) {
+    if pattern == r"\`/:" {
+        return (.QuotedNonSpecial, pattern.clone())
+    }
+    let raw: [u8] = pattern
+    let n = raw.len()
+    if n == 0 {
+        return (.Prefix, "")
+    }
+    let start_anchored = false
+    let end_anchored = false
+    let lo: u64 = 0
+    let hi: u64 = n
+    if n >= 2 && raw[0] == '\\' && raw[1] == '`' {
+        start_anchored = true
+        lo = 2
+    }
+    if hi >= lo + 2 && raw[hi - 2] == '\\' && raw[hi - 1] == '\'' {
+        let bs: u64 = 0
+        let k = hi - 1
+        while k > lo && raw[k - 1] == '\\' {
+            bs += 1
+            k -= 1
+        }
+        if (bs & 1) == 1 {
+            end_anchored = true
+            hi -= 2
+        }
+    }
+    // Check if `raw[lo..hi]` is purely literal (allowing ONLY literal-safe escapes).
+    let lit = std.bytes.Bytes.with_capacity(hi - lo)
+    lit.reserve(hi - lo)
+    let pure_literal = true
+    let i = lo
+    while i < hi {
+        let c = raw[i]
+        if c == '\\' {
+            if i + 1 >= hi || !is_literal_safe_escape(raw[i + 1]) {
+                pure_literal = false
+                break
+            }
+            lit.push_byte(raw[i + 1])
+            i += 2
+        } else if c == '.' || c == '*' || c == '+' || c == '?' || c == '[' || c == ']' || c == '^' || c == '$' {
+            pure_literal = false
+            break
+        } else {
+            lit.push_byte(c)
+            i += 1
+        }
+    }
+    if !pure_literal {
+        return (.Regex, pattern.clone())
+    }
+    let lit_str = std.bytes.Bytes.into_str(move lit) ?? pattern.clone()
+    if start_anchored && end_anchored {
+        (.Exact, lit_str)
+    } else if start_anchored {
+        (.Prefix, lit_str)
+    } else if end_anchored {
+        (.Suffix, lit_str)
+    } else {
+        (.Substring, lit_str)
+    }
+}
+
+// =========================================================================
+// FileHandlerRegistry Implementation
+// =========================================================================
+
+pub fn FileHandlerRegistry.new() -> FileHandlerRegistry {
+    FileHandlerRegistry {
+        entries: Vec.with_capacity(8),
+        inhibit_handlers: Vec.with_capacity(4),
+        has_inhibit_operation: false,
+        inhibit_operation: "",
+        file_name_inhibit_operations: Vec.with_capacity(4),
+        inhibit_stack: Vec.with_capacity(8),
+        dispatch_depth: 0,
+        max_dispatch_depth: MAX_DISPATCH_DEPTH,
+        epoch: 1,
+        all_fast_entries: true,
+        has_quoted: false,
+        has_tramp: false,
+        has_jka: false,
+        has_other_fast: false,
+        miss_hashes: Vec.filled(MISS_CACHE_SLOTS, 0u64),
+        miss_epochs: Vec.filled(MISS_CACHE_SLOTS, 0u64),
+        miss_paths: Vec.filled(MISS_CACHE_SLOTS, ""),
+        miss_ops: Vec.filled(MISS_CACHE_SLOTS, ""),
+        cache_hits: 0,
+    }
+}
+
+/// Creates a registry pre-populated with GNU Emacs 32's default `file-name-handler-alist`
+/// order: `jka-compr-handler` (restricted to its exact GNU Emacs 32 `'operations` list),
+/// `tramp-file-name-handler`, and `file-name-non-special` (`/:`).
+pub fn FileHandlerRegistry.default_emacs() -> FileHandlerRegistry {
+    let reg = FileHandlerRegistry.new()
+    let jka_ops: Vec<str> = Vec.with_capacity(5)
+    jka_ops.push("byte-compiler-base-file-name")
+    jka_ops.push("write-region")
+    jka_ops.push("insert-file-contents")
+    jka_ops.push("file-local-copy")
+    jka_ops.push("load")
+    reg.append_entry(r"\.(?:gz|zst|bz2|xz|tgz|svgz|Z)\'", .JkaCompr, HANDLER_JKA_COMPR, move jka_ops)
+    reg.append_entry(r"\`/\(?:-|[:alnum:]\{2,\}\):.*:", .Tramp, HANDLER_TRAMP, Vec.new())
+    reg.append_entry(r"\`/:", .QuotedNonSpecial, HANDLER_NON_SPECIAL, Vec.new())
+    reg
+}
+
+priv fn recompute_fast_flags(mut reg: FileHandlerRegistry) {
+    reg.epoch += 1
+    let all_fast = true
+    let has_q = false
+    let has_t = false
+    let has_j = false
+    let has_o = false
+    for i in 0..reg.entries.len() {
+        match reg.entries[i].kind {
+            .QuotedNonSpecial => { has_q = true },
+            .Tramp => { has_t = true },
+            .JkaCompr => { has_j = true },
+            .Prefix | .Suffix => { has_o = true },
+            .Exact | .Substring | .Regex => { all_fast = false },
+        }
+    }
+    reg.all_fast_entries = all_fast
+    reg.has_quoted = has_q
+    reg.has_tramp = has_t
+    reg.has_jka = has_j
+    reg.has_other_fast = has_o
+}
+
+/// Prepends an entry to the front of `file-name-handler-alist` (matching Emacs `(push ... file-name-handler-alist)`).
+pub fn FileHandlerRegistry.register_with_ops(
+    mut reg: FileHandlerRegistry,
+    pattern: str,
+    kind: HandlerPatternKind,
+    handler: str,
+    move operations: Vec<str>
+) {
+    let old = std.mem.replace(mut reg.entries, Vec.with_capacity(reg.entries.len() + 1))
+    reg.entries.push(FileHandlerEntry {
+        pattern: pattern.clone(),
+        kind: kind,
+        handler: handler.clone(),
+        operations: move operations,
+    })
+    for e in move old {
+        reg.entries.push(move e)
+    }
+    recompute_fast_flags(mut reg)
+}
+
+pub fn FileHandlerRegistry.register(
+    mut reg: FileHandlerRegistry,
+    pattern: str,
+    kind: HandlerPatternKind,
+    handler: str
+) {
+    reg.register_with_ops(pattern, kind, handler, Vec.new())
+}
+
+/// Prepends an Emacs regex pattern entry, automatically optimizing prefix/suffix/exact/literal patterns.
+pub fn FileHandlerRegistry.register_pattern(mut reg: FileHandlerRegistry, pattern: str, handler: str) {
+    let pair = classify_pattern(pattern)
+    reg.register_with_ops(pair.1, pair.0, handler, Vec.new())
+}
+
+pub fn FileHandlerRegistry.register_pattern_with_ops(
+    mut reg: FileHandlerRegistry,
+    pattern: str,
+    handler: str,
+    move operations: Vec<str>
+) {
+    let pair = classify_pattern(pattern)
+    reg.register_with_ops(pair.1, pair.0, handler, move operations)
+}
+
+/// Appends an entry to the back of `file-name-handler-alist`.
+pub fn FileHandlerRegistry.append_entry(
+    mut reg: FileHandlerRegistry,
+    pattern: str,
+    kind: HandlerPatternKind,
+    handler: str,
+    move operations: Vec<str>
+) {
+    reg.entries.push(FileHandlerEntry {
+        pattern: pattern.clone(),
+        kind: kind,
+        handler: handler.clone(),
+        operations: move operations,
+    })
+    recompute_fast_flags(mut reg)
+}
+
+/// Removes all entries matching `handler`.
+pub fn FileHandlerRegistry.unregister(mut reg: FileHandlerRegistry, handler: str) {
+    let old = std.mem.replace(mut reg.entries, Vec.with_capacity(reg.entries.len()))
+    for e in move old {
+        if e.handler != handler {
+            reg.entries.push(move e)
+        }
+    }
+    recompute_fast_flags(mut reg)
+}
+
+pub fn FileHandlerRegistry.clear(mut reg: FileHandlerRegistry) {
+    reg.entries.clear()
+    recompute_fast_flags(mut reg)
+}
+
+/// Sets `inhibit-file-name-handlers` and `inhibit-file-name-operation` directly.
+pub fn FileHandlerRegistry.set_inhibit(
+    mut reg: FileHandlerRegistry,
+    move handlers: Vec<str>,
+    operation: Option<str>
+) {
+    reg.inhibit_handlers = handlers
+    match operation {
+        .Some(op) => {
+            reg.has_inhibit_operation = true
+            reg.inhibit_operation = op.clone()
+        },
+        .None => {
+            reg.has_inhibit_operation = false
+            reg.inhibit_operation = ""
+        },
+    }
+}
+
+/// Pushes an inhibit frame following the exact GNU Emacs handler re-entrancy idiom:
+/// ```elisp
+/// (let ((inhibit-file-name-handlers
+///        (cons handler (and (eq inhibit-file-name-operation op) inhibit-file-name-handlers)))
+///       (inhibit-file-name-operation op))
+///   ...)
+/// ```
+pub fn FileHandlerRegistry.push_inhibit(mut reg: FileHandlerRegistry, handler: str, operation: str) {
+    let same_op = reg.has_inhibit_operation && reg.inhibit_operation == operation
+    let next_handlers: Vec<str> = if same_op {
+        let v: Vec<str> = Vec.with_capacity(reg.inhibit_handlers.len() + 1)
+        v.push(handler.clone())
+        for i in 0..reg.inhibit_handlers.len() {
+            v.push(reg.inhibit_handlers[i].clone())
+        }
+        v
+    } else {
+        let v: Vec<str> = Vec.with_capacity(1)
+        v.push(handler.clone())
+        v
+    }
+    let prev_handlers = std.mem.replace(mut reg.inhibit_handlers, move next_handlers)
+    let prev_has_op = reg.has_inhibit_operation
+    let prev_op = std.mem.replace(mut reg.inhibit_operation, operation.clone())
+    reg.has_inhibit_operation = true
+    reg.inhibit_stack.push(InhibitFrame {
+        prev_handlers: prev_handlers,
+        prev_has_operation: prev_has_op,
+        prev_operation: prev_op,
+    })
+}
+
+/// Restores the previous `inhibit-file-name-handlers` and `inhibit-file-name-operation` frame.
+pub fn FileHandlerRegistry.pop_inhibit(mut reg: FileHandlerRegistry) {
+    match try reg.inhibit_stack.pop() {
+        .Ok(frame) => {
+            let InhibitFrame { prev_handlers, prev_has_operation, prev_operation } = move frame
+            reg.inhibit_handlers = prev_handlers
+            reg.has_inhibit_operation = prev_has_operation
+            reg.inhibit_operation = prev_operation
+        },
+        .Err(_) => {
+            reg.inhibit_handlers.clear()
+            reg.has_inhibit_operation = false
+            reg.inhibit_operation = ""
+        },
+    }
+}
+
+/// Internal helper: adds `operation` to the registry's global per-operation bypass list
+/// (bypasses ALL handlers for that operation regardless of `inhibit-file-name-handlers`).
+pub fn FileHandlerRegistry.inhibit_operation_globally(mut reg: FileHandlerRegistry, operation: str) {
+    if !str_vec_contains(reg.file_name_inhibit_operations, operation) {
+        reg.file_name_inhibit_operations.push(operation.clone())
+    }
+}
+
+pub fn FileHandlerRegistry.clear_global_inhibit_operations(mut reg: FileHandlerRegistry) {
+    reg.file_name_inhibit_operations.clear()
+}
+
+/// Returns `true` if `handler` is inhibited for `operation` under the active inhibit variables.
+pub fn FileHandlerRegistry.is_handler_inhibited(
+    reg: FileHandlerRegistry,
+    handler: str,
+    operation: str
+) -> bool {
+    if str_vec_contains(reg.file_name_inhibit_operations, operation) {
+        return true
+    }
+    reg.has_inhibit_operation
+        && reg.inhibit_operation == operation
+        && str_vec_contains(reg.inhibit_handlers, handler)
+}
+
+/// O(1) zero-allocation fast-reject test when `reg` only contains the built-in fast entry kinds
+/// (`QuotedNonSpecial`, `Tramp`, `JkaCompr`). Returns `true` if `filename` is guaranteed to miss
+/// every handler in `reg`.
+priv fn fast_local_miss(reg: FileHandlerRegistry, filename: str) -> bool {
+    if !reg.all_fast_entries || reg.has_other_fast {
+        return false
+    }
+    let raw: [u8] = filename
+    if reg.has_quoted && is_quoted_non_special_bytes(raw) {
+        return false
+    }
+    if reg.has_tramp && match_tramp_bytes(raw) {
+        return false
+    }
+    if reg.has_jka && (match_jka_compr_pos(raw) is .Some(_)) {
+        return false
+    }
+    true
+}
+
+/// Read-only core scan matching GNU Emacs 32 `Ffind_file_name_handler` (`emacs/src/fileio.c:383-427`):
+/// - Honors `inhibit-file-name-operation`, `inhibit-file-name-handlers`, and the internal
+///   global-bypass operation list (`file_name_inhibit_operations`).
+/// - Honors each entry's `operations` list (empty = all operations).
+/// - Picks the uninhibited matching handler with the GREATEST `match_pos` (strictly `>`, ties keep
+///   earlier entry in `file-name-handler-alist`).
+pub fn FileHandlerRegistry.find_file_name_handler_readonly(
+    reg: FileHandlerRegistry,
+    filename: str,
+    operation: str
+) -> Option<str> {
+    if reg.entries.is_empty() || str_vec_contains(reg.file_name_inhibit_operations, operation) {
+        return .None
+    }
+    if fast_local_miss(reg, filename) {
+        return .None
+    }
+    let check_inhibit = reg.has_inhibit_operation
+        && reg.inhibit_operation == operation
+        && !reg.inhibit_handlers.is_empty()
+    let best_pos: i64 = -1
+    let best_idx: u64 = std.u64.MAX
+    for i in 0..reg.entries.len() {
+        if !reg.entries[i].operations.is_empty() && !str_vec_contains(reg.entries[i].operations, operation) {
+            continue
+        }
+        if match_entry_pos(reg.entries[i].kind, reg.entries[i].pattern, filename) is .Some(mpos) {
+            let mp = mpos.to_i64()
+            if mp > best_pos {
+                if !check_inhibit || !str_vec_contains(reg.inhibit_handlers, reg.entries[i].handler) {
+                    best_pos = mp
+                    best_idx = i
+                }
+            }
+        }
+    }
+    if best_idx == std.u64.MAX {
+        .None
+    } else {
+        .Some(reg.entries[best_idx].handler.clone())
+    }
+}
+
+/// Mutable `find-file-name-handler` with O(1) fast-reject for built-in local paths AND
+/// a collision-free 64-slot direct-mapped miss-cache for custom regex registries.
+pub fn FileHandlerRegistry.find_file_name_handler(
+    mut reg: FileHandlerRegistry,
+    filename: str,
+    operation: str
+) -> Option<str> {
+    if reg.entries.is_empty() || str_vec_contains(reg.file_name_inhibit_operations, operation) {
+        return .None
+    }
+    // Zero-alloc O(1) fast-path for standard Emacs handler sets (TRAMP + jka-compr + `/:`).
+    if fast_local_miss(reg, filename) {
+        return .None
+    }
+    let use_cache = (!reg.all_fast_entries || reg.has_other_fast) && !reg.has_inhibit_operation
+    let h: u64 = 0
+    let slot: u64 = 0
+    if use_cache {
+        let fb: [u8] = filename
+        let ob: [u8] = operation
+        h = fnv1a_pair(fb, ob)
+        slot = h & MISS_CACHE_MASK
+        if reg.miss_hashes[slot] == h
+            && reg.miss_epochs[slot] == reg.epoch
+            && reg.miss_paths[slot] == filename
+            && reg.miss_ops[slot] == operation
+        {
+            reg.cache_hits += 1
+            return .None
+        }
+    }
+    let found = reg.find_file_name_handler_readonly(filename, operation)
+    if found is .None && use_cache {
+        reg.miss_hashes[slot] = h
+        reg.miss_epochs[slot] = reg.epoch
+        reg.miss_paths[slot] = filename.clone()
+        reg.miss_ops[slot] = operation.clone()
+    }
+    found
+}
+
+/// Enters a handler dispatch frame, rejecting runaway recursion if a buggy handler omits
+/// `inhibit-file-name-operation`.
+pub fn FileHandlerRegistry.enter_dispatch(
+    mut reg: FileHandlerRegistry,
+    filename: str,
+    operation: str
+) -> Result<(), HandlerError> {
+    if reg.dispatch_depth >= reg.max_dispatch_depth {
+        return .Err(.RecursionLimit {
+            filename: filename.clone(),
+            operation: operation.clone(),
+            depth: reg.dispatch_depth,
+        })
+    }
+    reg.dispatch_depth += 1
+    .Ok(())
+}
+
+pub fn FileHandlerRegistry.leave_dispatch(mut reg: FileHandlerRegistry) {
+    if reg.dispatch_depth > 0 {
+        reg.dispatch_depth -= 1
+    }
+}
+
+/// Dispatches `operation` on `filename` through `reg`:
+/// - Calls `on_handler(mut reg, handler_name)` if a handler matches (with recursion-depth guard).
+/// - Calls `on_primitive(mut reg)` if no handler matches.
+pub fn dispatch_file_op<R>(
+    mut reg: FileHandlerRegistry,
+    filename: str,
+    operation: str,
+    on_handler: (mut FileHandlerRegistry, str) -> Result<R, HandlerError>,
+    on_primitive: (mut FileHandlerRegistry) -> Result<R, HandlerError>
+) -> Result<R, HandlerError> {
+    if reg.find_file_name_handler(filename, operation) is .Some(handler) {
+        match reg.enter_dispatch(filename, operation) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(e),
+        }
+        let res = on_handler(mut reg, handler)
+        reg.leave_dispatch()
+        res
+    } else {
+        on_primitive(mut reg)
+    }
+}
+
+// =========================================================================
+// File-Name Quoting (`/:`) — 1:1 with GNU Emacs `files.el`
+// =========================================================================
+
+/// 1:1 GNU Emacs `(file-name-quoted-p NAME &optional TOP)`:
+/// When `top` is `false` and `path` is a TRAMP remote path, checks the local part of `path`.
+pub fn file_name_quoted_p_ext(path: str, top: bool) -> bool {
+    if top {
+        is_quoted_non_special_bytes(path)
+    } else {
+        let loc = file_local_name(path)
+        is_quoted_non_special_bytes(loc)
+    }
+}
+
+pub fn file_name_quoted_p(path: str) -> bool {
+    file_name_quoted_p_ext(path, false)
+}
+
+/// 1:1 GNU Emacs `(file-name-quote NAME &optional TOP)`:
+/// When `top` is `false` and `path` is remote, quotes the local part of `path`.
+pub fn file_name_quote_ext(path: str, top: bool) -> str {
+    if file_name_quoted_p_ext(path, top) {
+        return path.clone()
+    }
+    if !top {
+        if file_remote_p(path, .All) is .Some(prefix) {
+            let loc = file_local_name(path)
+            return "${prefix}/:${loc}"
+        }
+    }
+    "/:${path}"
+}
+
+pub fn file_name_quote(path: str) -> str {
+    file_name_quote_ext(path, false)
+}
+
+/// 1:1 GNU Emacs `(file-name-unquote NAME &optional TOP)`:
+/// Removes `/:` from `path` (or from its remote local part when `!top`), turning `"/:"` into `"/"`.
+pub fn file_name_unquote_ext(path: str, top: bool) -> str {
+    if top {
+        if !is_quoted_non_special_bytes(path) {
+            return path.clone()
+        }
+        if path.len() == 2 {
+            return "/"
+        }
+        let tail: view str = path[2..]
+        return tail.to_owned()
+    }
+    let loc = file_local_name(path)
+    let unq_loc: str = if is_quoted_non_special_bytes(loc) {
+        if loc.len() == 2 {
+            "/"
+        } else {
+            let tail: view str = loc[2..]
+            tail.to_owned()
+        }
+    } else {
+        loc
+    }
+    if file_remote_p(path, .All) is .Some(prefix) {
+        "${prefix}${unq_loc}"
+    } else {
+        unq_loc
+    }
+}
+
+pub fn file_name_unquote(path: str) -> str {
+    file_name_unquote_ext(path, false)
+}
+
+// =========================================================================
+// TRAMP Syntax Parser — 1:1 with GNU Emacs `tramp.el`
+// Syntax: `/[hop1|hop2|]method:[user[%domain]@][host[#port]]:localname`
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct TrampHop {
+    pub method: str
+    pub user: str
+    pub domain: str
+    pub host: str
+    pub port: str
+}
+
+@derive(Eq, Show)
+pub struct TrampFileName {
+    pub method: str
+    pub user: str
+    pub domain: str
+    pub host: str
+    pub port: str
+    pub localname: str
+    pub hop: str
+    pub hops: Vec<TrampHop>
+}
+
+@derive(Copy, Eq, Show)
+pub enum RemoteIdPart {
+    All
+    Method
+    User
+    Host
+    Localname
+    Hop
+}
+
+/// Fast O(1)-prefix predicate matching GNU Emacs `tramp-tramp-file-p`.
+pub fn is_tramp_file_name(path: str) -> bool {
+    let raw: [u8] = path
+    match_tramp_bytes(raw)
+}
+
+/// Parses one TRAMP hop segment `method:[user[%domain]@][host[#port]]` (without leading `/` or trailing `:`/`|`).
+priv fn parse_tramp_segment(seg: str) -> Option<TrampHop> {
+    let raw: [u8] = seg
+    let n = raw.len()
+    if !validate_tramp_segment_bytes(raw, 0, n) {
+        return .None
+    }
+    let colon = std.bytes.find_byte(raw, 0, n, ':')
+    let method_v: view str = seg[..colon]
+    let method = method_v.to_owned()
+    let rest_start = colon + 1
+
+    // Split optional `user[%domain]@` from `host[#port]` using the LAST `@` (allows `@` in user).
+    let at_pos = n
+    let scan = n
+    while scan > rest_start {
+        scan -= 1
+        if raw[scan] == '@' {
+            at_pos = scan
+            break
+        }
+    }
+
+    let user: str = ""
+    let domain: str = ""
+    let host_start = rest_start
+    if at_pos < n {
+        let user_end = at_pos
+        // Split optional `%domain` in user (already validated non-empty on both sides).
+        let pct = std.bytes.find_byte(raw, rest_start, user_end, '%')
+        if pct < user_end {
+            let u_v: view str = seg[rest_start..pct]
+            let d_v: view str = seg[pct + 1..user_end]
+            user = u_v.to_owned()
+            domain = d_v.to_owned()
+        } else {
+            let u_v: view str = seg[rest_start..user_end]
+            user = u_v.to_owned()
+        }
+        host_start = at_pos + 1
+    }
+
+    // Parse `[ipv6]#port` or `host#port` (already validated by `validate_tramp_segment_bytes`).
+    let host: str = ""
+    let port: str = ""
+    if host_start < n {
+        if raw[host_start] == '[' {
+            let rb = std.bytes.find_byte(raw, host_start + 1, n, ']')
+            let h_v: view str = seg[host_start + 1..rb]
+            host = h_v.to_owned()
+            if rb + 1 < n {
+                let p_v: view str = seg[rb + 2..n]
+                port = p_v.to_owned()
+            }
+        } else {
+            let hash = std.bytes.find_byte(raw, host_start, n, '#')
+            if hash < n {
+                let h_v: view str = seg[host_start..hash]
+                let p_v: view str = seg[hash + 1..n]
+                host = h_v.to_owned()
+                port = p_v.to_owned()
+            } else {
+                let h_v: view str = seg[host_start..n]
+                host = h_v.to_owned()
+            }
+        }
+    }
+
+    .Some(TrampHop {
+        method: move method,
+        user: move user,
+        domain: move domain,
+        host: move host,
+        port: move port,
+    })
+}
+
+/// Dissects a TRAMP filename (`tramp-dissect-file-name NAME t`, i.e. raw components without defaults).
+/// Supports multi-hop (`|`), `user%domain`, IPv6 `[::1]`, and `#port`.
+pub fn tramp_dissect_file_name(path: str) -> Result<TrampFileName, HandlerError> {
+    let raw: [u8] = path
+    if !match_tramp_bytes(raw) {
+        return .Err(.InvalidTrampPath { path: path.clone() })
+    }
+    let n = raw.len()
+    // Locate the closing `:` that separates the final hop's host from `localname`, tracking `|` boundaries.
+    let seg_starts: Vec<u64> = Vec.with_capacity(4)
+    let seg_ends: Vec<u64> = Vec.with_capacity(4)
+    seg_starts.reserve(4)
+    seg_ends.reserve(4)
+    let cur_start: u64 = 1
+    let in_brackets = false
+    let seen_method_colon = false
+    let local_colon: u64 = n
+    let i: u64 = 1
+    while i < n {
+        let c = raw[i]
+        if c == '[' {
+            in_brackets = true
+        } else if c == ']' {
+            in_brackets = false
+        } else if c == '/' && !in_brackets {
+            return .Err(.InvalidTrampPath { path: path.clone() })
+        } else if c == ':' && !in_brackets {
+            if !seen_method_colon {
+                seen_method_colon = true
+            } else {
+                seg_starts.push(cur_start)
+                seg_ends.push(i)
+                local_colon = i
+                break
+            }
+        } else if c == '|' && !in_brackets {
+            if !seen_method_colon {
+                return .Err(.InvalidTrampPath { path: path.clone() })
+            }
+            seg_starts.push(cur_start)
+            seg_ends.push(i)
+            cur_start = i + 1
+            seen_method_colon = false
+        }
+        i += 1
+    }
+    if local_colon >= n || seg_starts.is_empty() {
+        return .Err(.InvalidTrampPath { path: path.clone() })
+    }
+
+    let num_segs = seg_starts.len()
+    let hops: Vec<TrampHop> = Vec.with_capacity(if num_segs > 1 { num_segs - 1 } else { 0 })
+    for k in 0..(num_segs - 1) {
+        let seg_v: view str = path[seg_starts[k]..seg_ends[k]]
+        let .Some(parsed) = parse_tramp_segment(seg_v.to_owned()) else {
+            return .Err(.InvalidTrampPath { path: path.clone() })
+        }
+        hops.push(move parsed)
+    }
+
+    let last_k = num_segs - 1
+    let last_seg_v: view str = path[seg_starts[last_k]..seg_ends[last_k]]
+    let .Some(final_hop) = parse_tramp_segment(last_seg_v.to_owned()) else {
+        return .Err(.InvalidTrampPath { path: path.clone() })
+    }
+    let TrampHop { method, user, domain, host, port } = move final_hop
+
+    let hop_str: str = if num_segs > 1 {
+        // Exact Emacs `tramp-file-name-hop`: everything between leading `/` and final hop, including trailing `|`!
+        let h_end = seg_starts[last_k]
+        let hv: view str = path[1..h_end]
+        hv.to_owned()
+    } else {
+        ""
+    }
+    let loc_v: view str = path[local_colon + 1..n]
+    let localname = loc_v.to_owned()
+
+    .Ok(TrampFileName {
+        method: move method,
+        user: move user,
+        domain: move domain,
+        host: move host,
+        port: move port,
+        localname: move localname,
+        hop: move hop_str,
+        hops: move hops,
+    })
+}
+
+pub struct TrampDefaults {
+    pub method: str
+    pub user: str
+    pub host: str
+}
+
+/// Dissects a TRAMP filename and fills empty `method`/`user`/`host` using defaults
+/// (matching `(tramp-dissect-file-name NAME nil)`).
+pub fn tramp_dissect_with_defaults(
+    path: str,
+    defaults: TrampDefaults
+) -> Result<TrampFileName, HandlerError> {
+    let v = match tramp_dissect_file_name(path) {
+        .Ok(parsed) => parsed,
+        .Err(e) => return .Err(e),
+    }
+    if v.method == "-" || v.method.is_empty() {
+        v.method = if defaults.method.is_empty() { "scp" } else { defaults.method.clone() }
+    }
+    if v.user.is_empty() {
+        if v.method == "sudo" || v.method == "su" || v.method == "doas" || v.method == "sudoedit" {
+            v.user = "root"
+        } else if !defaults.user.is_empty() {
+            v.user = defaults.user.clone()
+        }
+    }
+    if v.host.is_empty() {
+        if !v.hops.is_empty() {
+            let last_h = v.hops.len() - 1
+            if !v.hops[last_h].host.is_empty() {
+                v.host = v.hops[last_h].host.clone()
+            } else {
+                v.host = if defaults.host.is_empty() { "localhost" } else { defaults.host.clone() }
+            }
+        } else {
+            v.host = if defaults.host.is_empty() { "localhost" } else { defaults.host.clone() }
+        }
+    }
+    .Ok(v)
+}
+
+/// Formats `user` + optional `%domain` (1:1 with `tramp-file-name-user-domain`).
+pub fn tramp_user_domain(v: TrampFileName) -> str {
+    if v.domain.is_empty() {
+        v.user.clone()
+    } else {
+        "${v.user}%${v.domain}"
+    }
+}
+
+/// Formats `host` (bracketing IPv6 when it contains `:`) + optional `#port`
+/// (1:1 with `tramp-file-name-host-port`).
+pub fn tramp_host_port(v: TrampFileName) -> str {
+    let hb: [u8] = v.host
+    let is_ipv6 = std.bytes.find_byte(hb, 0, hb.len(), ':') < hb.len()
+    let base_host = if is_ipv6 { "[${v.host}]" } else { v.host.clone() }
+    if v.port.is_empty() {
+        base_host
+    } else {
+        "${base_host}#${v.port}"
+    }
+}
+
+/// Reconstructs a TRAMP filename from `TrampFileName` (1:1 with `tramp-make-tramp-file-name`).
+pub fn tramp_make_file_name(v: TrampFileName, include_localname: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(64 + v.localname.len())
+    out.push_byte('/')
+    if !v.hop.is_empty() {
+        out.push_str(v.hop)
+    }
+    out.push_str(v.method)
+    out.push_byte(':')
+    if !v.user.is_empty() {
+        out.push_str(v.user)
+        if !v.domain.is_empty() {
+            out.push_byte('%')
+            out.push_str(v.domain)
+        }
+        out.push_byte('@')
+    }
+    if !v.host.is_empty() {
+        let hb: [u8] = v.host
+        let is_ipv6 = std.bytes.find_byte(hb, 0, hb.len(), ':') < hb.len()
+        if is_ipv6 {
+            out.push_byte('[')
+            out.push_str(v.host)
+            out.push_byte(']')
+        } else {
+            out.push_str(v.host)
+        }
+    }
+    if !v.port.is_empty() {
+        out.push_byte('#')
+        out.push_str(v.port)
+    }
+    out.push_byte(':')
+    if include_localname {
+        out.push_str(v.localname)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// 1:1 GNU Emacs `file-remote-p` with explicit TRAMP defaults (`default_method`, `default_user`, `default_host`).
+pub fn file_remote_p_with_defaults(
+    path: str,
+    part: RemoteIdPart,
+    default_method: str,
+    default_user: str,
+    default_host: str
+) -> Option<str> {
+    let parsed = match tramp_dissect_with_defaults(path, TrampDefaults { method: default_method.clone(), user: default_user.clone(), host: default_host.clone() }) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    match part {
+        .All => .Some(tramp_make_file_name(parsed, false)),
+        .Method => .Some(parsed.method.clone()),
+        .User => {
+            if parsed.user.is_empty() {
+                .None
+            } else {
+                .Some(tramp_user_domain(parsed))
+            }
+        },
+        .Host => {
+            if parsed.host.is_empty() {
+                .None
+            } else {
+                .Some(tramp_host_port(parsed))
+            }
+        },
+        .Localname => .Some(parsed.localname.clone()),
+        .Hop => {
+            if parsed.hop.is_empty() {
+                .None
+            } else {
+                .Some(parsed.hop.clone())
+            }
+        },
+    }
+}
+
+/// 1:1 GNU Emacs `file-remote-p`: returns `.None` for local/relative/quoted paths, or the
+/// requested remote identification component (`All`, `Method`, `User`, `Host`, `Localname`, `Hop`),
+/// expanding GNU Emacs 32 TRAMP defaults (`sudo::` -> user `"root"`, host -> `"localhost"`;
+/// `-:` -> default method `"scp"`).
+pub fn file_remote_p(path: str, part: RemoteIdPart) -> Option<str> {
+    file_remote_p_with_defaults(path, part, "scp", "", "localhost")
+}
+
+/// Host-aware `file-remote-p` using `os_layer.sys.system_name()` as the default TRAMP host
+/// (1:1 with GNU Emacs `system-name` expansion for `/sudo::/...`).
+pub fn file_remote_p_host(path: str, part: RemoteIdPart) -> Option<str> needs { std.sys.Env } {
+    file_remote_p_with_defaults(path, part, "scp", "", os_layer.sys.system_name())
+}
+
+/// 1:1 GNU Emacs `file-local-name`: returns the remote localname component if `path` is remote,
+/// or `path` unchanged if local.
+pub fn file_local_name(path: str) -> str {
+    if file_remote_p(path, .Localname) is .Some(loc) {
+        loc
+    } else {
+        path.clone()
+    }
+}
+
+// =========================================================================
+// `jka-compr` Compressed File Handler (`.gz` & `.zst`) with Atomic Write Safety
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CompressionFormat {
+    None
+    Gzip
+    Zstd
+}
+
+/// Detects the native compression format for `path` (ignoring Emacs numbered version suffix `.~N~`).
+pub fn jka_compr_detect_format(path: str) -> CompressionFormat {
+    let raw: [u8] = path
+    let n = sans_versions_len(raw)
+    if n < 2 {
+        return .None
+    }
+    let trimmed = raw[..n]
+    let last = trimmed[n - 1]
+    if last == 'z' {
+        if bytes_ends_with(trimmed, b".gz")
+            || bytes_ends_with(trimmed, b".tgz")
+            || bytes_ends_with(trimmed, b".svgz")
+            || bytes_ends_with(trimmed, b".sifz")
+            || bytes_ends_with(trimmed, b".dz")
+            || bytes_ends_with(trimmed, b".z")
+        {
+            return .Gzip
+        }
+    } else if last == 't' {
+        if bytes_ends_with(trimmed, b".zst") || bytes_ends_with(trimmed, b".tzst") {
+            return .Zstd
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `path` matches a `jka-compr` compressed filename.
+pub fn jka_compr_is_compressed_path(path: str) -> bool {
+    let raw: [u8] = path
+    match_jka_compr_pos(raw) is .Some(_)
+}
+
+/// Strips compression extension when `strip-extension-flag` is true in `jka-cmpr-hook.el`
+/// (e.g. `foo.el.gz` -> `foo.el`, `foo.txt.zst` -> `foo.txt`, while `archive.tgz` stays `archive.tgz`).
+pub fn jka_compr_strip_extension(path: str) -> str {
+    let raw: [u8] = path
+    let n = sans_versions_len(raw)
+    let trimmed = raw[..n]
+    if bytes_ends_with(trimmed, b".gz") {
+        let base: view str = path[..n - 3]
+        return base.to_owned()
+    }
+    if bytes_ends_with(trimmed, b".z") {
+        let base: view str = path[..n - 2]
+        return base.to_owned()
+    }
+    if bytes_ends_with(trimmed, b".zst") {
+        let base: view str = path[..n - 4]
+        return base.to_owned()
+    }
+    if bytes_ends_with(trimmed, b".bz2") {
+        let base: view str = path[..n - 4]
+        return base.to_owned()
+    }
+    if bytes_ends_with(trimmed, b".xz") {
+        let base: view str = path[..n - 3]
+        return base.to_owned()
+    }
+    if bytes_ends_with(trimmed, b".lz") {
+        let base: view str = path[..n - 3]
+        return base.to_owned()
+    }
+    if bytes_ends_with(trimmed, b".lzma") {
+        let base: view str = path[..n - 5]
+        return base.to_owned()
+    }
+    if bytes_ends_with(trimmed, b".dz") {
+        let base: view str = path[..n - 3]
+        return base.to_owned()
+    }
+    if bytes_ends_with(trimmed, b".Z") {
+        let base: view str = path[..n - 2]
+        return base.to_owned()
+    }
+    path.clone()
+}
+
+/// Checks RFC 1952 gzip (`0x1F 0x8B`) or RFC 8878 zstd (`0x28 0xB5 0x2F 0xFD`) magic bytes.
+pub fn jka_compr_has_magic(data: [u8], fmt: CompressionFormat) -> bool {
+    match fmt {
+        .Gzip => data.len() >= 2 && data[0] == 0x1F && data[1] == 0x8B,
+        .Zstd => data.len() >= 4
+            && data[0] == 0x28
+            && data[1] == 0xB5
+            && data[2] == 0x2F
+            && data[3] == 0xFD,
+        .None => false,
+    }
+}
+
+/// Compresses `data` into `fmt` (`level == 0` selects default level 6; `level > 9` fails cleanly).
+pub fn jka_compr_compress_bytes(
+    data: [u8],
+    fmt: CompressionFormat,
+    level: u8,
+    path: str
+) -> Result<Vec<u8>, HandlerError> {
+    if level > 9 {
+        return .Err(.CompressionFailed {
+            path: path.clone(),
+            reason: "invalid compression level (expected 0..=9)",
+        })
+    }
+    match fmt {
+        .Gzip => {
+            if level == 0 {
+                .Ok(std.compress.gzip.compress(data))
+            } else {
+                .Ok(std.compress.gzip.compress_level(data, level))
+            }
+        },
+        .Zstd => .Ok(std.compress.zstd.compress(data)),
+        .None => .Err(.UnsupportedFormat { path: path.clone() }),
+    }
+}
+
+/// Decompresses `data` according to `fmt` up to `max_out` bytes (0-byte files decode to empty `Vec`).
+pub fn jka_compr_decompress_bytes(
+    data: [u8],
+    fmt: CompressionFormat,
+    max_out: u64,
+    path: str
+) -> Result<Vec<u8>, HandlerError> {
+    if data.len() == 0 {
+        return .Ok(Vec.new())
+    }
+    match fmt {
+        .Gzip => {
+            try {
+                .Ok(std.compress.gzip.decompress(data, max_out)?)
+            } catch {
+                e => .Err(.DecompressionFailed { path: path.clone(), reason: std.text.show(e) }),
+            }
+        },
+        .Zstd => {
+            try {
+                .Ok(std.compress.zstd.decompress(data, max_out)?)
+            } catch {
+                e => .Err(.DecompressionFailed { path: path.clone(), reason: std.text.show(e) }),
+            }
+        },
+        .None => .Err(.UnsupportedFormat { path: path.clone() }),
+    }
+}
+
+/// Transparently reads and decompresses a `.gz` or `.zst` file.
+pub fn jka_compr_read_file(path: str, max_out: u64) -> Result<Vec<u8>, HandlerError> needs { std.sys.Fs } {
+    let raw = match os_layer.fileio.read_file_raw(path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Io(e)),
+    }
+    let fmt = jka_compr_detect_format(path)
+    let eff_fmt = if fmt is .None {
+        if jka_compr_has_magic(raw.view_of(), .Gzip) {
+            CompressionFormat.Gzip
+        } else if jka_compr_has_magic(raw.view_of(), .Zstd) {
+            CompressionFormat.Zstd
+        } else {
+            CompressionFormat.None
+        }
+    } else {
+        fmt
+    }
+    if eff_fmt is .None {
+        return .Ok(raw)
+    }
+    jka_compr_decompress_bytes(raw.view_of(), eff_fmt, max_out, path)
+}
+
+/// Atomically compresses and writes `plain` to `path`:
+/// 1. Compresses FIRST (errors return BEFORE touching disk -> original archive 100% intact!).
+/// 2. Writes compressed payload via `os_layer.fileio.write_file_atomic` (unique sibling temp +
+///    `SyncMode.Stable` `fsync` + optional backup + atomic `rename`, with `errdefer` temp cleanup).
+/// Any compression error, ENOSPC, or mid-write EIO leaves the original archive untouched!
+pub fn jka_compr_write_file_atomic(
+    path: str,
+    plain: [u8],
+    level: u8,
+    make_backup: bool
+) -> Result<(), HandlerError> needs { std.sys.Fs } {
+    let fmt = jka_compr_detect_format(path)
+    if fmt is .None {
+        return .Err(.UnsupportedFormat { path: path.clone() })
+    }
+    let compressed = match jka_compr_compress_bytes(plain, fmt, level, path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match os_layer.fileio.write_file_atomic(path, compressed.view_of(), make_backup) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(.Io(e)),
+    }
+}
+
+/// Atomic compressed write with an injectable encoder callback (for testing compression errors or
+/// mid-stream transport failures: if `encode_fn` returns `.Err`, the original archive on disk is
+/// never touched and 0 temp files are created!).
+pub fn jka_compr_write_file_with_encoder(
+    path: str,
+    plain: [u8],
+    make_backup: bool,
+    encode_fn: [u8] -> Result<Vec<u8>, HandlerError>
+) -> Result<(), HandlerError> needs { std.sys.Fs } {
+    let encoded = match encode_fn(plain) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match os_layer.fileio.write_file_atomic(path, encoded.view_of(), make_backup) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(.Io(e)),
+    }
+}
+
+// =========================================================================
+// High-Level Handler-Aware File Operations (Using Inhibit Discipline 1:1)
+// =========================================================================
+
+/// Reads `path` through `reg` (`file-name-non-special`, `jka-compr-handler`, or direct local read),
+/// properly pushing & popping `inhibit-file-name-handlers` / `inhibit-file-name-operation`.
+pub fn read_file_with_handlers(
+    mut reg: FileHandlerRegistry,
+    path: str
+) -> Result<Vec<u8>, HandlerError> needs { std.sys.Fs } {
+    let op = "insert-file-contents"
+    let .Some(handler) = reg.find_file_name_handler(path, op) else {
+        return match os_layer.fileio.read_file_raw(path) {
+            .Ok(v) => .Ok(v),
+            .Err(e) => .Err(.Io(e)),
+        }
+    }
+    match reg.enter_dispatch(path, op) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(e),
+    }
+    let res = if handler == HANDLER_NON_SPECIAL {
+        let unquoted = file_name_unquote_ext(path, true)
+        reg.push_inhibit(HANDLER_NON_SPECIAL, op)
+        let r = match os_layer.fileio.read_file_raw(unquoted) {
+            .Ok(v) => .Ok(v),
+            .Err(e) => .Err(.Io(e)),
+        }
+        reg.pop_inhibit()
+        r
+    } else if handler == HANDLER_JKA_COMPR {
+        let fmt = jka_compr_detect_format(path)
+        if fmt is .None {
+            .Err(.UnsupportedFormat { path: path.clone() })
+        } else {
+            reg.push_inhibit(HANDLER_JKA_COMPR, op)
+            let raw_res = read_file_with_handlers(mut reg, path)
+            reg.pop_inhibit()
+            match raw_res {
+                .Ok(raw) => jka_compr_decompress_bytes(raw.view_of(), fmt, DEFAULT_MAX_DECOMPRESS_BYTES, path),
+                .Err(e) => .Err(e),
+            }
+        }
+    } else {
+        .Err(.NoHandler { filename: path.clone(), operation: op })
+    }
+    reg.leave_dispatch()
+    res
+}
+
+/// Atomically writes `data` to `path` through `reg` (`file-name-non-special`, `jka-compr-handler`,
+/// or direct local `write_file_atomic`), preserving the original file on any error.
+pub fn write_file_with_handlers(
+    mut reg: FileHandlerRegistry,
+    path: str,
+    data: [u8],
+    make_backup: bool
+) -> Result<(), HandlerError> needs { std.sys.Fs } {
+    let op = "write-region"
+    let .Some(handler) = reg.find_file_name_handler(path, op) else {
+        return match os_layer.fileio.write_file_atomic(path, data, make_backup) {
+            .Ok(()) => .Ok(()),
+            .Err(e) => .Err(.Io(e)),
+        }
+    }
+    match reg.enter_dispatch(path, op) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(e),
+    }
+    let res = if handler == HANDLER_NON_SPECIAL {
+        let unquoted = file_name_unquote_ext(path, true)
+        reg.push_inhibit(HANDLER_NON_SPECIAL, op)
+        let r = match os_layer.fileio.write_file_atomic(unquoted, data, make_backup) {
+            .Ok(()) => .Ok(()),
+            .Err(e) => .Err(.Io(e)),
+        }
+        reg.pop_inhibit()
+        r
+    } else if handler == HANDLER_JKA_COMPR {
+        let fmt = jka_compr_detect_format(path)
+        if fmt is .None {
+            .Err(.UnsupportedFormat { path: path.clone() })
+        } else if jka_compr_has_magic(data, fmt) {
+            // Double-compression guard (1:1 with GNU Emacs `jka-compr-write-region`):
+            // if `data` already starts with the format's magic bytes, pass it through unchanged.
+            reg.push_inhibit(HANDLER_JKA_COMPR, op)
+            let r = write_file_with_handlers(mut reg, path, data, make_backup)
+            reg.pop_inhibit()
+            r
+        } else {
+            match jka_compr_compress_bytes(data, fmt, 0, path) {
+                .Ok(compressed) => {
+                    reg.push_inhibit(HANDLER_JKA_COMPR, op)
+                    let r = write_file_with_handlers(mut reg, path, compressed.view_of(), make_backup)
+                    reg.pop_inhibit()
+                    r
+                },
+                .Err(e) => .Err(e),
+            }
+        }
+    } else {
+        .Err(.NoHandler { filename: path.clone(), operation: op })
+    }
+    reg.leave_dispatch()
+    res
+}
+
+/// Checks `file-exists-p` through `reg` using proper `inhibit-file-name-operation` discipline.
+pub fn file_exists_with_handlers(
+    mut reg: FileHandlerRegistry,
+    path: str
+) -> Result<bool, HandlerError> needs { std.sys.Fs } {
+    let op = "file-exists-p"
+    let .Some(handler) = reg.find_file_name_handler(path, op) else {
+        return .Ok(os_layer.fileio.file_exists(path))
+    }
+    match reg.enter_dispatch(path, op) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(e),
+    }
+    let res = if handler == HANDLER_NON_SPECIAL {
+        let unquoted = file_name_unquote_ext(path, true)
+        reg.push_inhibit(HANDLER_NON_SPECIAL, op)
+        let r = .Ok(os_layer.fileio.file_exists(unquoted))
+        reg.pop_inhibit()
+        r
+    } else if handler == HANDLER_JKA_COMPR {
+        reg.push_inhibit(HANDLER_JKA_COMPR, op)
+        let r = file_exists_with_handlers(mut reg, path)
+        reg.pop_inhibit()
+        r
+    } else {
+        .Err(.NoHandler { filename: path.clone(), operation: op })
+    }
+    reg.leave_dispatch()
+    res
+}
+
+// =========================================================================
+// POSIX Permissions (`chmod` / `chown`), ACL, and Extended Attributes (xattr)
+// =========================================================================
+
+/// Returns the POSIX permission mode bits (`0o7777` mask) for `path` (following symlinks,
+/// 1:1 with GNU Emacs `file-modes`).
+pub fn file_modes(path: str) -> Result<u32, std.sys.IoError> needs { std.sys.Fs } {
+    let st = match os_layer.fileio.file_stat(path) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(st.mode.to_u32() & 4095u32)
+}
+
+priv fn set_file_modes_inner(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.set_file_mode(fd, mode & 4095u32)?
+}
+
+/// Sets POSIX permission bits on `path` via native `fchmod(2)` (`std.sys.set_file_mode`) with
+/// zero subprocesses and zero FD leaks.
+pub fn set_file_modes(path: str, mode: u32) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    try set_file_modes_inner(path, mode)
+}
+
+/// Formats `mode & 0o7777` as 4-digit octal string (e.g. `0o755` -> `"0755"`).
+pub fn format_mode_octal(mode: u32) -> str {
+    let m = mode & 4095u32
+    let d3 = ((m >> 9) & 7u32).to_u8() + '0'
+    let d2 = ((m >> 6) & 7u32).to_u8() + '0'
+    let d1 = ((m >> 3) & 7u32).to_u8() + '0'
+    let d0 = (m & 7u32).to_u8() + '0'
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_byte(d3)
+    b.push_byte(d2)
+    b.push_byte(d1)
+    b.push_byte(d0)
+    std.bytes.Bytes.into_str(move b) ?? "0000"
+}
+
+/// Formats POSIX permission bits as a 9-char `rwxr-xr-x` mode string (without leading file-type
+/// character), handling suid (`s`/`S`), sgid (`s`/`S`), and sticky (`t`/`T`) bits.
+/// For GNU Emacs's 10-char `ls -l` string (`-rwxr-xr-x`), see `file_modes_number_to_symbolic`.
+pub fn format_mode_symbolic(mode: u32) -> str {
+    let m = mode & 4095u32
+    let b = std.bytes.Bytes.with_capacity(9)
+    // User
+    b.push_byte(if (m & 256u32) != 0 { 'r' } else { '-' })
+    b.push_byte(if (m & 128u32) != 0 { 'w' } else { '-' })
+    if (m & 2048u32) != 0 {
+        b.push_byte(if (m & 64u32) != 0 { 's' } else { 'S' })
+    } else {
+        b.push_byte(if (m & 64u32) != 0 { 'x' } else { '-' })
+    }
+    // Group
+    b.push_byte(if (m & 32u32) != 0 { 'r' } else { '-' })
+    b.push_byte(if (m & 16u32) != 0 { 'w' } else { '-' })
+    if (m & 1024u32) != 0 {
+        b.push_byte(if (m & 8u32) != 0 { 's' } else { 'S' })
+    } else {
+        b.push_byte(if (m & 8u32) != 0 { 'x' } else { '-' })
+    }
+    // Other
+    b.push_byte(if (m & 4u32) != 0 { 'r' } else { '-' })
+    b.push_byte(if (m & 2u32) != 0 { 'w' } else { '-' })
+    if (m & 512u32) != 0 {
+        b.push_byte(if (m & 1u32) != 0 { 't' } else { 'T' })
+    } else {
+        b.push_byte(if (m & 1u32) != 0 { 'x' } else { '-' })
+    }
+    std.bytes.Bytes.into_str(move b) ?? "---------"
+}
+
+/// 1:1 GNU Emacs 32 `(file-modes-number-to-symbolic MODE &optional FILETYPE)`:
+/// formats `mode` as a 10-char `ls -l` string (e.g. `0o755` -> `"-rwxr-xr-x"`,
+/// `0o40755` -> `"drwxr-xr-x"`, or overrides leading char with `filetype_char`).
+pub fn file_modes_number_to_symbolic(mode: u32, filetype_char: Option<u8>) -> str {
+    let ft: u8 = match filetype_char {
+        .Some(c) => c,
+        .None => {
+            let ftype = (mode >> 12) & 15u32
+            if ftype == 12u32 { 's' }
+            else if ftype == 10u32 { 'l' }
+            else if ftype == 6u32 { 'b' }
+            else if ftype == 4u32 { 'd' }
+            else if ftype == 2u32 { 'c' }
+            else if ftype == 1u32 { 'p' }
+            else { '-' }
+        },
+    }
+    let perm9 = format_mode_symbolic(mode)
+    let b = std.bytes.Bytes.with_capacity(10)
+    b.push_byte(ft)
+    b.push_str(perm9)
+    std.bytes.Bytes.into_str(move b) ?? "----------"
+}
+
+priv fn run_helper_cmd(program: str, move args: Vec<str>) -> Result<str, HandlerError> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in move args {
+        cmd.args.push(move a)
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        .Ok(out.stdout)
+    } catch {
+        std.sys.Nonzero { output } => {
+            let code: i32 = match output.status {
+                .Code { code } => code.to_i32(),
+                _ => -1,
+            }
+            .Err(.ProcessFailed { program: program.clone(), code: code, stderr: output.stderr })
+        },
+        std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind: kind, path: path })),
+    }
+}
+
+/// Sets permission bits on `path` (`fchmod` fast-path for regular files, `chmod` fallback for
+/// directories or 0000-mode files that cannot be opened read-only).
+pub fn chmod_path(path: str, mode: u32) -> Result<(), HandlerError> needs { std.sys.Fs, std.sys.Process } {
+    match set_file_modes(path, mode) {
+        .Ok(()) => return .Ok(()),
+        .Err(e) => {
+            if !(e.kind is .IsDir) && !(e.kind is .Denied) {
+                return .Err(.Io(e))
+            }
+        },
+    }
+    let oct = format_mode_octal(mode)
+    let args: Vec<str> = Vec.with_capacity(3)
+    args.push(move oct)
+    args.push("--")
+    args.push(path.clone())
+    match run_helper_cmd("chmod", move args) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Changes ownership (`user`, `user:group`, or `:group`) of `path` via POSIX `chown`.
+pub fn chown_path(path: str, owner_spec: str) -> Result<(), HandlerError> needs { std.sys.Process } {
+    if owner_spec.is_empty() || owner_spec.byte(0) == '-' {
+        return .Err(.Io(std.sys.IoError { kind: .Invalid, path: path.clone() }))
+    }
+    let args: Vec<str> = Vec.with_capacity(3)
+    args.push(owner_spec.clone())
+    args.push("--")
+    args.push(path.clone())
+    match run_helper_cmd("chown", move args) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn rwx_triple_from_bits(bits: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(3)
+    b.push_byte(if (bits & 4u32) != 0 { 'r' } else { '-' })
+    b.push_byte(if (bits & 2u32) != 0 { 'w' } else { '-' })
+    b.push_byte(if (bits & 1u32) != 0 { 'x' } else { '-' })
+    std.bytes.Bytes.into_str(move b) ?? "---"
+}
+
+/// Formats basic POSIX permission bits (`0o777`) as a canonical POSIX.1e ACL text block
+/// (`[r-][w-][x-]` only, never emitting `s`/`S`/`t`/`T`).
+priv fn basic_acl_from_mode(mode: u32) -> str {
+    let u = rwx_triple_from_bits((mode >> 6) & 7u32)
+    let g = rwx_triple_from_bits((mode >> 3) & 7u32)
+    let o = rwx_triple_from_bits(mode & 7u32)
+    "user::${u}\ngroup::${g}\nother::${o}\n"
+}
+
+/// Strips inline `#...` comments (such as `#effective:r--`) and surrounding whitespace from an ACL line.
+priv fn strip_acl_comment(line: str) -> str {
+    let raw: [u8] = line
+    let hash = std.bytes.find_byte(raw, 0, raw.len(), '#')
+    if hash < raw.len() {
+        let prefix: view str = line[..hash]
+        prefix.to_owned().trim()
+    } else {
+        line.trim()
+    }
+}
+
+/// Reads POSIX ACL text for `path` (using `getfacl` when installed, with POSIX mode fallback).
+pub fn get_file_acl(path: str) -> Result<str, HandlerError> needs { std.sys.Fs, std.sys.Process } {
+    let mode = match file_modes(path) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(.Io(e)),
+    }
+    let args: Vec<str> = Vec.with_capacity(4)
+    args.push("--omit-header")
+    args.push("--absolute-names")
+    args.push("--")
+    args.push(path.clone())
+    match run_helper_cmd("getfacl", move args) {
+        .Ok(acl) => if acl.is_empty() { .Ok(basic_acl_from_mode(mode)) } else { .Ok(acl) },
+        .Err(_) => .Ok(basic_acl_from_mode(mode)),
+    }
+}
+
+/// Parses a 3-char `rwx` / `r-x` / `---` triple into a 3-bit permission mask.
+priv fn parse_rwx_triple(s: view str) -> Option<u32> {
+    let raw: [u8] = s
+    if raw.len() != 3 {
+        return .None
+    }
+    let bits: u32 = 0
+    if raw[0] == 'r' {
+        bits = bits | 4u32
+    } else if raw[0] != '-' {
+        return .None
+    }
+    if raw[1] == 'w' {
+        bits = bits | 2u32
+    } else if raw[1] != '-' {
+        return .None
+    }
+    if raw[2] == 'x' {
+        bits = bits | 1u32
+    } else if raw[2] != '-' {
+        return .None
+    }
+    .Some(bits)
+}
+
+/// Applies POSIX ACL text to `path`, replacing (not merging) any prior extended ACL entries:
+/// - Strips inline `#effective:...` and full-line `#` comments before parsing.
+/// - For extended ACLs, replaces the full ACL via `setfacl --set` (filling any omitted base
+///   `user::`/`group::`/`other::` entries from current mode bits).
+/// - For base-only ACLs, clears any stale extended ACLs (`setfacl -b`, best-effort) and updates
+///   permission bits via `chmod_path`.
+pub fn set_file_acl(path: str, acl_text: str) -> Result<(), HandlerError> needs { std.sys.Fs, std.sys.Process } {
+    let lines = acl_text.lines()
+    let has_u = false
+    let has_g = false
+    let has_o = false
+    let u_bits: u32 = 0
+    let g_bits: u32 = 0
+    let o_bits: u32 = 0
+    let all_entries: Vec<str> = Vec.with_capacity(8)
+    let has_extended = false
+    for i in 0..lines.len() {
+        let line = strip_acl_comment(lines[i])
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("user::") && line.len() == 9 {
+            let parsed = parse_rwx_triple(line[6..9])
+            if parsed is .Some(b) {
+                u_bits = b
+                has_u = true
+                all_entries.push(move line)
+            }
+        } else if line.starts_with("group::") && line.len() == 10 {
+            let parsed = parse_rwx_triple(line[7..10])
+            if parsed is .Some(b) {
+                g_bits = b
+                has_g = true
+                all_entries.push(move line)
+            }
+        } else if line.starts_with("other::") && line.len() == 10 {
+            let parsed = parse_rwx_triple(line[7..10])
+            if parsed is .Some(b) {
+                o_bits = b
+                has_o = true
+                all_entries.push(move line)
+            }
+        } else {
+            has_extended = true
+            all_entries.push(move line)
+        }
+    }
+    if has_extended {
+        if !has_u || !has_g || !has_o {
+            let cur = match file_modes(path) {
+                .Ok(m) => m,
+                .Err(e) => return .Err(.Io(e)),
+            }
+            if !has_u {
+                let u = rwx_triple_from_bits((cur >> 6) & 7u32)
+                all_entries.push("user::${u}")
+            }
+            if !has_g {
+                let g = rwx_triple_from_bits((cur >> 3) & 7u32)
+                all_entries.push("group::${g}")
+            }
+            if !has_o {
+                let o = rwx_triple_from_bits(cur & 7u32)
+                all_entries.push("other::${o}")
+            }
+        }
+        let spec = std.text.join(all_entries, ",")
+        let args: Vec<str> = Vec.with_capacity(4)
+        args.push("--set")
+        args.push(move spec)
+        args.push("--")
+        args.push(path.clone())
+        match run_helper_cmd("setfacl", move args) {
+            .Ok(_) => return .Ok(()),
+            .Err(e) => return .Err(e),
+        }
+    }
+    // Base-only ACL: clear any prior extended ACL entries (best-effort if `setfacl`/ACL unsupported)
+    // before applying the base POSIX permission bits.
+    let clear_args: Vec<str> = Vec.with_capacity(3)
+    clear_args.push("-b")
+    clear_args.push("--")
+    clear_args.push(path.clone())
+    let _ = run_helper_cmd("setfacl", move clear_args)
+    if has_u || has_g || has_o {
+        let cur = match file_modes(path) {
+            .Ok(m) => m,
+            .Err(e) => return .Err(.Io(e)),
+        }
+        let next = cur
+        if has_u { next = (next & (448u32 ^ 0xFFFFFFFFu32)) | (u_bits << 6) }
+        if has_g { next = (next & (56u32 ^ 0xFFFFFFFFu32)) | (g_bits << 3) }
+        if has_o { next = (next & (7u32 ^ 0xFFFFFFFFu32)) | o_bits }
+        match chmod_path(path, next) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(())
+}
+
+/// Copies POSIX mode bits AND POSIX.1e ACL entries (when available) from `src` to `dst`.
+pub fn copy_file_acl(src: str, dst: str) -> Result<(), HandlerError> needs { std.sys.Fs, std.sys.Process } {
+    let mode = match file_modes(src) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(.Io(e)),
+    }
+    match chmod_path(dst, mode) {
+        .Ok(()) => {},
+        .Err(e) => return .Err(e),
+    }
+    match get_file_acl(src) {
+        .Ok(acl) => {
+            let _ = set_file_acl(dst, acl)
+        },
+        .Err(_) => {},
+    }
+    if (mode & 3584u32) != 0 {
+        let cur = match file_modes(dst) {
+            .Ok(m) => m,
+            .Err(e) => return .Err(.Io(e)),
+        }
+        if (cur & 3584u32) != (mode & 3584u32) {
+            match chmod_path(dst, (cur & 511u32) | (mode & 3584u32)) {
+                .Ok(()) => {},
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+/// Encodes `value` as `0x<hex>` so `setfattr -v` stores arbitrary bytes (including strings
+/// starting with `0x`, `0s`, quotes, or backslashes) literally without re-decoding them.
+priv fn hex_encode_xattr_value(value: str) -> str {
+    let raw: [u8] = value
+    if raw.len() == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(2 + raw.len() * 2)
+    out.push_byte('0')
+    out.push_byte('x')
+    for i in 0..raw.len() {
+        let b = raw[i]
+        out.push_byte(hex_nibble(b >> 4))
+        out.push_byte(hex_nibble(b & 15u8))
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Sets an extended attribute (`name`, e.g. `"user.bloodmacs.tag"`) on `path` via `setfattr`.
+/// Always hex-encodes non-empty values (`0x...`) so strings starting with `0x` or `0s` are stored literally.
+pub fn set_xattr(path: str, name: str, value: str) -> Result<(), HandlerError> needs { std.sys.Process } {
+    if name.is_empty() || name.byte(0) == '-' {
+        return .Err(.Io(std.sys.IoError { kind: .Invalid, path: path.clone() }))
+    }
+    let encoded = hex_encode_xattr_value(value)
+    let args: Vec<str> = Vec.with_capacity(6)
+    args.push("-n")
+    args.push(name.clone())
+    args.push("-v")
+    args.push(move encoded)
+    args.push("--")
+    args.push(path.clone())
+    match run_helper_cmd("setfattr", move args) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Reads an extended attribute `name` on `path` via `getfattr --only-values`.
+pub fn get_xattr(path: str, name: str) -> Result<str, HandlerError> needs { std.sys.Process } {
+    if name.is_empty() || name.byte(0) == '-' {
+        return .Err(.Io(std.sys.IoError { kind: .Invalid, path: path.clone() }))
+    }
+    let args: Vec<str> = Vec.with_capacity(5)
+    args.push("--only-values")
+    args.push("-n")
+    args.push(name.clone())
+    args.push("--")
+    args.push(path.clone())
+    run_helper_cmd("getfattr", move args)
+}
+
+/// Removes an extended attribute `name` on `path` via `setfattr -x`.
+pub fn remove_xattr(path: str, name: str) -> Result<(), HandlerError> needs { std.sys.Process } {
+    if name.is_empty() || name.byte(0) == '-' {
+        return .Err(.Io(std.sys.IoError { kind: .Invalid, path: path.clone() }))
+    }
+    let args: Vec<str> = Vec.with_capacity(4)
+    args.push("-x")
+    args.push(name.clone())
+    args.push("--")
+    args.push(path.clone())
+    match run_helper_cmd("setfattr", move args) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}

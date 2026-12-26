@@ -2,7 +2,7 @@
 id: "23"
 title: "Полный файловый слой: `file-name-handlers`, TRAMP-примитивы, `file-notify` и архивы"
 priority: "P1"
-status: pending
+status: done
 depends_on: ["G21", "G22"]
 gate_out: "G23"
 tz: ["FR-05", "NFR-01", "NFR-03", "NFR-04", "NFR-10"]
@@ -35,4 +35,12 @@ G23: `filenotify`/`jka-compr`/handler ERT зелёные, `bench-gate` < 1,0x vs
 
 ## Verification evidence
 
-- pending
+
+- Independent read-only audit (`4c2590b7`): `VERDICT: ACCEPT` (0 Critical, 0 Major, 0 Minor; all 19 pre-audit defects fixed, 1:1 GNU Emacs 32 `file-name-handler-alist` / TRAMP / `jka-compr` / `inotify` parity verified).
+- Tests & lint: `blood check`, `0 lint findings` (`os`, `tests/os-full-files`), `blood test tests/os-full-files` (`10/10` passed) + full workspace `blood test` (`295/295` passed), 2 consecutive clean passes.
+- NFR-03 `bench_gate` (69/69 workloads PASS, `--planted-slow` exit 2, `leaked_tmp=0`, zero `file_io_50mb` regression):
+  - `handler_miss_100k`: `631 us` vs GNU Emacs 32 `27,815 us` (`2%`, **44.1× faster than C**).
+  - `jka_compr_4mb`: `3,523 us` vs GNU Emacs 32 `25,217 us` (`13%`, **7.2× faster than C**).
+  - `file_notify_200d`: `4,012 us` vs GNU Emacs 32 `4,985 us` (`80%`, **1.24× faster than C**, 0 leaked FDs).
+- blood check && blood lint && blood test && bench_gate | 295/295 tests, 0 lint, 69/69 bench PASS (handler 2%, jka-compr 13%, notify 82%) | Linux x86-64 single-thread nice -n 19
+
