@@ -1,0 +1,607 @@
+namespace editor.casefiddle
+
+// Unicode case-fiddling, UTF-8 decoding/encoding, and case-folding matching GNU Emacs 32.0.50.
+// Pure `[u8]` slice APIs so they compose zero-copy over GapBuf halves and Lisp strings.
+
+/// Decodes one UTF-8 scalar at `pos` in `bytes`.
+/// Returns `(codepoint, byte_len)`.
+/// For invalid/raw Emacs 8-bit bytes (`0x80..0xFF`), returns `(0x3FFF00 + b0, 1)`
+/// matching GNU Emacs raw-byte codepoints (`0x3FFF80..0x3FFFFF`) so raw bytes never
+/// collide with Latin-1 `U+0080..U+00FF` and are preserved verbatim.
+@overflow(wrap)
+pub fn decode_utf8(bytes: [u8], pos: u64) -> (u32, u64) {
+    if pos >= bytes.len() { return (0, 0) }
+    let b0 = bytes[pos]
+    if b0 < 128 {
+        return (b0.to_u32(), 1)
+    }
+    let rem = bytes.len() - pos
+    // 2-byte sequence: C2..DF 80..BF
+    if b0 >= 194 && b0 <= 223 && rem >= 2 {
+        let b1 = bytes[pos + 1]
+        if (b1 & 192) == 128 {
+            let cp = ((b0 & 31).to_u32() << 6) | (b1 & 63).to_u32()
+            return (cp, 2)
+        }
+    }
+    // 3-byte sequence: E0..EF 80..BF 80..BF
+    if b0 >= 224 && b0 <= 239 && rem >= 3 {
+        let b1 = bytes[pos + 1]
+        let b2 = bytes[pos + 2]
+        if (b1 & 192) == 128 && (b2 & 192) == 128 {
+            let cp = ((b0 & 15).to_u32() << 12) | ((b1 & 63).to_u32() << 6) | (b2 & 63).to_u32()
+            if cp >= 2048 && !(cp >= 55296 && cp <= 57343) {
+                return (cp, 3)
+            }
+        }
+    }
+    // 4-byte sequence: F0..F4 80..BF 80..BF 80..BF
+    if b0 >= 240 && b0 <= 244 && rem >= 4 {
+        let b1 = bytes[pos + 1]
+        let b2 = bytes[pos + 2]
+        let b3 = bytes[pos + 3]
+        if (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128 {
+            let cp = ((b0 & 7).to_u32() << 18)
+                | ((b1 & 63).to_u32() << 12)
+                | ((b2 & 63).to_u32() << 6)
+                | (b3 & 63).to_u32()
+            if cp >= 65536 && cp <= 1114111 {
+                return (cp, 4)
+            }
+        }
+    }
+    (4194048u32 + b0.to_u32(), 1)
+}
+
+/// Encodes one Unicode scalar `cp` as 1..4 UTF-8 bytes into `out`.
+@overflow(wrap)
+pub fn encode_utf8(cp: u32, mut out: Vec<u8>) {
+    if cp < 128 {
+        out.push(cp.to_u8())
+    } else if cp < 2048 {
+        out.push((192u32 | (cp >> 6)).to_u8())
+        out.push((128u32 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        out.push((224u32 | (cp >> 12)).to_u8())
+        out.push((128u32 | ((cp >> 6) & 63)).to_u8())
+        out.push((128u32 | (cp & 63)).to_u8())
+    } else if cp <= 1114111 {
+        out.push((240u32 | (cp >> 18)).to_u8())
+        out.push((128u32 | ((cp >> 12) & 63)).to_u8())
+        out.push((128u32 | ((cp >> 6) & 63)).to_u8())
+        out.push((128u32 | (cp & 63)).to_u8())
+    } else {
+        out.push((cp & 255).to_u8())
+    }
+}
+
+/// Steps backward by one UTF-8 character (or one raw byte) from `pos` (`pos > 0`).
+pub fn prev_utf8_pos(bytes: [u8], pos: u64) -> u64 {
+    if pos == 0 { return 0 }
+    let p = pos - 1
+    if bytes[p] < 128 { return p }
+    // Back up across at most 3 continuation bytes (10xxxxxx).
+    let back: u64 = 0
+    while p > 0 && back < 3 && (bytes[p] & 192) == 128 {
+        p -= 1
+        back += 1
+    }
+    let dec = decode_utf8(bytes, p)
+    if p + dec.1 == pos {
+        return p
+    }
+    pos - 1
+}
+
+/// Fast ASCII lowercase fold (`'A'..'Z'` -> `'a'..'z'`).
+@inline(always)
+pub fn fold_ascii_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Single-character upcase matching GNU Emacs 32 (`(upcase CH)`).
+/// Covers ASCII, Latin-1 Supplement, Latin Extended-A/B, Greek & Coptic, Cyrillic,
+/// Roman numerals, and Unicode specials (`ß` U+00DF -> `ẞ` U+1E9E, `ς` -> `Σ`, `ÿ` -> `Ÿ`).
+pub fn upcase_char(cp: u32) -> u32 {
+    // ASCII a..z
+    if cp >= 97 && cp <= 122 { return cp - 32 }
+    if cp < 128 { return cp }
+    // Latin-1 Supplement
+    if cp >= 224 && cp <= 246 { return cp - 32 }
+    if cp >= 248 && cp <= 254 { return cp - 32 }
+    if cp == 223 { return 7838 } // ß (0x00DF) -> ẞ (0x1E9E) per Emacs bug #11309
+    if cp == 255 { return 376 }  // ÿ (0x00FF) -> Ÿ (0x0178)
+    if cp == 181 { return 924 }  // µ (0x00B5) -> Μ (0x039C)
+    // Latin Extended-A (0x0100..0x017F)
+    // Note: ı (U+0131 = 305) is unchanged by `(upcase)` in GNU Emacs 32 (only `(capitalize)` -> I).
+    if cp >= 256 && cp <= 303 {
+        if (cp & 1) == 1 { return cp - 1 }
+        return cp
+    }
+    if cp >= 306 && cp <= 311 {
+        if (cp & 1) == 1 { return cp - 1 }
+        return cp
+    }
+    if cp >= 313 && cp <= 328 {
+        // 0x0139..0x0148: odd=upper, even=lower (e.g. Ł=0x0141, ł=0x0142)
+        if (cp & 1) == 0 { return cp - 1 }
+        return cp
+    }
+    if cp >= 330 && cp <= 375 {
+        if (cp & 1) == 1 { return cp - 1 }
+        return cp
+    }
+    if cp >= 377 && cp <= 382 {
+        if (cp & 1) == 0 { return cp - 1 }
+        return cp
+    }
+    if cp == 383 { return 83 }   // ſ (0x017F) -> S
+    // Latin Extended-B digraphs (Ǆ/ǅ/ǆ, Ǉ/ǈ/ǉ, Ǌ/ǋ/ǌ, Ǳ/ǲ/ǳ)
+    if cp == 453 || cp == 454 { return 452 }
+    if cp == 456 || cp == 457 { return 455 }
+    if cp == 459 || cp == 460 { return 458 }
+    if cp == 498 || cp == 499 { return 497 }
+    // Greek & Coptic (0x0370..0x03FF)
+    if cp >= 945 && cp <= 961 { return cp - 32 } // α..ρ -> Α..Ρ
+    if cp == 962 { return 931 }                  // ς (final sigma) -> Σ
+    if cp >= 963 && cp <= 971 { return cp - 32 } // σ..ϋ -> Σ..Ϋ
+    if cp == 940 { return 902 }                  // ά -> Ά
+    if cp == 941 { return 904 }                  // έ -> Έ
+    if cp == 942 { return 905 }                  // ή -> Ή
+    if cp == 943 { return 906 }                  // ί -> Ί
+    if cp == 972 { return 908 }                  // ό -> Ό
+    if cp == 973 { return 910 }                  // ύ -> Ύ
+    if cp == 974 { return 911 }                  // ώ -> Ώ
+    // Cyrillic (0x0400..0x04FF)
+    if cp >= 1072 && cp <= 1103 { return cp - 32 } // а..я (0x0430..0x044F) -> А..Я (0x0410..0x042F)
+    if cp >= 1104 && cp <= 1119 { return cp - 80 } // ѐ..џ (0x0450..0x045F, incl. ё -> Ё)
+    if cp >= 1120 && cp <= 1153 {
+        if (cp & 1) == 1 { return cp - 1 }
+        return cp
+    }
+    if cp >= 1162 && cp <= 1215 {
+        if (cp & 1) == 1 { return cp - 1 }
+        return cp
+    }
+    if cp >= 1217 && cp <= 1230 {
+        if (cp & 1) == 0 { return cp - 1 }
+        return cp
+    }
+    if cp >= 1232 && cp <= 1279 {
+        if (cp & 1) == 1 { return cp - 1 }
+        return cp
+    }
+    // Roman numerals ⅰ..ⅿ (0x2170..0x217F) -> Ⅰ..Ⅿ (0x2160..0x216F)
+    if cp >= 8560 && cp <= 8575 { return cp - 16 }
+    cp
+}
+
+/// Single-character downcase matching GNU Emacs 32 (`(downcase CH)`).
+/// Covers ASCII, Latin-1 Supplement, Latin Extended-A/B, Greek & Coptic, Cyrillic,
+/// Roman numerals, and Unicode specials (`İ` U+0130 -> `i`, `ẞ` U+1E9E -> `ß`, `Ÿ` -> `ÿ`).
+pub fn downcase_char(cp: u32) -> u32 {
+    // ASCII A..Z
+    if cp >= 65 && cp <= 90 { return cp + 32 }
+    if cp < 128 { return cp }
+    // Latin-1 Supplement
+    if cp >= 192 && cp <= 214 { return cp + 32 }
+    if cp >= 216 && cp <= 222 { return cp + 32 }
+    // Latin Extended-A
+    if cp >= 256 && cp <= 303 {
+        if (cp & 1) == 0 { return cp + 1 }
+        return cp
+    }
+    if cp == 304 { return 105 }  // İ (0x0130) -> i (single-char downcase)
+    if cp >= 306 && cp <= 311 {
+        if (cp & 1) == 0 { return cp + 1 }
+        return cp
+    }
+    if cp >= 313 && cp <= 328 {
+        if (cp & 1) == 1 { return cp + 1 }
+        return cp
+    }
+    if cp >= 330 && cp <= 375 {
+        if (cp & 1) == 0 { return cp + 1 }
+        return cp
+    }
+    if cp == 376 { return 255 }  // Ÿ (0x0178) -> ÿ (0x00FF)
+    if cp >= 377 && cp <= 382 {
+        if (cp & 1) == 1 { return cp + 1 }
+        return cp
+    }
+    // Latin Extended-B digraphs
+    if cp == 452 || cp == 453 { return 454 }
+    if cp == 455 || cp == 456 { return 457 }
+    if cp == 458 || cp == 459 { return 460 }
+    if cp == 497 || cp == 498 { return 499 }
+    // Greek & Coptic
+    if cp >= 913 && cp <= 929 { return cp + 32 } // Α..Ρ -> α..ρ
+    if cp >= 931 && cp <= 939 { return cp + 32 } // Σ..Ϋ -> σ..ϋ
+    if cp == 902 { return 940 }                  // Ά -> ά
+    if cp == 904 { return 941 }                  // Έ -> έ
+    if cp == 905 { return 942 }                  // Ή -> ή
+    if cp == 906 { return 943 }                  // Ί -> ί
+    if cp == 908 { return 972 }                  // Ό -> ό
+    if cp == 910 { return 973 }                  // Ύ -> ύ
+    if cp == 911 { return 974 }                  // Ώ -> ώ
+    // Cyrillic (0x0400..0x04FF)
+    if cp >= 1040 && cp <= 1071 { return cp + 32 } // А..Я (0x0410..0x042F) -> а..я (0x0430..0x044F)
+    if cp >= 1024 && cp <= 1039 { return cp + 80 } // Ѐ..Џ (0x0400..0x040F, incl. Ё -> ё)
+    if cp >= 1120 && cp <= 1153 {
+        if (cp & 1) == 0 { return cp + 1 }
+        return cp
+    }
+    if cp >= 1162 && cp <= 1215 {
+        if (cp & 1) == 0 { return cp + 1 }
+        return cp
+    }
+    if cp >= 1217 && cp <= 1230 {
+        if (cp & 1) == 1 { return cp + 1 }
+        return cp
+    }
+    if cp >= 1232 && cp <= 1279 {
+        if (cp & 1) == 0 { return cp + 1 }
+        return cp
+    }
+    // Capital sharp S: ẞ (0x1E9E) -> ß (0x00DF)
+    if cp == 7838 { return 223 }
+    // Kelvin sign K (0x212A) -> k
+    if cp == 8490 { return 107 }
+    // Roman numerals Ⅰ..Ⅿ (0x2160..0x216F) -> ⅰ..ⅿ (0x2170..0x217F)
+    if cp >= 8544 && cp <= 8559 { return cp + 16 }
+    cp
+}
+
+/// Single-character titlecase matching GNU Emacs 32 (`(capitalize CH)`).
+pub fn titlecase_char(cp: u32) -> u32 {
+    if cp == 305 { return 73 } // ı (U+0131) -> I under `(capitalize)` in GNU Emacs 32
+    if cp == 452 || cp == 453 || cp == 454 { return 453 } // Ǆ/ǅ/ǆ -> ǅ
+    if cp == 455 || cp == 456 || cp == 457 { return 456 } // Ǉ/ǈ/ǉ -> ǈ
+    if cp == 458 || cp == 459 || cp == 460 { return 459 } // Ǌ/ǋ/ǌ -> ǋ
+    if cp == 497 || cp == 498 || cp == 499 { return 498 } // Ǳ/ǲ/ǳ -> ǲ
+    upcase_char(cp)
+}
+
+/// Canonical case-folding for case-insensitive search and regex matching.
+pub fn case_fold_char(cp: u32) -> u32 {
+    if cp == 962 { return 963 }  // ς (final sigma) folds to σ
+    if cp == 383 { return 115 }  // ſ (long s) folds to s
+    if cp == 181 { return 956 }  // µ folds to μ
+    downcase_char(cp)
+}
+
+/// Returns true if `cp` is an uppercase letter.
+pub fn is_upper_char(cp: u32) -> bool {
+    downcase_char(cp) != cp && upcase_char(cp) == cp
+}
+
+/// Returns true if `cp` is a lowercase letter.
+pub fn is_lower_char(cp: u32) -> bool {
+    upcase_char(cp) != cp && downcase_char(cp) == cp
+}
+
+/// Returns true if `cp` is a word-constituent character under standard Emacs syntax.
+pub fn is_word_char(cp: u32) -> bool {
+    if cp < 128 {
+        return (cp >= 48 && cp <= 57)
+            || (cp >= 65 && cp <= 90)
+            || (cp >= 97 && cp <= 122)
+    }
+    if cp >= 192 && cp <= 255 && cp != 215 && cp != 247 { return true }
+    if cp >= 256 && cp <= 591 { return true }
+    if cp >= 902 && cp <= 1023 { return true }
+    if cp >= 1024 && cp <= 1279 { return true }
+    if cp == 7838 { return true }
+    if cp >= 8544 && cp <= 8575 { return true }
+    if cp >= 64256 && cp <= 64262 { return true } // Latin ligatures ﬀ..ﬆ
+    // Non-ASCII letters with case mapping are always word chars.
+    upcase_char(cp) != cp || downcase_char(cp) != cp
+}
+
+/// Returns true if `cp` is a cased letter (for Greek contextual final sigma).
+priv fn is_cased_letter(cp: u32) -> bool {
+    if cp >= 65 && cp <= 90 { return true }
+    if cp >= 97 && cp <= 122 { return true }
+    upcase_char(cp) != cp || downcase_char(cp) != cp
+}
+
+/// Returns true if `cp` is a Unicode Case_Ignorable combining mark (for Greek contextual final sigma).
+priv fn is_case_ignorable(cp: u32) -> bool {
+    // Combining Diacritical Marks, Extended, Supplement, Symbols, Half Marks
+    (cp >= 768 && cp <= 879)
+        || (cp >= 6832 && cp <= 6911)
+        || (cp >= 7616 && cp <= 7679)
+        || (cp >= 8400 && cp <= 8447)
+        || (cp >= 65056 && cp <= 65071)
+        || cp == 39   // '\''
+        || cp == 8217 // RIGHT SINGLE QUOTATION MARK
+}
+
+priv fn push_special_upcase(cp: u32, mut out: Vec<u8>) -> bool {
+    if cp == 223 { // ß -> SS
+        out.push('S')
+        out.push('S')
+        return true
+    }
+    if cp == 64256 { // ﬀ -> FF
+        out.push('F')
+        out.push('F')
+        return true
+    }
+    if cp == 64257 { // ﬁ -> FI
+        out.push('F')
+        out.push('I')
+        return true
+    }
+    if cp == 64258 { // ﬂ -> FL
+        out.push('F')
+        out.push('L')
+        return true
+    }
+    if cp == 64259 { // ﬃ -> FFI
+        out.push('F')
+        out.push('F')
+        out.push('I')
+        return true
+    }
+    if cp == 64260 { // ﬄ -> FFL
+        out.push('F')
+        out.push('F')
+        out.push('L')
+        return true
+    }
+    if cp == 64261 || cp == 64262 { // ﬅ / ﬆ -> ST
+        out.push('S')
+        out.push('T')
+        return true
+    }
+    false
+}
+
+priv fn push_special_titlecase(cp: u32, mut out: Vec<u8>) -> bool {
+    if cp == 223 { // ß -> Ss
+        out.push('S')
+        out.push('s')
+        return true
+    }
+    if cp == 64256 { // ﬀ -> Ff
+        out.push('F')
+        out.push('f')
+        return true
+    }
+    if cp == 64257 { // ﬁ -> Fi
+        out.push('F')
+        out.push('i')
+        return true
+    }
+    if cp == 64258 { // ﬂ -> Fl
+        out.push('F')
+        out.push('l')
+        return true
+    }
+    if cp == 64259 { // ﬃ -> Ffi
+        out.push('F')
+        out.push('f')
+        out.push('i')
+        return true
+    }
+    if cp == 64260 { // ﬄ -> Ffl
+        out.push('F')
+        out.push('f')
+        out.push('l')
+        return true
+    }
+    if cp == 64261 || cp == 64262 { // ﬅ / ﬆ -> St
+        out.push('S')
+        out.push('t')
+        return true
+    }
+    false
+}
+
+/// Checks if the next non-Case_Ignorable UTF-8 character at `next_pos` is a cased letter.
+priv fn next_is_cased(src: [u8], next_pos: u64) -> bool {
+    let p = next_pos
+    while p < src.len() {
+        let b = src[p]
+        let dec = decode_utf8(src, p)
+        if dec.1 == 1 && b >= 128 { return false }
+        if is_case_ignorable(dec.0) {
+            p += if dec.1 > 0 { dec.1 } else { 1 }
+            continue
+        }
+        return is_cased_letter(dec.0)
+    }
+    false
+}
+
+/// Upcases UTF-8 bytes matching GNU Emacs `(upcase STR)`:
+/// expands special Unicode mappings (`ß` -> `SS`, `ﬁ` -> `FI`), preserves raw invalid bytes.
+pub fn upcase_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len() + 8)
+    let pos: u64 = 0
+    while pos < src.len() {
+        let b0 = src[pos]
+        if b0 < 128 {
+            out.push(if b0 >= 'a' && b0 <= 'z' { b0 - 32 } else { b0 })
+            pos += 1
+        } else {
+            let dec = decode_utf8(src, pos)
+            if dec.1 == 1 {
+                out.push(b0)
+                pos += 1
+            } else {
+                if !push_special_upcase(dec.0, mut out) {
+                    encode_utf8(upcase_char(dec.0), mut out)
+                }
+                pos += dec.1
+            }
+        }
+    }
+    out
+}
+
+/// Downcases UTF-8 bytes matching GNU Emacs `(downcase STR)`:
+/// expands `İ` (U+0130) -> `i` + U+0307, applies Greek contextual final sigma (`Σ` -> `ς` at word end),
+/// and preserves raw invalid bytes.
+pub fn downcase_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len() + 8)
+    let pos: u64 = 0
+    let prev_cased: bool = false
+    while pos < src.len() {
+        let b0 = src[pos]
+        if b0 < 128 {
+            let is_c = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+            out.push(if b0 >= 'A' && b0 <= 'Z' { b0 + 32 } else { b0 })
+            prev_cased = is_c
+            pos += 1
+        } else {
+            let dec = decode_utf8(src, pos)
+            if dec.1 == 1 {
+                out.push(b0)
+                prev_cased = false
+                pos += 1
+            } else {
+                let cp = dec.0
+                let next_pos = pos + dec.1
+                if cp == 304 {
+                    // İ (U+0130) -> 'i' + combining dot above (U+0307 = CC 87)
+                    out.push('i')
+                    out.push(204u8)
+                    out.push(135u8)
+                    prev_cased = true
+                } else if cp == 931 && prev_cased && !next_is_cased(src, next_pos) {
+                    // Greek capital Σ at end of word after a cased letter -> ς (U+03C2)
+                    encode_utf8(962, mut out)
+                    prev_cased = true
+                } else {
+                    encode_utf8(downcase_char(cp), mut out)
+                    if !is_case_ignorable(cp) {
+                        prev_cased = is_cased_letter(cp)
+                    }
+                }
+                pos = next_pos
+            }
+        }
+    }
+    out
+}
+
+/// Capitalizes each word in `src` matching GNU Emacs `(capitalize STR)`:
+/// titlecases the first character of each word (handling `ß` -> `Ss`, `ﬁ` -> `Fi`, `Ǆ` -> `ǅ`),
+/// downcases remaining word characters (handling `İ` and Greek final sigma), preserves raw bytes.
+pub fn capitalize_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len() + 8)
+    let pos: u64 = 0
+    let in_word: bool = false
+    let prev_cased: bool = false
+    while pos < src.len() {
+        let b0 = src[pos]
+        if b0 < 128 {
+            let is_w = (b0 >= '0' && b0 <= '9')
+                || (b0 >= 'A' && b0 <= 'Z')
+                || (b0 >= 'a' && b0 <= 'z')
+            let is_c = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+            if is_w {
+                if !in_word {
+                    out.push(if b0 >= 'a' && b0 <= 'z' { b0 - 32 } else { b0 })
+                    in_word = true
+                } else {
+                    out.push(if b0 >= 'A' && b0 <= 'Z' { b0 + 32 } else { b0 })
+                }
+            } else {
+                out.push(b0)
+                in_word = false
+            }
+            prev_cased = is_c
+            pos += 1
+        } else {
+            let dec = decode_utf8(src, pos)
+            if dec.1 == 1 {
+                out.push(b0)
+                in_word = false
+                prev_cased = false
+                pos += 1
+            } else {
+                let cp = dec.0
+                let next_pos = pos + dec.1
+                let is_w = is_word_char(cp)
+                if is_w {
+                    if !in_word {
+                        if !push_special_titlecase(cp, mut out) {
+                            encode_utf8(titlecase_char(cp), mut out)
+                        }
+                        in_word = true
+                    } else if cp == 304 {
+                        out.push('i')
+                        out.push(204u8)
+                        out.push(135u8)
+                    } else if cp == 931 && prev_cased && !next_is_cased(src, next_pos) {
+                        encode_utf8(962, mut out)
+                    } else {
+                        encode_utf8(downcase_char(cp), mut out)
+                    }
+                } else {
+                    encode_utf8(cp, mut out)
+                    in_word = false
+                }
+                if !is_case_ignorable(cp) {
+                    prev_cased = is_cased_letter(cp)
+                }
+                pos = next_pos
+            }
+        }
+    }
+    out
+}
+
+/// Upcases only the initial character of each word matching GNU Emacs `(upcase-initials STR)`.
+pub fn upcase_initials_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len() + 8)
+    let pos: u64 = 0
+    let in_word: bool = false
+    while pos < src.len() {
+        let b0 = src[pos]
+        if b0 < 128 {
+            let is_w = (b0 >= '0' && b0 <= '9')
+                || (b0 >= 'A' && b0 <= 'Z')
+                || (b0 >= 'a' && b0 <= 'z')
+            if is_w {
+                if !in_word {
+                    out.push(if b0 >= 'a' && b0 <= 'z' { b0 - 32 } else { b0 })
+                    in_word = true
+                } else {
+                    out.push(b0)
+                }
+            } else {
+                out.push(b0)
+                in_word = false
+            }
+            pos += 1
+        } else {
+            let dec = decode_utf8(src, pos)
+            if dec.1 == 1 {
+                out.push(b0)
+                in_word = false
+                pos += 1
+            } else {
+                let cp = dec.0
+                if is_word_char(cp) {
+                    if !in_word {
+                        if !push_special_titlecase(cp, mut out) {
+                            encode_utf8(titlecase_char(cp), mut out)
+                        }
+                        in_word = true
+                    } else {
+                        encode_utf8(cp, mut out)
+                    }
+                } else {
+                    encode_utf8(cp, mut out)
+                    in_word = false
+                }
+                pos += dec.1
+            }
+        }
+    }
+    out
+}

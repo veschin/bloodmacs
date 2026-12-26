@@ -1,0 +1,2082 @@
+namespace editor.regex
+
+// Full GNU Emacs-dialect regex compiler + iterative backtracking bytecode VM + 32-slot LRU cache.
+// Pure `[u8]` slice APIs with explicit step/stack budgets, zero-width loop progress checks,
+// and `quit_check` support (prevents catastrophic backtracking stack overflow & handles QUIT 1:1).
+
+pub const MAX_GROUPS: u64 = 256
+pub const NO_MATCH: u64 = 18446744073709551615
+pub const DEFAULT_MAX_STEPS: u64 = 2000000
+pub const DEFAULT_MAX_STACK: u64 = 65536
+pub const MAX_DUP_COUNT: u32 = 4096
+pub const MAX_PAREN_DEPTH: u32 = 256
+pub const LRU_CACHE_SLOTS: u64 = 32
+priv const NO_LOOP_POS: u64 = 18446744073709551615
+
+// POSIX character class bitflags (inside `[...]`)
+priv const POSIX_ALPHA: u32 = 1
+priv const POSIX_DIGIT: u32 = 2
+priv const POSIX_SPACE: u32 = 4
+priv const POSIX_ALNUM: u32 = 8
+priv const POSIX_WORD: u32 = 16
+priv const POSIX_UPPER: u32 = 32
+priv const POSIX_LOWER: u32 = 64
+priv const POSIX_XDIGIT: u32 = 128
+priv const POSIX_BLANK: u32 = 256
+priv const POSIX_PUNCT: u32 = 512
+priv const POSIX_CNTRL: u32 = 1024
+priv const POSIX_GRAPH: u32 = 2048
+priv const POSIX_PRINT: u32 = 4096
+priv const POSIX_ASCII: u32 = 8192
+priv const POSIX_NONASCII: u32 = 16384
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Match
+    Literal
+    LiteralFold
+    Utf8Char
+    AnyNonNl
+    CharSet
+    Bol
+    Eol
+    BufBeg
+    BufEnd
+    AtPoint
+    WordBound
+    NotWordBound
+    WordBeg
+    WordEnd
+    SymBeg
+    SymEnd
+    WordChar
+    NotWordChar
+    SyntaxChar
+    NotSyntaxChar
+    CategoryChar
+    NotCategoryChar
+    Backref
+    GroupStart
+    GroupEnd
+    Jump
+    Split
+    ProgressCheck
+}
+
+@derive(Copy)
+pub struct Inst {
+    pub op: Op
+    pub a: u32
+    pub b: u32
+}
+
+@derive(Copy)
+pub struct CharRange {
+    pub lo: u32
+    pub hi: u32
+}
+
+pub struct CharSetData {
+    pub bits: Vec<u64> // 4 x u64 = 256 bits for ASCII / raw bytes
+    pub ranges: Vec<CharRange>
+    pub posix_mask: u32
+    pub negated: bool
+    pub case_fold: bool
+}
+
+pub struct RegexProg {
+    pub code: Vec<Inst>
+    pub charsets: Vec<CharSetData>
+    pub num_groups: u32
+    pub num_loops: u32
+    pub case_fold: bool
+    pub anchored_bol: bool
+    pub anchored_buf_beg: bool
+    pub prefix_byte: Option<u8>
+    pub fastmap: Vec<u8>
+    pub has_fastmap: bool
+}
+
+/// Match result with capture groups `0..num_groups` (group 0 = entire match, `1..9` = subgroups).
+/// Unmatched groups are stored as `NO_MATCH`.
+pub struct MatchData {
+    pub num_groups: u64
+    pub starts: Vec<u64>
+    pub ends: Vec<u64>
+}
+
+pub fn MatchData.empty() -> MatchData {
+    MatchData {
+        num_groups: 0,
+        starts: Vec.new(),
+        ends: Vec.new(),
+    }
+}
+
+pub fn MatchData.with_groups(n: u64) -> MatchData {
+    let starts: Vec<u64> = Vec.filled(n, NO_MATCH)
+    let ends: Vec<u64> = Vec.filled(n, NO_MATCH)
+    MatchData { num_groups: n, starts: starts, ends: ends }
+}
+
+pub fn MatchData.beginning(md: MatchData, group: u64) -> Option<u64> {
+    if group >= md.starts.len() { return .None }
+    let v = md.starts[group]
+    if v == NO_MATCH { .None } else { .Some(v) }
+}
+
+pub fn MatchData.end(md: MatchData, group: u64) -> Option<u64> {
+    if group >= md.ends.len() { return .None }
+    let v = md.ends[group]
+    if v == NO_MATCH { .None } else { .Some(v) }
+}
+
+pub fn MatchData.span(md: MatchData, group: u64) -> Option<(u64, u64)> {
+    if group >= md.starts.len() || group >= md.ends.len() { return .None }
+    let s = md.starts[group]
+    let e = md.ends[group]
+    if s == NO_MATCH || e == NO_MATCH { return .None }
+    .Some((s, e))
+}
+
+@derive(Copy)
+pub struct ExecLimits {
+    pub max_steps: u64
+    pub max_stack: u64
+    pub quit_flag: bool
+}
+
+pub fn ExecLimits.default() -> ExecLimits {
+    ExecLimits {
+        max_steps: DEFAULT_MAX_STEPS,
+        max_stack: DEFAULT_MAX_STACK,
+        quit_flag: false,
+    }
+}
+
+// =========================================================================
+// Character Class Helpers
+// =========================================================================
+
+priv fn charset_new(negated: bool, case_fold: bool) -> CharSetData {
+    CharSetData {
+        bits: Vec.filled(4, 0u64),
+        ranges: Vec.with_capacity(4),
+        posix_mask: 0,
+        negated: negated,
+        case_fold: case_fold,
+    }
+}
+
+@overflow(wrap)
+priv fn charset_set_byte(mut cs: CharSetData, b: u8) {
+    let word = (b >> 6).to_u64()
+    let bit = 1u64 << (b & 63)
+    cs.bits[word] = cs.bits[word] | bit
+    if cs.case_fold && b < 128 {
+        if b >= 'a' && b <= 'z' {
+            let u = b - 32
+            let uw = (u >> 6).to_u64()
+            cs.bits[uw] = cs.bits[uw] | (1u64 << (u & 63))
+        } else if b >= 'A' && b <= 'Z' {
+            let l = b + 32
+            let lw = (l >> 6).to_u64()
+            cs.bits[lw] = cs.bits[lw] | (1u64 << (l & 63))
+        }
+    }
+}
+
+priv fn charset_add_range(mut cs: CharSetData, lo: u32, hi: u32) {
+    if lo > hi { return }
+    if hi < 256 {
+        let k = lo
+        while k <= hi {
+            charset_set_byte(mut cs, k.to_u8())
+            k += 1
+        }
+        return
+    }
+    if lo < 256 {
+        let k = lo
+        while k < 256 {
+            charset_set_byte(mut cs, k.to_u8())
+            k += 1
+        }
+    }
+    cs.ranges.push(CharRange { lo: lo, hi: hi })
+}
+
+priv fn match_posix_token(pat: [u8], pos: u64, name: [u8]) -> bool {
+    let total = 2 + name.len() + 2
+    if pos + total > pat.len() { return false }
+    if pat[pos] != '[' || pat[pos + 1] != ':' { return false }
+    for i in 0..name.len() {
+        if pat[pos + 2 + i] != name[i] { return false }
+    }
+    pat[pos + 2 + name.len()] == ':' && pat[pos + 3 + name.len()] == ']'
+}
+
+priv fn apply_posix_bits(mut cs: CharSetData, flag: u32) {
+    cs.posix_mask = cs.posix_mask | flag
+    // `[:word:]` and `[:space:]` depend on the runtime `SyntaxTable` even for ASCII!
+    if flag == POSIX_WORD || flag == POSIX_SPACE || flag == POSIX_NONASCII {
+        return
+    }
+    for c in 0..128u64 {
+        let b = c.to_u8()
+        let hit = if flag == POSIX_ALPHA {
+            (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        } else if flag == POSIX_DIGIT {
+            b >= '0' && b <= '9'
+        } else if flag == POSIX_ALNUM {
+            (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        } else if flag == POSIX_UPPER {
+            b >= 'A' && b <= 'Z'
+        } else if flag == POSIX_LOWER {
+            b >= 'a' && b <= 'z'
+        } else if flag == POSIX_XDIGIT {
+            (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        } else if flag == POSIX_BLANK {
+            b == ' ' || b == '\t'
+        } else if flag == POSIX_PUNCT {
+            b >= 33 && b <= 126
+                && !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9'))
+        } else if flag == POSIX_CNTRL {
+            b < 32 || b == 127
+        } else if flag == POSIX_GRAPH {
+            b >= 33 && b <= 126
+        } else if flag == POSIX_PRINT {
+            b >= 32 && b <= 126
+        } else if flag == POSIX_ASCII {
+            true
+        } else {
+            false
+        }
+        if hit { charset_set_byte(mut cs, b) }
+    }
+}
+
+priv fn posix_matches_unicode(mask: u32, cp: u32, tbl: editor.syntax.SyntaxTable) -> bool {
+    if mask == 0 { return false }
+    if (mask & POSIX_WORD) != 0 && tbl.class_of(cp) == editor.syntax.SYNTAX_WORD { return true }
+    if (mask & POSIX_SPACE) != 0 && tbl.class_of(cp) == editor.syntax.SYNTAX_WHITESPACE { return true }
+    // Raw Emacs 8-bit bytes (0x3FFF80..0x3FFFFF) are non-ASCII raw bytes, not Unicode letters.
+    if cp >= 4194176 {
+        return (mask & POSIX_NONASCII) != 0
+    }
+    if (mask & POSIX_NONASCII) != 0 && cp >= 128 { return true }
+    if (mask & POSIX_UPPER) != 0 && editor.casefiddle.is_upper_char(cp) { return true }
+    if (mask & POSIX_LOWER) != 0 && editor.casefiddle.is_lower_char(cp) { return true }
+    if (mask & POSIX_ALPHA) != 0
+        && (editor.casefiddle.is_upper_char(cp) || editor.casefiddle.is_lower_char(cp))
+    {
+        return true
+    }
+    if (mask & POSIX_ALNUM) != 0 && editor.casefiddle.is_word_char(cp) { return true }
+    if (mask & POSIX_GRAPH) != 0 && cp >= 128 { return true }
+    if (mask & POSIX_PRINT) != 0 && cp >= 128 { return true }
+    false
+}
+
+/// Standard GNU Emacs character categories for `\cX` / `\CX` matching (`characters.el`).
+priv fn char_has_category(cp: u32, cat: u8) -> bool {
+    if cat == 'a' {
+        // GNU Emacs: ASCII graphic + space + DEL (0x20..=0x7F), excluding C0 controls 0x00..0x1F.
+        return cp >= 32 && cp <= 127
+    }
+    if cat == 'l' {
+        // Latin: ASCII letters + Latin-1 Supplement letters + Latin Extended-A/B/Additional
+        return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+            || (cp >= 192 && cp <= 255 && cp != 215 && cp != 247)
+            || (cp >= 256 && cp <= 591)
+            || (cp >= 7680 && cp <= 7935)
+    }
+    if cat == 'g' {
+        return (cp >= 880 && cp <= 1023) || (cp >= 7936 && cp <= 8191)
+    }
+    if cat == 'y' {
+        return (cp >= 1024 && cp <= 1279) || (cp >= 1280 && cp <= 1327)
+    }
+    if cat == 'h' {
+        return (cp >= 4352 && cp <= 4607) || (cp >= 12592 && cp <= 12687) || (cp >= 44032 && cp <= 55203)
+    }
+    if cat == 'H' {
+        return cp >= 12352 && cp <= 12447
+    }
+    if cat == 'K' {
+        return cp >= 12448 && cp <= 12543
+    }
+    if cat == 'C' || cat == 'c' || cat == 'j' {
+        return (cp >= 19968 && cp <= 40959) || (cp >= 13312 && cp <= 19903)
+            || (cat == 'j' && cp >= 12352 && cp <= 12543)
+    }
+    if cat == 'b' {
+        return cp >= 1536 && cp <= 1791
+    }
+    if cat == 'w' {
+        return cp >= 1424 && cp <= 1535
+    }
+    if cat == 't' {
+        return cp >= 3584 && cp <= 3711
+    }
+    if cat == '^' {
+        return (cp >= 768 && cp <= 879) || (cp >= 6832 && cp <= 6911)
+            || (cp >= 7616 && cp <= 7679) || (cp >= 8400 && cp <= 8447)
+    }
+    if cat == ' ' {
+        return cp == 32 || cp == 9
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn charset_matches(cs: CharSetData, cp: u32, tbl: editor.syntax.SyntaxTable) -> bool {
+    let hit: bool = if cp < 128 {
+        let b = cp.to_u8()
+        let direct = ((cs.bits[(b >> 6).to_u64()] >> (b & 63)) & 1) != 0
+        if direct {
+            true
+        } else if (cs.posix_mask & (POSIX_WORD | POSIX_SPACE)) != 0 {
+            ((cs.posix_mask & POSIX_WORD) != 0 && tbl.class_of(cp) == editor.syntax.SYNTAX_WORD)
+                || ((cs.posix_mask & POSIX_SPACE) != 0 && tbl.class_of(cp) == editor.syntax.SYNTAX_WHITESPACE)
+        } else {
+            false
+        }
+    } else if cp < 256 {
+        let b = cp.to_u8()
+        let direct = ((cs.bits[(b >> 6).to_u64()] >> (b & 63)) & 1) != 0
+        if direct {
+            true
+        } else if cs.case_fold {
+            let fc = editor.casefiddle.case_fold_char(cp)
+            let uc = editor.casefiddle.upcase_char(cp)
+            let fhit = if fc < 256 {
+                let fb = fc.to_u8()
+                ((cs.bits[(fb >> 6).to_u64()] >> (fb & 63)) & 1) != 0
+            } else {
+                false
+            }
+            let uhit = if uc < 256 {
+                let ub = uc.to_u8()
+                ((cs.bits[(ub >> 6).to_u64()] >> (ub & 63)) & 1) != 0
+            } else {
+                false
+            }
+            fhit || uhit || posix_matches_unicode(cs.posix_mask, cp, tbl)
+        } else {
+            posix_matches_unicode(cs.posix_mask, cp, tbl)
+        }
+    } else {
+        let found: bool = posix_matches_unicode(cs.posix_mask, cp, tbl)
+        if !found {
+            let fcp = if cs.case_fold { editor.casefiddle.case_fold_char(cp) } else { cp }
+            for i in 0..cs.ranges.len() {
+                let r = cs.ranges[i]
+                if cp >= r.lo && cp <= r.hi {
+                    found = true
+                    break
+                }
+                if cs.case_fold {
+                    let fl = editor.casefiddle.case_fold_char(r.lo)
+                    let fh = editor.casefiddle.case_fold_char(r.hi)
+                    if (fl <= fh && fcp >= fl && fcp <= fh) || fcp == fl || fcp == fh {
+                        found = true
+                        break
+                    }
+                }
+            }
+        }
+        found
+    }
+    if cs.negated { !hit } else { hit }
+}
+
+// =========================================================================
+// Bytecode Compiler (Emacs Regex Dialect)
+// =========================================================================
+
+priv struct Compiler {
+    pub pos: u64
+    pub case_fold: bool
+    pub code: Vec<Inst>
+    pub charsets: Vec<CharSetData>
+    pub num_groups: u32
+    pub num_loops: u32
+    pub paren_depth: u32
+}
+
+priv fn insert_inst(mut code: Vec<Inst>, at: u64, inst: Inst) {
+    let n = code.len()
+    // Only shift internal targets of instructions physically moved right (`at..n`).
+    // Earlier instructions (`0..at`) targeting `at` intentionally jump to the start of
+    // the construct at `at`, which is now the newly inserted instruction itself!
+    for i in at..n {
+        let cur = code[i]
+        match cur.op {
+            .Jump => {
+                if cur.a.to_u64() >= at {
+                    code[i] = Inst { op: .Jump, a: cur.a + 1, b: cur.b }
+                }
+            },
+            .Split => {
+                let na = if cur.a.to_u64() >= at { cur.a + 1 } else { cur.a }
+                let nb = if cur.b.to_u64() >= at { cur.b + 1 } else { cur.b }
+                code[i] = Inst { op: .Split, a: na, b: nb }
+            },
+            _ => (),
+        }
+    }
+    code.push(inst)
+    let j = n
+    while j > at {
+        code[j] = code[j - 1]
+        j -= 1
+    }
+    code[at] = inst
+}
+
+priv fn apply_star(mut code: Vec<Inst>, s: u64, lazy: bool, loop_slot: u32) {
+    let orig_len = code.len()
+    insert_inst(mut code, s, Inst { op: .ProgressCheck, a: loop_slot, b: 0 })
+    let after = (orig_len + 3).to_u32()
+    let body = (s + 1).to_u32()
+    let sp = if lazy {
+        Inst { op: .Split, a: after, b: body }
+    } else {
+        Inst { op: .Split, a: body, b: after }
+    }
+    insert_inst(mut code, s, sp)
+    code.push(Inst { op: .Jump, a: s.to_u32(), b: 0 })
+}
+
+priv fn apply_plus(mut code: Vec<Inst>, s: u64, lazy: bool, loop_slot: u32) {
+    let orig_len = code.len()
+    insert_inst(mut code, s, Inst { op: .ProgressCheck, a: loop_slot, b: 0 })
+    insert_inst(mut code, s, Inst { op: .Jump, a: (s + 2).to_u32(), b: 0 })
+    let after = (orig_len + 3).to_u32()
+    let loop_pc = (s + 1).to_u32()
+    let sp = if lazy {
+        Inst { op: .Split, a: after, b: loop_pc }
+    } else {
+        Inst { op: .Split, a: loop_pc, b: after }
+    }
+    code.push(sp)
+}
+
+priv fn apply_opt(mut code: Vec<Inst>, s: u64, lazy: bool) {
+    let orig_len = code.len()
+    let after = (orig_len + 1).to_u32()
+    let body = (s + 1).to_u32()
+    let sp = if lazy {
+        Inst { op: .Split, a: after, b: body }
+    } else {
+        Inst { op: .Split, a: body, b: after }
+    }
+    insert_inst(mut code, s, sp)
+}
+
+priv fn append_shifted_atom(mut c: Compiler, atom: Vec<Inst>, orig_start: u64) {
+    let orig_end = orig_start + atom.len()
+    let new_start = c.code.len()
+    c.code.reserve(atom.len())
+    for i in 0..atom.len() {
+        let ins = atom[i]
+        match ins.op {
+            .Jump => {
+                let t = ins.a.to_u64()
+                let nt = if t >= orig_start && t <= orig_end {
+                    (new_start + (t - orig_start)).to_u32()
+                } else {
+                    ins.a
+                }
+                c.code.push(Inst { op: .Jump, a: nt, b: ins.b })
+            },
+            .Split => {
+                let ta = ins.a.to_u64()
+                let tb = ins.b.to_u64()
+                let na = if ta >= orig_start && ta <= orig_end {
+                    (new_start + (ta - orig_start)).to_u32()
+                } else {
+                    ins.a
+                }
+                let nb = if tb >= orig_start && tb <= orig_end {
+                    (new_start + (tb - orig_start)).to_u32()
+                } else {
+                    ins.b
+                }
+                c.code.push(Inst { op: .Split, a: na, b: nb })
+            },
+            .ProgressCheck => {
+                let slot = c.num_loops
+                c.num_loops += 1
+                c.code.push(Inst { op: .ProgressCheck, a: slot, b: 0 })
+            },
+            _ => c.code.push(ins),
+        }
+    }
+}
+
+priv fn parse_charset(pat: [u8], mut c: Compiler) -> Result<u32, str> {
+    // Expects `c.pos` right after `'['`
+    let negated: bool = false
+    if c.pos < pat.len() && pat[c.pos] == '^' {
+        negated = true
+        c.pos += 1
+    }
+    let cs = charset_new(negated, c.case_fold)
+    let first: bool = true
+    let closed: bool = false
+    while c.pos < pat.len() {
+        if !first && pat[c.pos] == ']' {
+            c.pos += 1
+            closed = true
+            break
+        }
+        first = false
+        // POSIX character classes `[:name:]`
+        if pat[c.pos] == '[' && c.pos + 1 < pat.len() && pat[c.pos + 1] == ':' {
+            if match_posix_token(pat, c.pos, b"alpha")    { apply_posix_bits(mut cs, POSIX_ALPHA);    c.pos += 9; continue }
+            if match_posix_token(pat, c.pos, b"digit")    { apply_posix_bits(mut cs, POSIX_DIGIT);    c.pos += 9; continue }
+            if match_posix_token(pat, c.pos, b"space")    { apply_posix_bits(mut cs, POSIX_SPACE);    c.pos += 9; continue }
+            if match_posix_token(pat, c.pos, b"alnum")    { apply_posix_bits(mut cs, POSIX_ALNUM);    c.pos += 9; continue }
+            if match_posix_token(pat, c.pos, b"word")     { apply_posix_bits(mut cs, POSIX_WORD);     c.pos += 8; continue }
+            if match_posix_token(pat, c.pos, b"upper")    { apply_posix_bits(mut cs, POSIX_UPPER);    c.pos += 9; continue }
+            if match_posix_token(pat, c.pos, b"lower")    { apply_posix_bits(mut cs, POSIX_LOWER);    c.pos += 9; continue }
+            if match_posix_token(pat, c.pos, b"xdigit")   { apply_posix_bits(mut cs, POSIX_XDIGIT);   c.pos += 10; continue }
+            if match_posix_token(pat, c.pos, b"blank")    { apply_posix_bits(mut cs, POSIX_BLANK);    c.pos += 9; continue }
+            if match_posix_token(pat, c.pos, b"punct")    { apply_posix_bits(mut cs, POSIX_PUNCT);    c.pos += 9; continue }
+            if match_posix_token(pat, c.pos, b"cntrl")    { apply_posix_bits(mut cs, POSIX_CNTRL);    c.pos += 9; continue }
+            if match_posix_token(pat, c.pos, b"graph")    { apply_posix_bits(mut cs, POSIX_GRAPH);    c.pos += 9; continue }
+            if match_posix_token(pat, c.pos, b"print")    { apply_posix_bits(mut cs, POSIX_PRINT);    c.pos += 9; continue }
+            if match_posix_token(pat, c.pos, b"ascii")    { apply_posix_bits(mut cs, POSIX_ASCII);    c.pos += 9; continue }
+            if match_posix_token(pat, c.pos, b"nonascii") { apply_posix_bits(mut cs, POSIX_NONASCII); c.pos += 12; continue }
+            // Check for invalid `[:foo:]` class name
+            let scan = c.pos + 2
+            while scan + 1 < pat.len() {
+                if pat[scan] == ':' && pat[scan + 1] == ']' {
+                    return .Err("invalid-regexp: Invalid character class name")
+                }
+                if pat[scan] == ']' { break }
+                scan += 1
+            }
+        }
+        let d1 = editor.casefiddle.decode_utf8(pat, c.pos)
+        let cp1 = d1.0
+        c.pos += if d1.1 > 0 { d1.1 } else { 1 }
+        // Range `c1-c2` if `-` is followed by something other than closing `]`
+        if c.pos + 1 < pat.len() && pat[c.pos] == '-' && pat[c.pos + 1] != ']' {
+            c.pos += 1
+            let d2 = editor.casefiddle.decode_utf8(pat, c.pos)
+            let cp2 = d2.0
+            c.pos += if d2.1 > 0 { d2.1 } else { 1 }
+            if cp1 <= cp2 {
+                charset_add_range(mut cs, cp1, cp2)
+            }
+        } else {
+            charset_add_range(mut cs, cp1, cp1)
+        }
+    }
+    if !closed {
+        return .Err("invalid-regexp: Unmatched [ or [^")
+    }
+    let idx = c.charsets.len().to_u32()
+    c.charsets.push(cs)
+    .Ok(idx)
+}
+
+priv fn parse_interval(pat: [u8], mut c: Compiler) -> Result<(u32, u32, bool), str> {
+    // Expects `c.pos` right after `\{`
+    let min_val: u32 = 0
+    let has_min: bool = false
+    while c.pos < pat.len() && pat[c.pos] >= '0' && pat[c.pos] <= '9' {
+        has_min = true
+        let d = (pat[c.pos] - '0').to_u32()
+        if min_val > MAX_DUP_COUNT {
+            return .Err("invalid-regexp: Regular expression too big")
+        }
+        min_val = min_val * 10 + d
+        c.pos += 1
+    }
+    let max_val = min_val
+    let has_max: bool = true
+    if c.pos < pat.len() && pat[c.pos] == ',' {
+        c.pos += 1
+        max_val = 0
+        has_max = false
+        while c.pos < pat.len() && pat[c.pos] >= '0' && pat[c.pos] <= '9' {
+            has_max = true
+            let d = (pat[c.pos] - '0').to_u32()
+            if max_val > MAX_DUP_COUNT {
+                return .Err("invalid-regexp: Regular expression too big")
+            }
+            max_val = max_val * 10 + d
+            c.pos += 1
+        }
+    } else if !has_min {
+        return .Err("invalid-regexp: Invalid content of \\{\\}")
+    }
+    if c.pos + 1 >= pat.len() || pat[c.pos] != '\\' || pat[c.pos + 1] != '}' {
+        return .Err("invalid-regexp: Unmatched \\{")
+    }
+    c.pos += 2
+    if min_val > MAX_DUP_COUNT || (has_max && max_val > MAX_DUP_COUNT) {
+        return .Err("invalid-regexp: Regular expression too big")
+    }
+    if has_max && max_val < min_val {
+        return .Err("invalid-regexp: Invalid content of \\{\\}")
+    }
+    .Ok((min_val, max_val, has_max))
+}
+
+priv fn at_branch_end(pat: [u8], pos: u64) -> bool {
+    if pos >= pat.len() { return true }
+    if pat[pos] == '\\' && pos + 1 < pat.len() {
+        let next = pat[pos + 1]
+        return next == '|' || next == ')'
+    }
+    false
+}
+
+priv fn emit_literal(mut c: Compiler, cp: u32, byte_len: u64) {
+    if byte_len == 1 && cp < 128 {
+        if c.case_fold {
+            let b = cp.to_u8()
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+                c.code.push(Inst {
+                    op: .LiteralFold,
+                    a: editor.casefiddle.fold_ascii_byte(b).to_u32(),
+                    b: 0,
+                })
+                return
+            }
+        }
+        c.code.push(Inst { op: .Literal, a: cp, b: 0 })
+    } else {
+        let target = if c.case_fold { editor.casefiddle.case_fold_char(cp) } else { cp }
+        c.code.push(Inst {
+            op: .Utf8Char,
+            a: target,
+            b: if c.case_fold { 1 } else { 0 },
+        })
+    }
+}
+
+priv fn parse_branch(pat: [u8], mut c: Compiler) -> Result<(), str> {
+    let branch_start = c.pos
+    while c.pos < pat.len() {
+        // Stop at `\|` or `\)`
+        if pat[c.pos] == '\\' && c.pos + 1 < pat.len() {
+            let nx = pat[c.pos + 1]
+            if nx == '|' || nx == ')' { break }
+        }
+        let atom_pos = c.pos
+        let atom_start = c.code.len()
+        let quantifiable: bool = true
+        let b = pat[c.pos]
+
+        if b == '.' {
+            c.pos += 1
+            c.code.push(Inst { op: .AnyNonNl, a: 0, b: 0 })
+        } else if b == '^' {
+            c.pos += 1
+            if atom_pos == branch_start {
+                c.code.push(Inst { op: .Bol, a: 0, b: 0 })
+                quantifiable = false
+            } else {
+                emit_literal(mut c, '^', 1)
+            }
+        } else if b == '$' {
+            c.pos += 1
+            if at_branch_end(pat, c.pos) {
+                c.code.push(Inst { op: .Eol, a: 0, b: 0 })
+                quantifiable = false
+            } else {
+                emit_literal(mut c, '$', 1)
+            }
+        } else if b == '[' {
+            c.pos += 1
+            let cs_idx = parse_charset(pat, mut c)?
+            c.code.push(Inst { op: .CharSet, a: cs_idx, b: 0 })
+        } else if b == '\\' {
+            c.pos += 1
+            if c.pos >= pat.len() {
+                return .Err("invalid-regexp: Trailing backslash")
+            }
+            let esc = pat[c.pos]
+            if esc == '(' {
+                c.pos += 1
+                if c.paren_depth >= MAX_PAREN_DEPTH {
+                    return .Err("invalid-regexp: Regular expression too big")
+                }
+                let shy: bool = false
+                let explicit_gid: u32 = 0
+                if c.pos < pat.len() && pat[c.pos] == '?' {
+                    if c.pos + 1 < pat.len() && pat[c.pos + 1] == ':' {
+                        shy = true
+                        c.pos += 2
+                    } else if c.pos + 1 < pat.len() && pat[c.pos + 1] >= '1' && pat[c.pos + 1] <= '9' {
+                        let scan = c.pos + 1
+                        let num: u32 = 0
+                        while scan < pat.len() && pat[scan] >= '0' && pat[scan] <= '9' {
+                            num = num * 10 + (pat[scan] - '0').to_u32()
+                            if num.to_u64() >= MAX_GROUPS {
+                                return .Err("invalid-regexp: Regular expression too big")
+                            }
+                            scan += 1
+                        }
+                        if scan < pat.len() && pat[scan] == ':' {
+                            explicit_gid = num
+                            c.pos = scan + 1
+                        } else {
+                            return .Err("invalid-regexp: Invalid group number")
+                        }
+                    } else {
+                        return .Err("invalid-regexp: Invalid group syntax")
+                    }
+                }
+                let gid: u32 = 0
+                if !shy {
+                    if explicit_gid > 0 {
+                        gid = explicit_gid
+                        if gid > c.num_groups { c.num_groups = gid }
+                    } else {
+                        c.num_groups += 1
+                        gid = c.num_groups
+                    }
+                    if gid.to_u64() < MAX_GROUPS {
+                        c.code.push(Inst { op: .GroupStart, a: gid, b: 0 })
+                    }
+                }
+                c.paren_depth += 1
+                parse_alt(pat, mut c)?
+                if c.pos + 1 >= pat.len() || pat[c.pos] != '\\' || pat[c.pos + 1] != ')' {
+                    return .Err("invalid-regexp: Unmatched ( or \\(")
+                }
+                c.pos += 2
+                c.paren_depth -= 1
+                if !shy && gid.to_u64() < MAX_GROUPS {
+                    c.code.push(Inst { op: .GroupEnd, a: gid, b: 0 })
+                }
+            } else if esc == '{' {
+                return .Err("invalid-regexp: Invalid preceding regular expression")
+            } else if esc == '}' {
+                return .Err("invalid-regexp: Unmatched \\}")
+            } else if esc >= '1' && esc <= '9' {
+                c.pos += 1
+                let g = (esc - '0').to_u32()
+                c.code.push(Inst { op: .Backref, a: g, b: 0 })
+            } else if esc == 'b' {
+                c.pos += 1
+                c.code.push(Inst { op: .WordBound, a: 0, b: 0 })
+                quantifiable = false
+            } else if esc == 'B' {
+                c.pos += 1
+                c.code.push(Inst { op: .NotWordBound, a: 0, b: 0 })
+                quantifiable = false
+            } else if esc == '<' {
+                c.pos += 1
+                c.code.push(Inst { op: .WordBeg, a: 0, b: 0 })
+                quantifiable = false
+            } else if esc == '>' {
+                c.pos += 1
+                c.code.push(Inst { op: .WordEnd, a: 0, b: 0 })
+                quantifiable = false
+            } else if esc == '_' && c.pos + 1 < pat.len() && pat[c.pos + 1] == '<' {
+                c.pos += 2
+                c.code.push(Inst { op: .SymBeg, a: 0, b: 0 })
+                quantifiable = false
+            } else if esc == '_' && c.pos + 1 < pat.len() && pat[c.pos + 1] == '>' {
+                c.pos += 2
+                c.code.push(Inst { op: .SymEnd, a: 0, b: 0 })
+                quantifiable = false
+            } else if esc == 'w' {
+                c.pos += 1
+                c.code.push(Inst { op: .WordChar, a: 0, b: 0 })
+            } else if esc == 'W' {
+                c.pos += 1
+                c.code.push(Inst { op: .NotWordChar, a: 0, b: 0 })
+            } else if esc == 's' || esc == 'S' {
+                c.pos += 1
+                if c.pos >= pat.len() {
+                    return .Err("invalid-regexp: Trailing backslash")
+                }
+                let sc = pat[c.pos]
+                c.pos += 1
+                let cls = match editor.syntax.char_to_syntax_class(sc) {
+                    .Some(v) => v,
+                    .None => return .Err("invalid-regexp: Invalid syntax class"),
+                }
+                let op: Op = if esc == 's' { .SyntaxChar } else { .NotSyntaxChar }
+                c.code.push(Inst { op: op, a: cls.to_u32(), b: 0 })
+            } else if esc == 'c' || esc == 'C' {
+                c.pos += 1
+                if c.pos >= pat.len() {
+                    return .Err("invalid-regexp: Trailing backslash")
+                }
+                let cat = pat[c.pos]
+                c.pos += 1
+                let op: Op = if esc == 'c' { .CategoryChar } else { .NotCategoryChar }
+                c.code.push(Inst { op: op, a: cat.to_u32(), b: 0 })
+            } else if esc == '`' {
+                c.pos += 1
+                c.code.push(Inst { op: .BufBeg, a: 0, b: 0 })
+                quantifiable = false
+            } else if esc == '\'' {
+                c.pos += 1
+                c.code.push(Inst { op: .BufEnd, a: 0, b: 0 })
+                quantifiable = false
+            } else if esc == '=' {
+                c.pos += 1
+                c.code.push(Inst { op: .AtPoint, a: 0, b: 0 })
+                quantifiable = false
+            } else {
+                let d = editor.casefiddle.decode_utf8(pat, c.pos)
+                let step = if d.1 > 0 { d.1 } else { 1 }
+                c.pos += step
+                emit_literal(mut c, d.0, step)
+            }
+        } else {
+            // In GNU Emacs regex, unescaped `*`, `+`, `?` at start of branch are literal!
+            let d = editor.casefiddle.decode_utf8(pat, c.pos)
+            let step = if d.1 > 0 { d.1 } else { 1 }
+            c.pos += step
+            emit_literal(mut c, d.0, step)
+        }
+
+        // Postfix quantifiers: `*`, `+`, `?`, `*?`, `+?`, `??`, `\{m,n\}`, `\{m,n\}?`
+        while quantifiable && c.pos < pat.len() {
+            let qb = pat[c.pos]
+            if qb == '*' || qb == '+' || qb == '?' {
+                c.pos += 1
+                let lazy: bool = false
+                if c.pos < pat.len() && pat[c.pos] == '?' {
+                    lazy = true
+                    c.pos += 1
+                }
+                if qb == '*' {
+                    let slot = c.num_loops
+                    c.num_loops += 1
+                    apply_star(mut c.code, atom_start, lazy, slot)
+                } else if qb == '+' {
+                    let slot = c.num_loops
+                    c.num_loops += 1
+                    apply_plus(mut c.code, atom_start, lazy, slot)
+                } else {
+                    apply_opt(mut c.code, atom_start, lazy)
+                }
+            } else if qb == '\\' && c.pos + 1 < pat.len() && pat[c.pos + 1] == '{' {
+                c.pos += 2
+                let iv = parse_interval(pat, mut c)?
+                let min_rep = iv.0
+                let max_rep = iv.1
+                let has_max = iv.2
+                // GNU Emacs regex-emacs.c: `\{m,n\}` is always greedy; a trailing `?` is NOT a
+                // lazy modifier on the interval, but the next postfix quantifier wrapping `(atom\{m,n\})?`!
+                let atom_len = c.code.len() - atom_start
+                let atom: Vec<Inst> = Vec.with_capacity(atom_len)
+                for k in atom_start..c.code.len() {
+                    atom.push(c.code[k])
+                }
+                c.code.truncate(atom_start)
+                // Guard total code explosion from nested intervals
+                let copies = if has_max { max_rep.to_u64() } else { min_rep.to_u64() + 1 }
+                if c.code.len() + copies * (atom_len + 4) > 65536 {
+                    return .Err("invalid-regexp: Regular expression too big")
+                }
+                for _ in 0..min_rep.to_u64() {
+                    append_shifted_atom(mut c, atom, atom_start)
+                }
+                if !has_max {
+                    let star_start = c.code.len()
+                    append_shifted_atom(mut c, atom, atom_start)
+                    let slot = c.num_loops
+                    c.num_loops += 1
+                    apply_star(mut c.code, star_start, false, slot)
+                } else {
+                    let opt_count = (max_rep - min_rep).to_u64()
+                    for _ in 0..opt_count {
+                        let opt_start = c.code.len()
+                        append_shifted_atom(mut c, atom, atom_start)
+                        apply_opt(mut c.code, opt_start, false)
+                    }
+                }
+            } else {
+                break
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn parse_alt(pat: [u8], mut c: Compiler) -> Result<(), str> {
+    let first_start = c.code.len()
+    parse_branch(pat, mut c)?
+    let jump_patches: Vec<u64> = Vec.with_capacity(4)
+    let cur_start = first_start
+    while c.pos + 1 < pat.len() && pat[c.pos] == '\\' && pat[c.pos + 1] == '|' {
+        c.pos += 2
+        let next_alt = (c.code.len() + 2).to_u32()
+        insert_inst(mut c.code, cur_start, Inst {
+            op: .Split,
+            a: (cur_start + 1).to_u32(),
+            b: next_alt,
+        })
+        let jmp_idx = c.code.len()
+        c.code.push(Inst { op: .Jump, a: 0, b: 0 })
+        jump_patches.push(jmp_idx)
+        cur_start = c.code.len()
+        parse_branch(pat, mut c)?
+    }
+    let end_pc = c.code.len().to_u32()
+    for i in 0..jump_patches.len() {
+        let j = jump_patches[i]
+        c.code[j] = Inst { op: .Jump, a: end_pc, b: 0 }
+    }
+    .Ok(())
+}
+
+/// Computes a 256-byte fastmap of starting bytes that can begin a match, plus anchor/prefix metadata.
+@overflow(wrap)
+priv fn build_fastmap(code: Vec<Inst>, charsets: Vec<CharSetData>, case_fold: bool) -> (Vec<u8>, bool, bool, bool, Option<u8>) {
+    let fm: Vec<u8> = Vec.filled(256, 0u8)
+    let anchored_bol: bool = false
+    let anchored_buf_beg: bool = false
+    let prefix_byte: Option<u8> = .None
+
+    // Skip leading GroupStart instructions to inspect unconditional first opcode.
+    let first_pc: u64 = 0
+    while first_pc < code.len() && code[first_pc].op == .GroupStart {
+        first_pc += 1
+    }
+    if first_pc < code.len() {
+        let ins = code[first_pc]
+        match ins.op {
+            .BufBeg => anchored_buf_beg = true,
+            .Bol => anchored_bol = true,
+            .Literal => {
+                if !case_fold && ins.a < 128 {
+                    prefix_byte = .Some(ins.a.to_u8())
+                }
+            },
+            _ => (),
+        }
+    }
+
+    // BFS over epsilon transitions from pc=0 to populate `fastmap`.
+    let visited: Vec<u8> = Vec.filled(code.len(), 0u8)
+    let work: Vec<u64> = Vec.with_capacity(32)
+    work.push(0)
+    let can_use: bool = true
+    while work.len() > 0 {
+        let last_idx = work.len() - 1
+        let pc = work[last_idx]
+        work.truncate(last_idx)
+        if pc >= code.len() { continue }
+        if visited[pc] != 0 { continue }
+        visited[pc] = 1
+        let ins = code[pc]
+        match ins.op {
+            .Match => { can_use = false; break },
+            .GroupStart => work.push(pc + 1),
+            .GroupEnd => work.push(pc + 1),
+            .ProgressCheck => work.push(pc + 1),
+            .Bol => work.push(pc + 1),
+            .Eol => work.push(pc + 1),
+            .BufBeg => work.push(pc + 1),
+            .BufEnd => work.push(pc + 1),
+            .AtPoint => work.push(pc + 1),
+            .WordBound => work.push(pc + 1),
+            .NotWordBound => work.push(pc + 1),
+            .WordBeg => work.push(pc + 1),
+            .WordEnd => work.push(pc + 1),
+            .SymBeg => work.push(pc + 1),
+            .SymEnd => work.push(pc + 1),
+            .Jump => work.push(ins.a.to_u64()),
+            .Split => {
+                work.push(ins.a.to_u64())
+                work.push(ins.b.to_u64())
+            },
+            .Literal => {
+                if ins.a < 256 { fm[ins.a.to_u64()] = 1 } else { can_use = false; break }
+            },
+            .LiteralFold => {
+                let lo = ins.a.to_u8()
+                fm[lo.to_u64()] = 1
+                if lo >= 'a' && lo <= 'z' { fm[(lo - 32).to_u64()] = 1 }
+            },
+            .AnyNonNl => {
+                for b in 0..256u64 {
+                    if b != 10 { fm[b] = 1 }
+                }
+            },
+            .CharSet => {
+                let csi = ins.a.to_u64()
+                let neg = charsets[csi].negated
+                let pm = charsets[csi].posix_mask
+                if (pm & (POSIX_WORD | POSIX_SPACE)) != 0 {
+                    // Syntax-dependent POSIX classes depend on runtime SyntaxTable.
+                    can_use = false
+                    break
+                }
+                for b in 0..128u64 {
+                    let hit = ((charsets[csi].bits[b >> 6] >> (b & 63)) & 1) != 0
+                    if (if neg { !hit } else { hit }) { fm[b] = 1 }
+                }
+                // Allow all non-ASCII UTF-8 lead bytes when Latin-1 bits[2..4], ranges, negated, or POSIX classes may match.
+                let has_latin1 = charsets[csi].bits[2] != 0 || charsets[csi].bits[3] != 0
+                if neg || has_latin1 || charsets[csi].ranges.len() > 0 || pm != 0 {
+                    for b in 128..256u64 { fm[b] = 1 }
+                }
+            },
+            _ => {
+                can_use = false
+                break
+            },
+        }
+    }
+    (fm, can_use, anchored_bol, anchored_buf_beg, prefix_byte)
+}
+
+/// Compiles an Emacs-dialect regular expression pattern into bytecode (`RegexProg`).
+/// Returns `.Err("invalid-regexp: ...")` on any syntax error (never panics).
+pub fn compile_regex(pattern: [u8], case_fold: bool) -> Result<RegexProg, str> {
+    let c = Compiler {
+        pos: 0,
+        case_fold: case_fold,
+        code: Vec.with_capacity(pattern.len() * 2 + 8),
+        charsets: Vec.with_capacity(4),
+        num_groups: 0,
+        num_loops: 0,
+        paren_depth: 0,
+    }
+    c.code.push(Inst { op: .GroupStart, a: 0, b: 0 })
+    parse_alt(pattern, mut c)?
+    if c.pos < pattern.len() {
+        if pattern[c.pos] == '\\' && c.pos + 1 < pattern.len() && pattern[c.pos + 1] == ')' {
+            return .Err("invalid-regexp: Unmatched ) or \\)")
+        }
+        return .Err("invalid-regexp: Unexpected trailing pattern")
+    }
+    c.code.push(Inst { op: .GroupEnd, a: 0, b: 0 })
+    c.code.push(Inst { op: .Match, a: 0, b: 0 })
+    let meta = build_fastmap(c.code, c.charsets, case_fold)
+    let total_groups = if c.num_groups + 1 > MAX_GROUPS.to_u32() {
+        MAX_GROUPS.to_u32()
+    } else {
+        c.num_groups + 1
+    }
+    .Ok(RegexProg {
+        code: c.code,
+        charsets: c.charsets,
+        num_groups: total_groups,
+        num_loops: c.num_loops,
+        case_fold: case_fold,
+        anchored_bol: meta.2,
+        anchored_buf_beg: meta.3,
+        prefix_byte: meta.4,
+        fastmap: meta.0,
+        has_fastmap: meta.1,
+    })
+}
+
+// =========================================================================
+// Iterative Backtracking Bytecode VM (Zero Recursion, Bounded Memory + QUIT)
+// =========================================================================
+
+@derive(Copy)
+priv struct UndoEntry {
+    pub kind: u8      // 0 = group_start, 1 = group_end, 2 = loop_pos
+    pub idx: u32
+    pub prev_val: u64
+}
+
+@derive(Copy)
+priv struct BtFrame {
+    pub pc: u32
+    pub pos: u64
+    pub trail_mark: u64
+}
+
+@inline(always)
+priv fn is_word_at(buf: [u8], pos: u64, tbl: editor.syntax.SyntaxTable) -> bool {
+    if pos >= buf.len() { return false }
+    let b = buf[pos]
+    let cp = if b < 128 { b.to_u32() } else { editor.casefiddle.decode_utf8(buf, pos).0 }
+    tbl.class_of(cp) == editor.syntax.SYNTAX_WORD
+}
+
+@inline(always)
+priv fn is_word_before(buf: [u8], pos: u64, tbl: editor.syntax.SyntaxTable) -> bool {
+    if pos == 0 { return false }
+    let prev = editor.casefiddle.prev_utf8_pos(buf, pos)
+    is_word_at(buf, prev, tbl)
+}
+
+@inline(always)
+priv fn is_sym_at(buf: [u8], pos: u64, tbl: editor.syntax.SyntaxTable) -> bool {
+    if pos >= buf.len() { return false }
+    let b = buf[pos]
+    let cp = if b < 128 { b.to_u32() } else { editor.casefiddle.decode_utf8(buf, pos).0 }
+    let cls = tbl.class_of(cp)
+    cls == editor.syntax.SYNTAX_WORD || cls == editor.syntax.SYNTAX_SYMBOL
+}
+
+@inline(always)
+priv fn is_sym_before(buf: [u8], pos: u64, tbl: editor.syntax.SyntaxTable) -> bool {
+    if pos == 0 { return false }
+    let prev = editor.casefiddle.prev_utf8_pos(buf, pos)
+    is_sym_at(buf, prev, tbl)
+}
+
+/// Reusable VM scratchpad so `re_search_forward`/`backward` run with ZERO per-position allocations.
+priv struct VmScratch {
+    pub stack: Vec<BtFrame>
+    pub trail: Vec<UndoEntry>
+    pub starts: Vec<u64>
+    pub ends: Vec<u64>
+    pub loop_pos: Vec<u64>
+    pub steps: u64
+}
+
+priv fn vm_scratch_new(num_groups: u64, num_loops: u64) -> VmScratch {
+    VmScratch {
+        stack: Vec.with_capacity(64),
+        trail: Vec.with_capacity(64),
+        starts: Vec.filled(num_groups, NO_MATCH),
+        ends: Vec.filled(num_groups, NO_MATCH),
+        loop_pos: Vec.filled(num_loops, NO_LOOP_POS),
+        steps: 0,
+    }
+}
+
+priv fn vm_scratch_reset(mut vm: VmScratch) {
+    vm.stack.clear()
+    vm.trail.clear()
+    for i in 0..vm.starts.len() {
+        vm.starts[i] = NO_MATCH
+        vm.ends[i] = NO_MATCH
+    }
+    for elem in mut vm.loop_pos {
+        elem = NO_LOOP_POS
+    }
+}
+
+priv fn unwind_trail(mut vm: VmScratch, mark: u64) {
+    while vm.trail.len() > mark {
+        let top = vm.trail.len() - 1
+        let u = vm.trail[top]
+        vm.trail.truncate(top)
+        let idx = u.idx.to_u64()
+        if u.kind == 0 {
+            vm.starts[idx] = u.prev_val
+        } else if u.kind == 1 {
+            vm.ends[idx] = u.prev_val
+        } else {
+            vm.loop_pos[idx] = u.prev_val
+        }
+    }
+}
+
+/// Runs the iterative backtracking regex VM anchored at `start_pos`.
+/// Returns `.Ok(true)` if matched (groups stored in `vm.starts`/`vm.ends`),
+/// `.Ok(false)` if no match at `start_pos`, or `.Err("quit")` / `.Err("Stack overflow in regexp matcher")`.
+priv fn vm_exec_at(
+    prog: RegexProg,
+    buf: [u8],
+    start_pos: u64,
+    origin: u64,
+    end_bound: u64,
+    tbl: editor.syntax.SyntaxTable,
+    limits: ExecLimits,
+    quit_check: () -> bool,
+    mut vm: VmScratch,
+) -> Result<bool, str> {
+    vm_scratch_reset(mut vm)
+    let pc: u32 = 0
+    let pos: u64 = start_pos
+    let code_len = prog.code.len().to_u32()
+
+    while true {
+        vm.steps += 1
+        if (vm.steps & 1023) == 0 {
+            if limits.quit_flag || quit_check() {
+                return .Err("quit")
+            }
+        }
+        if vm.steps > limits.max_steps {
+            return .Err("Stack overflow in regexp matcher")
+        }
+
+        let failed: bool = false
+        if pc >= code_len {
+            failed = true
+        } else {
+            let ins = prog.code[pc.to_u64()]
+            match ins.op {
+                .Match => return .Ok(true),
+                .Literal => {
+                    if pos < end_bound && buf[pos].to_u32() == ins.a {
+                        pos += 1
+                        pc += 1
+                    } else {
+                        failed = true
+                    }
+                },
+                .LiteralFold => {
+                    if pos < end_bound && editor.casefiddle.fold_ascii_byte(buf[pos]).to_u32() == ins.a {
+                        pos += 1
+                        pc += 1
+                    } else {
+                        failed = true
+                    }
+                },
+                .Utf8Char => {
+                    if pos < end_bound {
+                        let dec = editor.casefiddle.decode_utf8(buf, pos)
+                        let step = if dec.1 > 0 { dec.1 } else { 1 }
+                        if pos + step <= end_bound {
+                            let actual = if ins.b != 0 {
+                                editor.casefiddle.case_fold_char(dec.0)
+                            } else {
+                                dec.0
+                            }
+                            if actual == ins.a {
+                                pos += step
+                                pc += 1
+                            } else {
+                                failed = true
+                            }
+                        } else {
+                            failed = true
+                        }
+                    } else {
+                        failed = true
+                    }
+                },
+                .AnyNonNl => {
+                    if pos < end_bound && buf[pos] != '\n' {
+                        let step = if buf[pos] < 128 {
+                            1u64
+                        } else {
+                            let d = editor.casefiddle.decode_utf8(buf, pos).1
+                            if d > 0 { d } else { 1 }
+                        }
+                        if pos + step <= end_bound {
+                            pos += step
+                            pc += 1
+                        } else {
+                            failed = true
+                        }
+                    } else {
+                        failed = true
+                    }
+                },
+                .CharSet => {
+                    if pos < end_bound {
+                        let b = buf[pos]
+                        let cp: u32 = 0
+                        let step: u64 = 1
+                        if b < 128 {
+                            cp = b.to_u32()
+                        } else {
+                            let dec = editor.casefiddle.decode_utf8(buf, pos)
+                            cp = dec.0
+                            step = if dec.1 > 0 { dec.1 } else { 1 }
+                        }
+                        if pos + step <= end_bound
+                            && charset_matches(prog.charsets[ins.a.to_u64()], cp, tbl)
+                        {
+                            pos += step
+                            pc += 1
+                        } else {
+                            failed = true
+                        }
+                    } else {
+                        failed = true
+                    }
+                },
+                .Bol => {
+                    if pos == 0 || buf[pos - 1] == '\n' { pc += 1 } else { failed = true }
+                },
+                .Eol => {
+                    if pos == buf.len() || buf[pos] == '\n' { pc += 1 } else { failed = true }
+                },
+                .BufBeg => {
+                    if pos == 0 { pc += 1 } else { failed = true }
+                },
+                .BufEnd => {
+                    if pos == buf.len() { pc += 1 } else { failed = true }
+                },
+                .AtPoint => {
+                    if pos == origin { pc += 1 } else { failed = true }
+                },
+                .WordBound => {
+                    let bef = is_word_before(buf, pos, tbl)
+                    let aft = is_word_at(buf, pos, tbl)
+                    if bef != aft { pc += 1 } else { failed = true }
+                },
+                .NotWordBound => {
+                    let bef = is_word_before(buf, pos, tbl)
+                    let aft = is_word_at(buf, pos, tbl)
+                    if bef == aft { pc += 1 } else { failed = true }
+                },
+                .WordBeg => {
+                    if !is_word_before(buf, pos, tbl) && is_word_at(buf, pos, tbl) {
+                        pc += 1
+                    } else {
+                        failed = true
+                    }
+                },
+                .WordEnd => {
+                    if is_word_before(buf, pos, tbl) && !is_word_at(buf, pos, tbl) {
+                        pc += 1
+                    } else {
+                        failed = true
+                    }
+                },
+                .SymBeg => {
+                    if !is_sym_before(buf, pos, tbl) && is_sym_at(buf, pos, tbl) {
+                        pc += 1
+                    } else {
+                        failed = true
+                    }
+                },
+                .SymEnd => {
+                    if is_sym_before(buf, pos, tbl) && !is_sym_at(buf, pos, tbl) {
+                        pc += 1
+                    } else {
+                        failed = true
+                    }
+                },
+                .WordChar => {
+                    if pos < end_bound {
+                        let b = buf[pos]
+                        let cp: u32 = 0
+                        let step: u64 = 1
+                        if b < 128 {
+                            cp = b.to_u32()
+                        } else {
+                            let dec = editor.casefiddle.decode_utf8(buf, pos)
+                            cp = dec.0
+                            step = if dec.1 > 0 { dec.1 } else { 1 }
+                        }
+                        if pos + step <= end_bound && tbl.class_of(cp) == editor.syntax.SYNTAX_WORD {
+                            pos += step
+                            pc += 1
+                        } else {
+                            failed = true
+                        }
+                    } else {
+                        failed = true
+                    }
+                },
+                .NotWordChar => {
+                    if pos < end_bound {
+                        let b = buf[pos]
+                        let cp: u32 = 0
+                        let step: u64 = 1
+                        if b < 128 {
+                            cp = b.to_u32()
+                        } else {
+                            let dec = editor.casefiddle.decode_utf8(buf, pos)
+                            cp = dec.0
+                            step = if dec.1 > 0 { dec.1 } else { 1 }
+                        }
+                        if pos + step <= end_bound && tbl.class_of(cp) != editor.syntax.SYNTAX_WORD {
+                            pos += step
+                            pc += 1
+                        } else {
+                            failed = true
+                        }
+                    } else {
+                        failed = true
+                    }
+                },
+                .SyntaxChar => {
+                    if pos < end_bound {
+                        let b = buf[pos]
+                        let cp: u32 = 0
+                        let step: u64 = 1
+                        if b < 128 {
+                            cp = b.to_u32()
+                        } else {
+                            let dec = editor.casefiddle.decode_utf8(buf, pos)
+                            cp = dec.0
+                            step = if dec.1 > 0 { dec.1 } else { 1 }
+                        }
+                        if pos + step <= end_bound && tbl.class_of(cp).to_u32() == ins.a {
+                            pos += step
+                            pc += 1
+                        } else {
+                            failed = true
+                        }
+                    } else {
+                        failed = true
+                    }
+                },
+                .NotSyntaxChar => {
+                    if pos < end_bound {
+                        let b = buf[pos]
+                        let cp: u32 = 0
+                        let step: u64 = 1
+                        if b < 128 {
+                            cp = b.to_u32()
+                        } else {
+                            let dec = editor.casefiddle.decode_utf8(buf, pos)
+                            cp = dec.0
+                            step = if dec.1 > 0 { dec.1 } else { 1 }
+                        }
+                        if pos + step <= end_bound && tbl.class_of(cp).to_u32() != ins.a {
+                            pos += step
+                            pc += 1
+                        } else {
+                            failed = true
+                        }
+                    } else {
+                        failed = true
+                    }
+                },
+                .CategoryChar => {
+                    if pos < end_bound {
+                        let b = buf[pos]
+                        let cp: u32 = 0
+                        let step: u64 = 1
+                        if b < 128 {
+                            cp = b.to_u32()
+                        } else {
+                            let dec = editor.casefiddle.decode_utf8(buf, pos)
+                            cp = dec.0
+                            step = if dec.1 > 0 { dec.1 } else { 1 }
+                        }
+                        if pos + step <= end_bound && char_has_category(cp, ins.a.to_u8()) {
+                            pos += step
+                            pc += 1
+                        } else {
+                            failed = true
+                        }
+                    } else {
+                        failed = true
+                    }
+                },
+                .NotCategoryChar => {
+                    if pos < end_bound {
+                        let b = buf[pos]
+                        let cp: u32 = 0
+                        let step: u64 = 1
+                        if b < 128 {
+                            cp = b.to_u32()
+                        } else {
+                            let dec = editor.casefiddle.decode_utf8(buf, pos)
+                            cp = dec.0
+                            step = if dec.1 > 0 { dec.1 } else { 1 }
+                        }
+                        if pos + step <= end_bound && !char_has_category(cp, ins.a.to_u8()) {
+                            pos += step
+                            pc += 1
+                        } else {
+                            failed = true
+                        }
+                    } else {
+                        failed = true
+                    }
+                },
+                .Backref => {
+                    let g = ins.a.to_u64()
+                    if g < vm.starts.len() && vm.starts[g] != NO_MATCH && vm.ends[g] != NO_MATCH {
+                        let gs = vm.starts[g]
+                        let ge = vm.ends[g]
+                        if ge >= gs {
+                            let rlen = ge - gs
+                            if !prog.case_fold {
+                                if pos + rlen <= end_bound {
+                                    let k: u64 = 0
+                                    while k < rlen && buf[pos + k] == buf[gs + k] {
+                                        k += 1
+                                    }
+                                    if k == rlen {
+                                        pos += rlen
+                                        pc += 1
+                                    } else {
+                                        failed = true
+                                    }
+                                } else {
+                                    failed = true
+                                }
+                            } else {
+                                // Case-folded UTF-8 backreference comparison
+                                let p1 = pos
+                                let p2 = gs
+                                let ok: bool = true
+                                while p2 < ge {
+                                    if p1 >= end_bound { ok = false; break }
+                                    let d1 = editor.casefiddle.decode_utf8(buf, p1)
+                                    let d2 = editor.casefiddle.decode_utf8(buf, p2)
+                                    let s1 = if d1.1 > 0 { d1.1 } else { 1 }
+                                    let s2 = if d2.1 > 0 { d2.1 } else { 1 }
+                                    if p1 + s1 > end_bound
+                                        || editor.casefiddle.case_fold_char(d1.0)
+                                            != editor.casefiddle.case_fold_char(d2.0)
+                                    {
+                                        ok = false
+                                        break
+                                    }
+                                    p1 += s1
+                                    p2 += s2
+                                }
+                                if ok {
+                                    pos = p1
+                                    pc += 1
+                                } else {
+                                    failed = true
+                                }
+                            }
+                        } else {
+                            failed = true
+                        }
+                    } else {
+                        failed = true
+                    }
+                },
+                .GroupStart => {
+                    let g = ins.a.to_u64()
+                    if g < vm.starts.len() {
+                        vm.trail.push(UndoEntry { kind: 0, idx: ins.a, prev_val: vm.starts[g] })
+                        vm.starts[g] = pos
+                    }
+                    pc += 1
+                },
+                .GroupEnd => {
+                    let g = ins.a.to_u64()
+                    if g < vm.ends.len() {
+                        vm.trail.push(UndoEntry { kind: 1, idx: ins.a, prev_val: vm.ends[g] })
+                        vm.ends[g] = pos
+                    }
+                    pc += 1
+                },
+                .Jump => {
+                    pc = ins.a
+                },
+                .Split => {
+                    if vm.stack.len() >= limits.max_stack {
+                        return .Err("Stack overflow in regexp matcher")
+                    }
+                    vm.stack.push(BtFrame {
+                        pc: ins.b,
+                        pos: pos,
+                        trail_mark: vm.trail.len(),
+                    })
+                    pc = ins.a
+                },
+                .ProgressCheck => {
+                    let slot = ins.a.to_u64()
+                    if slot < vm.loop_pos.len() {
+                        let prev = vm.loop_pos[slot]
+                        if prev == pos {
+                            failed = true
+                        } else {
+                            vm.trail.push(UndoEntry { kind: 2, idx: ins.a, prev_val: prev })
+                            vm.loop_pos[slot] = pos
+                            pc += 1
+                        }
+                    } else {
+                        pc += 1
+                    }
+                },
+            }
+        }
+
+        if failed {
+            if vm.stack.len() == 0 {
+                return .Ok(false)
+            }
+            let top = vm.stack.len() - 1
+            let fr = vm.stack[top]
+            vm.stack.truncate(top)
+            unwind_trail(mut vm, fr.trail_mark)
+            pc = fr.pc
+            pos = fr.pos
+        }
+    }
+    .Ok(false)
+}
+
+priv fn snapshot_match_data(vm: VmScratch, num_groups: u64) -> MatchData {
+    let starts: Vec<u64> = Vec.with_capacity(num_groups)
+    let ends: Vec<u64> = Vec.with_capacity(num_groups)
+    for i in 0..num_groups {
+        starts.push(vm.starts[i])
+        ends.push(vm.ends[i])
+    }
+    MatchData { num_groups: num_groups, starts: starts, ends: ends }
+}
+
+// =========================================================================
+// Public Search, Match, and Replace APIs
+// =========================================================================
+
+/// Tests whether `prog` matches at exact position `pos` (`looking-at`).
+pub fn looking_at_with_quit(
+    prog: RegexProg,
+    buf: [u8],
+    pos: u64,
+    tbl: editor.syntax.SyntaxTable,
+    limits: ExecLimits,
+    quit_check: () -> bool,
+) -> Result<Option<MatchData>, str> {
+    let blen = buf.len()
+    let p = if pos > blen { blen } else { pos }
+    if limits.quit_flag || quit_check() { return .Err("quit") }
+    let ng = prog.num_groups.to_u64()
+    let vm = vm_scratch_new(ng, prog.num_loops.to_u64())
+    let hit = vm_exec_at(prog, buf, p, p, blen, tbl, limits, quit_check, mut vm)?
+    if hit {
+        return .Ok(.Some(snapshot_match_data(vm, ng)))
+    }
+    .Ok(.None)
+}
+
+pub fn looking_at(
+    prog: RegexProg,
+    buf: [u8],
+    pos: u64,
+    tbl: editor.syntax.SyntaxTable,
+) -> Result<Option<MatchData>, str> {
+    looking_at_with_quit(prog, buf, pos, tbl, ExecLimits.default(), { => false })
+}
+
+/// Forward regex search over `buf[start..bound]` with explicit step/stack limits and `quit_check`.
+/// Uses SIMD `find_byte` for BOL-anchored and literal-prefix patterns, plus a 256-byte fastmap.
+pub fn re_search_forward_with_quit(
+    prog: RegexProg,
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    tbl: editor.syntax.SyntaxTable,
+    limits: ExecLimits,
+    quit_check: () -> bool,
+) -> Result<Option<MatchData>, str> {
+    let blen = buf.len()
+    let s = if start > blen { blen } else { start }
+    let hi = if bound > blen { blen } else { bound }
+    if s > hi { return .Ok(.None) }
+    if limits.quit_flag || quit_check() { return .Err("quit") }
+
+    let ng = prog.num_groups.to_u64()
+    let vm = vm_scratch_new(ng, prog.num_loops.to_u64())
+
+    // Fast path 1: `\`` anchored to beginning of buffer
+    if prog.anchored_buf_beg {
+        if s == 0 {
+            let hit = vm_exec_at(prog, buf, 0, s, hi, tbl, limits, quit_check, mut vm)?
+            if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
+        }
+        return .Ok(.None)
+    }
+
+    // Fast path 2: `^` anchored to beginning of line (SIMD jump between newlines!)
+    if prog.anchored_bol {
+        let pos = s
+        if pos > 0 && buf[pos - 1] != '\n' {
+            let nl = std.bytes.find_byte(buf, pos, hi, '\n')
+            if nl >= hi { return .Ok(.None) }
+            pos = nl + 1
+        }
+        while pos <= hi {
+            if !prog.has_fastmap || (pos < hi && prog.fastmap[buf[pos].to_u64()] != 0) || pos == hi {
+                let hit = vm_exec_at(prog, buf, pos, s, hi, tbl, limits, quit_check, mut vm)?
+                if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
+            }
+            if pos >= hi { break }
+            let nl = std.bytes.find_byte(buf, pos, hi, '\n')
+            if nl >= hi { break }
+            pos = nl + 1
+        }
+        return .Ok(.None)
+    }
+
+    // Fast path 3: Unconditional literal ASCII first byte (SIMD `find_byte`!)
+    if prog.prefix_byte is .Some(pb) {
+        let pos = s
+        while pos < hi {
+            let cand = std.bytes.find_byte(buf, pos, hi, pb)
+            if cand >= hi { break }
+            let hit = vm_exec_at(prog, buf, cand, s, hi, tbl, limits, quit_check, mut vm)?
+            if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
+            pos = cand + 1
+        }
+        return .Ok(.None)
+    }
+
+    // General path with 256-byte fastmap skip
+    let pos = s
+    while pos <= hi {
+        if !prog.has_fastmap || pos == hi || prog.fastmap[buf[pos].to_u64()] != 0 {
+            let hit = vm_exec_at(prog, buf, pos, s, hi, tbl, limits, quit_check, mut vm)?
+            if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
+        }
+        if pos >= hi { break }
+        if buf[pos] < 128 {
+            pos += 1
+        } else {
+            let step = editor.casefiddle.decode_utf8(buf, pos).1
+            pos += if step > 0 { step } else { 1 }
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn re_search_forward(
+    prog: RegexProg,
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    tbl: editor.syntax.SyntaxTable,
+) -> Result<Option<MatchData>, str> {
+    re_search_forward_with_quit(prog, buf, start, bound, tbl, ExecLimits.default(), { => false })
+}
+
+/// Backward regex search over `buf[bound..start]` with explicit step/stack limits and `quit_check`.
+/// Finds the rightmost match starting at `pos` (`bound <= pos <= start`) whose end is `<= start`.
+pub fn re_search_backward_with_quit(
+    prog: RegexProg,
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    tbl: editor.syntax.SyntaxTable,
+    limits: ExecLimits,
+    quit_check: () -> bool,
+) -> Result<Option<MatchData>, str> {
+    let blen = buf.len()
+    let hi = if start > blen { blen } else { start }
+    let lo = if bound > blen { blen } else { bound }
+    if lo > hi { return .Ok(.None) }
+    if limits.quit_flag || quit_check() { return .Err("quit") }
+
+    let ng = prog.num_groups.to_u64()
+    let vm = vm_scratch_new(ng, prog.num_loops.to_u64())
+
+    if prog.anchored_buf_beg {
+        if lo == 0 {
+            let hit = vm_exec_at(prog, buf, 0, hi, hi, tbl, limits, quit_check, mut vm)?
+            if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
+        }
+        return .Ok(.None)
+    }
+
+    let pos = hi
+    while true {
+        let try_here = if prog.anchored_bol {
+            pos == 0 || buf[pos - 1] == '\n'
+        } else if prog.prefix_byte is .Some(pb) {
+            pos < hi && buf[pos] == pb
+        } else if prog.has_fastmap {
+            pos == hi || prog.fastmap[buf[pos].to_u64()] != 0
+        } else {
+            true
+        }
+        if try_here {
+            let hit = vm_exec_at(prog, buf, pos, hi, hi, tbl, limits, quit_check, mut vm)?
+            if hit { return .Ok(.Some(snapshot_match_data(vm, ng))) }
+        }
+        if pos <= lo { break }
+        pos = editor.casefiddle.prev_utf8_pos(buf, pos)
+        if pos < lo { break }
+    }
+    .Ok(.None)
+}
+
+pub fn re_search_backward(
+    prog: RegexProg,
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    tbl: editor.syntax.SyntaxTable,
+) -> Result<Option<MatchData>, str> {
+    re_search_backward_with_quit(prog, buf, start, bound, tbl, ExecLimits.default(), { => false })
+}
+
+/// Convenience `string-match` over `text[start..]` using `standard_syntax_table()`.
+pub fn string_match(
+    pattern: [u8],
+    text: [u8],
+    start: u64,
+    case_fold: bool,
+) -> Result<Option<MatchData>, str> {
+    let prog = compile_regex(pattern, case_fold)?
+    let tbl = editor.syntax.standard_syntax_table()
+    re_search_forward(prog, text, start, text.len(), tbl)
+}
+
+// =========================================================================
+// `replace-match` (Emacs FIXEDCASE / LITERAL / `\&` / `\1..\9` semantics)
+// =========================================================================
+
+priv fn classify_match_case(matched: [u8]) -> u8 {
+    // Returns: 0 = leave as-is, 1 = ALL UPPER, 2 = Capitalized
+    let has_upper: bool = false
+    let has_lower: bool = false
+    let all_words_cap: bool = true
+    let in_word: bool = false
+    let pos: u64 = 0
+    while pos < matched.len() {
+        let dec = editor.casefiddle.decode_utf8(matched, pos)
+        let step = if dec.1 > 0 { dec.1 } else { 1 }
+        let cp = dec.0
+        if editor.casefiddle.is_word_char(cp) {
+            let up = editor.casefiddle.is_upper_char(cp)
+            let lo = editor.casefiddle.is_lower_char(cp)
+            if up { has_upper = true }
+            if lo { has_lower = true }
+            if !in_word {
+                if lo { all_words_cap = false }
+                in_word = true
+            } else {
+                if up { all_words_cap = false }
+            }
+        } else {
+            in_word = false
+        }
+        pos += step
+    }
+    if has_upper && !has_lower { return 1 }
+    if has_upper && has_lower && all_words_cap { return 2 }
+    0
+}
+
+/// Options for `expand_replacement` and `replace_match` (matching GNU Emacs `FIXEDCASE` and `LITERAL`).
+@derive(Copy, Eq, Show)
+pub struct ReplaceOpts {
+    pub fixedcase: bool
+    pub literal: bool
+}
+
+/// Expands `replacement` against `buf` and `md` respecting Emacs `fixedcase` and `literal`.
+/// Returns only the replacement bytes (ideal for splicing directly into a `GapBuf`).
+pub fn expand_replacement(
+    buf: [u8],
+    md: MatchData,
+    replacement: [u8],
+    opts: ReplaceOpts,
+) -> Result<Vec<u8>, str> {
+    let fixedcase = opts.fixedcase
+    let literal = opts.literal
+    let m0 = match md.span(0) {
+        .Some(sp) => sp,
+        .None => return .Err("replace-match: no active match"),
+    }
+    let m0_s = m0.0
+    let m0_e = m0.1
+    if m0_s > buf.len() || m0_e > buf.len() || m0_s > m0_e {
+        return .Err("replace-match: match data out of range")
+    }
+    let raw: Vec<u8> = Vec.with_capacity(replacement.len() + 16)
+    if literal {
+        for i in 0..replacement.len() {
+            raw.push(replacement[i])
+        }
+    } else {
+        let i: u64 = 0
+        while i < replacement.len() {
+            if replacement[i] == '\\' {
+                if i + 1 >= replacement.len() {
+                    return .Err("Invalid use of '\\' in replacement text")
+                }
+                let nx = replacement[i + 1]
+                if nx == '&' {
+                    raw.reserve(m0_e - m0_s)
+                    for k in m0_s..m0_e { raw.push(buf[k]) }
+                    i += 2
+                } else if nx >= '1' && nx <= '9' {
+                    let g = (nx - '0').to_u64()
+                    if md.span(g) is .Some(gsp) {
+                        if gsp.0 <= gsp.1 && gsp.1 <= buf.len() {
+                            raw.reserve(gsp.1 - gsp.0)
+                            for k in gsp.0..gsp.1 { raw.push(buf[k]) }
+                        }
+                    }
+                    i += 2
+                } else if nx == '\\' {
+                    raw.push('\\')
+                    i += 2
+                } else {
+                    return .Err("Invalid use of '\\' in replacement text")
+                }
+            } else {
+                raw.push(replacement[i])
+                i += 1
+            }
+        }
+    }
+    if fixedcase {
+        return .Ok(raw)
+    }
+    let case_mode = classify_match_case(buf[m0_s..m0_e])
+    if case_mode == 1 {
+        return .Ok(editor.casefiddle.upcase_bytes(raw))
+    }
+    if case_mode == 2 {
+        return .Ok(editor.casefiddle.capitalize_bytes(raw))
+    }
+    .Ok(raw)
+}
+
+/// Replaces match group 0 in `buf` with `replacement` respecting Emacs `fixedcase` and `literal`,
+/// returning the newly constructed byte vector (`replace-match`).
+pub fn replace_match(
+    buf: [u8],
+    md: MatchData,
+    replacement: [u8],
+    opts: ReplaceOpts,
+) -> Result<Vec<u8>, str> {
+    let m0 = match md.span(0) {
+        .Some(sp) => sp,
+        .None => return .Err("replace-match: no active match"),
+    }
+    let m0_s = m0.0
+    let m0_e = m0.1
+    let expanded = expand_replacement(buf, md, replacement, opts)?
+    let tail_len = buf.len() - m0_e
+    let out: Vec<u8> = Vec.with_capacity(m0_s + expanded.len() + tail_len)
+    for i in 0..m0_s { out.push(buf[i]) }
+    for i in 0..expanded.len() { out.push(expanded[i]) }
+    for i in m0_e..buf.len() { out.push(buf[i]) }
+    .Ok(out)
+}
+
+// =========================================================================
+// 32-Slot LRU Compiled Regex Cache (`RegexCache`)
+// =========================================================================
+
+pub struct RegexCacheEntry {
+    pub used: bool
+    pub case_fold: bool
+    pub stamp: u64
+    pub pattern: Vec<u8>
+    pub prog: RegexProg
+}
+
+pub struct RegexCache {
+    pub entries: Vec<RegexCacheEntry>
+    pub clock: u64
+}
+
+priv fn empty_prog() -> RegexProg {
+    RegexProg {
+        code: Vec.new(),
+        charsets: Vec.new(),
+        num_groups: 0,
+        num_loops: 0,
+        case_fold: false,
+        anchored_bol: false,
+        anchored_buf_beg: false,
+        prefix_byte: .None,
+        fastmap: Vec.new(),
+        has_fastmap: false,
+    }
+}
+
+pub fn RegexCache.new() -> RegexCache {
+    let entries: Vec<RegexCacheEntry> = Vec.with_capacity(LRU_CACHE_SLOTS)
+    for _ in 0..LRU_CACHE_SLOTS {
+        entries.push(RegexCacheEntry {
+            used: false,
+            case_fold: false,
+            stamp: 0,
+            pattern: Vec.new(),
+            prog: empty_prog(),
+        })
+    }
+    RegexCache { entries: entries, clock: 0 }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Looks up `(pattern, case_fold)` in the 32-slot LRU cache, compiling on miss.
+/// Returns the slot index in `cache.entries` (zero-clone access via `cache.entries[slot].prog`).
+pub fn RegexCache.get_or_compile(
+    mut cache: RegexCache,
+    pattern: [u8],
+    case_fold: bool,
+) -> Result<u64, str> {
+    let n = cache.entries.len()
+    let victim: u64 = 0
+    let oldest_stamp: u64 = std.u64.MAX
+    let found_free: bool = false
+    for i in 0..n {
+        if cache.entries[i].used {
+            if cache.entries[i].case_fold == case_fold
+                && bytes_eq(cache.entries[i].pattern, pattern)
+            {
+                cache.clock += 1
+                cache.entries[i].stamp = cache.clock
+                return .Ok(i)
+            }
+            if !found_free && cache.entries[i].stamp < oldest_stamp {
+                oldest_stamp = cache.entries[i].stamp
+                victim = i
+            }
+        } else if !found_free {
+            found_free = true
+            victim = i
+        }
+    }
+    let prog = compile_regex(pattern, case_fold)?
+    let pat_copy: Vec<u8> = Vec.with_capacity(pattern.len())
+    for i in 0..pattern.len() { pat_copy.push(pattern[i]) }
+    cache.clock += 1
+    cache.entries[victim] = RegexCacheEntry {
+        used: true,
+        case_fold: case_fold,
+        stamp: cache.clock,
+        pattern: pat_copy,
+        prog: prog,
+    }
+    .Ok(victim)
+}
+
+/// Cached forward regex search using the 32-slot LRU cache.
+pub fn RegexCache.search_forward(
+    mut cache: RegexCache,
+    pattern: [u8],
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    case_fold: bool,
+    tbl: editor.syntax.SyntaxTable,
+) -> Result<Option<MatchData>, str> {
+    let slot = cache.get_or_compile(pattern, case_fold)?
+    re_search_forward(cache.entries[slot].prog, buf, start, bound, tbl)
+}
+
+/// Cached backward regex search using the 32-slot LRU cache.
+pub fn RegexCache.search_backward(
+    mut cache: RegexCache,
+    pattern: [u8],
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    case_fold: bool,
+    tbl: editor.syntax.SyntaxTable,
+) -> Result<Option<MatchData>, str> {
+    let slot = cache.get_or_compile(pattern, case_fold)?
+    re_search_backward(cache.entries[slot].prog, buf, start, bound, tbl)
+}
+
+/// Cached `looking-at` using the 32-slot LRU cache.
+pub fn RegexCache.looking_at(
+    mut cache: RegexCache,
+    pattern: [u8],
+    buf: [u8],
+    pos: u64,
+    case_fold: bool,
+    tbl: editor.syntax.SyntaxTable,
+) -> Result<Option<MatchData>, str> {
+    let slot = cache.get_or_compile(pattern, case_fold)?
+    looking_at(cache.entries[slot].prog, buf, pos, tbl)
+}

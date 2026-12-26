@@ -59,9 +59,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `intervals.c` | 100% |
 | `itree.c` | 100% |
 | `undo.c` | 100% |
-| `search.c` | 45% |
-| `regex-emacs.c` | 45% |
-| `syntax.c` | 45% |
+| `search.c` | 100% |
+| `regex-emacs.c` | 100% |
+| `syntax.c` | 100% |
 | `fileio.c` | 100% |
 | `filelock.c` | 100% |
 | `coding.c` | 100% |
@@ -86,7 +86,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **43%** |
+| **Summary readiness** | **47%** |
 
 ---
 
@@ -130,6 +130,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `fileio.c` | 50 MiB read + write | 50 MiB raw | 12,222,000 | **10,633,000** | **1.15×** |
 | `dired.c` | `directory-files` | 10k entries | 6,942,000 | **1,544,000** | **4.5×** |
 | `fileio.c` | `expand-file-name` | 100k paths | 119,488,000 | **3,263,000** | **36.6×** |
+| `search.c` | `search-forward` (AVX2) | 10 MiB corpus | 2,192,000 | **143,000** | **15.3×** |
+| `regex-emacs.c` | `re-search-forward` | 10 MiB corpus | 14,251,000 | **2,936,000** | **4.9×** |
+| `syntax.c` | `parse-partial-sexp` | 10 MiB corpus | 47,899,000 | **12,682,000** | **3.8×** |
 
 ### Memory (post-GC RSS)
 
