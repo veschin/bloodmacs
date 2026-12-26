@@ -1,0 +1,384 @@
+namespace os_layer.filelock
+
+/// Maximum lock target length matching GNU Emacs 32 (`MAX_LFINFO = 8 * 1024`).
+pub const MAX_LOCK_INFO_BYTES: u64 = 8192
+
+/// Parsed contents of a GNU Emacs `.#filename` lock symlink (`USER@HOST.PID[:BOOT]`).
+@derive(Eq, Show)
+pub struct LockInfo {
+    pub user: str
+    pub host: str
+    pub pid: u64
+    pub boot_time: u64
+}
+
+/// Observed state of a file's `.#filename` lock.
+@derive(Eq, Show)
+pub enum LockState {
+    Unlocked
+    LockedBySelf
+    LockedByOther(LockInfo)
+    StaleLock(LockInfo)
+    Invalid
+}
+
+/// Returns the `.#filename` lock path for `path`, 1:1 with GNU Emacs 32 `make-lock-file-name`.
+pub fn lock_path_for(path: str) -> str {
+    let raw: [u8] = path
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        if raw[i] == '/' {
+            let dir: view str = path[..i + 1]
+            let base: view str = path[i + 1..]
+            return "${dir}.#${base}"
+        }
+    }
+    ".#${path}"
+}
+
+/// Sanitizes `'@'` in hostnames to `'-'`, matching GNU Emacs `filelock.c` (`lock_file_1`).
+priv fn sanitize_host(host: str) -> str {
+    let raw: [u8] = host
+    let n = raw.len()
+    let at = std.bytes.find_byte(raw, 0, n, '@')
+    if at == n {
+        return host.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0
+    let cur = at
+    while cur < n {
+        if cur > pos {
+            out.push_bytes(raw[pos..cur])
+        }
+        out.push_byte('-')
+        pos = cur + 1
+        if pos >= n {
+            break
+        }
+        cur = std.bytes.find_byte(raw, pos, n, '@')
+    }
+    if pos < n {
+        out.push_bytes(raw[pos..n])
+    }
+    std.bytes.Bytes.into_str(move out) ?? host.clone()
+}
+
+/// Compares lock host against `current_host`, treating `'@'` in `current_host` as `'-'`
+/// (1:1 with GNU Emacs `filelock.c` `current_lock_owner`).
+priv fn host_matches(lock_host: str, current_host: str) -> bool {
+    let lb: [u8] = lock_host
+    let cb: [u8] = current_host
+    if lb.len() != cb.len() {
+        return false
+    }
+    for i in 0..lb.len() {
+        let want: u8 = if cb[i] == '@' { '-' } else { cb[i] }
+        if lb[i] != want {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses an unsigned decimal integer strictly (non-empty ASCII digits, no sign/whitespace).
+priv fn parse_decimal_u64(raw: [u8]) -> Option<u64> {
+    let n = raw.len()
+    if n == 0 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..n {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+/// Formats a GNU Emacs 32 lock symlink target:
+/// `USER@HOST.PID:BOOT` when `boot_time != 0`, or `USER@HOST.PID` when `boot_time == 0`.
+pub fn format_lock_target(user: str, host: str, pid: u64, boot_time: u64) -> str {
+    let clean_host = sanitize_host(host)
+    if boot_time != 0 {
+        "${user}@${clean_host}.${pid}:${boot_time}"
+    } else {
+        "${user}@${clean_host}.${pid}"
+    }
+}
+
+/// Parses a GNU Emacs 32 lock symlink target `USER@HOST.PID[:BOOT]`.
+///
+/// Matches GNU Emacs `filelock.c`:
+/// - `user` is everything before the last `'@'`.
+/// - `host` is everything between the last `'@'` and the last `'.'` after it.
+/// - `pid` is the decimal integer after that `'.'`.
+/// - optional `boot_time` follows `':'` (or CIFS-transliterated U+F022 `0xEF 0x80 0xA2`, Bug#24656).
+pub fn parse_lock_target(target: str) -> Option<LockInfo> {
+    let raw: [u8] = target
+    let n = raw.len()
+    if n == 0 || n > MAX_LOCK_INFO_BYTES {
+        return .None
+    }
+
+    // Find the last '@' (memrchr in filelock.c).
+    let at: u64 = n
+    let i = n
+    while i > 0 {
+        i -= 1
+        if raw[i] == '@' {
+            at = i
+            break
+        }
+    }
+    if at == n {
+        return .None
+    }
+
+    // Find the last '.' after '@' (strrchr(at, '.') in filelock.c).
+    let dot: u64 = n
+    let j = n
+    while j > at + 1 {
+        j -= 1
+        if raw[j] == '.' {
+            dot = j
+            break
+        }
+    }
+    if dot == n {
+        return .None
+    }
+
+    // Scan from dot + 1 for ':' or UTF-8 U+F022 (0xEF 0x80 0xA2).
+    let rest_start = dot + 1
+    if rest_start >= n {
+        return .None
+    }
+    let sep_pos: u64 = n
+    let sep_len: u64 = 0
+    let k = rest_start
+    while k < n {
+        let b = raw[k]
+        if b == ':' {
+            sep_pos = k
+            sep_len = 1
+            break
+        }
+        if b == 0xEF && k + 2 < n && raw[k + 1] == 0x80 && raw[k + 2] == 0xA2 {
+            sep_pos = k
+            sep_len = 3
+            break
+        }
+        k += 1
+    }
+
+    let pid_end = if sep_len > 0 { sep_pos } else { n }
+    let .Some(pid) = parse_decimal_u64(raw[rest_start..pid_end]) else {
+        return .None
+    }
+
+    let boot_time: u64 = 0
+    if sep_len > 0 {
+        let boot_start = sep_pos + sep_len
+        let .Some(bt) = parse_decimal_u64(raw[boot_start..n]) else {
+            return .None
+        }
+        boot_time = bt
+    }
+
+    let user_view: view str = target[..at]
+    let host_view: view str = target[at + 1..dot]
+    .Some(LockInfo {
+        user: user_view.to_owned(),
+        host: host_view.to_owned(),
+        pid: pid,
+        boot_time: boot_time,
+    })
+}
+
+/// Returns `true` if `info` represents a provably stale lock on `current_host`.
+///
+/// Matches GNU Emacs 32 `filelock.c`:
+/// - Remote-host locks (`info.host != current_host`) are NOT considered stale (`false`).
+/// - Local-host locks with invalid `pid == 0` or a dead process (`!pid_alive_fn(info.pid)`) are stale (`true`).
+pub fn is_lock_stale(info: LockInfo, current_host: str, pid_alive_fn: u64 -> bool) -> bool {
+    if !host_matches(info.host, current_host) {
+        return false
+    }
+    if info.pid == 0 {
+        return true
+    }
+    !pid_alive_fn(info.pid)
+}
+
+/// Boot-time-aware staleness check matching GNU Emacs `within_one_second(boot_time, current_boot_time)`.
+pub fn is_lock_stale_with_boot(info: LockInfo, current_host: str, current_boot_time: u64, pid_alive_fn: u64 -> bool) -> bool {
+    if is_lock_stale(info, current_host, pid_alive_fn) {
+        return true
+    }
+    if !host_matches(info.host, current_host) {
+        return false
+    }
+    if info.boot_time != 0 && current_boot_time != 0 {
+        let diff = if info.boot_time >= current_boot_time {
+            info.boot_time - current_boot_time
+        } else {
+            current_boot_time - info.boot_time
+        }
+        if diff > 1 {
+            return true
+        }
+    }
+    false
+}
+
+/// Classifies an optional raw lock symlink target into a `LockState`, honoring boot-time skew
+/// (`current_boot_time > 0`) and distinguishing absent/empty targets (`.Unlocked`) from
+/// malformed or oversized targets (`.Invalid`), 1:1 with `emacs/src/filelock.c:368-452`.
+pub fn classify_lock_with_boot(
+    target: Option<str>,
+    current_host: str,
+    self_pid: u64,
+    current_boot_time: u64,
+    pid_alive_fn: u64 -> bool
+) -> LockState {
+    if target is .Some(raw_target) {
+        if raw_target.is_empty() {
+            return .Unlocked
+        }
+        let .Some(info) = parse_lock_target(raw_target) else {
+            return .Invalid
+        }
+        if host_matches(info.host, current_host) && info.pid == self_pid {
+            return .LockedBySelf
+        }
+        if is_lock_stale_with_boot(info, current_host, current_boot_time, pid_alive_fn) {
+            return .StaleLock(info)
+        }
+        .LockedByOther(info)
+    } else {
+        .Unlocked
+    }
+}
+
+/// Classifies an optional raw lock symlink target into a `LockState` without boot-time check.
+pub fn classify_lock(target: Option<str>, current_host: str, self_pid: u64, pid_alive_fn: u64 -> bool) -> LockState {
+    classify_lock_with_boot(target, current_host, self_pid, 0, pid_alive_fn)
+}
+
+/// Checks the `.#filename` lock symlink for `path` on the filesystem with boot-time awareness.
+/// Returns `.Err(IoError { kind: .Invalid, .. })` on spoiled non-symlink locks (e.g. a directory)
+/// or corrupt/oversized symlink targets (matching GNU Emacs `file-error "Testing file lock"`).
+pub fn check_lock_with_boot(
+    path: str,
+    current_host: str,
+    self_pid: u64,
+    current_boot_time: u64,
+    pid_alive_fn: u64 -> bool
+) -> Result<LockState, std.sys.IoError> needs { std.sys.Fs } {
+    let lpath = lock_path_for(path)
+    try {
+        let target = std.sys.Fs.read_link(lpath)?
+        let st = classify_lock_with_boot(.Some(target), current_host, self_pid, current_boot_time, pid_alive_fn)
+        if st is .Invalid {
+            return .Err(std.sys.IoError { kind: .Invalid, path: lpath })
+        }
+        .Ok(st)
+    } catch {
+        e => {
+            if e.kind is .NotFound || e.kind is .NotDir {
+                .Ok(.Unlocked)
+            } else {
+                .Err(e)
+            }
+        },
+    }
+}
+
+/// Checks the `.#filename` lock symlink for `path` on the filesystem (`current_boot_time = 0`).
+pub fn check_lock(path: str, current_host: str, self_pid: u64, pid_alive_fn: u64 -> bool) -> Result<LockState, std.sys.IoError> needs { std.sys.Fs } {
+    check_lock_with_boot(path, current_host, self_pid, 0, pid_alive_fn)
+}
+
+/// Creates a `.#filename` lock symlink for `path`. When `force` is `true`, replaces an existing
+/// lock symlink (refusing to delete a non-symlink directory!).
+pub fn acquire_lock(path: str, user: str, host: str, pid: u64, boot_time: u64, force: bool) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let lpath = lock_path_for(path)
+    let target = format_lock_target(user, host, pid, boot_time)
+    try {
+        std.sys.Fs.symlink(target, lpath)?
+        .Ok(())
+    } catch {
+        e => {
+            if force && (e.kind is .Exists) {
+                try {
+                    let st = std.sys.Fs.lstat(lpath)?
+                    if !(st.kind is .Symlink) {
+                        return .Err(std.sys.IoError { kind: .Invalid, path: lpath })
+                    }
+                    std.sys.Fs.remove(lpath)?
+                    std.sys.Fs.symlink(target, lpath)?
+                    .Ok(())
+                } catch {
+                    e2 => .Err(e2),
+                }
+            } else {
+                .Err(e)
+            }
+        },
+    }
+}
+
+/// Releases the `.#filename` lock symlink for `path` iff owned by `(current_host, self_pid)`
+/// (1:1 with GNU Emacs `filelock.c:663-674` `unlock_file` / `current_lock_owner == I_OWN_IT`):
+/// - Already absent: `.Ok(())`.
+/// - Owned by another process: leaves foreign lock intact and returns `.Ok(())`.
+/// - Spoiled (non-symlink such as directory) or corrupt target: returns `.Err(IoError { kind: .Invalid })`
+///   without deleting the spoiled entry (matches `filelock-tests-unlock-spoiled`).
+pub fn release_lock(path: str, current_host: str, self_pid: u64) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let lpath = lock_path_for(path)
+    let st = match try std.sys.Fs.lstat(lpath) {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e.kind is .NotFound || e.kind is .NotDir {
+                return .Ok(())
+            }
+            return .Err(e)
+        },
+    }
+    if !(st.kind is .Symlink) {
+        return .Err(std.sys.IoError { kind: .Invalid, path: lpath })
+    }
+    let target = match try std.sys.Fs.read_link(lpath) {
+        .Ok(t) => t,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Ok(())
+            }
+            return .Err(e)
+        },
+    }
+    if target.is_empty() {
+        return match try std.sys.Fs.remove(lpath) {
+            .Ok(()) => .Ok(()),
+            .Err(e) => if e.kind is .NotFound { .Ok(()) } else { .Err(e) },
+        }
+    }
+    let .Some(info) = parse_lock_target(target) else {
+        return .Err(std.sys.IoError { kind: .Invalid, path: lpath })
+    }
+    if !host_matches(info.host, current_host) || info.pid != self_pid {
+        return .Ok(())
+    }
+    match try std.sys.Fs.remove(lpath) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => if e.kind is .NotFound { .Ok(()) } else { .Err(e) },
+    }
+}

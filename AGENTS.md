@@ -41,6 +41,8 @@
    - Keep `@derive(Copy)` structs `<= 64` bytes (`lint[large_copy_struct]`).
    - Pre-`reserve` before every `while ... { v.push(...) }` loop (`lint[while_push_grow]`).
    - Guard division/modulo by 0 and shift counts `>= 64` BEFORE executing (`@overflow(wrap)` does NOT skip div-by-0 traps!).
+   - **`view str` -> `str`:** call `.to_owned()` (NOT `.clone()`).
+   - **`std.sys.Fs.stat` returns `lstat` metadata** (does NOT follow symlinks!). To follow symlinks like POSIX `stat`, check `if st.kind is .Symlink { let r = std.sys.Fs.resolve(path)?; return std.sys.Fs.stat(r)? }`. `std.sys.Fs.resolve` matches Emacs `file-truename` (keeps missing trailing components, fails `ELOOP` on cycles).
 
 ---
 

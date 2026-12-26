@@ -62,9 +62,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `search.c` | 45% |
 | `regex-emacs.c` | 45% |
 | `syntax.c` | 45% |
-| `fileio.c` | 45% |
-| `filelock.c` | 45% |
-| `coding.c` | 45% |
+| `fileio.c` | 100% |
+| `filelock.c` | 100% |
+| `coding.c` | 100% |
 | `keymap.c` | 45% |
 | `keyboard.c` | 45% |
 | `minibuf.c` | 45% |
@@ -86,7 +86,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **39%** |
+| **Summary readiness** | **43%** |
 
 ---
 
@@ -127,6 +127,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `intervals.c` | `put-text-property` | 100k ops | 44,940,000 | **25,461,000** | **1.8×** |
 | `itree.c` | `overlays-in` | 50k overlays / 10k q | 1,204,000 | **1,030,000** | **1.2×** |
 | `undo.c` | `insert` + `primitive-undo` | 50k cycles | 12,803,000 | **2,119,000** | **6.0×** |
+| `fileio.c` | 50 MiB read + write | 50 MiB raw | 12,222,000 | **10,633,000** | **1.15×** |
+| `dired.c` | `directory-files` | 10k entries | 6,942,000 | **1,544,000** | **4.5×** |
+| `fileio.c` | `expand-file-name` | 100k paths | 119,488,000 | **3,263,000** | **36.6×** |
 
 ### Memory (post-GC RSS)
 
