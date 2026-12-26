@@ -156,3 +156,15 @@ Every rule below was live-verified against `artifacts/oracle/install/bin/emacs` 
   - Never root module tables or NLE slots on public interned obarray symbols — use private uninterned symbols (`runtime.obarray.make_symbol`) and private uninterned slot-2 sentinels on `user-ptr`/`module-function` records so Elisp cannot forge or clobber them.
   - Blood `c_sources` in `package.blood` MUST pass `c_flags: ["-O3"]` for hot C bridges; inline x86-64 fiber switches MUST protect the 128-byte System V red zone (`subq $128, %rsp` / `addq $128, %rsp`) and avoid `call`/`ret` RSB desync (`leaq 1f(%rip), %rax; ... jmp *%rax`).
   - `std.text.from_utf8(vec)` takes `Vec<u8>` by `view` (NOT `[u8]`, NOT `move`).
+
+## 16. Async Processes (`process.c`), Codings (`coding.c`), CCL (`ccl.c`) & UAX #9 Bidi (`bidi.c`) (Tasks 21–22)
+- **PTY cleanup (`process.c`):** Send `SIGKILL` to the child process BEFORE closing `master_fd`, otherwise the kernel delivers `SIGHUP` first and masks the expected `SIGKILL` status.
+- **CCL (`ccl.c:892`, `ccl.c:1185-1198`):**
+  - `buf_magnification == 0` sets `dst = NULL` inside `ccl_driver`, so write opcodes fail with `CCL_STAT_INVALID_CMD` even inside `ccl-execute-on-string`, while read + register-only programs still succeed.
+  - In `ccl_expr_self`, `CCL_RSH8` and `CCL_DIVMOD` write `reg[7]` FIRST and then operate in-place on `reg[rrr]` — when `rrr == 7`, `17 divmod 5` computes `r7 = 17 % 5 = 2`, then `r7 = 2 / 5 = 0`! In `ccl_set_expr`, `lhs` is snapshotted first so `reg[7]` ends as the remainder `2`.
+- **Coding systems & Normalization (`coding.c`, `ucs-normalize.el`):**
+  - Under `emacs -Q --batch`, `ucs-normalize-*-string` requires `(require 'ucs-normalize)` first.
+  - `iso-2022-7bit` prioritizes `chinese-gb2312` (`ESC $ A`) over `japanese-jisx0208`; use `iso-2022-jp-unix` for JIS X 0208 (`ESC $ B`).
+  - GNU Emacs 32 has no built-in `utf-32le-unix` / `utf-32be-unix` coding systems in `(coding-system-list)`.
+  - In Elisp multibyte string literals, octal escapes like `"\351\u041f"` produce a raw byte (`0xE9`, encoded as 1 byte in UTF-8), whereas `"\u00e9\u041f"` produces `U+00E9` (2-byte UTF-8 `0xC3 0xA9`).
+- **Bidi (`bidi.c`):** Hoist all per-paragraph `Vec`s (`types`, `para_levels`, `stack`, `non_x9`, `runs`, `seq_buf`, `open_stack`, `pairs`) into a single reusable `BidiScratch` struct and decode UTF-8 in a single pass with direct `u8` table lookup (`UnicodeTables.bidi_class_u8`) to avoid per-paragraph heap allocation overhead.

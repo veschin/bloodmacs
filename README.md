@@ -65,6 +65,8 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `fileio.c` | 100% |
 | `filelock.c` | 100% |
 | `coding.c` | 100% |
+| `bidi.c` | 100% |
+| `ccl.c` | 100% |
 | `keymap.c` | 100% |
 | `keyboard.c` | 100% |
 | `minibuf.c` | 100% |
@@ -95,7 +97,7 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `comp.c` | 0% |
 | `treesit.c` | 0% |
 | `pgtk` | 0% |
-| **Summary readiness** | **80%** |
+| **Summary readiness** | **82%** |
 
 ---
 
@@ -164,7 +166,9 @@ Every time LSP sends a 2 MB JSON payload, it politely asks you to go make tea.
 | `emacs-module.c` | `module-load` + C FFI calls (`.so`) | 100k calls | 3,645,000 | **2,251,000** | **1.62×** |
 | `process.c` | async pipe throughput | 100 MiB stream | 212,946,000 | **10,172,000** | **20.9×** |
 | `callproc.c` | `call-process` `/bin/true` | 500 spawns | 63,683,000 | **58,503,000** | **1.09×** |
-| `timer.el` | `run-at-time` + `cancel-timer` | 1k timers | 229,650,000 | **44,000** | **5,219×** |
+| `timer.el` | `run-at-time` + `cancel-timer` | 1k timers | 235,749,000 | **48,000** | **4,911×** |
+| `coding.c` | `decode` + `encode` UTF-8 CRLF | 50 MiB | 258,817,000 | **20,277,000** | **12.8×** |
+| `bidi.c` | UAX #9 bidi pass + mirroring | 4k mixed lines | 1,837,000 | **1,763,000** | **1.04×** |
 
 ### Memory (post-GC RSS)
 
