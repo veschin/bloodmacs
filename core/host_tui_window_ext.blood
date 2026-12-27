@@ -1,0 +1,1003 @@
+namespace core.host_tui_window_ext
+
+// Extended GNU Emacs 32.0.50 `window.c` / `minibuf.c` / `frame.c` primitives (`sid` 1690..=1753).
+// Routed from `core.host.dispatch_host_subr`; windows live in `vm.host[0].frame.windows`
+// (`ui.window.WindowTree`), buffers in `vm.host[0].buffers`.
+
+priv const MAX_HOOK_STEPS: u32 = 65536
+priv const MAX_HOOK_DEPTH: u32 = 8
+priv const OLD_SELECTED_SYM: str = "internal--old-selected-window"
+priv const NO_NODE: u32 = 4294967295
+
+// =========================================================================
+// Registration (ZERO heap allocations -- safe for tiny `Vm.new(16)` tests!)
+// =========================================================================
+
+pub fn register(mut vm: runtime.gc.Vm) {
+    runtime.obarray.register_subr(mut vm, "active-minibuffer-window", 1690)
+    runtime.obarray.register_subr(mut vm, "combine-windows", 1691)
+    runtime.obarray.register_subr(mut vm, "coordinates-in-window-p", 1692)
+    runtime.obarray.register_subr(mut vm, "delete-other-windows-internal", 1693)
+    runtime.obarray.register_subr(mut vm, "force-window-update", 1694)
+    runtime.obarray.register_subr(mut vm, "frame-scroll-bar-height", 1695)
+    runtime.obarray.register_subr(mut vm, "frame-scroll-bar-width", 1696)
+    runtime.obarray.register_subr(mut vm, "frame-window-state-change", 1697)
+    runtime.obarray.register_subr(mut vm, "frame-windows-min-size", 1698)
+    runtime.obarray.register_subr(mut vm, "move-to-window-line", 1699)
+    runtime.obarray.register_subr(mut vm, "old-selected-window", 1700)
+    runtime.obarray.register_subr(mut vm, "other-window-for-scrolling", 1701)
+    runtime.obarray.register_subr(mut vm, "recenter", 1702)
+    runtime.obarray.register_subr(mut vm, "resize-mini-window-internal", 1703)
+    runtime.obarray.register_subr(mut vm, "run-window-configuration-change-hook", 1704)
+    runtime.obarray.register_subr(mut vm, "run-window-scroll-functions", 1705)
+}
+
+pub fn dispatch(
+    mut vm: runtime.gc.Vm,
+    sid: u16,
+    arg_base: u64,
+    arg_len: u64
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    match sid {
+        1690 => subr_active_minibuffer_window(mut vm, arg_base, arg_len),
+        1691 => subr_combine_windows(mut vm, arg_base, arg_len),
+        1692 => subr_coordinates_in_window_p(mut vm, arg_base, arg_len),
+        1693 => subr_delete_other_windows_internal(mut vm, arg_base, arg_len),
+        1694 => subr_force_window_update(mut vm, arg_base, arg_len),
+        1695 => subr_frame_scroll_bar_size(mut vm, arg_base, arg_len),
+        1696 => subr_frame_scroll_bar_size(mut vm, arg_base, arg_len),
+        1697 => subr_frame_window_state_change(mut vm, arg_base, arg_len),
+        1698 => subr_frame_windows_min_size(mut vm, arg_base, arg_len),
+        1699 => subr_move_to_window_line(mut vm, arg_base, arg_len),
+        1700 => subr_old_selected_window(mut vm, arg_base, arg_len),
+        1701 => subr_other_window_for_scrolling(mut vm, arg_base, arg_len),
+        1702 => subr_recenter(mut vm, arg_base, arg_len),
+        1703 => subr_resize_mini_window_internal(mut vm, arg_base, arg_len),
+        1704 => subr_run_window_configuration_change_hook(mut vm, arg_base, arg_len),
+        1705 => subr_run_window_scroll_functions(mut vm, arg_base, arg_len),
+        _ => .Signal { sym: runtime.symbol.SYM_VOID_FUNCTION, data: runtime.symbol.sym_val_of(sid.to_u32()) },
+    }
+}
+
+// =========================================================================
+// Shared helpers (private copies of the `core.host_ui` primitives)
+// =========================================================================
+
+priv fn intern_sym(mut vm: runtime.gc.Vm, name: str) -> Result<u64, runtime.control.Control> {
+    match runtime.obarray.intern_str(mut vm, name) {
+        .Ok(v) => .Ok(v),
+        .Err(he) => .Err(runtime.control.sig_of_heap_err(he)),
+    }
+}
+
+/// Returns the symbol `name` (or nil when not interned).
+priv fn intern_soft(vm: runtime.gc.Vm, name: str) -> u64 {
+    match runtime.obarray.intern_soft_str(vm, name) {
+        .Some(s) => s,
+        .None => runtime.value.V_NIL,
+    }
+}
+
+/// Bound value of the variable `name` (nil when void), like a `DEFVAR`'ed `V...` in C.
+priv fn var_value(vm: runtime.gc.Vm, name: str) -> u64 {
+    let sv = intern_soft(vm, name)
+    if sv == runtime.value.V_NIL { return runtime.value.V_NIL }
+    match runtime.obarray.symbol_value(vm, sv) {
+        .Ok(v) => v,
+        .Err(_) => runtime.value.V_NIL,
+    }
+}
+
+/// Default value of the hook variable `sym` (`Fdefault_value`): the buffer of the selected window
+/// shows no local binding here unless a window did, which the caller handles separately.
+priv fn default_value(vm: runtime.gc.Vm, sym: u64) -> u64 {
+    match runtime.obarray.symbol_value(vm, sym) {
+        .Ok(v) => v,
+        .Err(_) => runtime.value.V_NIL,
+    }
+}
+
+/// `(error "MSG")`.
+priv fn sig_error_msg(mut vm: runtime.gc.Vm, msg: str) -> runtime.control.Control {
+    let ms = match core.host.alloc_str_ctrl(mut vm, msg) {
+        .Ok(v) => v,
+        other => return other,
+    }
+    match vm.alloc_cons(ms, runtime.value.V_NIL) {
+        .Ok(cell) => .Signal { sym: runtime.symbol.SYM_ERROR, data: cell },
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+/// `(wrong-type-argument PRED V)` with PRED interned from its name.
+priv fn sig_wrong_type(mut vm: runtime.gc.Vm, pred: str, v: u64) -> runtime.control.Control {
+    let p = match intern_sym(mut vm, pred) {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    let d = match vm.alloc_cons(v, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    match vm.alloc_cons(p, d) {
+        .Ok(c) => .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: c },
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+priv fn resolve_win_id(mut vm: runtime.gc.Vm, v: u64) -> Option<u32> {
+    core.host.ensure_host(mut vm)
+    if v == runtime.value.V_NIL {
+        return .Some(vm.host[0].frame.windows.selected_window)
+    }
+    if runtime.value.is_veclike(v) {
+        let vi = runtime.value.as_idx(v)
+        if vi < vm.veclikes.len() {
+            if vm.veclikes[vi] is .Window(wid) {
+                return .Some(wid)
+            }
+        }
+    }
+    .None
+}
+
+/// `decode_live_window` (nil = the selected window).
+priv fn resolve_live_win(mut vm: runtime.gc.Vm, v: u64) -> Result<ui.window.Window, runtime.control.Control> {
+    let .Some(wid) = resolve_win_id(mut vm, v) else {
+        return .Err(sig_wrong_type(mut vm, "window-live-p", v))
+    }
+    let .Some(w) = vm.host[0].frame.windows.get_window(wid) else {
+        return .Err(sig_wrong_type(mut vm, "window-live-p", v))
+    }
+    if !w.alive || w.kind != .Leaf {
+        return .Err(sig_wrong_type(mut vm, "window-live-p", v))
+    }
+    .Ok(w)
+}
+
+/// `decode_valid_window` (nil = the selected window).
+priv fn resolve_valid_win(mut vm: runtime.gc.Vm, v: u64) -> Result<ui.window.Window, runtime.control.Control> {
+    let .Some(wid) = resolve_win_id(mut vm, v) else {
+        return .Err(sig_wrong_type(mut vm, "window-valid-p", v))
+    }
+    let .Some(w) = vm.host[0].frame.windows.get_window(wid) else {
+        return .Err(sig_wrong_type(mut vm, "window-valid-p", v))
+    }
+    if !w.alive {
+        return .Err(sig_wrong_type(mut vm, "window-valid-p", v))
+    }
+    .Ok(w)
+}
+
+/// The canonical (eq-stable) Lisp handle of window node `win_id` (`core.host_ui` keeps the same
+/// `internal--window-handles` alist, so both modules hand out the very same objects).
+priv fn window_handle(mut vm: runtime.gc.Vm, win_id: u32) -> Result<u64, runtime.control.Control> {
+    core.host.ensure_host(mut vm)
+    let key = runtime.value.mk_fix(win_id.to_i64())
+    let sv = intern_soft(vm, "internal--window-handles")
+    let .Some(sid) = runtime.symbol.sym_id_of(sv) else {
+        return .Err(sig_wrong_type(mut vm, "window-valid-p", runtime.value.V_NIL))
+    }
+    let si = sid.to_u64()
+    let alist = vm.syms[si].val
+    let cur = alist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 1024 {
+        let pair = vm.car_fast(cur)
+        if runtime.value.is_cons(pair) && vm.car_fast(pair) == key {
+            return .Ok(vm.cdr_fast(pair))
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    let handle = match vm.alloc_veclike(move runtime.pool.VecLikeData.Window(win_id)) {
+        .Ok(v) => v,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    let cell = match vm.alloc_cons(key, handle) {
+        .Ok(c) => c,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    let head = match vm.alloc_cons(cell, alist) {
+        .Ok(c) => c,
+        .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+    }
+    vm.syms[si].val = head
+    vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
+    .Ok(handle)
+}
+
+/// `decode_any_frame` (LIVE false) / `decode_live_frame` (LIVE true); nil = the selected frame.
+priv fn check_frame(mut vm: runtime.gc.Vm, v: u64, live: bool) -> Result<(), runtime.control.Control> {
+    core.host.ensure_host(mut vm)
+    if v == runtime.value.V_NIL {
+        return .Ok(())
+    }
+    if runtime.value.is_veclike(v) {
+        let vi = runtime.value.as_idx(v)
+        if vi < vm.veclikes.len() {
+            if vm.veclikes[vi] is .Frame(fid) {
+                if !live || fid == vm.host[0].frame.id {
+                    return .Ok(())
+                }
+            }
+        }
+    }
+    let pred = if live { "frame-live-p" } else { "framep" }
+    .Err(sig_wrong_type(mut vm, pred, v))
+}
+
+/// Is buffer `bid` live and shown by at least one live window?
+priv fn buffer_shown_in_window(mut vm: runtime.gc.Vm, bid: u32) -> bool {
+    core.host.ensure_host(mut vm)
+    let bi = bid.to_u64()
+    if bi >= vm.host[0].buffers.bufs.len() || !vm.host[0].buffers.bufs[bi].alive {
+        return false
+    }
+    let ids = vm.host[0].frame.windows.live_leaf_ids()
+    for i in 0..ids.len() {
+        if vm.host[0].frame.windows.get_window(ids[i]) is .Some(w) {
+            if w.buf_id == bid {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The main (non-minibuffer) area height of the frame.
+priv fn main_area_height(vm: runtime.gc.Vm) -> u16 {
+    let r = vm.host[0].frame.windows.rows
+    if r >= 2 { r - 1 } else { 1 }
+}
+
+/// Byte line-start offsets (0-based, whole buffer) of the text buffer `ti`; the cache is rebuilt when stale.
+priv fn byte_line_starts(mut vm: runtime.gc.Vm, ti: u64) -> Vec<u64> {
+    if !vm.host[0].buffers.bufs[ti].gap.line_cache_valid {
+        editor.gap.GapBuf.build_line_cache(mut vm.host[0].buffers.bufs[ti].gap)
+    }
+    vm.host[0].buffers.bufs[ti].gap.line_starts.clone()
+}
+
+/// Largest index `i` with `starts[i] <= pos` (0 when empty).
+priv fn line_index_for(starts: [u64], pos: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = starts.len()
+    if hi == 0 { return 0 }
+    while lo + 1 < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if starts[mid] <= pos {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Moves point of the current buffer to the 0-based byte offset `b` (clamped to the accessible part).
+priv fn goto_byte(mut vm: runtime.gc.Vm, ti: u64, b: u64) {
+    let pos = editor.gap.GapBuf.bytepos_to_charpos_cached(mut vm.host[0].buffers.bufs[ti].gap, b)
+    let _ = vm.host[0].buffers.goto_char(pos)
+}
+
+/// Is `nid` inside the subtree rooted at `root_id` (NO_NODE: every non-minibuffer node)?
+priv fn in_subtree(tree: ui.window.WindowTree, nid: u32, root_id: u32, mini: u32) -> bool {
+    if nid == mini { return false }
+    if root_id == NO_NODE { return true }
+    let cur = nid
+    let steps: u32 = 0
+    while cur != NO_NODE && steps < 64 {
+        if cur == root_id { return true }
+        let ci = cur.to_u64()
+        if ci >= tree.windows.len() { return false }
+        cur = tree.windows[ci].parent
+        steps += 1
+    }
+    false
+}
+
+/// Upper-leftmost live leaf at or under `nid`.
+priv fn leftmost_leaf(tree: ui.window.WindowTree, nid: u32) -> u32 {
+    let cur = nid
+    let steps: u32 = 0
+    while cur != NO_NODE && steps < 64 {
+        let ci = cur.to_u64()
+        if ci >= tree.windows.len() { return cur }
+        let n = tree.windows[ci]
+        if n.kind == .Leaf || !n.alive { return cur }
+        cur = n.first_child
+        steps += 1
+    }
+    cur
+}
+
+/// Fits the children of internal window `id` evenly into `[left..left+width) x [top..top+height)`.
+priv fn relayout_evenly(mut vm: runtime.gc.Vm, id: u32, left: u16, top: u16, width: u16, height: u16) {
+    let idx = id.to_u64()
+    if idx >= vm.host[0].frame.windows.windows.len() { return }
+    let node = vm.host[0].frame.windows.windows[idx]
+    if node.kind == .Leaf || !node.alive { return }
+    vm.host[0].frame.windows.windows[idx].left = left
+    vm.host[0].frame.windows.windows[idx].top = top
+    vm.host[0].frame.windows.windows[idx].width = width
+    vm.host[0].frame.windows.windows[idx].height = height
+    let c1 = node.first_child
+    let c2 = node.second_child
+    if node.kind == .Vertical {
+        let h1: u16 = height / 2
+        relayout_evenly(mut vm, c1, left, top, width, h1)
+        relayout_evenly(mut vm, c2, left, top + h1, width, height - h1)
+    } else {
+        let w1: u16 = width / 2
+        relayout_evenly(mut vm, c1, left, top, w1, height)
+        relayout_evenly(mut vm, c2, left + w1, top, width - w1, height)
+    }
+}
+
+/// Makes buffer `bid` current when live (`Fselect_window` sets the current buffer as well).
+priv fn set_current_buffer(mut vm: runtime.gc.Vm, bid: u32) {
+    let bi = bid.to_u64()
+    if bi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[bi].alive {
+        let _ = vm.host[0].buffers.set_buffer(bid)
+    }
+}
+
+/// Emacs `run_funs` on a hook VALUE: nil and t do nothing, any other object that is not a list is
+/// called with zero arguments (a symbol through its function cell); a list runs each element in
+/// order and the first error propagates.
+priv fn run_hook_value(
+    mut vm: runtime.gc.Vm,
+    funs: u64,
+    depth: u32
+) -> Result<(), runtime.control.Control> needs { std.sys.Fs, std.sys.Process } {
+    if funs == runtime.value.V_NIL || funs == runtime.value.V_T || depth > MAX_HOOK_DEPTH {
+        return .Ok(())
+    }
+    // A lambda or macro form is one function, not a list of functions.
+    if !runtime.value.is_cons(funs) || is_lambda_form(vm, funs) {
+        return match runtime.eval.funcall(mut vm, funs, []) {
+            .Ok(_) => .Ok(()),
+            other => .Err(other),
+        }
+    }
+    let cur = funs
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < MAX_HOOK_STEPS {
+        if run_hook_value(mut vm, vm.car_fast(cur), depth + 1) is .Err(sig) {
+            return .Err(sig)
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    .Ok(())
+}
+
+/// Is `v` a `(lambda ...)` / `(closure ...)` / `(macro ...)` form?
+priv fn is_lambda_form(vm: runtime.gc.Vm, v: u64) -> bool {
+    let head = vm.car_fast(v)
+    let .Some(hi) = runtime.symbol.sym_id_of(head) else { return false }
+    let h = hi.to_u64()
+    if h >= vm.syms.len() { return false }
+    let n = vm.syms[h].name
+    n == "lambda" || n == "closure" || n == "macro"
+}
+
+/// Calls the Lisp function bound to `name` with `args` (like a C `F...` call).
+priv fn call_lisp(
+    mut vm: runtime.gc.Vm,
+    name: str,
+    args: [u64]
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    let sym = match intern_sym(mut vm, name) {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    runtime.eval.funcall(mut vm, sym, args)
+}
+
+/// `CHECK_NUMBER` + canonical-unit-to-pixel rounding of `frame.c` (one TTY cell is one pixel).
+priv fn canon_number(vm: runtime.gc.Vm, v: u64) -> Option<i64> {
+    if runtime.value.is_fix(v) {
+        return .Some(runtime.value.as_fix(v))
+    }
+    if runtime.value.is_float(v) {
+        let fi = runtime.value.as_idx(v)
+        if fi < vm.floats.len() {
+            let f = vm.floats[fi]
+            if f >= 0.0 {
+                return .Some((f + 0.5).to_i64())
+            }
+            return .Some((f - 0.5).to_i64())
+        }
+    }
+    .None
+}
+
+// =========================================================================
+// 1690..=1705
+// =========================================================================
+
+/// 1:1 GNU `minibuf.c:Factive_minibuffer_window`: the frame's minibuffer window while a minibuffer
+/// is active, else nil.
+priv fn subr_active_minibuffer_window(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    if vm.host[0].minibuf.depth == 0 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    match window_handle(mut vm, vm.host[0].frame.windows.minibuf_id) {
+        .Ok(h) => .Ok(h),
+        .Err(sig) => sig,
+    }
+}
+
+/// 1:1 GNU `window.c:Fcombine_windows` (FIRST LAST) on the binary window tree: two children of one
+/// combination are already its first and last children, so the result is nil; other cases signal the
+/// errors of the C code.
+priv fn subr_combine_windows(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let first = vm.arg_stack[arg_base]
+    let last = vm.arg_stack[arg_base + 1]
+    let f = match resolve_valid_win(mut vm, first) {
+        .Ok(w) => w,
+        .Err(sig) => return sig,
+    }
+    let l = match resolve_valid_win(mut vm, last) {
+        .Ok(w) => w,
+        .Err(sig) => return sig,
+    }
+    if f.id == l.id {
+        return sig_error_msg(mut vm, "Cannot combine a window with itself")
+    }
+    if f.parent == l.parent {
+        return .Ok(runtime.value.V_NIL)
+    }
+    sig_error_msg(mut vm, "Windows to combine must be children of same parent")
+}
+
+/// 1:1 GNU `window.c:Fcoordinates_in_window_p` (COORDINATES WINDOW): the window-relative cons in the
+/// text area, the symbol `header-line' / `mode-line' on those rows, else nil.
+priv fn subr_coordinates_in_window_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let w = match resolve_live_win(mut vm, vm.arg_stack[arg_base + 1]) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    let coords = vm.arg_stack[arg_base]
+    if !runtime.value.is_cons(coords) {
+        return sig_wrong_type(mut vm, "consp", coords)
+    }
+    let lx = vm.car_fast(coords)
+    let ly = vm.cdr_fast(coords)
+    let x: i64 = match canon_number(vm, lx) {
+        .Some(n) => n,
+        .None => return sig_wrong_type(mut vm, "numberp", lx),
+    }
+    let y: i64 = match canon_number(vm, ly) {
+        .Some(n) => n,
+        .None => return sig_wrong_type(mut vm, "numberp", ly),
+    }
+    // Header and mode line rows exist when the displayed buffer asks for them (`window_wants_*_line`).
+    core.host.ensure_host(mut vm)
+    let bi = w.buf_id.to_u64()
+    let saved = vm.host[0].buffers.current_buf
+    let switched = bi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[bi].alive && saved != w.buf_id
+    if switched {
+        let _ = vm.host[0].buffers.set_buffer(w.buf_id)
+    }
+    let header = !w.is_minibuf && w.height >= 3 && var_value(vm, "header-line-format") != runtime.value.V_NIL
+    let mode = !w.is_minibuf && w.height >= 2 && var_value(vm, "mode-line-format") != runtime.value.V_NIL
+    if switched {
+        let _ = vm.host[0].buffers.set_buffer(saved)
+    }
+    let left = w.left.to_i64()
+    let top = w.top.to_i64()
+    let height = w.height.to_i64()
+    if x < left || x >= left + w.width.to_i64() || y < top || y >= top + height {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let header_rows: i64 = if header { 1 } else { 0 }
+    let mode_rows: i64 = if mode { 1 } else { 0 }
+    let rel_y = y - top
+    if rel_y < header_rows {
+        return .Ok(intern_soft(vm, "header-line"))
+    }
+    if rel_y >= height - mode_rows {
+        return .Ok(intern_soft(vm, "mode-line"))
+    }
+    let rx = runtime.value.mk_fix(x - left)
+    let ry = runtime.value.mk_fix(rel_y - header_rows)
+    match vm.alloc_cons(rx, ry) {
+        .Ok(c) => .Ok(c),
+        .Err(he) => runtime.control.sig_of_heap_err(he),
+    }
+}
+
+/// 1:1 GNU `window.c:Fdelete_other_windows_internal` (&optional WINDOW ROOT): replace ROOT (the frame
+/// root by default) by WINDOW, deleting every other window of ROOT's subtree; WINDOW gets ROOT's
+/// rectangle and becomes the selected window.
+priv fn subr_delete_other_windows_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 2 { return core.host.wrong_arity() }
+    let w_arg = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let w = match resolve_valid_win(mut vm, w_arg) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    core.host.ensure_host(mut vm)
+    let mini = vm.host[0].frame.windows.minibuf_id
+    let root_is_frame = arg_len < 2 || vm.arg_stack[arg_base + 1] == runtime.value.V_NIL
+    let root_id = if root_is_frame {
+        vm.host[0].frame.windows.root_id
+    } else {
+        match resolve_valid_win(mut vm, vm.arg_stack[arg_base + 1]) {
+            .Ok(r) => r.id,
+            .Err(sig) => return sig,
+        }
+    }
+    if !root_is_frame && !in_subtree(vm.host[0].frame.windows, w.id, root_id, mini) {
+        return sig_error_msg(mut vm, "Specified root is not an ancestor of specified window")
+    }
+    if w.id == root_id {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if w.is_minibuf {
+        return sig_error_msg(mut vm, "Can't expand minibuffer to full frame")
+    }
+    // Rectangle and parent of ROOT.
+    let root_idx = root_id.to_u64()
+    let root_parent: u32 = if root_is_frame { NO_NODE } else { vm.host[0].frame.windows.windows[root_idx].parent }
+    let rl: u16 = if root_is_frame { 0 } else { vm.host[0].frame.windows.windows[root_idx].left }
+    let rt: u16 = if root_is_frame { 0 } else { vm.host[0].frame.windows.windows[root_idx].top }
+    let rw: u16 = if root_is_frame { vm.host[0].frame.windows.cols } else { vm.host[0].frame.windows.windows[root_idx].width }
+    let rh: u16 = if root_is_frame { main_area_height(vm) } else { vm.host[0].frame.windows.windows[root_idx].height }
+    // Delete every live window of ROOT's subtree except WINDOW (ROOT included: WINDOW takes its place).
+    let n = vm.host[0].frame.windows.windows.len()
+    for i in 0..n {
+        let wid = i.to_u32()
+        if wid == w.id || !vm.host[0].frame.windows.windows[i].alive { continue }
+        if !in_subtree(vm.host[0].frame.windows, wid, root_id, mini) { continue }
+        vm.host[0].frame.windows.windows[i].alive = false
+        vm.host[0].frame.windows.windows[i].parent = NO_NODE
+        vm.host[0].frame.windows.windows[i].first_child = NO_NODE
+        vm.host[0].frame.windows.windows[i].second_child = NO_NODE
+    }
+    // WINDOW takes the place and rectangle of ROOT.
+    let wi = w.id.to_u64()
+    vm.host[0].frame.windows.windows[wi].parent = root_parent
+    vm.host[0].frame.windows.windows[wi].left = rl
+    vm.host[0].frame.windows.windows[wi].top = rt
+    vm.host[0].frame.windows.windows[wi].width = rw
+    vm.host[0].frame.windows.windows[wi].height = rh
+    if root_parent == NO_NODE {
+        vm.host[0].frame.windows.root_id = w.id
+    } else {
+        let pi = root_parent.to_u64()
+        if pi < vm.host[0].frame.windows.windows.len() {
+            if vm.host[0].frame.windows.windows[pi].first_child == root_id {
+                vm.host[0].frame.windows.windows[pi].first_child = w.id
+            } else {
+                vm.host[0].frame.windows.windows[pi].second_child = w.id
+            }
+        }
+    }
+    if w.kind != .Leaf {
+        relayout_evenly(mut vm, w.id, rl, rt, rw, rh)
+    }
+    // Selection: WINDOW when live, else its upper-leftmost live leaf (`Fselect_window`).
+    let sel = if w.kind == .Leaf { w.id } else { leftmost_leaf(vm.host[0].frame.windows, w.id) }
+    vm.host[0].frame.windows.selected_window = sel
+    if vm.host[0].frame.windows.get_window(sel) is .Some(sw) {
+        set_current_buffer(mut vm, sw.buf_id)
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+/// 1:1 GNU `window.c:Fforce_window_update` (&optional OBJECT): t for nil, a live window, or a live
+/// buffer (or its name) shown in at least one window; nil otherwise.
+priv fn subr_force_window_update(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    if arg_len == 0 || vm.arg_stack[arg_base] == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_T)
+    }
+    let obj = vm.arg_stack[arg_base]
+    if obj != runtime.value.V_NIL {
+        if resolve_win_id(mut vm, obj) is .Some(wid) {
+            if vm.host[0].frame.windows.get_window(wid) is .Some(w) {
+                if w.alive && w.kind == .Leaf {
+                    return .Ok(runtime.value.V_T)
+                }
+            }
+        }
+    }
+    let is_buffer_or_name = runtime.value.is_str(obj) || core.host.is_vl_kind(vm, obj, .Buffer)
+    if is_buffer_or_name {
+        if core.host.resolve_buf_id(mut vm, obj) is .Some(bid) {
+            return .Ok(core.host.bool_val(buffer_shown_in_window(mut vm, bid)))
+        }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+/// 1:1 GNU `frame.c:Fscroll_bar_height` / `Fscroll_bar_width` (&optional FRAME): a TTY frame has no
+/// scroll bars, so 0; FRAME may be any live or dead frame.
+priv fn subr_frame_scroll_bar_size(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    if arg_len == 1 {
+        if check_frame(mut vm, vm.arg_stack[arg_base], false) is .Err(sig) { return sig }
+    }
+    .Ok(runtime.value.mk_fix(0))
+}
+
+/// 1:1 GNU `frame.c:Fframe_window_state_change` (&optional FRAME): the frame's window-state-change
+/// flag; it is only ever set by interactive window-size changes and cleared by redisplay, so nil.
+priv fn subr_frame_window_state_change(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    if arg_len == 1 {
+        if check_frame(mut vm, vm.arg_stack[arg_base], true) is .Err(sig) { return sig }
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+/// 1:1 GNU `frame.c:Fframe_windows_min_size` (FRAME HORIZONTAL IGNORE PIXELWISE): the C stub
+/// returns 0 (`window.el` installs the real definition).
+priv fn subr_frame_windows_min_size(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    .Ok(runtime.value.mk_fix(0))
+}
+
+/// 1:1 GNU `window.c:Fmove_to_window_line` (ARG): go to the window start, then move point ARG screen
+/// lines down (nil = middle line, negative = from the bottom); returns the lines moved.
+priv fn subr_move_to_window_line(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    let sel = vm.host[0].frame.windows.selected_window
+    let .Some(w) = vm.host[0].frame.windows.get_window(sel) else {
+        return sig_error_msg(mut vm, "move-to-window-line called from unrelated buffer")
+    }
+    if w.buf_id != vm.host[0].buffers.current_buf {
+        return sig_error_msg(mut vm, "move-to-window-line called from unrelated buffer")
+    }
+    let ti = vm.host[0].buffers.text_buf_id(w.buf_id).to_u64()
+    let starts = byte_line_starts(mut vm, ti)
+    let nlines = starts.len()
+    let body_h: u64 = if w.height > 1 { (w.height - 1).to_u64() } else { w.height.to_u64() }
+    let point_line = line_index_for(starts.view_of(), vm.host[0].buffers.point_byte())
+    // The window start is repaired when it left the accessible region: center point instead.
+    let start_pos = w.window_start + 1
+    if start_pos < vm.host[0].buffers.point_min() || start_pos > vm.host[0].buffers.point_max() {
+        let half: u64 = body_h / 2
+        let new_line = if point_line > half { point_line - half } else { 0 }
+        let nb = starts[new_line]
+        vm.host[0].frame.windows.windows[sel.to_u64()].window_start =
+            editor.gap.GapBuf.bytepos_to_charpos_cached(mut vm.host[0].buffers.bufs[ti].gap, nb) - 1
+    }
+    // Go to the window start.
+    let start_b = editor.gap.GapBuf.charpos_to_bytepos(vm.host[0].buffers.bufs[ti].gap, vm.host[0].frame.windows.windows[sel.to_u64()].window_start + 1)
+    goto_byte(mut vm, ti, start_b)
+    let start_line = line_index_for(starts.view_of(), start_b)
+    // ARG nil = middle line; a prefix argument is converted by `prefix-numeric-value`.
+    let iarg: i64 = if vm.arg_stack[arg_base] == runtime.value.V_NIL {
+        (body_h / 2).to_i64()
+    } else {
+        let ab = vm.arg_stack.len()
+        vm.arg_stack.push(vm.arg_stack[arg_base])
+        let res = core.host_os.dispatch(mut vm, 995, ab, 1)
+        vm.arg_stack.truncate(ab)
+        let v = match res {
+            .Ok(v) => v,
+            other => return other,
+        }
+        if !runtime.value.is_fix(v) {
+            return sig_wrong_type(mut vm, "integerp", v)
+        }
+        let n = runtime.value.as_fix(v)
+        if n < 0 { n + body_h.to_i64() } else { n }
+    }
+    // Move ARG screen lines down (up when still negative), stopping at the buffer boundaries.
+    let goal = start_line.to_i64() + iarg
+    let target = if goal < 0 {
+        0
+    } else if goal >= (nlines - 1).to_i64() {
+        nlines - 1
+    } else {
+        goal.to_u64()
+    }
+    goto_byte(mut vm, ti, starts[target])
+    .Ok(runtime.value.mk_fix((target - start_line).to_i64()))
+}
+
+/// 1:1 GNU `window.c:Fold_selected_window`: the window selected when window change functions last
+/// ran; redisplay (which updates it) never runs in `--batch`, so it stays the initial window.
+priv fn subr_old_selected_window(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    let stored = var_value(vm, OLD_SELECTED_SYM)
+    if runtime.value.is_veclike(stored) {
+        return .Ok(stored)
+    }
+    let sel = vm.host[0].frame.windows.selected_window
+    let h = match window_handle(mut vm, sel) {
+        .Ok(h) => h,
+        .Err(sig) => return sig,
+    }
+    let sv = match intern_sym(mut vm, OLD_SELECTED_SYM) {
+        .Ok(s) => s,
+        .Err(sig) => return sig,
+    }
+    let .Some(sid) = runtime.symbol.sym_id_of(sv) else { return .Ok(h) }
+    let si = sid.to_u64()
+    vm.syms[si].val = h
+    vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
+    .Ok(h)
+}
+
+/// 1:1 GNU `window.c:Fother_window_for_scrolling`: `minibuffer-scroll-window' from the minibuffer,
+/// a window showing `other-window-scroll-buffer' (popped up if needed), the window returned by
+/// `other-window-scroll-default', or the next window; errors when there is no other window.
+priv fn subr_other_window_for_scrolling(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    let sel = vm.host[0].frame.windows.selected_window
+    let sel_mini = vm.host[0].frame.windows.get_window(sel) is .Some(sw) && sw.is_minibuf
+    let selected: u64 = match window_handle(mut vm, sel) {
+        .Ok(h) => h,
+        .Err(sig) => return sig,
+    }
+    let cand: u64 = runtime.value.V_UNBOUND
+    if sel_mini {
+        let msw = var_value(vm, "minibuffer-scroll-window")
+        if msw != runtime.value.V_NIL {
+            cand = msw
+        }
+    }
+    if cand == runtime.value.V_UNBOUND {
+        let owsb = var_value(vm, "other-window-scroll-buffer")
+        let is_live_buffer = if core.host.is_vl_kind(vm, owsb, .Buffer) {
+            let bvi = runtime.value.as_idx(owsb)
+            if vm.veclikes[bvi] is .Buffer(bid) {
+                vm.host[0].buffers.is_alive(bid)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if is_live_buffer {
+            // `(get-buffer-window BUFFER nil)`, popping the buffer up when not shown.
+            let ab = vm.arg_stack.len()
+            vm.arg_stack.push(owsb)
+            vm.arg_stack.push(runtime.value.V_NIL)
+            let res = core.host_ui.dispatch(mut vm, 1047, ab, 2)
+            vm.arg_stack.truncate(ab)
+            let found = match res {
+                .Ok(v) => v,
+                other => return other,
+            }
+            if found != runtime.value.V_NIL {
+                cand = found
+            } else {
+                match call_lisp(mut vm, "display-buffer", [owsb, runtime.value.V_T]) {
+                    .Ok(v) => cand = v,
+                    other => return other,
+                }
+            }
+        } else {
+            let owsd = var_value(vm, "other-window-scroll-default")
+            let has_default = false
+            if owsd != runtime.value.V_NIL {
+                match call_lisp(mut vm, "functionp", [owsd]) {
+                    .Ok(v) => has_default = v != runtime.value.V_NIL,
+                    other => return other,
+                }
+            }
+            if has_default {
+                match runtime.eval.funcall(mut vm, owsd, []) {
+                    .Ok(v) => cand = v,
+                    other => return other,
+                }
+            } else {
+                // The next window of the frame; with a single window this stays the selected one.
+                let ab = vm.arg_stack.len()
+                vm.arg_stack.push(selected)
+                vm.arg_stack.push(runtime.value.V_T)
+                vm.arg_stack.push(runtime.value.V_NIL)
+                let res = core.host_ui.dispatch(mut vm, 1043, ab, 3)
+                vm.arg_stack.truncate(ab)
+                match res {
+                    .Ok(v) => cand = v,
+                    other => return other,
+                }
+            }
+        }
+    }
+    // `CHECK_LIVE_WINDOW`.
+    if resolve_live_win(mut vm, cand) is .Err(sig) {
+        return sig
+    }
+    if cand == selected {
+        return sig_error_msg(mut vm, "There is no other window")
+    }
+    .Ok(cand)
+}
+
+/// 1:1 GNU `window.c:Frecenter` (&optional ARG REDISPLAY): scroll the selected window so point sits
+/// on screen line ARG (nil or a bare prefix = the middle line, negative = from the bottom); nil.
+priv fn subr_recenter(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len > 2 { return core.host.wrong_arity() }
+    core.host.ensure_host(mut vm)
+    let sel = vm.host[0].frame.windows.selected_window
+    let .Some(w) = vm.host[0].frame.windows.get_window(sel) else {
+        return sig_error_msg(mut vm, "`recenter'ing a window that does not display current-buffer")
+    }
+    if w.buf_id != vm.host[0].buffers.current_buf {
+        return sig_error_msg(mut vm, "`recenter'ing a window that does not display current-buffer")
+    }
+    let arg = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let center = arg == runtime.value.V_NIL || runtime.value.is_cons(arg)
+    let ti = vm.host[0].buffers.text_buf_id(w.buf_id).to_u64()
+    let starts = byte_line_starts(mut vm, ti)
+    let point_line = line_index_for(starts.view_of(), vm.host[0].buffers.point_byte())
+    let text_h: u64 = if w.height >= 2 { (w.height - 1).to_u64() } else { 1 }
+    let target_row: i32 = if center {
+        (text_h / 2).to_i32()
+    } else {
+        let ab = vm.arg_stack.len()
+        vm.arg_stack.push(arg)
+        let res = core.host_os.dispatch(mut vm, 995, ab, 1)
+        vm.arg_stack.truncate(ab)
+        let v = match res {
+            .Ok(v) => v,
+            other => return other,
+        }
+        if !runtime.value.is_fix(v) {
+            return sig_wrong_type(mut vm, "integerp", v)
+        }
+        let iarg = runtime.value.as_fix(v)
+        if iarg < 0 {
+            let nlines = (-iarg).to_u64()
+            let nl = if nlines > text_h { text_h } else { nlines }
+            (text_h - nl).to_i32()
+        } else {
+            let n = iarg.to_u64()
+            if n > text_h - 1 { (text_h - 1).to_i32() } else { n.to_i32() }
+        }
+    }
+    let char_starts = char_line_starts(mut vm, ti, starts.view_of())
+    vm.host[0].frame.windows.recenter(sel, char_starts.view_of(), point_line, target_row)
+    .Ok(runtime.value.V_NIL)
+}
+
+/// Converts the byte line starts of text buffer `ti` to 0-based character positions.
+priv fn char_line_starts(mut vm: runtime.gc.Vm, ti: u64, byte_starts: [u64]) -> Vec<u64> {
+    let n = byte_starts.len()
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for k in 0..n {
+        let c = editor.gap.GapBuf.bytepos_to_charpos_cached(mut vm.host[0].buffers.bufs[ti].gap, byte_starts[k])
+        out.push(c - 1)
+    }
+    out
+}
+
+/// 1:1 GNU `window.c:Fresize_mini_window_internal` (WINDOW): `window-new-pixel' never records a
+/// pending size here, so the resize check of the C code always fails after validating WINDOW.
+priv fn subr_resize_mini_window_internal(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 1 { return core.host.wrong_arity() }
+    let w = match resolve_live_win(mut vm, vm.arg_stack[arg_base]) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    if w.id != vm.host[0].frame.windows.minibuf_id {
+        return sig_error_msg(mut vm, "Not a valid minibuffer window")
+    }
+    sig_error_msg(mut vm, "Cannot resize mini window")
+}
+
+/// 1:1 GNU `window.c:Frun_window_configuration_change_hook` (&optional FRAME): in the buffer of the
+/// selected window, run the buffer-local `window-configuration-change-hook' of every live window
+/// (with that window selected), then the default value; nil when `run-hooks' is nil.
+priv fn subr_run_window_configuration_change_hook(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    if arg_len == 1 {
+        if check_frame(mut vm, vm.arg_stack[arg_base], true) is .Err(sig) { return sig }
+    }
+    core.host.ensure_host(mut vm)
+    // `Vrun_hooks` is t unless bound to nil; a void variable counts as the C default.
+    let run_hooks = intern_soft(vm, "run-hooks")
+    if runtime.symbol.sym_id_of(run_hooks) is .Some(rid) {
+        let ri = rid.to_u64()
+        if ri < vm.syms.len() && (vm.syms[ri].flags & runtime.symbol.SYM_BOUND) != 0
+            && vm.syms[ri].val == runtime.value.V_NIL {
+            return .Ok(runtime.value.V_NIL)
+        }
+    }
+    let hook = intern_soft(vm, "window-configuration-change-hook")
+    let saved_buf = vm.host[0].buffers.current_buf
+    let saved_sel = vm.host[0].frame.windows.selected_window
+    let sel = vm.host[0].frame.windows.selected_window
+    if vm.host[0].frame.windows.get_window(sel) is .Some(sw) {
+        set_current_buffer(mut vm, sw.buf_id)
+    }
+    let ids = vm.host[0].frame.windows.live_leaf_ids()
+    for i in 0..ids.len() {
+        let .Some(w) = vm.host[0].frame.windows.get_window(ids[i]) else { continue }
+        let handle = match window_handle(mut vm, w.id) {
+            .Ok(h) => h,
+            .Err(sig) => return restore_and_return(mut vm, saved_buf, saved_sel, sig),
+        }
+        let buf = match core.host.get_or_alloc_buf_handle(mut vm, w.buf_id) {
+            .Ok(b) => b,
+            .Err(he) => return restore_and_return(mut vm, saved_buf, saved_sel, runtime.control.sig_of_heap_err(he)),
+        }
+        let local = match call_lisp(mut vm, "local-variable-p", [hook, buf]) {
+            .Ok(v) => v,
+            other => return restore_and_return(mut vm, saved_buf, saved_sel, other),
+        }
+        if local == runtime.value.V_NIL { continue }
+        let value = match call_lisp(mut vm, "buffer-local-value", [hook, buf]) {
+            .Ok(v) => v,
+            other => return restore_and_return(mut vm, saved_buf, saved_sel, other),
+        }
+        // `select_window_norecord`: select the window for the hook, without recording a change.
+        vm.host[0].frame.windows.selected_window = w.id
+        set_current_buffer(mut vm, w.buf_id)
+        let _ = handle
+        if run_hook_value(mut vm, value, 0) is .Err(sig) {
+            return restore_and_return(mut vm, saved_buf, saved_sel, sig)
+        }
+        vm.host[0].frame.windows.selected_window = saved_sel
+        set_current_buffer(mut vm, sw_buf_id(vm, sel))
+    }
+    // The global value runs in the buffer of the selected window.
+    let res: runtime.control.Control = match run_hook_value(mut vm, default_value(vm, hook), 0) {
+        .Ok(()) => .Ok(runtime.value.V_NIL),
+        .Err(sig) => sig,
+    }
+    restore_and_return(mut vm, saved_buf, saved_sel, res)
+}
+
+/// Buffer of window `wid` (the current buffer's id when the window is gone).
+priv fn sw_buf_id(vm: runtime.gc.Vm, wid: u32) -> u32 {
+    if vm.host[0].frame.windows.get_window(wid) is .Some(w) {
+        return w.buf_id
+    }
+    vm.host[0].buffers.current_buf
+}
+
+/// Restores the current buffer and the selected window, then returns `res`.
+priv fn restore_and_return(mut vm: runtime.gc.Vm, saved_buf: u32, saved_sel: u32, res: runtime.control.Control) -> runtime.control.Control {
+    vm.host[0].frame.windows.selected_window = saved_sel
+    set_current_buffer(mut vm, saved_buf)
+    res
+}
+
+/// 1:1 GNU `window.c:Frun_window_scroll-functions` (&optional WINDOW): in the buffer of WINDOW, run
+/// `window-scroll-functions' with WINDOW and its start position; nil.
+priv fn subr_run_window_scroll_functions(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process } {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let w_arg = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    let w = match resolve_live_win(mut vm, w_arg) {
+        .Ok(win) => win,
+        .Err(sig) => return sig,
+    }
+    let handle = match window_handle(mut vm, w.id) {
+        .Ok(h) => h,
+        .Err(sig) => return sig,
+    }
+    let hook = intern_soft(vm, "window-scroll-functions")
+    if hook == runtime.value.V_NIL || var_value(vm, "window-scroll-functions") == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let saved_buf = vm.host[0].buffers.current_buf
+    set_current_buffer(mut vm, w.buf_id)
+    let ab = vm.arg_stack.len()
+    vm.arg_stack.push(hook)
+    vm.arg_stack.push(handle)
+    vm.arg_stack.push(runtime.value.mk_fix((w.window_start + 1).to_i64()))
+    let res = core.host_ui.dispatch(mut vm, 1145, ab, 3)
+    vm.arg_stack.truncate(ab)
+    set_current_buffer(mut vm, saved_buf)
+    match res {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        other => other,
+    }
+}
