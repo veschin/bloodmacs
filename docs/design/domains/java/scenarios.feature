@@ -240,6 +240,13 @@ Feature: Java Language Pack — Open-Source Enterprise Editor-DBMS Static X-Ray,
       | spring_environment_datasource_pwd    |
       | jvm_dash_d_api_secret_property       |
 
+  @bad @security @UC-02 @INV-06 @JAVA-SECRET-SIDECHANNEL-01
+  Scenario: Token search and find_refs completely exclude redacted secret value spans to prevent existence and offset side channels
+    Given "src/main/resources/application.yml" contains secret keys "spring.datasource.password" and "jvm_opts" whose values include the token "password"
+    When a user or blind AI agent invokes "find_refs" or token search for "password"
+    Then 0 matches are returned inside redacted secret value spans and 0 column offsets within secret values are exposed
+    And only non-secret identifier or config-key references appear in the response with 0 plaintext secret bytes
+
   # ---------------------------------------------------------------------------
   # UC-06: Deterministic Synthesis, Pipeline-to-Streams, AI DBMS QL & Pins
   # ---------------------------------------------------------------------------

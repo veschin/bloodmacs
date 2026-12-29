@@ -79,3 +79,9 @@ Every capability in `base_*.yaml` and `qol_*.yaml` links directly to reusable re
 - **Open Backlog:** [`backlog/README.md`](backlog/README.md) (`find docs/design/backlog -type f -empty | sort`)
 - **Golden Reference Bundles:** [`domains/postgresql/`](domains/postgresql/) (`inspector`) and [`domains/clojure/`](domains/clojure/), [`domains/java/`](domains/java/), [`domains/typescript/`](domains/typescript/), [`domains/go/`](domains/go/) (`language-pack`)
 - **Maintainer Triage Rules:** [`TRIAGE_RUBRIC.md`](TRIAGE_RUBRIC.md)
+- **Implementation Blueprint (45+ Pure-Blood PoCs):** [`P4_IMPLEMENTATION_BLUEPRINT.md`](P4_IMPLEMENTATION_BLUEPRINT.md)
+- **Primary-Source Research Dossiers (`1960s–2026`):**
+  - [`research/01_lsp_chronology_and_beyond.md`](research/01_lsp_chronology_and_beyond.md) — LSP chronology, barriers to replacement, academic incremental compilers & `bLSP`
+  - [`research/02_code_as_dbms_and_datalog.md`](research/02_code_as_dbms_and_datalog.md) — Code-as-DBMS, Datalog/IVM (DBSP), and SQL vs MCP/CodeQL for AI agents
+  - [`research/03_refactoring_lenses_and_typed_holes.md`](research/03_refactoring_lenses_and_typed_holes.md) — Refactoring engines, OpenRewrite LST, Bidirectional Lenses, and Typed-Hole synthesis
+  - [`research/04_live_repl_dap_and_observability.md`](research/04_live_repl_dap_and_observability.md) — Live REPL/hot-reload, DAP limitations, Safepoint Bias, JFR/eBPF, and non-STW snapshots
