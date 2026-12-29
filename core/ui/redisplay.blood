@@ -140,12 +140,36 @@ pub fn GlyphMatrix.get_cell(m: GlyphMatrix, x: u16, y: u16) -> GlyphCell {
     }
 }
 
+// Overlay presence bitmask in `OvSpan.flags` (populated once per viewport overlay).
+priv const OVF_FACE: u32 = 1u32
+priv const OVF_BEFORE: u32 = 2u32
+priv const OVF_AFTER: u32 = 4u32
+priv const OVF_DISPLAY: u32 = 8u32
+priv const OVF_INVIS: u32 = 16u32
+priv const OVF_LINE_PFX: u32 = 32u32
+priv const OVF_WRAP_PFX: u32 = 64u32
+
+/// Compact 48-byte `Copy` viewport overlay descriptor (cleared before frame return).
+@derive(Copy)
+pub struct OvSpan {
+    pub tid: u32
+    pub flags: u32
+    pub start: u64
+    pub end: u64
+    pub prio: f64
+    pub sprio: f64
+    pub props: u64
+}
+
 /// Double-buffered zero-alloc diff redisplay engine (`current` vs `desired` + reusable ANSI `out_buf`).
 pub struct DisplayEngine {
     pub current: GlyphMatrix
     pub desired: GlyphMatrix
     pub out_buf: std.bytes.Bytes
     pub dirty_full: bool
+    priv ov_stk: Vec<editor.overlay.QueryFrame>
+    priv ov_tids: Vec<u32>
+    priv ov_spans: Vec<OvSpan>
     pub last_cursor_x: u16 = 0
     pub last_cursor_y: u16 = 0
     pub cursor_valid: bool = false
@@ -165,6 +189,9 @@ pub fn DisplayEngine.new(cols: u16, rows: u16) -> DisplayEngine {
         desired: GlyphMatrix.new(c, r),
         out_buf: std.bytes.Bytes.with_capacity(cap),
         dirty_full: true,
+        ov_stk: Vec.new(),
+        ov_tids: Vec.new(),
+        ov_spans: Vec.new(),
         last_cursor_x: 0,
         last_cursor_y: 0,
         cursor_valid: false,
@@ -1837,6 +1864,12 @@ priv struct XdispSyms {
     s_dgp: u64
     s_not: u64
     s_disable_eval: u64
+    s_before_str: u64
+    s_after_str: u64
+    s_priority: u64
+    s_window: u64
+    s_invisible: u64
+    s_cursor: u64
 }
 
 priv fn load_xdisp_syms(vm: runtime.gc.Vm, bid: u32, cur_b: u32) -> XdispSyms {
@@ -1875,6 +1908,12 @@ priv fn load_xdisp_syms(vm: runtime.gc.Vm, bid: u32, cur_b: u32) -> XdispSyms {
         s_dgp: soft_sym(vm, "display-graphic-p"),
         s_not: soft_sym(vm, "not"),
         s_disable_eval: soft_sym(vm, "disable-eval"),
+        s_before_str: soft_sym(vm, "before-string"),
+        s_after_str: soft_sym(vm, "after-string"),
+        s_priority: soft_sym(vm, "priority"),
+        s_window: soft_sym(vm, "window"),
+        s_invisible: soft_sym(vm, "invisible"),
+        s_cursor: soft_sym(vm, "cursor"),
     }
 }
 
@@ -2270,22 +2309,258 @@ priv fn find_interval_at(tree: editor.intervals.IntervalTree, pos: u64) -> (u64,
     (runtime.value.V_NIL, pos + 65536)
 }
 
-/// Looks up `line-prefix` or `wrap-prefix` at `char_pos` (interval text-property -> buffer/global fallback).
+/// Parses a single numeric component of an Emacs overlay `priority` (fixnum, float, or `nil == 0`).
+priv fn ov_prio_num(vm: runtime.gc.Vm, v: u64) -> f64 {
+    if runtime.value.is_fix(v) {
+        return runtime.value.as_fix(v).to_f64()
+    }
+    if runtime.value.is_float(v) {
+        let fi = runtime.value.as_idx(v)
+        if fi < vm.floats.len() {
+            let fv = vm.floats[fi]
+            if fv == fv { return fv }
+        }
+    }
+    0.0
+}
+
+/// Parses Emacs overlay `priority` (`(major . minor)` dotted cons e.g. `(nil . 100)`, fixnum, float, `nil == 0`).
+priv fn parse_ov_priority(vm: runtime.gc.Vm, pv: u64) -> (f64, f64) {
+    if runtime.value.is_cons(pv) {
+        return (ov_prio_num(vm, vm.car_fast(pv)), ov_prio_num(vm, vm.cdr_fast(pv)))
+    }
+    (ov_prio_num(vm, pv), 0.0)
+}
+
+/// Strict total order for descending overlay priority (higher priority / inner span / newer `tid` first).
+@inline(always)
+priv fn ov_span_higher(a: OvSpan, b: OvSpan) -> bool {
+    if a.prio != b.prio { return a.prio > b.prio }
+    if a.sprio != b.sprio { return a.sprio > b.sprio }
+    if a.start != b.start { return a.start > b.start }
+    if a.end != b.end { return a.end < b.end }
+    a.tid > b.tid
+}
+
+/// Scans an overlay plist ONCE to set the `OVF_*` presence bitmask, extract `priority`, and verify
+/// the optional `window` filter (skipping overlays scoped to a different window!).
+priv fn classify_overlay_plist(
+    vm: runtime.gc.Vm,
+    syms: XdispSyms,
+    props: u64,
+    wid: u32,
+) -> (bool, u32, f64, f64) {
+    let flags: u32 = 0u32
+    let prio: f64 = 0.0
+    let sprio: f64 = 0.0
+    let cur = props
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 64 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        let v = vm.car_fast(rest)
+        if v != runtime.value.V_NIL {
+            if syms.s_window != runtime.value.V_UNBOUND && k == syms.s_window {
+                let ok_win = if runtime.value.is_veclike(v) {
+                    let vi = runtime.value.as_idx(v)
+                    vi < vm.veclikes.len() && match vm.veclikes[vi] {
+                        .Window(ow) => ow == wid,
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+                if !ok_win { return (false, 0u32, 0.0, 0.0) }
+            } else if syms.s_priority != runtime.value.V_UNBOUND && k == syms.s_priority {
+                let pr = parse_ov_priority(vm, v)
+                prio = pr.0
+                sprio = pr.1
+            } else if (syms.f.s_face != runtime.value.V_UNBOUND && k == syms.f.s_face)
+                || (syms.f.s_fl_face != runtime.value.V_UNBOUND && k == syms.f.s_fl_face)
+            {
+                flags = flags | OVF_FACE
+            } else if syms.s_before_str != runtime.value.V_UNBOUND && k == syms.s_before_str {
+                flags = flags | OVF_BEFORE
+            } else if syms.s_after_str != runtime.value.V_UNBOUND && k == syms.s_after_str {
+                flags = flags | OVF_AFTER
+            } else if syms.s_display != runtime.value.V_UNBOUND && k == syms.s_display {
+                flags = flags | OVF_DISPLAY
+            } else if syms.s_invisible != runtime.value.V_UNBOUND && k == syms.s_invisible {
+                flags = flags | OVF_INVIS
+            } else if syms.s_line_prefix != runtime.value.V_UNBOUND && k == syms.s_line_prefix {
+                flags = flags | OVF_LINE_PFX
+            } else if syms.s_wrap_prefix != runtime.value.V_UNBOUND && k == syms.s_wrap_prefix {
+                flags = flags | OVF_WRAP_PFX
+            }
+        }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    (flags != 0u32, flags, prio, sprio)
+}
+
+/// Collects and priority-sorts (descending) all viewport overlays for `(bid, wid)` into reusable `out`.
+/// Covers `[beg_char .. end_char]`, overlays ending right at `beg_char` (for `after-string`),
+/// zero-width overlays (`beg == end`), and EOB overlays (`beg == end == zv_char`).
+priv fn collect_viewport_overlays(
+    vm: runtime.gc.Vm,
+    syms: XdispSyms,
+    bid: u32,
+    wid: u32,
+    beg_char: u64,
+    end_char: u64,
+    zv_char: u64,
+    mut ov_stk: Vec<editor.overlay.QueryFrame>,
+    mut ov_tids: Vec<u32>,
+    mut out: Vec<OvSpan>,
+) {
+    out.clear()
+    let .Some(otree) = vm.host[0].buf_overlays.get_view(bid) else { return }
+    if otree.is_empty() { return }
+    let q_beg: u64 = if beg_char > 1 { beg_char - 1 } else { 1 }
+    let q_end: u64 = if end_char < q_beg { q_beg } else { end_char }
+    editor.overlay.overlays_in_z_scratch(otree, q_beg, q_end, zv_char, mut ov_stk, mut ov_tids)
+    let n = ov_tids.len()
+    if n == 0 { return }
+    out.reserve(n)
+    for i in 0..n {
+        let tid = ov_tids[i]
+        let props = editor.overlay.overlay_properties_raw(otree, tid)
+        if props == runtime.value.V_NIL { continue }
+        let cl = classify_overlay_plist(vm, syms, props, wid)
+        if !cl.0 { continue }
+        let s = editor.overlay.overlay_start(otree, tid) ?? 0
+        let e = editor.overlay.overlay_end(otree, tid) ?? 0
+        out.push(OvSpan {
+            tid: tid,
+            flags: cl.1,
+            start: s,
+            end: e,
+            prio: cl.2,
+            sprio: cl.3,
+            props: props,
+        })
+    }
+    // Descending priority shell-sort (0 heap allocations; O(K) for small K)
+    let m = out.len()
+    let gap = m / 2
+    while gap > 0 {
+        let i = gap
+        while i < m {
+            let key = out[i]
+            let j = i
+            while j >= gap {
+                let prev = j - gap
+                if !ov_span_higher(key, out[prev]) { break }
+                out[j] = out[prev]
+                j = prev
+            }
+            out[j] = key
+            i += 1
+        }
+        gap = gap / 2
+    }
+}
+
+/// Computes the next overlay boundary strictly greater than `char_pos` (for event-driven runs).
+priv fn next_ov_boundary(ov_spans: [OvSpan], char_pos: u64, lim: u64) -> u64 {
+    let best = lim
+    for i in 0..ov_spans.len() {
+        let ov = ov_spans[i]
+        if ov.start > char_pos && ov.start < best { best = ov.start }
+        if ov.end > char_pos && ov.end < best { best = ov.end }
+    }
+    best
+}
+
+/// Reports whether any viewport overlay emits a `before-string` or `after-string` at `char_pos`.
+priv fn has_ov_boundary_str_at(ov_spans: [OvSpan], char_pos: u64) -> bool {
+    for i in 0..ov_spans.len() {
+        let ov = ov_spans[i]
+        if (ov.flags & OVF_AFTER) != 0 && ov.end == char_pos {
+            return true
+        }
+        if (ov.flags & OVF_BEFORE) != 0 && ov.start == char_pos {
+            return true
+        }
+    }
+    false
+}
+
+/// Exact 1:1 GNU Emacs `xdisp.c:invisible_p` / `TEXT_PROP_MEANS_INVISIBLE`:
+/// returns `0` (visible), `1` (invisible, no ellipsis), or `2` (invisible with `"..."` ellipsis).
+priv fn invis_code_for_val(vm: runtime.gc.Vm, propval: u64, spec: u64) -> u8 {
+    if propval == runtime.value.V_NIL || spec == runtime.value.V_NIL { return 0u8 }
+    if spec == runtime.value.V_T { return 1u8 }
+    if !runtime.value.is_cons(spec) { return 0u8 }
+
+    let tail = spec
+    let guard: u32 = 0
+    while runtime.value.is_cons(tail) && guard < 512 {
+        let tem = vm.car_fast(tail)
+        if propval == tem {
+            return 1u8
+        } else if runtime.value.is_cons(tem) && propval == vm.car_fast(tem) {
+            return if vm.cdr_fast(tem) != runtime.value.V_NIL { 2u8 } else { 1u8 }
+        }
+        tail = vm.cdr_fast(tail)
+        guard += 1
+    }
+
+    if runtime.value.is_cons(propval) {
+        let ptail = propval
+        let pg: u32 = 0
+        while runtime.value.is_cons(ptail) && pg < 128 {
+            let pelt = vm.car_fast(ptail)
+            let st = spec
+            let sg: u32 = 0
+            while runtime.value.is_cons(st) && sg < 512 {
+                let tem = vm.car_fast(st)
+                if pelt == tem {
+                    return 1u8
+                } else if runtime.value.is_cons(tem) && pelt == vm.car_fast(tem) {
+                    return if vm.cdr_fast(tem) != runtime.value.V_NIL { 2u8 } else { 1u8 }
+                }
+                st = vm.cdr_fast(st)
+                sg += 1
+            }
+            ptail = vm.cdr_fast(ptail)
+            pg += 1
+        }
+    }
+    0u8
+}
+
+/// Looks up `line-prefix` or `wrap-prefix` at `char_pos` (overlay -> interval text-property -> buffer/global fallback).
 priv fn lookup_prefix_at(
     vm: runtime.gc.Vm,
     text_bid: u32,
     has_intervals: bool,
+    ov_spans: [OvSpan],
     char_pos: u64,
     prop_sym: u64,
+    ov_flag: u32,
     buf_pfx: u64,
 ) -> u64 {
-    if has_intervals && prop_sym != runtime.value.V_UNBOUND {
-        if vm.host[0].buf_intervals.get_view(text_bid) is .Some(tree) {
-            let iv = find_interval_at(tree, char_pos)
-            if iv.0 != runtime.value.V_NIL {
-                let pv = editor.intervals.textget(vm, iv.0, prop_sym)
+    if prop_sym != runtime.value.V_UNBOUND {
+        for oi in 0..ov_spans.len() {
+            let ov = ov_spans[oi]
+            if (ov.flags & ov_flag) != 0 && ov.start <= char_pos && char_pos < ov.end {
+                let pv = editor.intervals.plist_get(vm, ov.props, prop_sym)
                 if pv != runtime.value.V_NIL {
                     return pv
+                }
+            }
+        }
+        if has_intervals {
+            if vm.host[0].buf_intervals.get_view(text_bid) is .Some(tree) {
+                let iv = find_interval_at(tree, char_pos)
+                if iv.0 != runtime.value.V_NIL {
+                    let pv = editor.intervals.textget(vm, iv.0, prop_sym)
+                    if pv != runtime.value.V_NIL {
+                        return pv
+                    }
                 }
             }
         }
@@ -2355,9 +2630,10 @@ priv fn emit_styled_narrow(
     col += 1
 }
 
-/// Renders a Lisp string `str_val` (with its own `str_props` `face`, `font-lock-face`, and `display`
-/// properties) into `eng.desired` starting at `(row, col)`.
-/// Used for `display` string replacements, `line-prefix`, and `wrap-prefix`.
+/// Renders a Lisp string `str_val` (with its own `str_props` `face`, `font-lock-face`, `display`,
+/// and `cursor` properties) into `eng.desired` starting at `(row, col)`.
+/// Used for `display` string replacements, overlay `before-string`/`after-string`, `line-prefix`,
+/// and `wrap-prefix`.
 /// `max_cols_override > 0` clamps prefix rendering so a wide prefix never wraps or clobbers `$`.
 priv fn emit_lisp_string(
     vm: runtime.gc.Vm,
@@ -2377,6 +2653,8 @@ priv fn emit_lisp_string(
     str_val: u64,
     allow_newline: bool,
     max_cols_override: u16,
+    track_cursor: bool,
+    mut cur_track: CursorTrack,
     mut row: u16,
     mut col: u16,
     mut skipping: bool,
@@ -2402,10 +2680,11 @@ priv fn emit_lisp_string(
     while pos < n && row < text_rows && !skipping {
         if max_cols_override > 0 && col >= eff_w { break }
 
-        // Look up string text properties (`face`, `font-lock-face`, `display`) at `ch_idx`
+        // Look up string text properties (`face`, `font-lock-face`, `display`, `cursor`) at `ch_idx`
         let cell_st = base_style
         let sub_disp = runtime.value.V_NIL
         let sub_disp_end: u64 = ch_idx + 1
+        let has_cursor_prop = false
 
         if has_props {
             if vm.str_props.get_view(si32) is .Some(runs) {
@@ -2441,7 +2720,27 @@ priv fn emit_lisp_string(
                             sub_disp_end = runs[r_idx].end
                         }
                     }
+                    if track_cursor && !cur_track.found && syms.s_cursor != runtime.value.V_UNBOUND {
+                        if editor.intervals.plist_get(vm, pl, syms.s_cursor) != runtime.value.V_NIL {
+                            has_cursor_prop = true
+                        }
+                    }
                 }
+            }
+        }
+
+        if has_cursor_prop && !cur_track.found {
+            if !truncate_lines && max_cols_override == 0 && col >= eff_w {
+                if row + 1 < text_rows {
+                    cur_track.found = true
+                    cur_track.x = left
+                    cur_track.y = top + row + 1
+                }
+            } else {
+                cur_track.found = true
+                let cx_rel: u16 = if col < eff_w { col } else if eff_w > 0 { eff_w - 1 } else { 0 }
+                cur_track.x = left + cx_rel
+                cur_track.y = top + row
             }
         }
 
@@ -2460,7 +2759,7 @@ priv fn emit_lisp_string(
                 emit_lisp_string(
                     vm, syms, geom, mut eng, left, top, eff_w, text_rows, tab_w, truncate_lines,
                     use_truecolor, cell_st, def_style, mut cache, sub_disp, allow_newline, max_cols_override,
-                    mut row, mut col, mut skipping, nest_depth + 1,
+                    track_cursor, mut cur_track, mut row, mut col, mut skipping, nest_depth + 1,
                 )
             }
             while ch_idx < sub_disp_end && pos < n {
@@ -2564,6 +2863,104 @@ priv fn emit_lisp_string(
     }
 }
 
+/// Emits `after-string` of non-empty overlays ending at `char_pos` (inner/higher priority first),
+/// then `before-string` of overlays starting at `char_pos` (outer/lower priority first), then
+/// `after-string` of zero-width overlays `[char_pos, char_pos)` (with pre-`after-string` cursor
+/// pinning unless a `cursor` text property inside the string pins cursor explicitly).
+priv fn emit_overlay_boundary_strings(
+    vm: runtime.gc.Vm,
+    syms: XdispSyms,
+    geom: SpaceGeom,
+    mut eng: DisplayEngine,
+    ov_spans: [OvSpan],
+    char_pos: u64,
+    pt_char: u64,
+    left: u16,
+    top: u16,
+    w: u16,
+    text_rows: u16,
+    tab_w: u16,
+    truncate_lines: bool,
+    use_truecolor: bool,
+    def_style: FaceStyle,
+    mut cache: Vec<(u64, FaceStyle)>,
+    mut cur_track: CursorTrack,
+    mut row: u16,
+    mut col: u16,
+    mut skipping: bool,
+) {
+    if ov_spans.is_empty() || row >= text_rows || skipping { return }
+    let at_pt = char_pos == pt_char
+
+    // 1. `after-string` for non-empty overlays ending at `char_pos` (`start < end == char_pos`)
+    //    Forward order (higher priority / shorter inner span first, 1:1 GNU Emacs `buffer.c`).
+    if syms.s_after_str != runtime.value.V_UNBOUND {
+        for i in 0..ov_spans.len() {
+            if row >= text_rows || skipping { return }
+            let ov = ov_spans[i]
+            if (ov.flags & OVF_AFTER) != 0 && ov.start < ov.end && ov.end == char_pos {
+                let astr = editor.intervals.plist_get(vm, ov.props, syms.s_after_str)
+                if runtime.value.is_str(astr) {
+                    emit_lisp_string(
+                        vm, syms, geom, mut eng, left, top, w, text_rows, tab_w, truncate_lines,
+                        use_truecolor, def_style, def_style, mut cache, astr, true, 0u16,
+                        at_pt, mut cur_track, mut row, mut col, mut skipping, 0,
+                    )
+                }
+            }
+        }
+    }
+
+    // 2. `before-string` for overlays starting at `char_pos` (including zero-width `[p, p)`)
+    //    Reverse order (lower priority / longer outer span first, so higher priority sits closest to text).
+    if syms.s_before_str != runtime.value.V_UNBOUND {
+        let bi = ov_spans.len()
+        while bi > 0 {
+            if row >= text_rows || skipping { return }
+            bi -= 1
+            let ov = ov_spans[bi]
+            if (ov.flags & OVF_BEFORE) != 0 && ov.start == char_pos {
+                let bstr = editor.intervals.plist_get(vm, ov.props, syms.s_before_str)
+                if runtime.value.is_str(bstr) {
+                    emit_lisp_string(
+                        vm, syms, geom, mut eng, left, top, w, text_rows, tab_w, truncate_lines,
+                        use_truecolor, def_style, def_style, mut cache, bstr, true, 0u16,
+                        at_pt, mut cur_track, mut row, mut col, mut skipping, 0,
+                    )
+                }
+            }
+        }
+    }
+
+    // 3. Zero-width overlays `[char_pos, char_pos)` with `after-string`:
+    //    Cursor defaults to BEFORE `after-string` unless `after-string` sets a `cursor` property!
+    if row >= text_rows || skipping || syms.s_after_str == runtime.value.V_UNBOUND { return }
+    let zw_pre_col = col
+    let zw_pre_row = row
+    let had_zw_after = false
+    for i in 0..ov_spans.len() {
+        if row >= text_rows || skipping { break }
+        let ov = ov_spans[i]
+        if (ov.flags & OVF_AFTER) != 0 && ov.start == char_pos && ov.end == char_pos {
+            let astr = editor.intervals.plist_get(vm, ov.props, syms.s_after_str)
+            if runtime.value.is_str(astr) {
+                had_zw_after = true
+                emit_lisp_string(
+                    vm, syms, geom, mut eng, left, top, w, text_rows, tab_w, truncate_lines,
+                    use_truecolor, def_style, def_style, mut cache, astr, true, 0u16,
+                    at_pt, mut cur_track, mut row, mut col, mut skipping, 0,
+                )
+            }
+        }
+    }
+    if at_pt && had_zw_after && !cur_track.found {
+        cur_track.found = true
+        let cx_rel: u16 = if zw_pre_col < w { zw_pre_col } else if w > 0 { w - 1 } else { 0 }
+        cur_track.x = left + cx_rel
+        cur_track.y = top + zw_pre_row
+    }
+}
+
 /// Renders a `line-prefix` or `wrap-prefix` value (fixnum, direct `(space ...)` spec as used by
 /// Doom `-nw` banner/menu centering, or plain/propertized string) at the start of a screen row.
 priv fn emit_prefix_val(
@@ -2607,10 +3004,11 @@ priv fn emit_prefix_val(
     }
     if runtime.value.is_str(pfx_val) {
         let dummy_skip = false
+        let dummy_cur = CursorTrack { x: 0, y: 0, found: true }
         emit_lisp_string(
             vm, syms, geom, mut eng, left, top, w, text_rows, tab_w, true,
             use_truecolor, def_style, def_style, mut cache, pfx_val, false, max_pfx,
-            mut row, mut col, mut dummy_skip, 0,
+            false, mut dummy_cur, mut row, mut col, mut dummy_skip, 0,
         )
         return
     }
@@ -2633,10 +3031,11 @@ priv fn emit_prefix_val(
         }
     } else if runtime.value.is_str(rep) {
         let dummy_skip = false
+        let dummy_cur = CursorTrack { x: 0, y: 0, found: true }
         emit_lisp_string(
             vm, syms, geom, mut eng, left, top, w, text_rows, tab_w, true,
             use_truecolor, def_style, def_style, mut cache, rep, false, max_pfx,
-            mut row, mut col, mut dummy_skip, 0,
+            false, mut dummy_cur, mut row, mut col, mut dummy_skip, 0,
         )
     }
 }
@@ -2650,6 +3049,7 @@ priv fn emit_single_char_styled(
     mut eng: DisplayEngine,
     text_bid: u32,
     has_intervals: bool,
+    ov_spans: [OvSpan],
     buf_wp: u64,
     text_left: u16,
     text_top: u16,
@@ -2683,7 +3083,7 @@ priv fn emit_single_char_styled(
             row += 1
             col = 0
             if row >= text_rows { return }
-            let wp = lookup_prefix_at(vm, text_bid, has_intervals, this_char, syms.s_wrap_prefix, buf_wp)
+            let wp = lookup_prefix_at(vm, text_bid, has_intervals, ov_spans, this_char, syms.s_wrap_prefix, OVF_WRAP_PFX, buf_wp)
             if wp != runtime.value.V_NIL {
                 emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, wp, mut row, mut col)
             }
@@ -2719,7 +3119,7 @@ priv fn emit_single_char_styled(
             row += 1
             col = 0
             if row >= text_rows { return }
-            let wp = lookup_prefix_at(vm, text_bid, has_intervals, this_char, syms.s_wrap_prefix, buf_wp)
+            let wp = lookup_prefix_at(vm, text_bid, has_intervals, ov_spans, this_char, syms.s_wrap_prefix, OVF_WRAP_PFX, buf_wp)
             if wp != runtime.value.V_NIL {
                 emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, wp, mut row, mut col)
             }
@@ -2740,7 +3140,7 @@ priv fn emit_single_char_styled(
             row += 1
             col = 0
             if row >= text_rows { return }
-            let wp = lookup_prefix_at(vm, text_bid, has_intervals, this_char, syms.s_wrap_prefix, buf_wp)
+            let wp = lookup_prefix_at(vm, text_bid, has_intervals, ov_spans, this_char, syms.s_wrap_prefix, OVF_WRAP_PFX, buf_wp)
             if wp != runtime.value.V_NIL {
                 emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, wp, mut row, mut col)
             }
@@ -2766,7 +3166,7 @@ priv fn emit_single_char_styled(
             row += 1
             col = 0
             if row >= text_rows { return }
-            let wp = lookup_prefix_at(vm, text_bid, has_intervals, this_char, syms.s_wrap_prefix, buf_wp)
+            let wp = lookup_prefix_at(vm, text_bid, has_intervals, ov_spans, this_char, syms.s_wrap_prefix, OVF_WRAP_PFX, buf_wp)
             if wp != runtime.value.V_NIL {
                 emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, wp, mut row, mut col)
             }
@@ -2825,7 +3225,7 @@ priv fn emit_single_char_styled(
             row += 1
             col = 0
             if row >= text_rows { return }
-            let wp = lookup_prefix_at(vm, text_bid, has_intervals, this_char, syms.s_wrap_prefix, buf_wp)
+            let wp = lookup_prefix_at(vm, text_bid, has_intervals, ov_spans, this_char, syms.s_wrap_prefix, OVF_WRAP_PFX, buf_wp)
             if wp != runtime.value.V_NIL {
                 emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, wp, mut row, mut col)
             }
@@ -2854,7 +3254,7 @@ priv fn emit_single_char_styled(
             row += 1
             col = 0
             if row >= text_rows { return }
-            let wp = lookup_prefix_at(vm, text_bid, has_intervals, this_char, syms.s_wrap_prefix, buf_wp)
+            let wp = lookup_prefix_at(vm, text_bid, has_intervals, ov_spans, this_char, syms.s_wrap_prefix, OVF_WRAP_PFX, buf_wp)
             if wp != runtime.value.V_NIL {
                 emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, wp, mut row, mut col)
             }
@@ -2988,10 +3388,11 @@ priv fn paint_bar_row(
             } else if runtime.value.is_str(sub_disp) {
                 let bar_row: u16 = 0
                 let bar_skip = false
+                let dummy_cur = CursorTrack { x: 0, y: 0, found: true }
                 emit_lisp_string(
                     vm, syms, bar_geom, mut eng, left, y, w, 1u16, 8u16, true,
                     use_truecolor, cell_st, bar_style, mut cache, sub_disp, false, w,
-                    mut bar_row, mut col, mut bar_skip, 1,
+                    false, mut dummy_cur, mut bar_row, mut col, mut bar_skip, 1,
                 )
             }
             while ch_idx < sub_disp_end && pos < n {
@@ -3184,12 +3585,30 @@ pub fn layout_window_xdisp(
     if lm > 0 { eng.desired.clear_rect(req.left, text_top, lm, text_rows, def_blank) }
     if rm > 0 { eng.desired.clear_rect(text_left + text_w, text_top, rm, text_rows, def_blank) }
 
+    // Borrow reusable overlay scratch buffers from `eng` (0 steady-state allocations; cleared before restore)
+    let ov_stk = std.mem.take(mut eng.ov_stk)
+    let ov_tids = std.mem.take(mut eng.ov_tids)
+    let ov_spans = std.mem.take(mut eng.ov_spans)
+    ov_spans.clear()
+
+    let vis_span_est = (text_rows.to_u64() + 8) * (text_w.to_u64() + 4) + 4096
+    let ov_query_end = if req.ws_char + vis_span_est > req.zv_char { req.zv_char } else { req.ws_char + vis_span_est }
+    if has_overlays {
+        collect_viewport_overlays(
+            vm, syms, req.bid, req.wid, req.ws_char, ov_query_end, req.zv_char,
+            mut ov_stk, mut ov_tids, mut ov_spans,
+        )
+    }
+    let invis_spec = buf_or_global_var(vm, "buffer-invisibility-spec", req.bid, req.cur_b)
+
     let cols_u = m_cols.to_u64()
     let tleft_u = text_left.to_u64()
     let row: u16 = 0
     let col: u16 = 0
     let skipping = false
     let at_bol = true
+    let in_invis = false
+    let in_invis_ellipsis = false
     let cur_track = CursorTrack { x: text_left, y: text_top, found: false }
 
     let pos: u64 = 0
@@ -3199,6 +3618,7 @@ pub fn layout_window_xdisp(
     let cur_style = def_style
     let cur_disp = runtime.value.V_NIL
     let cur_disp_end: u64 = 0
+    let cur_invis_code: u8 = 0u8
 
     while pos < n && row < text_rows {
         if skipping {
@@ -3231,23 +3651,31 @@ pub fn layout_window_xdisp(
             col = 0
             skipping = false
             at_bol = true
+            in_invis = false
+            in_invis_ellipsis = false
             cur_disp = runtime.value.V_NIL
+            cur_invis_code = 0u8
             run_end_char = 0
             continue
         }
 
-        // 1. Emit `line-prefix` at logical line start BEFORE emitting buffer glyphs or setting BOL cursor
-        if at_bol {
-            at_bol = false
-            let lp_eff = lookup_prefix_at(vm, req.text_bid, has_intervals, char_pos, syms.s_line_prefix, buf_lp)
-            if lp_eff != runtime.value.V_NIL {
-                emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, lp_eff, mut row, mut col)
-            }
+        // Re-collect overlays if large invisible folds jumped past `ov_query_end`
+        if has_overlays && char_pos >= ov_query_end && ov_query_end < req.zv_char {
+            ov_query_end = if char_pos + vis_span_est > req.zv_char { req.zv_char } else { char_pos + vis_span_est }
+            collect_viewport_overlays(
+                vm, syms, req.bid, req.wid, char_pos, ov_query_end, req.zv_char,
+                mut ov_stk, mut ov_tids, mut ov_spans,
+            )
+            run_end_char = 0
         }
 
-        // 2. Refresh interval text properties at run boundaries
+        // 1. Refresh merged overlay + interval text properties at run boundaries
         if char_pos >= run_end_char {
-            let next_c = req.zv_char
+            let next_c = if !ov_spans.is_empty() {
+                next_ov_boundary(ov_spans.view_of(), char_pos, req.zv_char)
+            } else {
+                req.zv_char
+            }
             let tp_props = runtime.value.V_NIL
             if has_intervals {
                 if vm.host[0].buf_intervals.get_view(req.text_bid) is .Some(tree) {
@@ -3258,9 +3686,42 @@ pub fn layout_window_xdisp(
             }
             run_end_char = if next_c > char_pos { next_c } else { char_pos + 1 }
 
+            // Merge faces: overlays (descending priority) -> text-prop `face` -> `font-lock-face` -> `default`
             let st = FaceStyle.empty()
             cur_disp = runtime.value.V_NIL
             cur_disp_end = run_end_char
+            let inv_val = runtime.value.V_NIL
+
+            for oi in 0..ov_spans.len() {
+                let ov = ov_spans[oi]
+                if ov.start <= char_pos && char_pos < ov.end {
+                    if (ov.flags & OVF_FACE) != 0 {
+                        if syms.f.s_face != runtime.value.V_UNBOUND {
+                            let ofv = editor.intervals.plist_get(vm, ov.props, syms.f.s_face)
+                            if ofv != runtime.value.V_NIL {
+                                st = merge_face_style(st, resolve_face_cached(vm, syms.f, ofv, use_truecolor, mut cache))
+                            }
+                        }
+                        if syms.f.s_fl_face != runtime.value.V_UNBOUND {
+                            let oflv = editor.intervals.plist_get(vm, ov.props, syms.f.s_fl_face)
+                            if oflv != runtime.value.V_NIL {
+                                st = merge_face_style(st, resolve_face_cached(vm, syms.f, oflv, use_truecolor, mut cache))
+                            }
+                        }
+                    }
+                    if cur_disp == runtime.value.V_NIL && (ov.flags & OVF_DISPLAY) != 0 && syms.s_display != runtime.value.V_UNBOUND {
+                        let odv = editor.intervals.plist_get(vm, ov.props, syms.s_display)
+                        let rep = extract_replacing_display_spec(vm, syms, odv, is_gui, 0)
+                        if rep != runtime.value.V_NIL {
+                            cur_disp = rep
+                            cur_disp_end = ov.end
+                        }
+                    }
+                    if inv_val == runtime.value.V_NIL && (ov.flags & OVF_INVIS) != 0 && syms.s_invisible != runtime.value.V_UNBOUND {
+                        inv_val = editor.intervals.plist_get(vm, ov.props, syms.s_invisible)
+                    }
+                }
+            }
 
             if tp_props != runtime.value.V_NIL {
                 if syms.f.s_face != runtime.value.V_UNBOUND {
@@ -3275,7 +3736,7 @@ pub fn layout_window_xdisp(
                         st = merge_face_style(st, resolve_face_cached(vm, syms.f, flv, use_truecolor, mut cache))
                     }
                 }
-                if syms.s_display != runtime.value.V_UNBOUND {
+                if cur_disp == runtime.value.V_NIL && syms.s_display != runtime.value.V_UNBOUND {
                     let dv = editor.intervals.textget(vm, tp_props, syms.s_display)
                     if dv != runtime.value.V_NIL {
                         let rep = extract_replacing_display_spec(vm, syms, dv, is_gui, 0)
@@ -3290,11 +3751,83 @@ pub fn layout_window_xdisp(
                         }
                     }
                 }
+                if inv_val == runtime.value.V_NIL && syms.s_invisible != runtime.value.V_UNBOUND {
+                    inv_val = editor.intervals.textget(vm, tp_props, syms.s_invisible)
+                }
             }
             cur_style = merge_face_style(st, def_style)
+            cur_invis_code = if invis_spec != runtime.value.V_NIL && inv_val != runtime.value.V_NIL {
+                invis_code_for_val(vm, inv_val, invis_spec)
+            } else {
+                0u8
+            }
         }
 
-        // 3. Replacing `display` spec (`(space ...)` or string replacement) — checked BEFORE `\n`!
+        if cur_invis_code == 0u8 {
+            in_invis = false
+            in_invis_ellipsis = false
+        }
+
+        // 2. At visible boundaries (or start of an invisible span), emit `line-prefix` and overlay strings
+        if cur_invis_code == 0u8 || !in_invis {
+            if at_bol {
+                let emit_lp = cur_invis_code != 1u8 || (!ov_spans.is_empty() && has_ov_boundary_str_at(ov_spans.view_of(), char_pos))
+                if emit_lp {
+                    at_bol = false
+                    let lp_eff = lookup_prefix_at(vm, req.text_bid, has_intervals, ov_spans.view_of(), char_pos, syms.s_line_prefix, OVF_LINE_PFX, buf_lp)
+                    if lp_eff != runtime.value.V_NIL {
+                        emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, lp_eff, mut row, mut col)
+                    }
+                }
+            }
+            if !ov_spans.is_empty() {
+                emit_overlay_boundary_strings(
+                    vm, syms, geom, mut eng, ov_spans.view_of(), char_pos, req.pt_char,
+                    text_left, text_top, text_w, text_rows, tw, truncate_lines, use_truecolor,
+                    def_style, mut cache, mut cur_track, mut row, mut col, mut skipping,
+                )
+                if row >= text_rows || skipping { continue }
+            }
+        }
+
+        // 3. Invisible span collapse (EOB-safe: strictly advances >= 1 char every iteration!)
+        if cur_invis_code > 0u8 {
+            in_invis = true
+            let span_start = char_pos
+            let target_char = if run_end_char > char_pos { run_end_char } else { char_pos + 1 }
+            if target_char > req.zv_char { target_char = req.zv_char }
+            if !cur_track.found && req.pt_char >= span_start && req.pt_char < target_char {
+                cur_track.found = true
+                let cx_rel: u16 = if col < text_w { col } else { text_w - 1 }
+                cur_track.x = text_left + cx_rel
+                cur_track.y = text_top + row
+            }
+            if cur_invis_code == 2u8 && !in_invis_ellipsis {
+                in_invis_ellipsis = true
+                emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 46u32, cur_style, def_style)
+                emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 46u32, cur_style, def_style)
+                emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 46u32, cur_style, def_style)
+            }
+            let saw_nl = false
+            let moved_invis = false
+            while char_pos < target_char && pos < n {
+                if vis_slice[pos] == 10u8 { saw_nl = true }
+                pos = decode_utf8_at(vis_slice, pos).next
+                char_pos += 1
+                moved_invis = true
+            }
+            if !moved_invis && pos < n {
+                if vis_slice[pos] == 10u8 { saw_nl = true }
+                pos = decode_utf8_at(vis_slice, pos).next
+                char_pos += 1
+            }
+            if col == 0 && saw_nl {
+                at_bol = true
+            }
+            continue
+        }
+
+        // 4. Replacing `display` spec (`(space ...)` or string replacement) — checked BEFORE `\n`!
         //    In GNU Emacs `xdisp.c`, a replacing `display` on `\n` (e.g. Doom's `(space :relative-height 0.01)`)
         //    replaces the newline with the space glyph WITHOUT breaking the line.
         if cur_disp != runtime.value.V_NIL {
@@ -3309,7 +3842,7 @@ pub fn layout_window_xdisp(
                 emit_lisp_string(
                     vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, truncate_lines,
                     use_truecolor, cur_style, def_style, mut cache, cur_disp, true, 0u16,
-                    mut row, mut col, mut skipping, 0,
+                    pt_inside, mut cur_track, mut row, mut col, mut skipping, 0,
                 )
             } else if runtime.value.is_cons(cur_disp) && vm.car_fast(cur_disp) == syms.s_space {
                 let first_cp = decode_utf8_at(vis_slice, pos).cp
@@ -3328,7 +3861,14 @@ pub fn layout_window_xdisp(
                 cur_track.y = text_top + pre_row
             }
             let saw_nl = false
+            let moved_disp = false
             while char_pos < target_char && pos < n {
+                if vis_slice[pos] == 10u8 { saw_nl = true }
+                pos = decode_utf8_at(vis_slice, pos).next
+                char_pos += 1
+                moved_disp = true
+            }
+            if !moved_disp && pos < n {
                 if vis_slice[pos] == 10u8 { saw_nl = true }
                 pos = decode_utf8_at(vis_slice, pos).next
                 char_pos += 1
@@ -3341,7 +3881,7 @@ pub fn layout_window_xdisp(
             continue
         }
 
-        // 4. Hot inner loop: printable ASCII run bounded by `[char_pos .. run_end_char)` & `text_w`
+        // 5. Hot inner loop: printable ASCII run bounded by `[char_pos .. run_end_char)` & `text_w`
         let b0 = vis_slice[pos]
         if b0 >= 32u8 && b0 <= 126u8 {
             if col >= text_w {
@@ -3353,7 +3893,7 @@ pub fn layout_window_xdisp(
                 row += 1
                 col = 0
                 if row >= text_rows { break }
-                let cur_wp = lookup_prefix_at(vm, req.text_bid, has_intervals, char_pos, syms.s_wrap_prefix, buf_wp)
+                let cur_wp = lookup_prefix_at(vm, req.text_bid, has_intervals, ov_spans.view_of(), char_pos, syms.s_wrap_prefix, OVF_WRAP_PFX, buf_wp)
                 if cur_wp != runtime.value.V_NIL {
                     emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, cur_wp, mut row, mut col)
                 }
@@ -3392,7 +3932,7 @@ pub fn layout_window_xdisp(
             continue
         }
 
-        // 5. Non-ASCII / control / newline / tab / wide glyph
+        // 6. Non-ASCII / control / newline / tab / wide glyph
         let step = decode_utf8_at(vis_slice, pos)
         let cp = step.cp
         let this_char = char_pos
@@ -3415,10 +3955,25 @@ pub fn layout_window_xdisp(
             continue
         }
         emit_single_char_styled(
-            vm, syms, geom, mut eng, req.text_bid, has_intervals, buf_wp,
+            vm, syms, geom, mut eng, req.text_bid, has_intervals, ov_spans.view_of(), buf_wp,
             text_left, text_top, text_w, text_rows, tw, truncate_lines, use_truecolor,
             vis_slice, pos, this_char, req.pt_char, cp, cur_style, def_style, def_blank,
             mut cache, mut cur_track, mut row, mut col, mut skipping,
+        )
+    }
+
+    // 7. Emit EOB overlays (`end == zv_char` or zero-width `[zv_char, zv_char)`) for ghost text / completions
+    if has_overlays && ov_query_end < req.zv_char && char_pos >= ov_query_end {
+        collect_viewport_overlays(
+            vm, syms, req.bid, req.wid, char_pos, req.zv_char, req.zv_char,
+            mut ov_stk, mut ov_tids, mut ov_spans,
+        )
+    }
+    if !ov_spans.is_empty() && row < text_rows && !skipping {
+        emit_overlay_boundary_strings(
+            vm, syms, geom, mut eng, ov_spans.view_of(), char_pos, req.pt_char,
+            text_left, text_top, text_w, text_rows, tw, truncate_lines, use_truecolor,
+            def_style, mut cache, mut cur_track, mut row, mut col, mut skipping,
         )
     }
 
@@ -3458,6 +4013,14 @@ pub fn layout_window_xdisp(
         let ml_sym = if is_selected { syms.f.s_mode_line } else { syms.f.s_mode_line_inact }
         paint_bar_row(vm, syms, geom, mut eng, req.left, req.top + h - 1, w, ml_sym, def_style, use_truecolor, mut cache, req.ml_val, ml_bytes)
     }
+
+    // Clear overlay scratch buffers (0 stale Lisp values across GC) and restore capacity into `eng`
+    ov_stk.clear()
+    ov_tids.clear()
+    ov_spans.clear()
+    eng.ov_stk = move ov_stk
+    eng.ov_tids = move ov_tids
+    eng.ov_spans = move ov_spans
 
     XdispLayoutOut {
         cursor_x: cur_track.x,

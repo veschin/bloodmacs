@@ -245,8 +245,8 @@ def eval_doom_dired_open(dired_lines: list[str], dired_text: str, dired_last: st
     low_last = dired_last.lower()
     dired_err = any(e in low_last for e in ("is undefined", "error", "void", "wrong-type", "no such file"))
     has_header = ("/tmp:" in dired_text) or (bool(dired_lines) and "tmp" in dired_lines[0])
-    # Accept both classic Dired (`total N` / POSIX mode bits) and Doom Dirvish (`..` standalone entry + dir items)
-    has_classic = bool(re.search(r"(^|\n)\s*(total\s+\d+|[-dclpsb][-rwxstST]{9}\s+\d+)", dired_text))
+    # Accept both classic Dired (`total N` / POSIX mode bits, optional Dirvish `▸ ` overlay chevron) and Dirvish `..`
+    has_classic = bool(re.search(r"(^|\n)\s*(?:[▸▾]\s+)?(total\s+\d+|[-dclpsb][-rwxstST]{9}\s+\d+)", dired_text))
     has_dirvish = bool(re.search(r"(^|\n)[^\n]*\s\.\.(\s|$)", dired_text)) and (
         sum(1 for ln in dired_lines[1:-2] if ln.strip()) >= 3
     )

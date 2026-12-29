@@ -1331,7 +1331,15 @@ priv fn subr_open_font(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> ru
         .None
     }
     match ui.font.open_font_obj(mut vm, ent, sz_opt) {
-        .Ok(obj) => .Ok(obj),
+        .Ok(obj) => {
+            let rmark = vm.roots_stack.len()
+            vm.roots_stack.push(obj)
+            let obj_r = vm.roots_stack[rmark]
+            record_frame_font_cache(mut vm, obj_r)
+            let ret = vm.roots_stack[rmark]
+            vm.roots_stack.truncate(rmark)
+            .Ok(ret)
+        },
         .Err(e) => e,
     }
 }
@@ -2392,6 +2400,648 @@ priv fn subr_x_open_connection(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u6
 }
 
 // =========================================================================
+// Section 7: Cache Invalidation, Restack, OTF, Draw, Tip & Menu Subrs
+// =========================================================================
+
+priv fn bump_epoch_sym(mut vm: runtime.gc.Vm, name: str) {
+    let cur: i64 = match get_sym_val_opt(vm, name) {
+        .Some(v) => if runtime.value.is_fix(v) { runtime.value.as_fix(v) } else { 0i64 },
+        .None => 0i64,
+    }
+    let next: i64 = if cur >= 0x3FFFFFFFFFFFFFFFi64 { 0i64 } else { cur + 1i64 }
+    set_internal_sym(mut vm, name, runtime.value.mk_fix(next))
+}
+
+priv fn sig_args_out_of_range(mut vm: runtime.gc.Vm, a: u64, b: u64) -> runtime.control.Control {
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(a)
+    vm.roots_stack.push(b)
+    let esym_v = match runtime.obarray.intern_str(mut vm, "args-out-of-range") {
+        .Ok(s) => s,
+        .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) },
+    }
+    let esym = match runtime.symbol.sym_id_of(esym_v) {
+        .Some(id) => id,
+        .None => runtime.symbol.SYM_ERROR,
+    }
+    let b_r = vm.roots_stack[rmark + 1]
+    let tail = match vm.alloc_cons(b_r, runtime.value.V_NIL) {
+        .Ok(c) => c,
+        .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) },
+    }
+    let a_r = vm.roots_stack[rmark]
+    let data = match vm.alloc_cons(a_r, tail) {
+        .Ok(c) => c,
+        .Err(he) => { vm.roots_stack.truncate(rmark); return runtime.control.sig_of_heap_err(he) },
+    }
+    vm.roots_stack.truncate(rmark)
+    .Signal { sym: esym, data: data }
+}
+
+priv fn validate_live_frame(
+    mut vm: runtime.gc.Vm,
+    f_v: u64,
+    allow_nil: bool,
+) -> Result<u32, runtime.control.Control> {
+    if f_v == runtime.value.V_NIL && allow_nil {
+        let sfid: u32 = match get_sym_val_opt(vm, "internal--selected-frame-id") {
+            .Some(fv) => if runtime.value.is_fix(fv) && runtime.value.as_fix(fv) >= 0 {
+                runtime.value.as_fix(fv).to_u32()
+            } else {
+                0u32
+            },
+            .None => 0u32,
+        }
+        return .Ok(sfid)
+    }
+    if runtime.value.is_veclike(f_v) {
+        let vi = runtime.value.as_idx(f_v)
+        if vi < vm.veclikes.len() {
+            let fid_opt: Option<u32> = match vm.veclikes[vi] {
+                .Frame(f) => .Some(f),
+                _ => .None,
+            }
+            if fid_opt is .Some(fid) {
+                if core.host_tui_window_frame.frame_is_live(mut vm, fid) {
+                    return .Ok(fid)
+                }
+            }
+        }
+    }
+    .Err(sig_wta(mut vm, "frame-live-p", f_v))
+}
+
+priv fn vec_len_opt(vm: runtime.gc.Vm, v: u64) -> Option<u64> {
+    if !runtime.value.is_veclike(v) { return .None }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return .None }
+    match vm.veclikes[vi] {
+        .Vector(elems) => .Some(elems.len()),
+        _ => .None,
+    }
+}
+
+priv fn vec_get_at(vm: runtime.gc.Vm, v: u64, idx: u64) -> u64 {
+    if !runtime.value.is_veclike(v) { return runtime.value.V_NIL }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return runtime.value.V_NIL }
+    match vm.veclikes[vi] {
+        .Vector(elems) => if idx < elems.len() { elems[idx] } else { runtime.value.V_NIL },
+        _ => runtime.value.V_NIL,
+    }
+}
+
+priv fn vec_set_at(mut vm: runtime.gc.Vm, v: u64, idx: u64, val: u64) {
+    if !runtime.value.is_veclike(v) { return }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return }
+    let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+    match move old {
+        .Vector(elems) => {
+            if idx < elems.len() {
+                elems[idx] = val
+            }
+            let _ = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Vector(elems)) ?? runtime.pool.VecLikeData.Free
+            vm.note_veclike_mut(vi)
+        },
+        other => {
+            let _ = std.Vec.replace(mut vm.veclikes, vi, move other) ?? runtime.pool.VecLikeData.Free
+        },
+    }
+}
+
+priv fn record_frame_font_cache(mut vm: runtime.gc.Vm, fobj: u64) {
+    let cur = get_sym_val_opt(vm, "internal--frame-font-cache") ?? runtime.value.V_NIL
+    let p = cur
+    let steps: u32 = 0
+    while runtime.value.is_cons(p) && steps < 64 {
+        let entry = vm.car_fast(p)
+        if entry == fobj || (runtime.value.is_cons(entry) && vm.cdr_fast(entry) == fobj) {
+            return
+        }
+        p = vm.cdr_fast(p)
+        steps += 1
+    }
+    if steps >= 64 {
+        return
+    }
+    let xlfd = ui.font.format_xlfd(vm, fobj, 14, false, true)
+        ?? "-PfEd-DejaVu Sans Mono-regular-normal-normal-*-14-*-*-*-m-0-iso10646-1"
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(fobj)
+    vm.roots_stack.push(cur)
+    let xbs: [u8] = xlfd
+    let name_v = match vm.alloc_bytes(xbs, true) {
+        .Ok(s) => s,
+        .Err(_) => { vm.roots_stack.truncate(rmark); return },
+    }
+    vm.roots_stack.push(name_v)
+    let nm_r = vm.roots_stack[rmark + 2]
+    let fo_r = vm.roots_stack[rmark]
+    let pair = match vm.alloc_cons(nm_r, fo_r) {
+        .Ok(c) => c,
+        .Err(_) => { vm.roots_stack.truncate(rmark); return },
+    }
+    vm.roots_stack.push(pair)
+    let pr_r = vm.roots_stack[rmark + 3]
+    let cur_r = vm.roots_stack[rmark + 1]
+    let head = match vm.alloc_cons(pr_r, cur_r) {
+        .Ok(c) => c,
+        .Err(_) => { vm.roots_stack.truncate(rmark); return },
+    }
+    vm.roots_stack.push(head)
+    let hd_r = vm.roots_stack[rmark + 4]
+    set_internal_sym(mut vm, "internal--frame-font-cache", hd_r)
+    vm.roots_stack.truncate(rmark)
+}
+
+priv fn restack_z_order(
+    mut vm: runtime.gc.Vm,
+    fid1: u32,
+    fid2: u32,
+    above: bool,
+) -> Result<(), runtime.control.Control> {
+    let f1_v = runtime.value.mk_fix(fid1.to_i64())
+    let f2_v = runtime.value.mk_fix(fid2.to_i64())
+    let cur = get_sym_val_opt(vm, "internal--frame-z-order") ?? runtime.value.V_NIL
+    // Root running accumulator and every extracted element on `vm.roots_stack`
+    // so GC cannot sweep them across repeated `vm.alloc_cons` calls.
+    let rmark = vm.roots_stack.len()
+    let acc_slot = rmark
+    vm.roots_stack.push(runtime.value.V_NIL)
+    let order_start = vm.roots_stack.len()
+    let seen_f2 = false
+    let p = cur
+    let steps: u32 = 0
+    while runtime.value.is_cons(p) && steps < 256 {
+        let elt = vm.car_fast(p)
+        if elt != f1_v {
+            vm.roots_stack.push(elt)
+            if elt == f2_v { seen_f2 = true }
+        }
+        p = vm.cdr_fast(p)
+        steps += 1
+    }
+    if !seen_f2 {
+        vm.roots_stack.push(f2_v)
+    }
+    // Rebuild list inserting fid1 immediately before (above) or after (below) fid2.
+    let acc = runtime.value.V_NIL
+    let i = vm.roots_stack.len()
+    while i > order_start {
+        i -= 1
+        let elt = vm.roots_stack[i]
+        if elt == f2_v {
+            if above {
+                let acc_r1 = vm.roots_stack[acc_slot]
+                acc = match vm.alloc_cons(elt, acc_r1) {
+                    .Ok(c) => c,
+                    .Err(he) => {
+                        vm.roots_stack.truncate(rmark)
+                        return .Err(runtime.control.sig_of_heap_err(he))
+                    },
+                }
+                vm.roots_stack[acc_slot] = acc
+                let acc_r2 = vm.roots_stack[acc_slot]
+                acc = match vm.alloc_cons(f1_v, acc_r2) {
+                    .Ok(c) => c,
+                    .Err(he) => {
+                        vm.roots_stack.truncate(rmark)
+                        return .Err(runtime.control.sig_of_heap_err(he))
+                    },
+                }
+                vm.roots_stack[acc_slot] = acc
+            } else {
+                let acc_r1 = vm.roots_stack[acc_slot]
+                acc = match vm.alloc_cons(f1_v, acc_r1) {
+                    .Ok(c) => c,
+                    .Err(he) => {
+                        vm.roots_stack.truncate(rmark)
+                        return .Err(runtime.control.sig_of_heap_err(he))
+                    },
+                }
+                vm.roots_stack[acc_slot] = acc
+                let elt2 = vm.roots_stack[i]
+                let acc_r2 = vm.roots_stack[acc_slot]
+                acc = match vm.alloc_cons(elt2, acc_r2) {
+                    .Ok(c) => c,
+                    .Err(he) => {
+                        vm.roots_stack.truncate(rmark)
+                        return .Err(runtime.control.sig_of_heap_err(he))
+                    },
+                }
+                vm.roots_stack[acc_slot] = acc
+            }
+        } else {
+            let acc_r = vm.roots_stack[acc_slot]
+            acc = match vm.alloc_cons(elt, acc_r) {
+                .Ok(c) => c,
+                .Err(he) => {
+                    vm.roots_stack.truncate(rmark)
+                    return .Err(runtime.control.sig_of_heap_err(he))
+                },
+            }
+            vm.roots_stack[acc_slot] = acc
+        }
+    }
+    let final_acc = vm.roots_stack[acc_slot]
+    set_internal_sym(mut vm, "internal--frame-z-order", final_acc)
+    vm.roots_stack.truncate(rmark)
+    .Ok(())
+}
+
+// 2071: (canvas-refresh IMAGE &optional RELOAD-DATA)
+priv fn subr_canvas_refresh(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
+    bump_epoch_sym(mut vm, "internal--canvas-epoch")
+    set_internal_sym(mut vm, "internal--canvas-dirty", runtime.value.V_T)
+    set_internal_sym(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_T)
+    if !vm.host.is_empty() {
+        vm.host[0].live_disp.dirty_full = true
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 2072: (clear-face-cache &optional THOROUGHLY)
+priv fn subr_clear_face_cache(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let thoroughly = arg_len == 1 && vm.arg_stack[arg_base] != runtime.value.V_NIL
+    let cleared_existing = if get_sym_val_opt(vm, "internal--frame-face-hash-table") is .Some(ht) {
+        if core.host.is_vl_kind(vm, ht, .HashTable) {
+            let _ = runtime.tables.clrhash(mut vm, ht)
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if !cleared_existing {
+        let ht = match runtime.tables.make_hash_table(mut vm, .Eq, .None, 32) {
+            .Ok(h) => h,
+            .Err(he) => return runtime.control.sig_of_heap_err(he),
+        }
+        let rmark = vm.roots_stack.len()
+        vm.roots_stack.push(ht)
+        let ht_r = vm.roots_stack[rmark]
+        set_internal_sym(mut vm, "internal--frame-face-hash-table", ht_r)
+        vm.roots_stack.truncate(rmark)
+    }
+    if thoroughly {
+        set_internal_sym(mut vm, "internal--font-cache", runtime.value.V_NIL)
+        set_internal_sym(mut vm, "internal--frame-font-cache", runtime.value.V_NIL)
+        bump_epoch_sym(mut vm, "internal--font-cache-epoch")
+    }
+    bump_epoch_sym(mut vm, "internal--face-cache-epoch")
+    set_internal_sym(mut vm, "internal--faces-dirty", runtime.value.V_T)
+    set_internal_sym(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_T)
+    if !vm.host.is_empty() {
+        vm.host[0].live_disp.dirty_full = true
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 2073: (clear-font-cache)
+priv fn subr_clear_font_cache(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    set_internal_sym(mut vm, "internal--font-cache", runtime.value.V_NIL)
+    set_internal_sym(mut vm, "internal--frame-font-cache", runtime.value.V_NIL)
+    bump_epoch_sym(mut vm, "internal--font-cache-epoch")
+    set_internal_sym(mut vm, "internal--faces-dirty", runtime.value.V_T)
+    set_internal_sym(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_T)
+    if !vm.host.is_empty() {
+        vm.host[0].live_disp.dirty_full = true
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 2081: (draw-string FONT-OBJECT STRING)
+priv fn subr_draw_string(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    if arg_len != 2 { return core.host.wrong_arity() }
+    let font = vm.arg_stack[arg_base]
+    let str_v = vm.arg_stack[arg_base + 1]
+    if ui.font.font_kind(vm, font) != 3 {
+        return sig_wta(mut vm, "font-object", font)
+    }
+    if !runtime.value.is_str(str_v) {
+        return sig_wta(mut vm, "stringp", str_v)
+    }
+    let si = runtime.value.as_idx(str_v)
+    let bs_copy: Vec<u8> = if si < vm.strings.len() && vm.strings[si].alive {
+        vm.strings[si].bytes.clone()
+    } else {
+        Vec.new()
+    }
+    let drawn_count: i64 = bs_copy.len().to_i64()
+    let sfid: u32 = match get_sym_val_opt(vm, "internal--selected-frame-id") {
+        .Some(fv) => if runtime.value.is_fix(fv) && runtime.value.as_fix(fv) >= 0 {
+            runtime.value.as_fix(fv).to_u32()
+        } else {
+            0u32
+        },
+        .None => 0u32,
+    }
+    let os_wid = core.host_tui_window_frame.pgtk_win_id_of(vm, sfid)
+    if os_wid > 0 && bs_copy.len() > 0 {
+        let _ = abi.bridge.AbiBridge.pgtk_draw_text(
+            os_wid,
+            0i32,
+            0i32,
+            bs_copy.view_of(),
+            0x00FFFFFFu32,
+            0x00000000u32,
+            0u32,
+        )
+    }
+    set_internal_sym(mut vm, "internal--last-drawn-string", str_v)
+    .Ok(runtime.value.mk_fix(drawn_count))
+}
+
+// 2086: (font-drive-otf OTF-FEATURES GSTRING-IN FROM TO GSTRING-OUT INDEX)
+priv fn subr_font_drive_otf(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len != 6 { return core.host.wrong_arity() }
+    let otf_feats = vm.arg_stack[arg_base]
+    let g_in = vm.arg_stack[arg_base + 1]
+    let from_v = vm.arg_stack[arg_base + 2]
+    let to_v = vm.arg_stack[arg_base + 3]
+    let g_out = vm.arg_stack[arg_base + 4]
+    let idx_v = vm.arg_stack[arg_base + 5]
+    if !runtime.value.is_cons(otf_feats) {
+        return sig_wta(mut vm, "consp", otf_feats)
+    }
+    let script = vm.car_fast(otf_feats)
+    if runtime.symbol.sym_id_of(script) is .None {
+        return sig_wta(mut vm, "symbolp", script)
+    }
+    let rest_feats = vm.cdr_fast(otf_feats)
+    if !runtime.value.is_cons(rest_feats) {
+        return sig_wta(mut vm, "consp", rest_feats)
+    }
+    let langsys = vm.car_fast(rest_feats)
+    if runtime.symbol.sym_id_of(langsys) is .None {
+        return sig_wta(mut vm, "symbolp", langsys)
+    }
+    let .Some(in_len) = vec_len_opt(vm, g_in) else {
+        return sig_wta(mut vm, "vectorp", g_in)
+    }
+    let .Some(out_len) = vec_len_opt(vm, g_out) else {
+        return sig_wta(mut vm, "vectorp", g_out)
+    }
+    if !runtime.value.is_fix(from_v) || runtime.value.as_fix(from_v) < 0 {
+        return sig_wta(mut vm, "wholenump", from_v)
+    }
+    if !runtime.value.is_fix(to_v) || runtime.value.as_fix(to_v) < 0 {
+        return sig_wta(mut vm, "wholenump", to_v)
+    }
+    if !runtime.value.is_fix(idx_v) || runtime.value.as_fix(idx_v) < 0 {
+        return sig_wta(mut vm, "wholenump", idx_v)
+    }
+    let from = runtime.value.as_fix(from_v).to_u64()
+    let to = runtime.value.as_fix(to_v).to_u64()
+    let out_idx = runtime.value.as_fix(idx_v).to_u64()
+    // gstring layout: [header-vec, unused/nil, glyph_0, glyph_1, ...]
+    if in_len < 2 {
+        return sig_wta(mut vm, "glyph-string-p", g_in)
+    }
+    let hdr = vec_get_at(vm, g_in, 0)
+    let .Some(hlen) = vec_len_opt(vm, hdr) else {
+        return sig_wta(mut vm, "vectorp", hdr)
+    }
+    if hlen == 0 {
+        return sig_wta(mut vm, "glyph-string-p", g_in)
+    }
+    let fobj = vec_get_at(vm, hdr, 0)
+    if ui.font.font_kind(vm, fobj) != 3 {
+        return sig_wta(mut vm, "font-object", fobj)
+    }
+    let glyph_count = in_len - 2
+    if from >= to || to > glyph_count {
+        return sig_args_out_of_range(mut vm, from_v, to_v)
+    }
+    if out_idx >= out_len {
+        return sig_args_out_of_range(mut vm, idx_v, runtime.value.mk_fix(out_len.to_i64()))
+    }
+    // Count produced glyphs first; per `emacs/src/font.c:5172`, if `g_out` is too
+    // short to hold produced glyphs, write NO glyphs and return `nil`.
+    let req_count = to - from
+    let count: u64 = 0
+    while count < req_count {
+        let g = vec_get_at(vm, g_in, 2 + from + count)
+        if g == runtime.value.V_NIL { break }
+        count += 1
+    }
+    if count > out_len - out_idx {
+        return .Ok(runtime.value.V_NIL)
+    }
+    for i in 0..count {
+        let g = vec_get_at(vm, g_in, 2 + from + i)
+        vec_set_at(mut vm, g_out, out_idx + i, g)
+    }
+    .Ok(runtime.value.mk_fix(count.to_i64()))
+}
+
+// 2106: (frame-font-cache &optional FRAME)
+priv fn subr_frame_font_cache(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let f_v = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    if validate_live_frame(mut vm, f_v, true) is .Err(sig) {
+        return sig
+    }
+    if !is_graphic_frame_now(vm, f_v) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let existing = get_sym_val_opt(vm, "internal--frame-font-cache") ?? runtime.value.V_NIL
+    if existing != runtime.value.V_NIL {
+        return .Ok(existing)
+    }
+    let sp = match ui.font.make_font_record(mut vm, "font-spec") {
+        .Ok(s) => s,
+        .Err(e) => return e,
+    }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(sp)
+    let sp_r = vm.roots_stack[rmark]
+    let fobj = match ui.font.open_font_obj(mut vm, sp_r, .None) {
+        .Ok(o) => o,
+        .Err(e) => { vm.roots_stack.truncate(rmark); return e },
+    }
+    vm.roots_stack.push(fobj)
+    let fobj_r = vm.roots_stack[rmark + 1]
+    record_frame_font_cache(mut vm, fobj_r)
+    vm.roots_stack.truncate(rmark)
+    .Ok(get_sym_val_opt(vm, "internal--frame-font-cache") ?? runtime.value.V_NIL)
+}
+
+// 2139: (pgtk-frame-restack FRAME1 FRAME2 &optional ABOVE)
+priv fn subr_pgtk_frame_restack(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
+    let f1_v = vm.arg_stack[arg_base]
+    let f2_v = vm.arg_stack[arg_base + 1]
+    let above = arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL
+    let fid1 = match validate_live_frame(mut vm, f1_v, false) {
+        .Ok(id) => id,
+        .Err(sig) => return sig,
+    }
+    let fid2 = match validate_live_frame(mut vm, f2_v, false) {
+        .Ok(id) => id,
+        .Err(sig) => return sig,
+    }
+    if fid1 != fid2 {
+        if restack_z_order(mut vm, fid1, fid2, above) is .Err(sig) {
+            return sig
+        }
+        if above {
+            let os_wid1 = core.host_tui_window_frame.pgtk_win_id_of(vm, fid1)
+            if os_wid1 > 0 {
+                let _ = abi.bridge.AbiBridge.pgtk_raise_frame(os_wid1)
+            }
+        } else {
+            // `AbiBridge` exposes `pgtk_raise_frame` (no separate lower primitive);
+            // raising FRAME2 positions FRAME1 below FRAME2 on the display.
+            let os_wid2 = core.host_tui_window_frame.pgtk_win_id_of(vm, fid2)
+            if os_wid2 > 0 {
+                let _ = abi.bridge.AbiBridge.pgtk_raise_frame(os_wid2)
+            }
+        }
+    }
+    .Ok(runtime.value.V_T)
+}
+
+// 2179: (x-hide-tip)
+priv fn subr_x_hide_tip(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.control.Control {
+    if arg_len != 0 { return core.host.wrong_arity() }
+    let active = get_sym_val_opt(vm, "internal--active-tip") ?? runtime.value.V_NIL
+    let was_shown = active != runtime.value.V_NIL
+    set_internal_sym(mut vm, "internal--active-tip", runtime.value.V_NIL)
+    set_internal_sym(mut vm, "internal--tip-frame", runtime.value.V_NIL)
+    if was_shown {
+        set_internal_sym(mut vm, "internal--canvas-dirty", runtime.value.V_T)
+        set_internal_sym(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_T)
+        if !vm.host.is_empty() {
+            vm.host[0].live_disp.dirty_full = true
+        }
+    }
+    .Ok(core.host.bool_val(was_shown))
+}
+
+// 2182: (x-menu-bar-open-internal &optional FRAME)
+priv fn subr_x_menu_bar_open_internal(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len > 1 { return core.host.wrong_arity() }
+    let f_v = if arg_len == 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    if validate_live_frame(mut vm, f_v, true) is .Err(sig) {
+        return sig
+    }
+    if !is_graphic_frame_now(vm, f_v) {
+        return sig_err(mut vm, "Window system frame should be used")
+    }
+    set_internal_sym(mut vm, "internal--menu-bar-active", runtime.value.V_T)
+    set_internal_sym(mut vm, "internal--menu-bar-frame", f_v)
+    .Ok(runtime.value.V_NIL)
+}
+
+// 2184: (x-select-font &optional FRAME IGNORED)
+priv fn subr_x_select_font(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len > 2 { return core.host.wrong_arity() }
+    let f_v = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
+    if validate_live_frame(mut vm, f_v, true) is .Err(sig) {
+        return sig
+    }
+    if !is_graphic_frame_now(vm, f_v) {
+        return sig_err(mut vm, "Window system frame should be used")
+    }
+    let menu_act = (get_sym_val_opt(vm, "internal--menu-bar-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+    let popup_act = (get_sym_val_opt(vm, "internal--popup-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+    if menu_act || popup_act {
+        return sig_err(mut vm, "Trying to use a menu from within a menu-entry")
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// 2186: (x-show-tip STRING &optional FRAME PARMS TIMEOUT DX DY)
+priv fn subr_x_show_tip(
+    mut vm: runtime.gc.Vm,
+    arg_base: u64,
+    arg_len: u64,
+) -> runtime.control.Control {
+    if arg_len < 1 || arg_len > 6 { return core.host.wrong_arity() }
+    let str_v = vm.arg_stack[arg_base]
+    if !runtime.value.is_str(str_v) {
+        return sig_wta(mut vm, "stringp", str_v)
+    }
+    let f_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
+    if f_v != runtime.value.V_NIL {
+        if validate_live_frame(mut vm, f_v, false) is .Err(sig) {
+            return sig
+        }
+    }
+    if arg_len >= 4 {
+        let timeout_v = vm.arg_stack[arg_base + 3]
+        if timeout_v != runtime.value.V_NIL {
+            let valid_timeout = if runtime.value.is_fix(timeout_v) {
+                runtime.value.as_fix(timeout_v) >= 0
+            } else if num_to_f64(vm, timeout_v) is .Some(tf) {
+                tf >= 0.0
+            } else {
+                false
+            }
+            if !valid_timeout {
+                return sig_wta(mut vm, "wholenump", timeout_v)
+            }
+        }
+    }
+    if arg_len >= 5 {
+        let dx_v = vm.arg_stack[arg_base + 4]
+        if dx_v != runtime.value.V_NIL && !runtime.value.is_fix(dx_v) {
+            return sig_wta(mut vm, "fixnump", dx_v)
+        }
+    }
+    if arg_len >= 6 {
+        let dy_v = vm.arg_stack[arg_base + 5]
+        if dy_v != runtime.value.V_NIL && !runtime.value.is_fix(dy_v) {
+            return sig_wta(mut vm, "fixnump", dy_v)
+        }
+    }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(str_v)
+    vm.roots_stack.push(f_v)
+    let tip_s = vm.roots_stack[rmark]
+    set_internal_sym(mut vm, "internal--active-tip", tip_s)
+    let tip_f = vm.roots_stack[rmark + 1]
+    set_internal_sym(mut vm, "internal--tip-frame", tip_f)
+    vm.roots_stack.truncate(rmark)
+    set_internal_sym(mut vm, "internal--canvas-dirty", runtime.value.V_T)
+    set_internal_sym(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_T)
+    if !vm.host.is_empty() {
+        vm.host[0].live_disp.dirty_full = true
+    }
+    .Ok(runtime.value.V_NIL)
+}
+
+// =========================================================================
 // Main Subr Dispatch (`sid` 2070..=2189)
 // =========================================================================
 
@@ -2403,18 +3053,9 @@ pub fn dispatch(
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     match sid {
         2070 => subr_bitmap_spec_p(vm, arg_base, arg_len),
-        2071 => {
-            if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
-        },
-        2072 => {
-            if arg_len > 1 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
-        },
-        2073 => {
-            if arg_len != 0 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
-        },
+        2071 => subr_canvas_refresh(mut vm, arg_len),
+        2072 => subr_clear_face_cache(mut vm, arg_base, arg_len),
+        2073 => subr_clear_font_cache(mut vm, arg_len),
         2074 => {
             if arg_len > 2 { return core.host.wrong_arity() }
             set_internal_sym(mut vm, "internal--image-cache", runtime.value.V_NIL)
@@ -2427,10 +3068,7 @@ pub fn dispatch(
         2078 => subr_color_supported_p(mut vm, arg_base, arg_len),
         2079 => subr_define_fringe_bitmap(mut vm, arg_base, arg_len),
         2080 => subr_destroy_fringe_bitmap(mut vm, arg_base, arg_len),
-        2081 => {
-            if arg_len != 2 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
-        },
+        2081 => subr_draw_string(mut vm, arg_base, arg_len),
         2082 => {
             if arg_len != 0 { return core.host.wrong_arity() }
             .Ok(runtime.value.V_NIL)
@@ -2441,10 +3079,7 @@ pub fn dispatch(
         },
         2084 => subr_find_font(mut vm, arg_base, arg_len),
         2085 => subr_font_at(mut vm, arg_base, arg_len),
-        2086 => {
-            if arg_len != 6 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
-        },
+        2086 => subr_font_drive_otf(mut vm, arg_base, arg_len),
         2087 => subr_font_face_attributes(mut vm, arg_base, arg_len),
         2088 => subr_font_family_list(mut vm, arg_len),
         2089 => subr_font_get(mut vm, arg_base, arg_len),
@@ -2473,10 +3108,7 @@ pub fn dispatch(
         2103 => subr_fontset_list(mut vm, arg_len),
         2104 => subr_fontset_list(mut vm, arg_len),
         2105 => subr_frame_face_hash_table(mut vm, arg_len),
-        2106 => {
-            if arg_len > 1 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
-        },
+        2106 => subr_frame_font_cache(mut vm, arg_base, arg_len),
         2107 => subr_fringe_bitmaps_at_pos(mut vm, arg_len),
         2108 => subr_image_cache_size(vm, arg_len),
         2109 => subr_image_flush(mut vm, arg_base, arg_len),
@@ -2517,7 +3149,9 @@ pub fn dispatch(
         },
         2129 => {
             if arg_len != 0 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
+            let m = (get_sym_val_opt(vm, "internal--menu-bar-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+            let p = (get_sym_val_opt(vm, "internal--popup-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
+            .Ok(core.host.bool_val(m || p))
         },
         2130 => subr_new_fontset(mut vm, arg_base, arg_len),
         2131 => subr_open_font(mut vm, arg_base, arg_len),
@@ -2531,10 +3165,7 @@ pub fn dispatch(
         2136 => subr_pgtk_font_name(mut vm, arg_base, arg_len),
         2137 => subr_pgtk_frame_edges(mut vm, arg_base, arg_len),
         2138 => subr_pgtk_frame_geometry(mut vm, arg_base, arg_len),
-        2139 => {
-            if arg_len < 2 || arg_len > 3 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
-        },
+        2139 => subr_pgtk_frame_restack(mut vm, arg_base, arg_len),
         2140 => {
             if arg_len != 0 { return core.host.wrong_arity() }
             .Ok(runtime.value.V_NIL)
@@ -2669,32 +3300,17 @@ pub fn dispatch(
             }
             .Ok(runtime.value.V_NIL)
         },
-        2179 => {
-            if arg_len != 0 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
-        },
+        2179 => subr_x_hide_tip(mut vm, arg_len),
         2180 => subr_x_list_fonts(mut vm, arg_base, arg_len),
         2181 => subr_x_load_color_file(mut vm, arg_base, arg_len),
-        2182 => {
-            if arg_len > 1 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
-        },
+        2182 => subr_x_menu_bar_open_internal(mut vm, arg_base, arg_len),
         2183 => subr_x_open_connection(mut vm, arg_base, arg_len),
-        2184 => {
-            if arg_len > 2 { return core.host.wrong_arity() }
-            .Ok(runtime.value.V_NIL)
-        },
+        2184 => subr_x_select_font(mut vm, arg_base, arg_len),
         2185 => {
             if arg_len > 1 { return core.host.wrong_arity() }
             .Ok(runtime.value.mk_fix(65535))
         },
-        2186 => {
-            if arg_len < 1 || arg_len > 6 { return core.host.wrong_arity() }
-            if !runtime.value.is_str(vm.arg_stack[arg_base]) {
-                return sig_wta(mut vm, "stringp", vm.arg_stack[arg_base])
-            }
-            .Ok(runtime.value.V_NIL)
-        },
+        2186 => subr_x_show_tip(mut vm, arg_base, arg_len),
         2187 => subr_xw_color_defined_p(mut vm, arg_base, arg_len),
         2188 => subr_xw_color_values(mut vm, arg_base, arg_len),
         2189 => {

@@ -4,8 +4,10 @@ namespace cli.gui_loop
 // driven directly by `runtime.gc.Vm`:
 // - Opens real OS Wayland/X11 window (`AbiBridge.pgtk_init` + `AbiBridge.pgtk_create_frame`)
 // - Guaranteed teardown via `defer AbiBridge.pgtk_shutdown()` on every exit path
-// - Live multi-window redisplay from `vm.host[0].frame.windows` + `vm.host[0].buffers` + `format-mode-line`
-// - PangoCairo + HarfBuzz text shaping with faces, bold/italic/underline/inverse, and cursor rendering
+// - Unified `ui.redisplay.layout_window_xdisp` redisplay (`display`, `line-prefix`, `wrap-prefix`,
+//   overlays, `invisible`, `window-margins`, `header-line-format`, `mode-line-format`, `cursor-type`,
+//   and viewport `fontification-functions` / jit-lock) matching `-nw` 1:1
+// - PangoCairo + HarfBuzz text shaping with faces, bold/italic/underline/inverse/strike, inline images, and cursor shapes
 // - Full GTK3/XKB key, modifier (`C-`, `M-`, `S-`, `s-`), IME commit, resize, close, mouse & scroll loop
 // - Clean fallback to TTY (`cli.nw_loop`) when headless (`WAYLAND_DISPLAY` & `DISPLAY` unavailable).
 
@@ -194,163 +196,35 @@ priv const FRINGE_BG_RGB: u32 = 0x252936u32
 priv const FRINGE_FG_RGB: u32 = 0x5C6773u32
 priv const FRINGE_WIDTH_PX: i32 = 8
 
-priv fn color_val_to_cell(vm: runtime.gc.Vm, v: u64) -> Option<u32> {
-    if !is_live_str(vm, v) { return .None }
-    let si = runtime.value.as_idx(v)
-    let bs = vm.strings[si].bytes.view_of()
-    if ui.pgtk.parse_color_spec_strict(bs) is .Some(rgb16) {
-        let r = ((rgb16.0 >> 8) & 255).to_u8()
-        let g = ((rgb16.1 >> 8) & 255).to_u8()
-        let b = ((rgb16.2 >> 8) & 255).to_u8()
-        return .Some(ui.redisplay.color_rgb(r, g, b))
-    }
-    .None
-}
+priv const WM_CURSOR_TYPE: u64 = 7
+priv const WM_LEFT_MARGIN: u64 = 13
+priv const WM_RIGHT_MARGIN: u64 = 14
 
-priv fn lookup_face_attr_val(
-    mut vm: runtime.gc.Vm,
-    face_sym: u64,
-    attr_name: str,
-) -> u64 needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    let .Ok(attr_sym) = runtime.obarray.intern_str(mut vm, attr_name) else { return runtime.value.V_NIL }
-    let ab = vm.arg_stack.len()
-    vm.arg_stack.push(face_sym)
-    vm.arg_stack.push(attr_sym)
-    vm.arg_stack.push(runtime.value.V_NIL)
-    let ctrl = core.host_ui.dispatch(mut vm, 1157, ab, 3)
-    vm.arg_stack.truncate(ab)
-    match ctrl {
-        .Ok(v) => v,
-        _ => {
-            runtime.eval.clear_signal_state(mut vm)
-            runtime.value.V_NIL
-        },
-    }
-}
-
-priv fn resolve_face_spec(
-    mut vm: runtime.gc.Vm,
-    face_val: u64,
-) -> (u32, u32, u8, bool) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    let fg: u32 = ui.redisplay.COLOR_DEFAULT
-    let bg: u32 = ui.redisplay.COLOR_DEFAULT
-    let attrs: u8 = ui.redisplay.ATTR_NONE
-    let has_box: bool = false
-    if face_val == runtime.value.V_NIL {
-        return (fg, bg, attrs, has_box)
-    }
-    // Unwrap list of faces `(face1 face2 ...)` or inline plist `(:foreground ...)`
-    let target = if runtime.value.is_cons(face_val) {
-        let head = vm.car_fast(face_val)
-        if runtime.symbol.sym_id_of(head) is .Some(hsid) {
-            let hn = vm.sym_names[hsid.to_u64()].clone()
-            if hn.starts_with(":") {
-                // Inline plist face spec `(:foreground "#ff0000" :weight bold :box t ...)`
-                let cur = face_val
-                let steps: u32 = 0
-                while runtime.value.is_cons(cur) && steps < 32 {
-                    let k = vm.car_fast(cur)
-                    let rest = vm.cdr_fast(cur)
-                    if !runtime.value.is_cons(rest) { break }
-                    let v = vm.car_fast(rest)
-                    if runtime.symbol.sym_id_of(k) is .Some(ksid) {
-                        let kn = vm.sym_names[ksid.to_u64()].clone()
-                        if kn == ":foreground" {
-                            if color_val_to_cell(vm, v) is .Some(c) { fg = c }
-                        } else if kn == ":background" {
-                            if color_val_to_cell(vm, v) is .Some(c) { bg = c }
-                        } else if kn == ":weight" {
-                            if runtime.symbol.sym_id_of(v) is .Some(vsid) {
-                                let vn = vm.sym_names[vsid.to_u64()].clone()
-                                if vn == "bold" || vn == "semi-bold" || vn == "extra-bold" {
-                                    attrs = attrs | ui.redisplay.ATTR_BOLD
-                                }
-                            }
-                        } else if kn == ":slant" {
-                            if runtime.symbol.sym_id_of(v) is .Some(vsid) {
-                                let vn = vm.sym_names[vsid.to_u64()].clone()
-                                if vn == "italic" || vn == "oblique" {
-                                    attrs = attrs | ui.redisplay.ATTR_ITALIC
-                                }
-                            }
-                        } else if kn == ":underline" && v != runtime.value.V_NIL {
-                            attrs = attrs | ui.redisplay.ATTR_UNDERLINE
-                        } else if kn == ":strike-through" && v != runtime.value.V_NIL {
-                            attrs = attrs | ui.redisplay.ATTR_STRIKE
-                        } else if kn == ":inverse-video" && v != runtime.value.V_NIL {
-                            attrs = attrs | ui.redisplay.ATTR_INVERSE
-                        } else if kn == ":box" && v != runtime.value.V_NIL {
-                            has_box = true
-                        }
-                    }
-                    cur = vm.cdr_fast(rest)
-                    steps += 1
-                }
-                return (fg, bg, attrs, has_box)
-            }
-        }
-        head
-    } else {
-        face_val
-    }
-    if runtime.symbol.sym_id_of(target) is .None {
-        return (fg, bg, attrs, has_box)
-    }
-    let fg_v = lookup_face_attr_val(mut vm, target, ":foreground")
-    if color_val_to_cell(vm, fg_v) is .Some(c) { fg = c }
-    let bg_v = lookup_face_attr_val(mut vm, target, ":background")
-    if color_val_to_cell(vm, bg_v) is .Some(c) { bg = c }
-    let w_v = lookup_face_attr_val(mut vm, target, ":weight")
-    if runtime.symbol.sym_id_of(w_v) is .Some(wsid) {
-        let wn = vm.sym_names[wsid.to_u64()].clone()
-        if wn == "bold" || wn == "semi-bold" || wn == "extra-bold" {
-            attrs = attrs | ui.redisplay.ATTR_BOLD
-        }
-    }
-    let sl_v = lookup_face_attr_val(mut vm, target, ":slant")
-    if runtime.symbol.sym_id_of(sl_v) is .Some(slsid) {
-        let sn = vm.sym_names[slsid.to_u64()].clone()
-        if sn == "italic" || sn == "oblique" {
-            attrs = attrs | ui.redisplay.ATTR_ITALIC
-        }
-    }
-    let ul_v = lookup_face_attr_val(mut vm, target, ":underline")
-    if ul_v != runtime.value.V_NIL && runtime.symbol.sym_id_of(ul_v) is .None {
-        attrs = attrs | ui.redisplay.ATTR_UNDERLINE
-    } else if ul_v == runtime.value.V_T {
-        attrs = attrs | ui.redisplay.ATTR_UNDERLINE
-    }
-    let st_v = lookup_face_attr_val(mut vm, target, ":strike-through")
-    if st_v == runtime.value.V_T {
-        attrs = attrs | ui.redisplay.ATTR_STRIKE
-    }
-    let inv_v = lookup_face_attr_val(mut vm, target, ":inverse-video")
-    if inv_v == runtime.value.V_T {
-        attrs = attrs | ui.redisplay.ATTR_INVERSE
-    }
-    let bx_v = lookup_face_attr_val(mut vm, target, ":box")
-    if bx_v != runtime.value.V_NIL && !(runtime.symbol.sym_id_of(bx_v) is .Some(bsid) && vm.sym_names[bsid.to_u64()] == "unspecified") {
-        has_box = true
-    }
-    (fg, bg, attrs, has_box)
-}
-
-priv fn plist_lookup_kw(vm: runtime.gc.Vm, plist: u64, kw_name: str) -> u64 {
-    let cur = plist
-    let steps: u32 = 0
-    while runtime.value.is_cons(cur) && steps < 64 {
-        let k = vm.car_fast(cur)
-        let rest = vm.cdr_fast(cur)
-        if !runtime.value.is_cons(rest) { break }
-        if runtime.symbol.sym_id_of(k) is .Some(ksid) {
-            if vm.sym_names[ksid.to_u64()] == kw_name {
-                return vm.car_fast(rest)
-            }
-        }
-        cur = vm.cdr_fast(rest)
-        steps += 1
-    }
-    runtime.value.V_NIL
+priv struct PreparedGuiWin {
+    pub wid: u32
+    pub bid: u32
+    pub text_bid: u32
+    pub cur_b: u32
+    pub left: u16
+    pub top: u16
+    pub width: u16
+    pub height: u16
+    pub left_margin: u16
+    pub right_margin: u16
+    pub tab_width: u16
+    pub flags: u16
+    pub cursor_type: u8
+    pub ws_char: u64
+    pub pt_char: u64
+    pub pt_byte_rel: u64
+    pub zv_char: u64
+    pub new_ws_rel: u64
+    pub begv_b: u64
+    pub zv_b: u64
+    pub ml_slot: u64
+    pub hl_slot: u64
+    pub ml_vec: Vec<u8>
+    pub hl_vec: Vec<u8>
 }
 
 priv struct InlineImageDraw {
@@ -361,46 +235,86 @@ priv struct InlineImageDraw {
     pub bytes: Vec<u8>
 }
 
-priv fn apply_window_faces_and_images(
-    mut vm: runtime.gc.Vm,
-    mut eng: ui.redisplay.DisplayEngine,
-    bid: u32,
-    w_left: u16,
-    w_top: u16,
-    w_width: u16,
+priv fn plist_lookup_kw(vm: runtime.gc.Vm, plist: u64, kw_name: str) -> u64 {
+    let cur = plist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 64 {
+        let k = vm.car_fast(cur)
+        let rest = vm.cdr_fast(cur)
+        if !runtime.value.is_cons(rest) { break }
+        if runtime.symbol.sym_id_of(k) is .Some(ksid) {
+            let ksi = ksid.to_u64()
+            if ksi < vm.sym_names.len() && vm.sym_names[ksi] == kw_name {
+                return vm.car_fast(rest)
+            }
+        }
+        cur = vm.cdr_fast(rest)
+        steps += 1
+    }
+    runtime.value.V_NIL
+}
+
+priv fn unwrap_image_spec(vm: runtime.gc.Vm, v: u64) -> u64 {
+    if !runtime.value.is_cons(v) { return runtime.value.V_NIL }
+    let tag = vm.car_fast(v)
+    if runtime.symbol.sym_id_of(tag) is .Some(tsid) {
+        let tsi = tsid.to_u64()
+        if tsi < vm.sym_names.len() {
+            let tn = vm.sym_names[tsi].clone()
+            if tn == "image" { return v }
+            if tn == "when" {
+                let r = vm.cdr_fast(v)
+                if runtime.value.is_cons(r) {
+                    let cond = vm.car_fast(r)
+                    if cond != runtime.value.V_NIL {
+                        let body = vm.cdr_fast(r)
+                        if runtime.value.is_cons(body) {
+                            let bt = vm.car_fast(body)
+                            if runtime.symbol.sym_id_of(bt) is .Some(bsid) {
+                                let bsi = bsid.to_u64()
+                                if bsi < vm.sym_names.len() && vm.sym_names[bsi] == "image" {
+                                    return body
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    runtime.value.V_NIL
+}
+
+/// Collects inline `(display (image ...))` specs from buffer intervals for Cairo/GdkPixbuf blitting
+/// while face resolution and glyph layout are handled entirely by `ui.redisplay.layout_window_xdisp`.
+priv fn collect_window_inline_images(
+    vm: runtime.gc.Vm,
+    text_bid: u32,
+    text_left: u16,
+    text_top: u16,
+    text_w: u16,
     text_h: u16,
     ws_char: u64,
     vis_slice: [u8],
     cw: i32,
     ch: i32,
     mut images: Vec<InlineImageDraw>,
-) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    if vm.host[0].buf_intervals.get_view(bid) is .None { return }
-    let q_face = match runtime.obarray.intern_soft_str(vm, "face") {
-        .Some(s) => s,
-        .None => runtime.value.V_NIL,
+) needs { std.sys.Fs } {
+    if text_w == 0 || text_h == 0 || images.len() >= 16 { return }
+    let has_iv = match vm.host[0].buf_intervals.get_view(text_bid) {
+        .Some(tree) => tree.node_count() > 0,
+        .None => false,
     }
-    let q_flf = match runtime.obarray.intern_soft_str(vm, "font-lock-face") {
-        .Some(s) => s,
-        .None => runtime.value.V_NIL,
-    }
-    let q_disp = match runtime.obarray.intern_soft_str(vm, "display") {
-        .Some(s) => s,
-        .None => runtime.value.V_NIL,
-    }
-    let mat_cols = eng.desired.cols.to_u64()
-    let mat_rows = eng.desired.rows.to_u64()
+    if !has_iv { return }
+    let .Some(q_disp) = runtime.obarray.intern_soft_str(vm, "display") else { return }
+
     let byte_pos: u64 = 0
     let char_pos: u64 = ws_char
     let row: u16 = 0
     let col: u16 = 0
-    let cached_face_v: u64 = runtime.value.V_NIL
-    let cached_fg: u32 = ui.redisplay.COLOR_DEFAULT
-    let cached_bg: u32 = ui.redisplay.COLOR_DEFAULT
-    let cached_attrs: u8 = ui.redisplay.ATTR_NONE
     let last_img_dv: u64 = runtime.value.V_NIL
 
-    while byte_pos < vis_slice.len() && row < text_h {
+    while byte_pos < vis_slice.len() && row < text_h && images.len() < 16 {
         let dec = editor.casefiddle.decode_utf8(vis_slice, byte_pos)
         let cp = dec.0
         let step = if dec.1 > 0 { dec.1 } else { 1 }
@@ -412,94 +326,45 @@ priv fn apply_window_faces_and_images(
             char_pos += 1
             continue
         }
-        if col < w_width {
-            let fv: u64 = match vm.host[0].buf_intervals.get_view(bid) {
-                .Some(tree) => {
-                    let f1 = if q_face != runtime.value.V_NIL {
-                        editor.intervals.get_text_property(vm, tree, char_pos, q_face)
-                    } else {
-                        runtime.value.V_NIL
-                    }
-                    if f1 != runtime.value.V_NIL {
-                        f1
-                    } else if q_flf != runtime.value.V_NIL {
-                        editor.intervals.get_text_property(vm, tree, char_pos, q_flf)
-                    } else {
-                        runtime.value.V_NIL
-                    }
-                },
+        if col < text_w {
+            let dv = match vm.host[0].buf_intervals.get_view(text_bid) {
+                .Some(tree) => editor.intervals.get_text_property(vm, tree, char_pos, q_disp),
                 .None => runtime.value.V_NIL,
             }
-            if fv != runtime.value.V_NIL {
-                if fv != cached_face_v {
-                    cached_face_v = fv
-                    let st = resolve_face_spec(mut vm, fv)
-                    cached_fg = st.0
-                    cached_bg = st.1
-                    cached_attrs = st.2
-                }
-                let gr = (w_top + row).to_u64()
-                let gc = (w_left + col).to_u64()
-                if gr < mat_rows && gc < mat_cols {
-                    let idx = gr * mat_cols + gc
-                    if cached_fg != ui.redisplay.COLOR_DEFAULT { eng.desired.cells[idx].fg = cached_fg }
-                    if cached_bg != ui.redisplay.COLOR_DEFAULT { eng.desired.cells[idx].bg = cached_bg }
-                    if cached_attrs != ui.redisplay.ATTR_NONE { eng.desired.cells[idx].attrs = cached_attrs }
-                }
-            }
-            // Check inline `(display (image ...))` property — deduplicate contiguous multi-char spans
-            // and blank underlying replaced text cells so image blits cleanly without glyph bleed-through!
-            if q_disp != runtime.value.V_NIL && images.len() < 16 {
-                let dv = match vm.host[0].buf_intervals.get_view(bid) {
-                    .Some(tree) => editor.intervals.get_text_property(vm, tree, char_pos, q_disp),
-                    .None => runtime.value.V_NIL,
-                }
-                if runtime.value.is_cons(dv) {
-                    let tag = vm.car_fast(dv)
-                    if runtime.symbol.sym_id_of(tag) is .Some(tsid) {
-                        if vm.sym_names[tsid.to_u64()] == "image" {
-                            let gr = (w_top + row).to_u64()
-                            let gc = (w_left + col).to_u64()
-                            if gr < mat_rows && gc < mat_cols {
-                                eng.desired.cells[gr * mat_cols + gc].ch = 32u32
-                            }
-                            if dv != last_img_dv {
-                                last_img_dv = dv
-                                let pl = vm.cdr_fast(dv)
-                                let data_v = plist_lookup_kw(vm, pl, ":data")
-                                let file_v = plist_lookup_kw(vm, pl, ":file")
-                                let img_bytes_opt: Option<Vec<u8>> = if is_live_str(vm, data_v) {
-                                    .Some(vm.strings[runtime.value.as_idx(data_v)].bytes.clone())
-                                } else if is_live_str(vm, file_v) {
-                                    let fp = bytes_to_str_lossy(vm.strings[runtime.value.as_idx(file_v)].bytes.view_of())
-                                    match try std.sys.Fs.read(fp) {
-                                        .Ok(bs) => .Some(bs),
-                                        .Err(_) => .None,
-                                    }
-                                } else {
-                                    .None
-                                }
-                                if img_bytes_opt is .Some(ibs) {
-                                    if !ibs.is_empty() {
-                                        images.push(InlineImageDraw {
-                                            x_px: FRINGE_WIDTH_PX + ((w_left + col).to_i32()) * cw,
-                                            y_px: ((w_top + row).to_i32()) * ch,
-                                            max_w: (w_width.to_i32()) * cw,
-                                            max_h: (text_h.to_i32()) * ch,
-                                            bytes: ibs,
-                                        })
-                                    }
-                                }
-                            }
-                        } else {
-                            last_img_dv = runtime.value.V_NIL
+            let img_spec = unwrap_image_spec(vm, dv)
+            if img_spec != runtime.value.V_NIL {
+                if img_spec != last_img_dv {
+                    last_img_dv = img_spec
+                    let pl = vm.cdr_fast(img_spec)
+                    let data_v = plist_lookup_kw(vm, pl, ":data")
+                    let file_v = plist_lookup_kw(vm, pl, ":file")
+                    let img_bytes_opt: Option<Vec<u8>> = if is_live_str(vm, data_v) {
+                        let dsi = runtime.value.as_idx(data_v)
+                        .Some(vm.strings[dsi].bytes.clone())
+                    } else if is_live_str(vm, file_v) {
+                        let fsi = runtime.value.as_idx(file_v)
+                        let fp = bytes_to_str_lossy(vm.strings[fsi].bytes.view_of())
+                        match try std.sys.Fs.read(fp) {
+                            .Ok(bs) => .Some(bs),
+                            .Err(_) => .None,
                         }
                     } else {
-                        last_img_dv = runtime.value.V_NIL
+                        .None
                     }
-                } else {
-                    last_img_dv = runtime.value.V_NIL
+                    if img_bytes_opt is .Some(ibs) {
+                        if !ibs.is_empty() {
+                            images.push(InlineImageDraw {
+                                x_px: FRINGE_WIDTH_PX + ((text_left + col).to_i32()) * cw,
+                                y_px: ((text_top + row).to_i32()) * ch,
+                                max_w: (text_w.to_i32()) * cw,
+                                max_h: (text_h.to_i32()) * ch,
+                                bytes: ibs,
+                            })
+                        }
+                    }
                 }
+            } else {
+                last_img_dv = runtime.value.V_NIL
             }
         }
         col += 1
@@ -515,8 +380,11 @@ priv fn render_matrix_to_pgtk(
     ch: i32,
     cur_x: u16,
     cur_y: u16,
+    cursor_type: u8,
     focused: bool,
     images: [InlineImageDraw],
+    tip_text: str,
+    popup_active: bool,
     mut run_buf: std.bytes.Bytes,
 ) needs { abi.bridge.AbiBridge } {
     if abi.bridge.AbiBridge.pgtk_begin_frame(win_id, DEFAULT_BG_RGB) != 0 {
@@ -590,6 +458,20 @@ priv fn render_matrix_to_pgtk(
             } else {
                 resolve_cell_rgb(bg0, false)
             }
+            let eff_fg_rgb = if (attr0 & ui.redisplay.ATTR_DIM) != 0 {
+                let fr = (fg_rgb >> 16) & 0xFFu32
+                let fg_c = (fg_rgb >> 8) & 0xFFu32
+                let fb = fg_rgb & 0xFFu32
+                let br = (bg_rgb >> 16) & 0xFFu32
+                let bg_c = (bg_rgb >> 8) & 0xFFu32
+                let bb = bg_rgb & 0xFFu32
+                let nr = (fr * 2u32 + br) / 3u32
+                let ng = (fg_c * 2u32 + bg_c) / 3u32
+                let nb = (fb * 2u32 + bb) / 3u32
+                (nr << 16) | (ng << 8) | nb
+            } else {
+                fg_rgb
+            }
             if bg_rgb != DEFAULT_BG_RGB {
                 let _ = abi.bridge.AbiBridge.pgtk_fill_rect(win_id, x_px, y_px, run_cols * cw, ch, bg_rgb)
             }
@@ -611,7 +493,7 @@ priv fn render_matrix_to_pgtk(
                 if (attr0 & ui.redisplay.ATTR_UNDERLINE) != 0 { style = style | 4u32 }
                 if (attr0 & ui.redisplay.ATTR_STRIKE) != 0 { style = style | 8u32 }
                 let _ = abi.bridge.AbiBridge.pgtk_draw_text(
-                    win_id, x_px, y_px, run_buf.view_of(), fg_rgb, bg_rgb, style
+                    win_id, x_px, y_px, run_buf.view_of(), eff_fg_rgb, bg_rgb, style
                 )
             }
         }
@@ -631,17 +513,234 @@ priv fn render_matrix_to_pgtk(
             mut out_ih,
         )
     }
-    // Draw live cursor at `(cur_x, cur_y)`
-    let cx_px = FRINGE_WIDTH_PX + (cur_x.to_i32()) * cw
-    let cy_px = (cur_y.to_i32()) * ch
-    let cstyle: i32 = if focused { 0i32 } else { 3i32 }
-    let _ = abi.bridge.AbiBridge.pgtk_draw_cursor(win_id, cx_px, cy_px, cw, ch, CURSOR_RGB, cstyle)
+    // Draw live cursor at `(cur_x, cur_y)` honoring `cursor-type` (`CURSOR_BOX`/`BAR`/`HBAR`/`HOLLOW`/`NONE`)
+    if cursor_type != ui.redisplay.CURSOR_NONE {
+        let cx_px = FRINGE_WIDTH_PX + (cur_x.to_i32()) * cw
+        let cy_px = (cur_y.to_i32()) * ch
+        let cstyle: i32 = if !focused {
+            3i32
+        } else if cursor_type == ui.redisplay.CURSOR_BAR {
+            1i32
+        } else if cursor_type == ui.redisplay.CURSOR_HBAR {
+            2i32
+        } else if cursor_type == ui.redisplay.CURSOR_HOLLOW {
+            3i32
+        } else {
+            0i32
+        }
+        let _ = abi.bridge.AbiBridge.pgtk_draw_cursor(win_id, cx_px, cy_px, cw, ch, CURSOR_RGB, cstyle)
+    }
+    // Render live tooltip overlay & active menu-bar/popup indicator BEFORE `pgtk_end_frame`
+    if !tip_text.is_empty() {
+        let tip_bs: [u8] = tip_text
+        let tip_w: i32 = (tip_bs.len().to_i32() + 2) * cw
+        let tip_x: i32 = FRINGE_WIDTH_PX + cur_x.to_i32() * cw
+        let tip_y: i32 = (cur_y.to_i32() + 1) * ch
+        let _ = abi.bridge.AbiBridge.pgtk_fill_rect(win_id, tip_x, tip_y, tip_w, ch + 4, 0xFFFFE0u32)
+        let _ = abi.bridge.AbiBridge.pgtk_draw_text(
+            win_id, tip_x + cw, tip_y + 2, tip_bs, 0x1E1E1Eu32, 0xFFFFE0u32, 0u32
+        )
+    }
+    if popup_active {
+        let _ = abi.bridge.AbiBridge.pgtk_fill_rect(
+            win_id, 0, 0, eng.desired.cols.to_i32() * cw + FRINGE_WIDTH_PX, 2, 0x51AFEFu32
+        )
+    }
     let _ = abi.bridge.AbiBridge.pgtk_end_frame(win_id)
 }
 
 // =========================================================================
-// Buffer / Window Layout (identical live Vm layout as cli.nw_loop)
+// Unified Buffer / Window / Menu-Bar / Scroll Helpers (1:1 core.host_redisplay)
 // =========================================================================
+
+priv fn alist_get_eq(vm: runtime.gc.Vm, alist: u64, key: u64) -> Option<u64> {
+    let cur = alist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 512 {
+        let entry = vm.car_fast(cur)
+        if runtime.value.is_cons(entry) && vm.car_fast(entry) == key {
+            return .Some(vm.cdr_fast(entry))
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    .None
+}
+
+priv fn vec_slot_or_nil(vm: runtime.gc.Vm, vec_v: u64, idx: u64) -> u64 {
+    if !runtime.value.is_veclike(vec_v) { return runtime.value.V_NIL }
+    let vi = runtime.value.as_idx(vec_v)
+    if vi >= vm.veclikes.len() { return runtime.value.V_NIL }
+    match vm.veclikes[vi] {
+        .Vector(elems) => if idx < elems.len() { elems[idx] } else { runtime.value.V_NIL },
+        _ => runtime.value.V_NIL,
+    }
+}
+
+priv fn window_margins_cols(vm: runtime.gc.Vm, wid: u32) -> (u16, u16) {
+    let table = get_sym_val_or_nil(vm, "internal--tui-win-meta")
+    let key = runtime.value.mk_fix(wid.to_i64())
+    let .Some(wm) = alist_get_eq(vm, table, key) else { return (0u16, 0u16) }
+    let lm_v = vec_slot_or_nil(vm, wm, WM_LEFT_MARGIN)
+    let rm_v = vec_slot_or_nil(vm, wm, WM_RIGHT_MARGIN)
+    let lm: u16 = if runtime.value.is_fix(lm_v) {
+        let n = runtime.value.as_fix(lm_v)
+        if n > 0 && n <= 250 { n.to_u16() } else { 0u16 }
+    } else {
+        0u16
+    }
+    let rm: u16 = if runtime.value.is_fix(rm_v) {
+        let n = runtime.value.as_fix(rm_v)
+        if n > 0 && n <= 250 { n.to_u16() } else { 0u16 }
+    } else {
+        0u16
+    }
+    (lm, rm)
+}
+
+priv fn window_cursor_type_code(vm: runtime.gc.Vm, wid: u32, bid: u32, cur_b: u32) -> u8 {
+    let ct = runtime.value.V_T
+    let table = get_sym_val_or_nil(vm, "internal--tui-win-meta")
+    if alist_get_eq(vm, table, runtime.value.mk_fix(wid.to_i64())) is .Some(wm) {
+        ct = vec_slot_or_nil(vm, wm, WM_CURSOR_TYPE)
+    }
+    if ct == runtime.value.V_T {
+        let (cb, cv) = get_buf_var_val(vm, "cursor-type", bid, cur_b)
+        ct = if cb { cv } else { runtime.value.V_T }
+    }
+    if ct == runtime.value.V_NIL {
+        return ui.redisplay.CURSOR_NONE
+    }
+    let head = if runtime.value.is_cons(ct) { vm.car_fast(ct) } else { ct }
+    if runtime.symbol.sym_id_of(head) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.sym_names.len() {
+            let nm = vm.sym_names[si].clone()
+            if nm == "bar" { return ui.redisplay.CURSOR_BAR }
+            if nm == "hbar" { return ui.redisplay.CURSOR_HBAR }
+            if nm == "hollow" { return ui.redisplay.CURSOR_HOLLOW }
+        }
+    }
+    ui.redisplay.CURSOR_BOX
+}
+
+priv fn menu_bar_active(mut vm: runtime.gc.Vm) -> bool needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if is_sym_fbound(vm, "frame-parameter") is .Some(fp_sym) {
+        if runtime.obarray.intern_soft_str(vm, "menu-bar-lines") is .Some(mbl_sym) {
+            let fargs: [u64; 2] = [runtime.value.V_NIL, mbl_sym]
+            match runtime.eval.funcall(mut vm, fp_sym, fargs) {
+                .Ok(v) => {
+                    if runtime.value.is_fix(v) {
+                        return runtime.value.as_fix(v) > 0
+                    }
+                    return v != runtime.value.V_NIL
+                },
+                _ => { runtime.eval.clear_signal_state(mut vm) },
+            }
+        }
+    }
+    get_sym_val_or_nil(vm, "menu-bar-mode") != runtime.value.V_NIL
+}
+
+priv fn menu_bar_item_label(vm: runtime.gc.Vm, entry: u64) -> Option<str> {
+    if !runtime.value.is_cons(entry) { return .None }
+    let rest = vm.cdr_fast(entry)
+    if !runtime.value.is_cons(rest) { return .None }
+    let first = vm.car_fast(rest)
+    if is_live_str(vm, first) {
+        let si = runtime.value.as_idx(first)
+        return .Some(bytes_to_str_lossy(vm.strings[si].bytes.view_of()))
+    }
+    if runtime.symbol.sym_id_of(first) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.sym_names.len() && vm.sym_names[si] == "menu-item" {
+            let r2 = vm.cdr_fast(rest)
+            if runtime.value.is_cons(r2) {
+                let lbl = vm.car_fast(r2)
+                if is_live_str(vm, lbl) {
+                    let lsi = runtime.value.as_idx(lbl)
+                    return .Some(bytes_to_str_lossy(vm.strings[lsi].bytes.view_of()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_menu_bar_text(vm: runtime.gc.Vm) -> str {
+    let gmap = get_sym_val_or_nil(vm, "global-map")
+    let mb_sym_opt = runtime.obarray.intern_soft_str(vm, "menu-bar")
+    if runtime.value.is_cons(gmap) && mb_sym_opt is .Some(mb_sym) {
+        let mb_map = runtime.value.V_NIL
+        let cur = vm.cdr_fast(gmap)
+        let steps: u32 = 0
+        while runtime.value.is_cons(cur) && steps < 512 {
+            let item = vm.car_fast(cur)
+            if runtime.value.is_cons(item) && vm.car_fast(item) == mb_sym {
+                mb_map = vm.cdr_fast(item)
+                break
+            }
+            cur = vm.cdr_fast(cur)
+            steps += 1
+        }
+        if runtime.value.is_cons(mb_map) {
+            let labels: Vec<str> = Vec.with_capacity(16)
+            let mc = vm.cdr_fast(mb_map)
+            let msteps: u32 = 0
+            while runtime.value.is_cons(mc) && msteps < 64 {
+                let entry = vm.car_fast(mc)
+                if menu_bar_item_label(vm, entry) is .Some(lbl) {
+                    if !lbl.is_empty() && !lbl.starts_with("--") {
+                        labels.push(lbl)
+                    }
+                }
+                mc = vm.cdr_fast(mc)
+                msteps += 1
+            }
+            if !labels.is_empty() {
+                let out = ""
+                let k = labels.len()
+                while k > 0 {
+                    k -= 1
+                    if !out.is_empty() {
+                        out = "${out} "
+                    }
+                    out = "${out}${labels[k]}"
+                }
+                return out
+            }
+        }
+    }
+    "File Edit Options Buffers Tools Text Help"
+}
+
+priv fn render_menu_bar_row(mut eng: ui.redisplay.DisplayEngine, cols: u16, text: str) {
+    let blank = ui.redisplay.GlyphCell {
+        ch: 32u32,
+        fg: ui.redisplay.COLOR_DEFAULT,
+        bg: ui.redisplay.COLOR_DEFAULT,
+        attrs: ui.redisplay.ATTR_INVERSE,
+        width: 1,
+    }
+    eng.desired.clear_rect(0, 0, cols, 1, blank)
+    let bs: [u8] = text
+    let x: u16 = 0
+    let i: u64 = 0
+    while i < bs.len() && x < cols {
+        let b = bs[i]
+        i += 1
+        if b >= 32 && b <= 126 {
+            eng.desired.set_cell(x, 0, ui.redisplay.GlyphCell {
+                ch: b.to_u32(),
+                fg: ui.redisplay.COLOR_DEFAULT,
+                bg: ui.redisplay.COLOR_DEFAULT,
+                attrs: ui.redisplay.ATTR_INVERSE,
+                width: 1,
+            })
+            x += 1
+        }
+    }
+}
 
 priv fn line_start_offset(bytes: [u8], pos: u64) -> u64 {
     let i = if pos > bytes.len() { bytes.len() } else { pos }
@@ -652,8 +751,38 @@ priv fn line_start_offset(bytes: [u8], pos: u64) -> u64 {
     0
 }
 
+priv fn count_lines_before(bytes: [u8], pos: u64) -> u64 {
+    let lim = if pos > bytes.len() { bytes.len() } else { pos }
+    let lines: u64 = 1
+    for i in 0..lim {
+        if bytes[i] == 10u8 { lines += 1 }
+    }
+    lines
+}
+
+priv fn byte_to_char_pos(bytes: [u8], byte_off: u64) -> u64 {
+    let lim = if byte_off > bytes.len() { bytes.len() } else { byte_off }
+    let chars: u64 = 1
+    let i: u64 = 0
+    while i < lim {
+        let step = editor.casefiddle.decode_utf8(bytes, i).1
+        i += if step > 0 { step } else { 1 }
+        chars += 1
+    }
+    chars
+}
+
 priv fn step_lines_from(bytes: [u8], pos: u64, delta: i64) -> u64 {
-    let p = if pos > bytes.len() { bytes.len() } else { pos }
+    let n = bytes.len()
+    let p = if pos > n { n } else { pos }
+    if delta > 0 {
+        let rem = delta.to_u64()
+        while rem > 0 && p < n {
+            if bytes[p] == 10u8 { rem -= 1 }
+            p += 1
+        }
+        return p
+    }
     if delta < 0 {
         let rem = (-delta).to_u64()
         p = line_start_offset(bytes, p)
@@ -761,6 +890,9 @@ priv fn is_ignore_sym(vm: runtime.gc.Vm, v: u64) -> bool {
 }
 
 priv fn run_pre_redisplay_hooks(mut vm: runtime.gc.Vm) -> Option<u8> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if get_sym_val_or_nil(vm, "inhibit-redisplay") != runtime.value.V_NIL {
+        return .None
+    }
     if get_sym_val_or_nil(vm, "pre-redisplay-functions") != runtime.value.V_NIL {
         if is_sym_fbound(vm, "run-hook-with-args") is .Some(rhwa) {
             if runtime.obarray.intern_soft_str(vm, "pre-redisplay-functions") is .Some(prf) {
@@ -775,7 +907,16 @@ priv fn run_pre_redisplay_hooks(mut vm: runtime.gc.Vm) -> Option<u8> needs { std
     }
     let prfn = get_sym_val_or_nil(vm, "pre-redisplay-function")
     if prfn != runtime.value.V_NIL && !is_ignore_sym(vm, prfn) {
-        let parg1: [u64; 1] = [runtime.value.V_NIL]
+        let fr_arg: u64 = runtime.value.V_NIL
+        if is_sym_fbound(vm, "selected-frame") is .Some(sf_sym) {
+            let no_sf: [u64; 0] = []
+            match runtime.eval.funcall(mut vm, sf_sym, no_sf) {
+                .Ok(fv) => { fr_arg = fv },
+                .Exit(code) => return .Some(code),
+                _ => { runtime.eval.clear_signal_state(mut vm) },
+            }
+        }
+        let parg1: [u64; 1] = [fr_arg]
         match runtime.eval.funcall(mut vm, prfn, parg1) {
             .Ok(_) => (),
             .Exit(code) => return .Some(code),
@@ -804,41 +945,58 @@ priv fn run_focus_hooks(mut vm: runtime.gc.Vm, gained: bool) -> Option<u8> needs
     .None
 }
 
-priv fn format_window_mode_line(
+priv fn format_bar_line(
     mut vm: runtime.gc.Vm,
     wid: u32,
     bid: u32,
     cur_b: u32,
+    var_name: str,
+    allow_fallback: bool,
+    content: [u8],
+    pt_rel: u64,
     buf_name: str,
     modified: bool,
     read_only: bool,
-) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    // Check buffer-local / default value of `mode-line-format` for this window's buffer.
-    // When nil (e.g. dashboard buffers), return empty so no fake inverse bar is rendered.
-    let (mlf_bound, mlf) = get_buf_var_val(vm, "mode-line-format", bid, cur_b)
-    if !mlf_bound || mlf == runtime.value.V_NIL {
-        return Vec.new()
+) -> (u64, Vec<u8>) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let (fmt_bound, fmt_val) = get_buf_var_val(vm, var_name, bid, cur_b)
+    if !fmt_bound || fmt_val == runtime.value.V_NIL {
+        return (runtime.value.V_NIL, Vec.new())
     }
+    let fmark = vm.roots_stack.len()
+    vm.roots_stack.push(fmt_val)
     if core.host_ui.get_or_alloc_window_handle(mut vm, wid) is .Ok(win_h) {
+        vm.roots_stack.push(win_h)
         if core.host.get_or_alloc_buf_handle(mut vm, bid) is .Ok(buf_h) {
+            let live_fmt = vm.roots_stack[fmark]
+            let live_win = vm.roots_stack[fmark + 1]
             let ab = vm.arg_stack.len()
-            vm.arg_stack.push(mlf)
+            vm.arg_stack.push(live_fmt)
             vm.arg_stack.push(runtime.value.V_NIL)
-            vm.arg_stack.push(win_h)
+            vm.arg_stack.push(live_win)
             vm.arg_stack.push(buf_h)
             let ctrl = core.host_tui_xdisp.dispatch(mut vm, 1988, ab, 4)
             vm.arg_stack.truncate(ab)
+            vm.roots_stack.truncate(fmark)
             match ctrl {
-                .Ok(ml_v) => {
-                    if is_live_str(vm, ml_v) {
-                        let msi = runtime.value.as_idx(ml_v)
-                        return vm.strings[msi].bytes.clone()
+                .Ok(bar_v) => {
+                    if is_live_str(vm, bar_v) {
+                        let bsi = runtime.value.as_idx(bar_v)
+                        return (bar_v, vm.strings[bsi].bytes.clone())
                     }
-                    return Vec.new()
+                    return (runtime.value.V_NIL, Vec.new())
                 },
-                _ => { runtime.eval.clear_signal_state(mut vm) },
+                _ => {
+                    runtime.eval.clear_signal_state(mut vm)
+                },
             }
+        } else {
+            vm.roots_stack.truncate(fmark)
         }
+    } else {
+        vm.roots_stack.truncate(fmark)
+    }
+    if !allow_fallback {
+        return (runtime.value.V_NIL, Vec.new())
     }
     let mod_tag: str = if read_only {
         if modified { "%*" } else { "%%" }
@@ -847,11 +1005,14 @@ priv fn format_window_mode_line(
     } else {
         "--"
     }
-    let ml_str = "-UUU:${mod_tag}--F1  ${buf_name}   (PGTK)"
+    let line_no = count_lines_before(content, pt_rel)
+    let ls = line_start_offset(content, pt_rel)
+    let col_no = byte_to_char_pos(content[ls..pt_rel], pt_rel - ls) - 1
+    let ml_str = "-UUU:${mod_tag}--F1  ${buf_name}   L${line_no} C${col_no}  (PGTK)"
     let ml_bs: [u8] = ml_str
     let out: Vec<u8> = Vec.with_capacity(ml_bs.len())
     for k in 0..ml_bs.len() { out.push(ml_bs[k]) }
-    out
+    (runtime.value.V_NIL, out)
 }
 
 priv fn render_vm_frame_gui(
@@ -879,18 +1040,27 @@ priv fn render_vm_frame_gui(
         }
     }
 
-    let tab_v = get_sym_val_or_nil(vm, "tab-width")
-    let tab_w: u16 = if runtime.value.is_fix(tab_v) {
-        let tv = runtime.value.as_fix(tab_v)
+    let frows = vm.host[0].frame.rows
+    let fcols = vm.host[0].frame.cols
+    let show_menu_bar = menu_bar_active(mut vm) && frows >= 3
+    let mb_text = if show_menu_bar { collect_menu_bar_text(vm) } else { "" }
+
+    let global_tab_v = get_sym_val_or_nil(vm, "tab-width")
+    let global_tab_w: u16 = if runtime.value.is_fix(global_tab_v) {
+        let tv = runtime.value.as_fix(global_tab_v)
         if tv >= 1 && tv <= 32 { tv.to_u16() } else { 8 }
     } else {
         8
     }
-    let trunc_lines = get_sym_val_or_nil(vm, "truncate-lines") != runtime.value.V_NIL
+    let global_trunc = get_sym_val_or_nil(vm, "truncate-lines") != runtime.value.V_NIL
+
+    // -------------------------------------------------------------------------
+    // PHASE A: Format mode-line & header-line, update window-start, and run
+    //          viewport jit-lock (`fontification-functions`) per live leaf window.
+    // -------------------------------------------------------------------------
     let leaves = vm.host[0].frame.windows.live_leaf_ids()
-    let cur_x: u16 = 0
-    let cur_y: u16 = 0
-    let images: Vec<InlineImageDraw> = Vec.new()
+    let prepared: Vec<PreparedGuiWin> = Vec.with_capacity(leaves.len())
+    let rmark = vm.roots_stack.len()
 
     for i in 0..leaves.len() {
         let wid = leaves[i]
@@ -931,43 +1101,189 @@ priv fn render_vm_frame_gui(
         let ws_rel0 = if ws_byte_abs >= begv_b { ws_byte_abs - begv_b } else { 0 }
         let ws_rel = if ws_rel0 > clen { clen } else { ws_rel0 }
 
-        let ml_vec = format_window_mode_line(mut vm, wid, bid, cur_b, buf_name, is_mod, is_ro)
-        let has_ml = w.height >= 2 && !ml_vec.is_empty()
-        let text_h: u16 = if has_ml { w.height - 1 } else if w.height > 0 { w.height } else { 1 }
-        let new_ws_rel = ensure_point_visible(content_buf.view_of(), ws_rel, pt_rel, text_h)
-        let new_ws_char = vm.host[0].buffers.bufs[tbi].gap.bytepos_to_charpos(begv_b + new_ws_rel)
-        if new_ws_rel != ws_rel {
-            vm.host[0].frame.windows.set_window_start(wid, if new_ws_char > 0 { new_ws_char - 1 } else { 0 })
+        let win_top: u16 = if show_menu_bar && w.top == 0 { 1 } else { w.top }
+        let win_h: u16 = if show_menu_bar && w.top == 0 && w.height >= 2 { w.height - 1 } else { w.height }
+
+        let sview = content_buf.view_of()
+        let (ml_val, ml_vec) = format_bar_line(
+            mut vm, wid, bid, cur_b, "mode-line-format", true,
+            sview, pt_rel, buf_name, is_mod, is_ro,
+        )
+        let ml_slot = vm.roots_stack.len()
+        vm.roots_stack.push(ml_val)
+
+        let (hl_val, hl_vec) = format_bar_line(
+            mut vm, wid, bid, cur_b, "header-line-format", false,
+            sview, pt_rel, buf_name, is_mod, is_ro,
+        )
+        let hl_slot = vm.roots_stack.len()
+        vm.roots_stack.push(hl_val)
+
+        let has_ml = win_h >= 2 && !ml_vec.is_empty()
+        let has_hl = !hl_vec.is_empty() && win_h >= (if has_ml { 3 } else { 2 })
+        let bar_rows: u16 = (if has_ml { 1 } else { 0 }) + (if has_hl { 1 } else { 0 })
+        let text_h: u16 = if win_h > bar_rows { win_h - bar_rows } else { 1 }
+
+        let new_ws_rel = ensure_point_visible(sview, ws_rel, pt_rel, text_h)
+        let eff_ws_char = if new_ws_rel != ws_rel {
+            let nwc = vm.host[0].buffers.bufs[tbi].gap.bytepos_to_charpos(begv_b + new_ws_rel)
+            vm.host[0].frame.windows.set_window_start(wid, if nwc > 0 { nwc - 1 } else { 0 })
+            nwc
+        } else {
+            ws_c
         }
 
-        let content_view = content_buf.view_of()
-        let vis_slice: [u8] = if new_ws_rel <= clen { content_view[new_ws_rel..clen] } else { content_view[clen..clen] }
-        let rel_pt = if pt_rel >= new_ws_rel { pt_rel - new_ws_rel } else { 0 }
-
-        let (wx, wy) = ui.redisplay.layout_text_into_desired(
-            mut eng,
-            w.left,
-            w.top,
-            w.width,
-            w.height,
-            vis_slice,
-            rel_pt,
-            tab_w,
-            trunc_lines,
-            ml_vec.view_of(),
-        )
-        apply_window_faces_and_images(
-            mut vm, mut eng, bid, w.left, w.top, w.width, text_h,
-            new_ws_char, vis_slice, cw, ch, mut images
-        )
-        if wid == sel_id {
-            cur_x = wx
-            cur_y = wy
+        // Trigger jit-lock (`fontification-functions`) on unfontified viewport ranges before layout
+        let (ff_bound, ff_v) = get_buf_var_val(vm, "fontification-functions", bid, cur_b)
+        if ff_bound && ff_v != runtime.value.V_NIL {
+            let approx_end = eff_ws_char + (text_h.to_u64() + 4) * (w.width.to_u64() + 2)
+            let font_end = if approx_end > zv_c { zv_c } else { approx_end }
+            ui.redisplay.trigger_viewport_fontification(mut vm, bid, text_bid, cur_b, eff_ws_char, font_end)
         }
+
+        // Re-verify buffer liveness and re-read bounds after Elisp hooks (`format_bar_line`,
+        // `fontification-functions`) so Phase B never observes stale bounds or a killed buffer.
+        if !vm.host[0].buffers.is_alive(bid) || !vm.host[0].buffers.is_alive(text_bid) {
+            continue
+        }
+        let post_begv_b = vm.host[0].buffers.bufs[bi].begv_byte
+        let post_zv_b = vm.host[0].buffers.bufs[bi].zv_byte
+        let post_begv_c = vm.host[0].buffers.bufs[bi].begv_char
+        let post_zv_c = vm.host[0].buffers.bufs[bi].zv_char
+        let post_ws_c = if eff_ws_char < post_begv_c { post_begv_c } else if eff_ws_char > post_zv_c { post_zv_c } else { eff_ws_char }
+        let post_pt_c = if pt_c < post_begv_c { post_begv_c } else if pt_c > post_zv_c { post_zv_c } else { pt_c }
+        let post_max_b = vm.host[0].buffers.bufs[tbi].gap.len_bytes()
+        let post_ws_abs = vm.host[0].buffers.bufs[tbi].gap.charpos_to_bytepos(post_ws_c)
+        let post_pt_abs = vm.host[0].buffers.bufs[tbi].gap.charpos_to_bytepos(post_pt_c)
+        let post_clen = if post_zv_b > post_begv_b && post_zv_b <= post_max_b { post_zv_b - post_begv_b } else { 0 }
+        let post_ws_rel0 = if post_ws_abs >= post_begv_b { post_ws_abs - post_begv_b } else { 0 }
+        let post_ws_rel = if post_ws_rel0 > post_clen { post_clen } else { post_ws_rel0 }
+        let post_pt_rel0 = if post_pt_abs >= post_begv_b { post_pt_abs - post_begv_b } else { 0 }
+        let post_pt_rel = if post_pt_rel0 > post_clen { post_clen } else { post_pt_rel0 }
+
+        let (tw_b, tw_v) = get_buf_var_val(vm, "tab-width", bid, cur_b)
+        let win_tab_w: u16 = if tw_b && runtime.value.is_fix(tw_v) {
+            let tv = runtime.value.as_fix(tw_v)
+            if tv >= 1 && tv <= 32 { tv.to_u16() } else { 8 }
+        } else {
+            global_tab_w
+        }
+        let (tl_b, tl_v) = get_buf_var_val(vm, "truncate-lines", bid, cur_b)
+        let win_trunc = if tl_b { tl_v != runtime.value.V_NIL } else { global_trunc }
+        let (lm, rm) = window_margins_cols(vm, wid)
+        let ctype = window_cursor_type_code(vm, wid, bid, cur_b)
+
+        let wflags: u16 = ui.redisplay.XWIN_GUI
+            | ui.redisplay.XWIN_TRUECOLOR
+            | (if win_trunc { ui.redisplay.XWIN_TRUNCATE } else { 0u16 })
+            | (if wid == sel_id { ui.redisplay.XWIN_SELECTED } else { 0u16 })
+
+        prepared.push(PreparedGuiWin {
+            wid: wid,
+            bid: bid,
+            text_bid: text_bid,
+            cur_b: cur_b,
+            left: w.left,
+            top: win_top,
+            width: w.width,
+            height: win_h,
+            left_margin: lm,
+            right_margin: rm,
+            tab_width: win_tab_w,
+            flags: wflags,
+            cursor_type: ctype,
+            ws_char: post_ws_c,
+            pt_char: post_pt_c,
+            pt_byte_rel: if post_pt_rel >= post_ws_rel { post_pt_rel - post_ws_rel } else { 0 },
+            zv_char: post_zv_c,
+            new_ws_rel: post_ws_rel,
+            begv_b: post_begv_b,
+            zv_b: post_zv_b,
+            ml_slot: ml_slot,
+            hl_slot: hl_slot,
+            ml_vec: ml_vec,
+            hl_vec: hl_vec,
+        })
     }
 
-    let frows = vm.host[0].frame.rows
-    let fcols = vm.host[0].frame.cols
+    // -------------------------------------------------------------------------
+    // PHASE B: Unified `ui.redisplay.layout_window_xdisp` layout + Cairo flush
+    // -------------------------------------------------------------------------
+    if show_menu_bar {
+        render_menu_bar_row(mut eng, fcols, mb_text)
+    }
+
+    let cur_x: u16 = 0
+    let cur_y: u16 = 0
+    let cur_type: u8 = ui.redisplay.CURSOR_BOX
+    let images: Vec<InlineImageDraw> = Vec.new()
+
+    for i in 0..prepared.len() {
+        let tbi = prepared[i].text_bid.to_u64()
+        let beg_b = prepared[i].begv_b
+        let end_b = prepared[i].zv_b
+        let max_b = vm.host[0].buffers.bufs[tbi].gap.len_bytes()
+        let safe_beg = if beg_b > max_b { max_b } else { beg_b }
+        let safe_end = if end_b > max_b { max_b } else { end_b }
+        content_buf.clear()
+        if safe_end > safe_beg {
+            vm.host[0].buffers.bufs[tbi].gap.copy_range(safe_beg, safe_end, mut content_buf)
+        }
+        let cview = content_buf.view_of()
+        let ws_r = if prepared[i].new_ws_rel <= cview.len() { prepared[i].new_ws_rel } else { cview.len() }
+        let vis = cview[ws_r..cview.len()]
+        let ml_slot = prepared[i].ml_slot
+        let hl_slot = prepared[i].hl_slot
+        let req = ui.redisplay.XdispWindowReq {
+            wid: prepared[i].wid,
+            bid: prepared[i].bid,
+            text_bid: prepared[i].text_bid,
+            cur_b: prepared[i].cur_b,
+            left: prepared[i].left,
+            top: prepared[i].top,
+            width: prepared[i].width,
+            height: prepared[i].height,
+            left_margin: prepared[i].left_margin,
+            right_margin: prepared[i].right_margin,
+            tab_width: prepared[i].tab_width,
+            flags: prepared[i].flags,
+            cursor_type: prepared[i].cursor_type,
+            ws_char: prepared[i].ws_char,
+            pt_char: prepared[i].pt_char,
+            pt_byte_rel: prepared[i].pt_byte_rel,
+            zv_char: prepared[i].zv_char,
+            ml_val: vm.roots_stack[ml_slot],
+            hl_val: vm.roots_stack[hl_slot],
+        }
+        let out = ui.redisplay.layout_window_xdisp(
+            vm,
+            mut eng,
+            req,
+            vis,
+            prepared[i].ml_vec.view_of(),
+            prepared[i].hl_vec.view_of(),
+        )
+        collect_window_inline_images(
+            vm,
+            prepared[i].text_bid,
+            out.text_left,
+            out.text_top,
+            out.text_w,
+            out.text_h,
+            prepared[i].ws_char,
+            vis,
+            cw,
+            ch,
+            mut images,
+        )
+        if (prepared[i].flags & ui.redisplay.XWIN_SELECTED) != 0 {
+            cur_x = out.cursor_x
+            cur_y = out.cursor_y
+            cur_type = out.cursor_type
+        }
+    }
+    vm.roots_stack.truncate(rmark)
+
     if frows >= 2 {
         let live_echo = if !vm.host[0].frame.echo_area.is_empty() {
             vm.host[0].frame.echo_area.clone()
@@ -978,8 +1294,44 @@ priv fn render_vm_frame_gui(
         ui.redisplay.layout_echo_area(mut eng, frows - 1, fcols, echo_bs)
     }
 
-    render_matrix_to_pgtk(win_id, eng, cw, ch, cur_x, cur_y, focused, images.view_of(), mut run_buf)
-    // Also render any live secondary frames & `parent-frame` childframes using their OWN selected window/buffer & faces!
+    // Honor `canvas-refresh`, `clear-face-cache`, and `clear-font-cache` dirty flags live in GUI
+    if get_sym_val_or_nil(vm, "internal--canvas-dirty") != runtime.value.V_NIL
+        || get_sym_val_or_nil(vm, "internal--faces-dirty") != runtime.value.V_NIL
+    {
+        eng.invalidate()
+        if runtime.obarray.intern_soft_str(vm, "internal--canvas-dirty") is .Some(csym) {
+            if runtime.symbol.sym_id_of(csym) is .Some(csid) {
+                let csi = csid.to_u64()
+                if csi < vm.syms.len() { vm.syms[csi].val = runtime.value.V_NIL }
+            }
+        }
+        if runtime.obarray.intern_soft_str(vm, "internal--faces-dirty") is .Some(fsym) {
+            if runtime.symbol.sym_id_of(fsym) is .Some(fsid) {
+                let fsi = fsid.to_u64()
+                if fsi < vm.syms.len() { vm.syms[fsi].val = runtime.value.V_NIL }
+            }
+        }
+    }
+
+    let active_tip_v = get_sym_val_or_nil(vm, "internal--active-tip")
+    let tip_text = if runtime.value.is_str(active_tip_v) {
+        match core.host.extract_str(vm, active_tip_v) {
+            .Some(ts) => ts,
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    let popup_active = get_sym_val_or_nil(vm, "internal--menu-bar-active") != runtime.value.V_NIL
+        || get_sym_val_or_nil(vm, "internal--popup-active") != runtime.value.V_NIL
+
+    render_matrix_to_pgtk(
+        win_id, eng, cw, ch, cur_x, cur_y, cur_type, focused,
+        images.view_of(), tip_text, popup_active, mut run_buf,
+    )
+
+    // Also render any live secondary frames & `parent-frame` childframes via unified `layout_window_xdisp`.
+    let sec_frames: Vec<(u32, i32)> = Vec.with_capacity(8)
     let wmap = get_sym_val_or_nil(vm, "internal--pgtk-win-map")
     let wcur = wmap
     let wsteps: u32 = 0
@@ -992,55 +1344,119 @@ priv fn render_vm_frame_gui(
                 let fid_u = runtime.value.as_fix(k_fid)
                 let owid = runtime.value.as_fix(v_wid).to_i32()
                 if fid_u > 0 && owid > 0 && owid != win_id {
-                    let wp2: i32 = 0
-                    let hp2: i32 = 0
-                    let cw2: i32 = 9
-                    let ch2: i32 = 18
-                    let sc2: i32 = 1
-                    let foc2: i32 = 0
-                    if abi.bridge.AbiBridge.pgtk_get_geometry(owid, mut wp2, mut hp2, mut cw2, mut ch2, mut sc2, mut foc2) == 0 {
-                        if cw2 < 4 { cw2 = 9 }
-                        if ch2 < 8 { ch2 = 18 }
-                        let eff_w2 = if wp2 > FRINGE_WIDTH_PX { wp2 - FRINGE_WIDTH_PX } else { wp2 }
-                        let c2: u16 = if eff_w2 >= cw2 { (eff_w2 / cw2).to_u16() } else { 20 }
-                        let r2: u16 = if hp2 >= ch2 { (hp2 / ch2).to_u16() } else { 6 }
-                        let eng2 = ui.redisplay.DisplayEngine.new(c2, r2)
-                        let f_bid: u32 = cur_b
-                        if core.host_tui_window_frame.frame_selected_window_id(vm, fid_u.to_u32()) is .Some(f_wid) {
-                            if vm.host[0].frame.windows.get_window(f_wid) is .Some(fw) {
-                                if fw.buf_id != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(fw.buf_id) {
-                                    f_bid = fw.buf_id
-                                }
-                            }
-                        }
-                        let f_tbid = vm.host[0].buffers.text_buf_id(f_bid)
-                        let fbi = f_bid.to_u64()
-                        let ftbi = f_tbid.to_u64()
-                        let beg2 = vm.host[0].buffers.bufs[fbi].begv_byte
-                        let zv2 = vm.host[0].buffers.bufs[fbi].zv_byte
-                        let begc2 = vm.host[0].buffers.bufs[fbi].begv_char
-                        let ptc2 = vm.host[0].buffers.bufs[fbi].pt_char
-                        let ptb2 = vm.host[0].buffers.bufs[ftbi].gap.charpos_to_bytepos(ptc2)
-                        let rel_pt2 = if ptb2 >= beg2 { ptb2 - beg2 } else { 0 }
-                        content_buf.clear()
-                        if zv2 > beg2 {
-                            vm.host[0].buffers.bufs[ftbi].gap.copy_range(beg2, zv2, mut content_buf)
-                        }
-                        let empty_ml: Vec<u8> = Vec.new()
-                        let (cx2, cy2) = ui.redisplay.layout_text_into_desired(
-                            mut eng2, 0u16, 0u16, c2, r2, content_buf.view_of(), rel_pt2, tab_w, trunc_lines, empty_ml.view_of()
-                        )
-                        let imgs2: Vec<InlineImageDraw> = Vec.new()
-                        apply_window_faces_and_images(
-                            mut vm, mut eng2, f_bid, 0u16, 0u16, c2, r2, begc2, content_buf.view_of(), cw2, ch2, mut imgs2
-                        )
-                        render_matrix_to_pgtk(owid, eng2, cw2, ch2, cx2, cy2, foc2 != 0, imgs2.view_of(), mut run_buf)
-                    }
+                    sec_frames.push((fid_u.to_u32(), owid))
                 }
             }
         }
         wcur = vm.cdr_fast(wcur)
         wsteps += 1
+    }
+
+    let empty_bar: [u8] = b""
+    for si in 0..sec_frames.len() {
+        let fid_u = sec_frames[si].0
+        let owid = sec_frames[si].1
+        let wp2: i32 = 0
+        let hp2: i32 = 0
+        let cw2: i32 = 9
+        let ch2: i32 = 18
+        let sc2: i32 = 1
+        let foc2: i32 = 0
+        if abi.bridge.AbiBridge.pgtk_get_geometry(owid, mut wp2, mut hp2, mut cw2, mut ch2, mut sc2, mut foc2) == 0 {
+            if cw2 < 4 { cw2 = 9 }
+            if ch2 < 8 { ch2 = 18 }
+            let eff_w2 = if wp2 > FRINGE_WIDTH_PX { wp2 - FRINGE_WIDTH_PX } else { wp2 }
+            let c2: u16 = if eff_w2 >= cw2 { (eff_w2 / cw2).to_u16() } else { 20 }
+            let r2: u16 = if hp2 >= ch2 { (hp2 / ch2).to_u16() } else { 6 }
+            let eng2 = ui.redisplay.DisplayEngine.new(c2, r2)
+            let f_wid: u32 = sel_id
+            let f_bid: u32 = cur_b
+            if core.host_tui_window_frame.frame_selected_window_id(vm, fid_u) is .Some(fwid) {
+                f_wid = fwid
+                if vm.host[0].frame.windows.get_window(fwid) is .Some(fw) {
+                    if fw.buf_id != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(fw.buf_id) {
+                        f_bid = fw.buf_id
+                    }
+                }
+            }
+            let f_tbid = vm.host[0].buffers.text_buf_id(f_bid)
+            let fbi = f_bid.to_u64()
+            let ftbi = f_tbid.to_u64()
+            let begc2_0 = vm.host[0].buffers.bufs[fbi].begv_char
+            let zvc2_0 = vm.host[0].buffers.bufs[fbi].zv_char
+
+            let (ff2_b, ff2_v) = get_buf_var_val(vm, "fontification-functions", f_bid, cur_b)
+            if ff2_b && ff2_v != runtime.value.V_NIL {
+                let approx2 = begc2_0 + (r2.to_u64() + 4) * (c2.to_u64() + 2)
+                let fend2 = if approx2 > zvc2_0 { zvc2_0 } else { approx2 }
+                ui.redisplay.trigger_viewport_fontification(mut vm, f_bid, f_tbid, cur_b, begc2_0, fend2)
+            }
+            if !vm.host[0].buffers.is_alive(f_bid) { continue }
+
+            let begc2 = vm.host[0].buffers.bufs[fbi].begv_char
+            let zvc2 = vm.host[0].buffers.bufs[fbi].zv_char
+            let raw_ptc2 = vm.host[0].buffers.bufs[fbi].pt_char
+            let ptc2 = if raw_ptc2 < begc2 { begc2 } else if raw_ptc2 > zvc2 { zvc2 } else { raw_ptc2 }
+            let beg2 = vm.host[0].buffers.bufs[fbi].begv_byte
+            let zv2 = vm.host[0].buffers.bufs[fbi].zv_byte
+            let max2 = vm.host[0].buffers.bufs[ftbi].gap.len_bytes()
+            let safe_beg2 = if beg2 > max2 { max2 } else { beg2 }
+            let safe_zv2 = if zv2 > max2 { max2 } else { zv2 }
+            let ptb2 = vm.host[0].buffers.bufs[ftbi].gap.charpos_to_bytepos(ptc2)
+            let rel_pt2 = if ptb2 >= safe_beg2 { ptb2 - safe_beg2 } else { 0 }
+            content_buf.clear()
+            if safe_zv2 > safe_beg2 {
+                vm.host[0].buffers.bufs[ftbi].gap.copy_range(safe_beg2, safe_zv2, mut content_buf)
+            }
+            let (tw2_b, tw2_v) = get_buf_var_val(vm, "tab-width", f_bid, cur_b)
+            let tab2: u16 = if tw2_b && runtime.value.is_fix(tw2_v) {
+                let tv = runtime.value.as_fix(tw2_v)
+                if tv >= 1 && tv <= 32 { tv.to_u16() } else { 8 }
+            } else {
+                global_tab_w
+            }
+            let (tl2_b, tl2_v) = get_buf_var_val(vm, "truncate-lines", f_bid, cur_b)
+            let trunc2 = if tl2_b { tl2_v != runtime.value.V_NIL } else { global_trunc }
+            let (lm2, rm2) = window_margins_cols(vm, f_wid)
+            let ctype2 = window_cursor_type_code(vm, f_wid, f_bid, cur_b)
+            let flags2: u16 = ui.redisplay.XWIN_GUI
+                | ui.redisplay.XWIN_TRUECOLOR
+                | (if trunc2 { ui.redisplay.XWIN_TRUNCATE } else { 0u16 })
+                | (if foc2 != 0 { ui.redisplay.XWIN_SELECTED } else { 0u16 })
+
+            let req2 = ui.redisplay.XdispWindowReq {
+                wid: f_wid,
+                bid: f_bid,
+                text_bid: f_tbid,
+                cur_b: cur_b,
+                left: 0u16,
+                top: 0u16,
+                width: c2,
+                height: r2,
+                left_margin: lm2,
+                right_margin: rm2,
+                tab_width: tab2,
+                flags: flags2,
+                cursor_type: ctype2,
+                ws_char: begc2,
+                pt_char: ptc2,
+                pt_byte_rel: rel_pt2,
+                zv_char: zvc2,
+                ml_val: runtime.value.V_NIL,
+                hl_val: runtime.value.V_NIL,
+            }
+            let vis2 = content_buf.view_of()
+            let out2 = ui.redisplay.layout_window_xdisp(vm, mut eng2, req2, vis2, empty_bar, empty_bar)
+            let imgs2: Vec<InlineImageDraw> = Vec.new()
+            collect_window_inline_images(
+                vm, f_tbid, out2.text_left, out2.text_top, out2.text_w, out2.text_h,
+                begc2, vis2, cw2, ch2, mut imgs2,
+            )
+            render_matrix_to_pgtk(
+                owid, eng2, cw2, ch2, out2.cursor_x, out2.cursor_y, out2.cursor_type,
+                foc2 != 0, imgs2.view_of(), "", false, mut run_buf,
+            )
+        }
     }
 }
 
@@ -1718,6 +2134,7 @@ pub fn try_run_gui(
                 if is_sym_fbound(vm, scroll_fn) is .Some(sf) {
                     let sa: [u64; 1] = [runtime.value.mk_fix(lines)]
                     let _ = runtime.eval.funcall(mut vm, sf, sa)
+                    if run_pre_redisplay_hooks(mut vm) is .Some(code) { return .Some(code) }
                     render_vm_frame_gui(mut vm, win_id, mut eng, cw, ch, focused, echo_msg, mut content_buf, mut run_buf)
                 }
             }

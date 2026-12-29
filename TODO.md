@@ -62,7 +62,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: native-compile of Elisp function + subr-native-elisp-p + invalid form signaling native-compiler-error (`TZ.md` FR-02, FR-10, NFR-01, NFR-03).
 - [ ] 116 RETRO-AOT: audit true x86-64 AOT native-comp, .bdmp v2 (<3.5ms), el-bytecomp (<0.75x), and bench_gate 66/66 < 1.0x -- `tasks/116-gate-retro-aot-and-bench-66.toml` -- G115, G97, G98 -> G116 -- inline fail_cases
   Bad paths: Verify zero regressions on RSS (<= C Emacs), comp-tests.el 100%, and honest --planted-slow exit 2. (`TZ.md` FR-02, FR-07, FR-10, NFR-01, NFR-03, NFR-09, NFR-10).
-- [ ] 117 Eliminate live PGTK GUI stubs in host_ui_pgtk.blood and build automated Wayland GUI smoke suite -- `tasks/117-impl-pgtk-gui-stubs-and-gui-smoke-harness.toml` -- G92, G106 -> G117 -- inline fail_cases
+- [x] 117 Eliminate live PGTK GUI stubs in host_ui_pgtk.blood and build automated Wayland GUI smoke suite -- `tasks/117-impl-pgtk-gui-stubs-and-gui-smoke-harness.toml` -- G92, G106 -> G117 -- inline fail_cases
   Bad paths: Headless/Wayland GUI launch opening buffer with styled faces, mouse-1 click, and clear-face-cache/font queries (`TZ.md` FR-06, FR-12, NFR-01, NFR-10).
 - [ ] 118 RETRO-GUI: verify composite parity >=90%, Doom -nw 19/19, PGTK GUI smoke, real AOT native-comp, and bench_gate 66/66 -- `tasks/118-gate-retro-gui-and-full-readiness.toml` -- G117, G116, G112 -> G118 -- inline fail_cases
   Bad paths: Confirm zero remaining fake LIMPLE or silent UI stubs on the critical daily-driver path. (`TZ.md` FR-02, FR-06, FR-09, FR-10, FR-12, NFR-01, NFR-03, NFR-09, NFR-10).
@@ -224,9 +224,9 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Buffer with unfontified viewport lines (jit-lock) and 19+ face property runs (*doom*) (`TZ.md` FR-06, FR-09, NFR-01, NFR-03).
 - [x] 90 Implement non-image display property ((space :align-to/:width), string replacements) in unified redisplay -- `tasks/90-impl-redisplay-display-space-align-to-strings.toml` -- G89 -> G90 -- inline fail_cases
   Bad paths: Single space character with (display (space :align-to 21)) and button label with right-aligned shortcut string display property (`TZ.md` FR-06, FR-09, NFR-01, NFR-03).
-- [ ] 91 Implement overlays (before-string, after-string, face, priority, window) in unified redisplay -- `tasks/91-impl-redisplay-overlays-before-after-priority.toml` -- G101 -> G91 -- inline fail_cases
+- [x] 91 Implement overlays (before-string, after-string, face, priority, window) in unified redisplay -- `tasks/91-impl-redisplay-overlays-before-after-priority.toml` -- G101 -> G91 -- inline fail_cases
   Bad paths: Overlapping overlays with differing priority, window-local filter, and before-string/after-string properties (`TZ.md` FR-03, FR-06, FR-09, NFR-01).
-- [ ] 92 Implement invisible, line-prefix/wrap-prefix, window-margins, header-line-format, cursor-type and unify gui_loop onto redisplay -- `tasks/92-impl-redisplay-invisible-margins-and-gui-unify.toml` -- G91, G87 -> G92 -- inline fail_cases
+- [x] 92 Implement invisible, line-prefix/wrap-prefix, window-margins, header-line-format, cursor-type and unify gui_loop onto redisplay -- `tasks/92-impl-redisplay-invisible-margins-and-gui-unify.toml` -- G91, G87 -> G92 -- inline fail_cases
   Bad paths: Buffer with invisible section reaching EOB and non-zero left/right window-margins (`TZ.md` FR-06, FR-09, FR-12, NFR-01).
 - [ ] 93 RETRO-P3: live tui-smoke-suite 100% (Vanilla 9/9 + Doom 15/15 + magit/dired/org/treesit) and engine_parity_audit.py delta -- `tasks/93-gate-retro-p3-live-tui-100-and-audit.toml` -- G88, G92 -> G93 -- inline fail_cases
   Bad paths: Reopen any failing interactive scenario immediately before moving to final Wave 2 performance signoff. (`TZ.md` FR-06, FR-09, FR-12, NFR-01, NFR-09, NFR-10).
