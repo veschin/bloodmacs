@@ -26,7 +26,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
 
 - [ ] 09 M7: Unified Poll + TimerHeap event loop (0.0 Hz idle), input priority, and just-this-one isolation -- `tasks/09-m7-unified-poll-zero-idle-just-this-one.toml` -- G08 -> G09 -- inline fail_cases
   Bad paths: Idle -nw terminal session wakes 20 times per second polling stdin with 50 ms timeout; accept-process-output with JUST-THIS-ONE drains output from another ready subprocess (`TZ.md` FR-05, FR-07, NFR-03, NFR-04).
-- [ ] 10 M1: Delete eval_spill_loop and close all 4 remaining L1 runtime invariants (L1 12/12) -- `tasks/10-m1-remove-eval-spill-loop-and-l1-invariants.toml` -- G08 -> G10 -- inline fail_cases
+- [x] 10 M1: Delete eval_spill_loop and close all 4 remaining L1 runtime invariants (L1 12/12) -- `tasks/10-m1-remove-eval-spill-loop-and-l1-invariants.toml` -- G08 -> G10 -- inline fail_cases
   Bad paths: eval_spill_loop remains in core/runtime/eval.blood or deep recursion crashes under ulimit -s 8192; quit-flag leaks into unwind-protect cleanup, defvar inside lexical let fails to signal, char-table lacks #^[ syntax, or format %S leaks text properties (`TZ.md` FR-01, FR-02, NFR-01, NFR-03).
 - [ ] 11 RETRO-W1-1: Audit Batch 1 (M7 + M1 + M2/M3: 0.0 Hz idle, L1/L3/L4 100%, 36/40) against snapshot_w0 -- `tasks/11-retro-w1-1-m7-m1-audit.toml` -- G09, G10, G12 -> G11 -- inline fail_cases
   Bad paths: Risk of silent perf or ERT regression after deleting eval_spill_loop or changing the -nw poll loop — mitigated by running measure_delta.py quick snapshot, poc_h3, poc_h4, bench_gate, and todo.py validate. (`TZ.md` FR-01, FR-05, NFR-03, NFR-09, NFR-10).
