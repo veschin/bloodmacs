@@ -16,6 +16,19 @@ priv const WM_CURSOR_TYPE: u64 = 7
 priv const WM_LEFT_MARGIN: u64 = 13
 priv const WM_RIGHT_MARGIN: u64 = 14
 
+pub const VIEWPORT_MAX_BYTES: u64 = 65536
+
+/// Compact 40-byte `Copy` descriptor returned by `copy_viewport_slice`.
+@derive(Copy)
+pub struct ViewportSliceInfo {
+    pub slice_base_byte: u64
+    pub slice_base_char: u64
+    pub slice_end_byte: u64
+    pub eff_hscroll: u32
+    pub first_line_hscroll: u32
+    pub hscrolled: bool
+}
+
 priv struct PreparedWin {
     pub wid: u32
     pub bid: u32
@@ -25,17 +38,19 @@ priv struct PreparedWin {
     pub top: u16
     pub width: u16
     pub height: u16
+    pub text_h: u16
     pub left_margin: u16
     pub right_margin: u16
     pub tab_width: u16
     pub flags: u16
     pub cursor_type: u8
+    pub hscroll: u32
     pub ws_char: u64
     pub pt_char: u64
-    pub pt_byte_rel: u64
-    pub zv_char: u64
-    pub new_ws_rel: u64
+    pub ws_b: u64
+    pub pt_b: u64
     pub begv_b: u64
+    pub zv_char: u64
     pub zv_b: u64
     pub ml_slot: u64
     pub hl_slot: u64
@@ -629,91 +644,348 @@ priv fn render_menu_bar_row(mut eng: ui.redisplay.DisplayEngine, cols: u16, text
     }
 }
 
-priv fn line_start_offset(bytes: [u8], pos: u64) -> u64 {
-    let p = if pos > bytes.len() { bytes.len() } else { pos }
-    while p > 0 && bytes[p - 1] != 10u8 {
-        p -= 1
-    }
-    p
-}
+/// O(viewport) zero-copy `window-start` adjustment directly over `GapBuf` (zero buffer copy!).
+/// Uses SIMD `std.bytes.find_byte` across `GapSliceView` with immediate early exit at `visible` lines.
+@overflow(wrap)
+pub fn ensure_point_visible_gap(
+    g: editor.gap.GapBuf,
+    begv_b: u64,
+    zv_b: u64,
+    win_start_abs: u64,
+    pt_abs: u64,
+    text_rows: u16,
+) -> u64 {
+    let max_b = g.len_bytes()
+    let hi = if zv_b > max_b { max_b } else { zv_b }
+    let lo = if begv_b > hi { hi } else { begv_b }
+    let ws_in = if win_start_abs < lo { lo } else if win_start_abs > hi { hi } else { win_start_abs }
+    let pt = if pt_abs < lo { lo } else if pt_abs > hi { hi } else { pt_abs }
 
-priv fn count_lines_before(bytes: [u8], pos: u64) -> u64 {
-    let lim = if pos > bytes.len() { bytes.len() } else { pos }
-    let lines: u64 = 1
-    for i in 0..lim {
-        if bytes[i] == 10u8 { lines += 1 }
+    let ws = if ws_in <= lo || g.byte_at(ws_in - 1) == 10u8 {
+        ws_in
+    } else {
+        g.forward_line_in_range(ws_in, 0, lo, hi).0
     }
-    lines
-}
-
-priv fn byte_to_char_pos(bytes: [u8], byte_off: u64) -> u64 {
-    let lim = if byte_off > bytes.len() { bytes.len() } else { byte_off }
-    let chars: u64 = 1
-    let i: u64 = 0
-    while i < lim {
-        let step = editor.casefiddle.decode_utf8(bytes, i).1
-        i += if step > 0 { step } else { 1 }
-        chars += 1
-    }
-    chars
-}
-
-priv fn step_lines_from(bytes: [u8], start: u64, delta: i64) -> u64 {
-    let n = bytes.len()
-    let p = if start > n { n } else { start }
-    if delta > 0 {
-        let rem = delta.to_u64()
-        while rem > 0 && p < n {
-            if bytes[p] == 10u8 { rem -= 1 }
-            p += 1
-        }
-        return p
-    }
-    if delta < 0 {
-        let rem = (-delta).to_u64()
-        p = line_start_offset(bytes, p)
-        while rem > 0 && p > 0 {
-            p -= 1
-            p = line_start_offset(bytes, p)
-            rem -= 1
-        }
-        return p
-    }
-    p
-}
-
-priv fn ensure_point_visible(bytes: [u8], win_start: u64, pt: u64, text_rows: u16) -> u64 {
-    let ws = line_start_offset(bytes, win_start)
     if pt < ws {
-        return line_start_offset(bytes, pt)
+        if pt <= lo || g.byte_at(pt - 1) == 10u8 {
+            return pt
+        }
+        return g.forward_line_in_range(pt, 0, lo, hi).0
     }
+
     let visible: u64 = if text_rows > 1 { text_rows.to_u64() } else { 1 }
     let lines_between: u64 = 0
-    let i = ws
-    let lim = if pt > bytes.len() { bytes.len() } else { pt }
-    while i < lim {
-        if bytes[i] == 10u8 { lines_between += 1 }
-        i += 1
+    if pt > ws {
+        let v = g.accessible_view(ws, pt)
+        let raw = g.buf.view_of()
+        let p = v.seg1_lo
+        while p < v.seg1_hi && lines_between < visible {
+            let hit = ui.redisplay.find_newline_simd_range(raw, p, v.seg1_hi)
+            if hit >= v.seg1_hi { break }
+            lines_between += 1
+            p = hit + 1
+        }
+        if lines_between < visible && !v.is_contiguous() {
+            let p2 = v.seg2_lo
+            while p2 < v.seg2_hi && lines_between < visible {
+                let hit2 = ui.redisplay.find_newline_simd_range(raw, p2, v.seg2_hi)
+                if hit2 >= v.seg2_hi { break }
+                lines_between += 1
+                p2 = hit2 + 1
+            }
+        }
     }
     if lines_between >= visible {
         let half = visible / 2
-        return step_lines_from(bytes, line_start_offset(bytes, pt), -(half.to_i64()))
+        if half == 0 {
+            if pt <= lo || g.byte_at(pt - 1) == 10u8 { return pt }
+            return g.forward_line_in_range(pt, 0, lo, hi).0
+        }
+        return g.forward_line_in_range(pt, -(half.to_i64()), lo, hi).0
     }
     ws
 }
 
-priv fn format_bar_line(
+/// Copies a byte-capped slice `[from_b .. min(to_b, from_b + max_bytes)]` from `GapBuf` into `out`,
+/// snapping forward by at most 4 UTF-8 continuation bytes so no multibyte character is split.
+@overflow(wrap)
+pub fn copy_bounded_gap_slice(
+    g: editor.gap.GapBuf,
+    from_b: u64,
+    to_b: u64,
+    max_bytes: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    out.clear()
+    let max_b = g.len_bytes()
+    let hi = if to_b > max_b { max_b } else { to_b }
+    let lo = if from_b > hi { hi } else { from_b }
+    if lo >= hi { return lo }
+    let end_b = if hi - lo > max_bytes { lo + max_bytes } else { hi }
+    if g.multibyte && end_b < hi {
+        let snap: u64 = 0
+        while end_b < hi && snap < 4 && (g.byte_at(end_b) & 192u8) == 128u8 {
+            end_b += 1
+            snap += 1
+        }
+    }
+    g.copy_range(lo, end_b, mut out)
+    end_b
+}
+
+@inline(always)
+priv fn decode_utf8_gap(g: editor.gap.GapBuf, pos: u64, end_b: u64) -> (u32, u64) {
+    let b0 = g.byte_at(pos)
+    if b0 < 128u8 {
+        return (b0.to_u32(), 1)
+    }
+    if (b0 & 224u8) == 192u8 && pos + 1 < end_b {
+        let b1 = g.byte_at(pos + 1)
+        if (b1 & 192u8) == 128u8 {
+            let cp = ((b0 & 31u8).to_u32() << 6) | (b1 & 63u8).to_u32()
+            if cp >= 128u32 { return (cp, 2) }
+        }
+    } else if (b0 & 240u8) == 224u8 && pos + 2 < end_b {
+        let b1 = g.byte_at(pos + 1)
+        let b2 = g.byte_at(pos + 2)
+        if (b1 & 192u8) == 128u8 && (b2 & 192u8) == 128u8 {
+            let cp = ((b0 & 15u8).to_u32() << 12) | ((b1 & 63u8).to_u32() << 6) | (b2 & 63u8).to_u32()
+            if cp >= 2048u32 && (cp < 55296u32 || cp > 57343u32) { return (cp, 3) }
+        }
+    } else if (b0 & 248u8) == 240u8 && pos + 3 < end_b {
+        let b1 = g.byte_at(pos + 1)
+        let b2 = g.byte_at(pos + 2)
+        let b3 = g.byte_at(pos + 3)
+        if (b1 & 192u8) == 128u8 && (b2 & 192u8) == 128u8 && (b3 & 192u8) == 128u8 {
+            let cp = ((b0 & 7u8).to_u32() << 18)
+                | ((b1 & 63u8).to_u32() << 12)
+                | ((b2 & 63u8).to_u32() << 6)
+                | (b3 & 63u8).to_u32()
+            if cp >= 65536u32 && cp <= 1114111u32 { return (cp, 4) }
+        }
+    }
+    (4194048u32 + b0.to_u32(), 1)
+}
+
+/// Zero-copy horizontal column advance along a single ultra-long line directly over `GapBuf`.
+/// Returns `(new_byte, char_delta, skipped_cols)`.
+@overflow(wrap)
+priv fn advance_cols_single_line_gap(
+    g: editor.gap.GapBuf,
+    start_b: u64,
+    end_b: u64,
+    target_cols: u64,
+    tab_w: u16,
+) -> (u64, u64, u64) {
+    let tw: u64 = if tab_w == 0 { 8 } else { tab_w.to_u64() }
+    let pos = start_b
+    let chars: u64 = 0
+    let col: u64 = 0
+    while pos < end_b && col < target_cols {
+        let b0 = g.byte_at(pos)
+        if b0 == 10u8 { break }
+        if b0 >= 32u8 && b0 <= 126u8 {
+            pos += 1
+            chars += 1
+            col += 1
+            continue
+        }
+        let dec = decode_utf8_gap(g, pos, end_b)
+        let cp = dec.0
+        let step = dec.1
+        let w: u64 = if cp == 9u32 {
+            tw - (col % tw)
+        } else if cp == 13u32 {
+            if pos + step < end_b && g.byte_at(pos + step) == 10u8 { 0 } else { 2 }
+        } else if (cp >= 4194176u32 && cp <= 4194303u32) || (cp >= 128u32 && cp <= 159u32) {
+            4
+        } else if cp < 32u32 || cp == 127u32 {
+            2
+        } else {
+            ui.redisplay.char_display_width(cp).to_u64()
+        }
+        if col + w > target_cols { break }
+        pos += step
+        chars += 1
+        col += w
+    }
+    (pos, chars, col)
+}
+
+/// Copies ONLY the bounded viewport slice starting at `ws_b` (<= `VIEWPORT_MAX_BYTES` = 64 KiB,
+/// <= `max_lines` logical lines) into `out`, with O(viewport) zero-copy `hscroll` advancing on
+/// ultra-long single lines (e.g. 6.5 MiB minified JSON). Never copies the full buffer!
+@overflow(wrap)
+pub fn copy_viewport_slice(
+    vm: runtime.gc.Vm,
+    bid: u32,
+    text_bid: u32,
+    cur_b: u32,
+    ws_b: u64,
+    ws_c: u64,
+    zv_b: u64,
+    text_h: u16,
+    hscroll: u32,
+    tab_w: u16,
+    mut out: std.bytes.Bytes,
+) -> ViewportSliceInfo {
+    out.clear()
+    let tbi = text_bid.to_u64()
+    if tbi >= vm.host[0].buffers.bufs.len() {
+        return ViewportSliceInfo {
+            slice_base_byte: ws_b,
+            slice_base_char: ws_c,
+            slice_end_byte: ws_b,
+            eff_hscroll: hscroll,
+            first_line_hscroll: hscroll,
+            hscrolled: hscroll > 0u32,
+        }
+    }
+    let max_b = vm.host[0].buffers.bufs[tbi].gap.len_bytes()
+    let safe_zv = if zv_b > max_b { max_b } else { zv_b }
+    let safe_ws = if ws_b > safe_zv { safe_zv } else { ws_b }
+    if safe_ws >= safe_zv {
+        return ViewportSliceInfo {
+            slice_base_byte: safe_ws,
+            slice_base_char: ws_c,
+            slice_end_byte: safe_ws,
+            eff_hscroll: hscroll,
+            first_line_hscroll: hscroll,
+            hscrolled: hscroll > 0u32,
+        }
+    }
+
+    // Large horizontal scroll on an ultra-long single line (e.g. 6.5 MiB minified JSON):
+    // advance line 1 directly in GapBuf without copying megabytes, then slice <= 64 KiB.
+    // `first_line_hscroll` carries the line-1 remainder while `eff_hscroll` preserves the
+    // full window `hscroll` for lines 2+ after any newline!
+    if hscroll > 4096u32 {
+        let hs_u = hscroll.to_u64()
+        let probe_end = if safe_zv - safe_ws > hs_u { safe_ws + hs_u } else { safe_zv }
+        let v_probe = vm.host[0].buffers.bufs[tbi].gap.accessible_view(safe_ws, probe_end)
+        let raw_p = vm.host[0].buffers.bufs[tbi].gap.buf.view_of()
+        let has_nl = v_probe.contains_byte_range(raw_p, 0, v_probe.total_len, 10u8)
+        if !has_nl {
+            let adv = advance_cols_single_line_gap(
+                vm.host[0].buffers.bufs[tbi].gap,
+                safe_ws,
+                safe_zv,
+                hs_u,
+                tab_w,
+            )
+            let eff_b = adv.0
+            let eff_c = ws_c + adv.1
+            let rem_hs: u32 = if hs_u > adv.2 { (hs_u - adv.2).to_u32() } else { 0u32 }
+            let end_b = copy_bounded_gap_slice(
+                vm.host[0].buffers.bufs[tbi].gap,
+                eff_b,
+                safe_zv,
+                VIEWPORT_MAX_BYTES,
+                mut out,
+            )
+            return ViewportSliceInfo {
+                slice_base_byte: eff_b,
+                slice_base_char: eff_c,
+                slice_end_byte: end_b,
+                eff_hscroll: hscroll,
+                first_line_hscroll: rem_hs,
+                hscrolled: true,
+            }
+        }
+    }
+
+    // Normal bounded viewport scan: allow extra logical lines when invisible folds may be active,
+    // while strictly capping byte volume to `VIEWPORT_MAX_BYTES` (64 KiB).
+    let has_invis_folds = false
+    let (_, inv_v) = get_buf_var_val(vm, "buffer-invisibility-spec", bid, cur_b)
+    if inv_v != runtime.value.V_NIL {
+        let has_iv = match vm.host[0].buf_intervals.get_view(text_bid) {
+            .Some(it) => it.node_count() > 0,
+            .None => false,
+        }
+        let has_ov = match vm.host[0].buf_overlays.get_view(bid) {
+            .Some(ot) => !ot.is_empty(),
+            .None => false,
+        }
+        has_invis_folds = has_iv || has_ov
+    }
+    let max_lines: u64 = if has_invis_folds {
+        text_h.to_u64() * 8 + 64
+    } else {
+        text_h.to_u64() + 8
+    }
+    let byte_lim = if safe_zv - safe_ws > VIEWPORT_MAX_BYTES {
+        safe_ws + VIEWPORT_MAX_BYTES
+    } else {
+        safe_zv
+    }
+
+    let v = vm.host[0].buffers.bufs[tbi].gap.accessible_view(safe_ws, byte_lim)
+    let raw = vm.host[0].buffers.bufs[tbi].gap.buf.view_of()
+    let lines_found: u64 = 0
+    let rel_end: u64 = v.total_len
+    let p1 = v.seg1_lo
+    while p1 < v.seg1_hi {
+        let hit = std.bytes.find_byte(raw, p1, v.seg1_hi, 10u8)
+        if hit >= v.seg1_hi { break }
+        lines_found += 1
+        p1 = hit + 1
+        if lines_found >= max_lines {
+            rel_end = p1 - v.seg1_lo
+            break
+        }
+    }
+    if lines_found < max_lines && !v.is_contiguous() {
+        let p2 = v.seg2_lo
+        while p2 < v.seg2_hi {
+            let hit2 = std.bytes.find_byte(raw, p2, v.seg2_hi, 10u8)
+            if hit2 >= v.seg2_hi { break }
+            lines_found += 1
+            p2 = hit2 + 1
+            if lines_found >= max_lines {
+                rel_end = v.len1 + (p2 - v.seg2_lo)
+                break
+            }
+        }
+    }
+
+    let slice_end = safe_ws + rel_end
+    if vm.host[0].buffers.bufs[tbi].gap.multibyte && slice_end < safe_zv {
+        let snap: u64 = 0
+        while slice_end < safe_zv && snap < 4 && (vm.host[0].buffers.bufs[tbi].gap.byte_at(slice_end) & 192u8) == 128u8 {
+            slice_end += 1
+            snap += 1
+        }
+    }
+    if slice_end > safe_ws {
+        vm.host[0].buffers.bufs[tbi].gap.copy_range(safe_ws, slice_end, mut out)
+    }
+    ViewportSliceInfo {
+        slice_base_byte: safe_ws,
+        slice_base_char: ws_c,
+        slice_end_byte: slice_end,
+        eff_hscroll: hscroll,
+        first_line_hscroll: hscroll,
+        hscrolled: hscroll > 0u32,
+    }
+}
+
+/// Zero-copy mode-line / header-line formatter backed by `(format-mode-line)` with GapBuf fallback.
+pub fn format_bar_line_gap(
     mut vm: runtime.gc.Vm,
     wid: u32,
     bid: u32,
+    text_bid: u32,
     cur_b: u32,
     var_name: str,
     allow_fallback: bool,
-    content: [u8],
-    pt_rel: u64,
+    begv_b: u64,
+    zv_b: u64,
+    pt_abs: u64,
     buf_name: str,
     modified: bool,
     read_only: bool,
+    tag: str,
 ) -> (u64, Vec<u8>) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let (fmt_bound, fmt_val) = get_buf_var_val(vm, var_name, bid, cur_b)
     if !fmt_bound || fmt_val == runtime.value.V_NIL {
@@ -762,10 +1034,25 @@ priv fn format_bar_line(
     } else {
         "--"
     }
-    let line_no = count_lines_before(content, pt_rel)
-    let ls = line_start_offset(content, pt_rel)
-    let col_no = byte_to_char_pos(content[ls..pt_rel], pt_rel - ls) - 1
-    let ml_str = "-UUU:${mod_tag}--F1  ${buf_name}   L${line_no} C${col_no}  (Emacs)"
+    let line_no: u64 = 1
+    let col_no: u64 = 0
+    let tbi = text_bid.to_u64()
+    if tbi < vm.host[0].buffers.bufs.len() {
+        let max_b = vm.host[0].buffers.bufs[tbi].gap.len_bytes()
+        let safe_hi = if zv_b > max_b { max_b } else { zv_b }
+        let safe_lo = if begv_b > safe_hi { safe_hi } else { begv_b }
+        let safe_pt = if pt_abs < safe_lo { safe_lo } else if pt_abs > safe_hi { safe_hi } else { pt_abs }
+        line_no = 1u64 + ui.redisplay.count_newlines_gap_simd(vm.host[0].buffers.bufs[tbi].gap, safe_lo, safe_pt)
+        let pt_bol = if safe_pt <= safe_lo || vm.host[0].buffers.bufs[tbi].gap.byte_at(safe_pt - 1) == 10u8 {
+            safe_pt
+        } else {
+            vm.host[0].buffers.bufs[tbi].gap.forward_line_in_range(safe_pt, 0, safe_lo, safe_hi).0
+        }
+        let pt_c = vm.host[0].buffers.bufs[tbi].gap.bytepos_to_charpos_cached(safe_pt)
+        let bol_c = vm.host[0].buffers.bufs[tbi].gap.bytepos_to_charpos_cached(pt_bol)
+        col_no = if pt_c >= bol_c { pt_c - bol_c } else { 0 }
+    }
+    let ml_str = "-UUU:${mod_tag}--F1  ${buf_name}   L${line_no} C${col_no}  (${tag})"
     let ml_bs: [u8] = ml_str
     let out: Vec<u8> = Vec.with_capacity(ml_bs.len())
     for k in 0..ml_bs.len() { out.push(ml_bs[k]) }
@@ -783,26 +1070,6 @@ priv struct InlineImageDraw {
     pub max_w: i32
     pub max_h: i32
     pub bytes: Vec<u8>
-}
-
-priv fn push_utf8_cp_gui(mut buf: std.bytes.Bytes, cp: u32) {
-    if cp < 0x80u32 {
-        buf.push_byte(cp.to_u8())
-    } else if cp < 0x800u32 {
-        buf.push_byte((0xC0u32 | (cp >> 6)).to_u8())
-        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else if cp < 0x10000u32 {
-        buf.push_byte((0xE0u32 | (cp >> 12)).to_u8())
-        buf.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
-        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else if cp <= 0x10FFFFu32 {
-        buf.push_byte((0xF0u32 | (cp >> 18)).to_u8())
-        buf.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
-        buf.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
-        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else {
-        buf.push_byte(63u8)
-    }
 }
 
 priv fn resolve_cell_rgb_themed(color: u32, is_fg: bool, def_fg: u32, def_bg: u32) -> u32 {
@@ -1019,7 +1286,7 @@ priv fn collect_window_inline_images_gui(
 
 priv fn render_matrix_to_pgtk_live(
     win_id: i32,
-    eng: ui.redisplay.DisplayEngine,
+    mut eng: ui.redisplay.DisplayEngine,
     cw: i32,
     ch: i32,
     fringe_px: i32,
@@ -1037,13 +1304,12 @@ priv fn render_matrix_to_pgtk_live(
     images: [InlineImageDraw],
     tip_text: str,
     popup_active: bool,
-    mut run_buf: std.bytes.Bytes,
 ) needs { abi.bridge.AbiBridge } {
     if abi.bridge.AbiBridge.pgtk_begin_frame(win_id, def_bg) != 0 {
         return
     }
-    let rows = eng.desired.rows.to_u64()
-    let cols = eng.desired.cols.to_u64()
+    eng.build_display_list()
+    let rows = eng.display_list.rows.len()
     if fringe_px > 0 && rows >= 2 {
         let _ = abi.bridge.AbiBridge.pgtk_fill_rect(
             win_id, 0i32, 0i32, fringe_px, ((rows - 1).to_i32()) * ch, fringe_bg
@@ -1055,87 +1321,70 @@ priv fn render_matrix_to_pgtk_live(
             }
         }
     }
-    for r in 0..rows {
-        let y_px = (r.to_i32()) * ch
-        let row_off = r * cols
-        let c: u64 = 0
-        while c < cols {
-            let cell0 = eng.desired.cells[row_off + c]
-            if cell0.width == 0 {
-                c += 1
-                continue
-            }
-            let fg0 = cell0.fg
-            let bg0 = cell0.bg
-            let attr0 = cell0.attrs
-            let run_start_col = c
-            run_buf.clear()
-            while c < cols {
-                let cell = eng.desired.cells[row_off + c]
-                if cell.width == 0 {
-                    c += 1
-                    continue
+    {
+        let ubuf = eng.display_list.utf8_buf.view_of()
+        let ulen = ubuf.len()
+        let spans_len = eng.display_list.spans.len()
+        for r in 0..rows {
+            let drow = eng.display_list.rows[r]
+            let y_px = (drow.y.to_i32()) * ch
+            let s0 = drow.span_start.to_u64()
+            let s1 = s0 + drow.span_count.to_u64()
+            let lim = if s1 <= spans_len { s1 } else { spans_len }
+            for si in s0..lim {
+                let sp = eng.display_list.spans[si]
+                let fg0 = sp.fg
+                let bg0 = sp.bg
+                let attr0 = sp.attrs
+                let run_cols = sp.width_cols.to_i32()
+                let x_px = fringe_px + (sp.col.to_i32()) * cw
+                let inv = (attr0 & ui.redisplay.ATTR_INVERSE) != 0
+                let fg_rgb = if inv && fg0 == ui.redisplay.COLOR_DEFAULT && bg0 == ui.redisplay.COLOR_DEFAULT {
+                    ml_fg
+                } else if inv {
+                    resolve_cell_rgb_themed(bg0, false, def_fg, def_bg)
+                } else {
+                    resolve_cell_rgb_themed(fg0, true, def_fg, def_bg)
                 }
-                if cell.fg != fg0 || cell.bg != bg0 || cell.attrs != attr0 {
-                    break
+                let bg_rgb = if inv && fg0 == ui.redisplay.COLOR_DEFAULT && bg0 == ui.redisplay.COLOR_DEFAULT {
+                    ml_bg
+                } else if inv {
+                    resolve_cell_rgb_themed(fg0, true, def_fg, def_bg)
+                } else {
+                    resolve_cell_rgb_themed(bg0, false, def_fg, def_bg)
                 }
-                let cp = if cell.ch == 0 { 32u32 } else { cell.ch }
-                push_utf8_cp_gui(mut run_buf, cp)
-                c += 1
-            }
-            let run_cols = (c - run_start_col).to_i32()
-            let x_px = fringe_px + (run_start_col.to_i32()) * cw
-            let inv = (attr0 & ui.redisplay.ATTR_INVERSE) != 0
-            let fg_rgb = if inv && fg0 == ui.redisplay.COLOR_DEFAULT && bg0 == ui.redisplay.COLOR_DEFAULT {
-                ml_fg
-            } else if inv {
-                resolve_cell_rgb_themed(bg0, false, def_fg, def_bg)
-            } else {
-                resolve_cell_rgb_themed(fg0, true, def_fg, def_bg)
-            }
-            let bg_rgb = if inv && fg0 == ui.redisplay.COLOR_DEFAULT && bg0 == ui.redisplay.COLOR_DEFAULT {
-                ml_bg
-            } else if inv {
-                resolve_cell_rgb_themed(fg0, true, def_fg, def_bg)
-            } else {
-                resolve_cell_rgb_themed(bg0, false, def_fg, def_bg)
-            }
-            let eff_fg_rgb = if (attr0 & ui.redisplay.ATTR_DIM) != 0 {
-                let fr = (fg_rgb >> 16) & 0xFFu32
-                let fg_c = (fg_rgb >> 8) & 0xFFu32
-                let fb = fg_rgb & 0xFFu32
-                let br = (bg_rgb >> 16) & 0xFFu32
-                let bg_c = (bg_rgb >> 8) & 0xFFu32
-                let bb = bg_rgb & 0xFFu32
-                (((fr * 2u32 + br) / 3u32) << 16) | (((fg_c * 2u32 + bg_c) / 3u32) << 8) | ((fb * 2u32 + bb) / 3u32)
-            } else {
-                fg_rgb
-            }
-            if bg_rgb != def_bg {
-                let _ = abi.bridge.AbiBridge.pgtk_fill_rect(win_id, x_px, y_px, run_cols * cw, ch, bg_rgb)
-            }
-            let has_ink = (attr0 & (ui.redisplay.ATTR_UNDERLINE | ui.redisplay.ATTR_STRIKE)) != 0
-            if !has_ink {
-                let rbs = run_buf.view_of()
-                for k in 0..rbs.len() {
-                    if rbs[k] != 32u8 {
-                        has_ink = true
-                        break
+                let eff_fg_rgb = if (attr0 & ui.redisplay.ATTR_DIM) != 0 {
+                    let fr = (fg_rgb >> 16) & 0xFFu32
+                    let fg_c = (fg_rgb >> 8) & 0xFFu32
+                    let fb = fg_rgb & 0xFFu32
+                    let br = (bg_rgb >> 16) & 0xFFu32
+                    let bg_c = (bg_rgb >> 8) & 0xFFu32
+                    let bb = bg_rgb & 0xFFu32
+                    (((fr * 2u32 + br) / 3u32) << 16) | (((fg_c * 2u32 + bg_c) / 3u32) << 8) | ((fb * 2u32 + bb) / 3u32)
+                } else {
+                    fg_rgb
+                }
+                if bg_rgb != def_bg {
+                    let _ = abi.bridge.AbiBridge.pgtk_fill_rect(win_id, x_px, y_px, run_cols * cw, ch, bg_rgb)
+                }
+                if (sp.flags & ui.redisplay.SPAN_FLAG_HAS_INK) != 0 && sp.text_len > 0u32 {
+                    let off = sp.text_off.to_u64()
+                    let end_off = off + sp.text_len.to_u64()
+                    if end_off <= ulen {
+                        let style: u32 = 0
+                        if (attr0 & ui.redisplay.ATTR_BOLD) != 0 { style = style | 1u32 }
+                        if (attr0 & ui.redisplay.ATTR_ITALIC) != 0 { style = style | 2u32 }
+                        if (attr0 & ui.redisplay.ATTR_UNDERLINE) != 0 { style = style | 4u32 }
+                        if (attr0 & ui.redisplay.ATTR_STRIKE) != 0 { style = style | 8u32 }
+                        let _ = abi.bridge.AbiBridge.pgtk_draw_text(
+                            win_id, x_px, y_px, ubuf[off..end_off], eff_fg_rgb, bg_rgb, style
+                        )
                     }
                 }
             }
-            if has_ink && run_buf.len() > 0 {
-                let style: u32 = 0
-                if (attr0 & ui.redisplay.ATTR_BOLD) != 0 { style = style | 1u32 }
-                if (attr0 & ui.redisplay.ATTR_ITALIC) != 0 { style = style | 2u32 }
-                if (attr0 & ui.redisplay.ATTR_UNDERLINE) != 0 { style = style | 4u32 }
-                if (attr0 & ui.redisplay.ATTR_STRIKE) != 0 { style = style | 8u32 }
-                let _ = abi.bridge.AbiBridge.pgtk_draw_text(
-                    win_id, x_px, y_px, run_buf.view_of(), eff_fg_rgb, bg_rgb, style
-                )
-            }
         }
     }
+    eng.commit_display_list()
     for ii in 0..images.len() {
         let out_iw: i32 = 0
         let out_ih: i32 = 0
@@ -1519,32 +1768,32 @@ pub fn flush_live_frame_checked(
         let is_mod = vm.host[0].buffers.bufs[bi].modified
         let is_ro = vm.host[0].buffers.bufs[bi].read_only
 
-        scroll_buf.clear()
-        if zv_b > begv_b {
-            vm.host[0].buffers.bufs[tbi].gap.copy_range(begv_b, zv_b, mut scroll_buf)
+        let pt_byte_abs = if pt_c == vm.host[0].buffers.bufs[bi].pt_char {
+            vm.host[0].buffers.bufs[bi].pt_byte
+        } else {
+            vm.host[0].buffers.bufs[tbi].gap.charpos_to_bytepos_cached(pt_c)
         }
-        let pt_byte_abs = vm.host[0].buffers.bufs[tbi].gap.charpos_to_bytepos(pt_c)
-        let ws_byte_abs = vm.host[0].buffers.bufs[tbi].gap.charpos_to_bytepos(ws_c)
-        let clen = scroll_buf.len()
-        let pt_rel0 = if pt_byte_abs >= begv_b { pt_byte_abs - begv_b } else { 0 }
-        let pt_rel = if pt_rel0 > clen { clen } else { pt_rel0 }
-        let ws_rel0 = if ws_byte_abs >= begv_b { ws_byte_abs - begv_b } else { 0 }
-        let ws_rel = if ws_rel0 > clen { clen } else { ws_rel0 }
+        let ws_byte_abs = if ws_c == begv_c {
+            begv_b
+        } else if ws_c == vm.host[0].buffers.bufs[bi].pt_char {
+            vm.host[0].buffers.bufs[bi].pt_byte
+        } else {
+            vm.host[0].buffers.bufs[tbi].gap.charpos_to_bytepos_cached(ws_c)
+        }
 
         let win_top: u16 = if show_menu_bar && w.top == 0 { 1 } else { w.top }
         let win_h: u16 = if show_menu_bar && w.top == 0 && w.height >= 2 { w.height - 1 } else { w.height }
 
-        let sview = scroll_buf.view_of()
-        let (ml_val, ml_vec) = format_bar_line(
-            mut vm, wid, bid, cur_b, "mode-line-format", true,
-            sview, pt_rel, buf_name, is_mod, is_ro,
+        let (ml_val, ml_vec) = format_bar_line_gap(
+            mut vm, wid, bid, text_bid, cur_b, "mode-line-format", true,
+            begv_b, zv_b, pt_byte_abs, buf_name, is_mod, is_ro, "Emacs",
         )
         let ml_slot = vm.roots_stack.len()
         vm.roots_stack.push(ml_val)
 
-        let (hl_val, hl_vec) = format_bar_line(
-            mut vm, wid, bid, cur_b, "header-line-format", false,
-            sview, pt_rel, buf_name, is_mod, is_ro,
+        let (hl_val, hl_vec) = format_bar_line_gap(
+            mut vm, wid, bid, text_bid, cur_b, "header-line-format", false,
+            begv_b, zv_b, pt_byte_abs, buf_name, is_mod, is_ro, "Emacs",
         )
         let hl_slot = vm.roots_stack.len()
         vm.roots_stack.push(hl_val)
@@ -1554,9 +1803,16 @@ pub fn flush_live_frame_checked(
         let bar_rows: u16 = (if has_ml { 1 } else { 0 }) + (if has_hl { 1 } else { 0 })
         let text_h: u16 = if win_h > bar_rows { win_h - bar_rows } else { 1 }
 
-        let new_ws_rel = ensure_point_visible(sview, ws_rel, pt_rel, text_h)
-        let eff_ws_char = if new_ws_rel != ws_rel {
-            let nwc = vm.host[0].buffers.bufs[tbi].gap.bytepos_to_charpos(begv_b + new_ws_rel)
+        let new_ws_abs = ensure_point_visible_gap(
+            vm.host[0].buffers.bufs[tbi].gap,
+            begv_b,
+            zv_b,
+            ws_byte_abs,
+            pt_byte_abs,
+            text_h,
+        )
+        let eff_ws_char = if new_ws_abs != ws_byte_abs {
+            let nwc = vm.host[0].buffers.bufs[tbi].gap.bytepos_to_charpos_cached(new_ws_abs)
             vm.host[0].frame.windows.set_window_start(wid, if nwc > 0 { nwc - 1 } else { 0 })
             nwc
         } else {
@@ -1571,7 +1827,7 @@ pub fn flush_live_frame_checked(
             trigger_viewport_fontification(mut vm, bid, text_bid, cur_b, eff_ws_char, font_end)
         }
 
-        // Re-verify buffer liveness and re-read bounds after Elisp hooks (`format_bar_line`,
+        // Re-verify buffer liveness and re-read bounds after Elisp hooks (`format_bar_line_gap`,
         // `fontification-functions`) so Phase B never observes stale bounds or a killed buffer.
         if !vm.host[0].buffers.is_alive(bid) || !vm.host[0].buffers.is_alive(text_bid) {
             continue
@@ -1582,14 +1838,22 @@ pub fn flush_live_frame_checked(
         let post_zv_c = vm.host[0].buffers.bufs[bi].zv_char
         let post_ws_c = if eff_ws_char < post_begv_c { post_begv_c } else if eff_ws_char > post_zv_c { post_zv_c } else { eff_ws_char }
         let post_pt_c = if pt_c < post_begv_c { post_begv_c } else if pt_c > post_zv_c { post_zv_c } else { pt_c }
-        let post_max_b = vm.host[0].buffers.bufs[tbi].gap.len_bytes()
-        let post_ws_abs = vm.host[0].buffers.bufs[tbi].gap.charpos_to_bytepos(post_ws_c)
-        let post_pt_abs = vm.host[0].buffers.bufs[tbi].gap.charpos_to_bytepos(post_pt_c)
-        let post_clen = if post_zv_b > post_begv_b && post_zv_b <= post_max_b { post_zv_b - post_begv_b } else { 0 }
-        let post_ws_rel0 = if post_ws_abs >= post_begv_b { post_ws_abs - post_begv_b } else { 0 }
-        let post_ws_rel = if post_ws_rel0 > post_clen { post_clen } else { post_ws_rel0 }
-        let post_pt_rel0 = if post_pt_abs >= post_begv_b { post_pt_abs - post_begv_b } else { 0 }
-        let post_pt_rel = if post_pt_rel0 > post_clen { post_clen } else { post_pt_rel0 }
+        let post_ws_abs = if post_ws_c == post_begv_c {
+            post_begv_b
+        } else if post_ws_c == vm.host[0].buffers.bufs[bi].pt_char {
+            vm.host[0].buffers.bufs[bi].pt_byte
+        } else {
+            vm.host[0].buffers.bufs[tbi].gap.charpos_to_bytepos_cached(post_ws_c)
+        }
+        let post_pt_abs = if post_pt_c == vm.host[0].buffers.bufs[bi].pt_char {
+            vm.host[0].buffers.bufs[bi].pt_byte
+        } else {
+            vm.host[0].buffers.bufs[tbi].gap.charpos_to_bytepos_cached(post_pt_c)
+        }
+        let post_hscroll: u32 = match vm.host[0].frame.windows.get_window(wid) {
+            .Some(w_now) => w_now.hscroll,
+            .None => w.hscroll,
+        }
 
         let (tw_b, tw_v) = get_buf_var_val(vm, "tab-width", bid, cur_b)
         let win_tab_w: u16 = if tw_b && runtime.value.is_fix(tw_v) {
@@ -1617,17 +1881,19 @@ pub fn flush_live_frame_checked(
             top: win_top,
             width: w.width,
             height: win_h,
+            text_h: text_h,
             left_margin: lm,
             right_margin: rm,
             tab_width: win_tab_w,
             flags: wflags,
             cursor_type: ctype,
+            hscroll: post_hscroll,
             ws_char: post_ws_c,
             pt_char: post_pt_c,
-            pt_byte_rel: if post_pt_rel >= post_ws_rel { post_pt_rel - post_ws_rel } else { 0 },
-            zv_char: post_zv_c,
-            new_ws_rel: post_ws_rel,
+            ws_b: post_ws_abs,
+            pt_b: post_pt_abs,
             begv_b: post_begv_b,
+            zv_char: post_zv_c,
             zv_b: post_zv_b,
             ml_slot: ml_slot,
             hl_slot: hl_slot,
@@ -1655,10 +1921,13 @@ pub fn flush_live_frame_checked(
             let mb_max_b = vm.host[0].buffers.bufs[mtbi].gap.len_bytes()
             let mb_safe_beg = if mb_begv_b > mb_max_b { mb_max_b } else { mb_begv_b }
             let mb_safe_end = if mb_zv_b > mb_max_b { mb_max_b } else { mb_zv_b }
-            scroll_buf.clear()
-            if mb_safe_end > mb_safe_beg {
-                vm.host[0].buffers.bufs[mtbi].gap.copy_range(mb_safe_beg, mb_safe_end, mut scroll_buf)
-            }
+            let _ = copy_bounded_gap_slice(
+                vm.host[0].buffers.bufs[mtbi].gap,
+                mb_safe_beg,
+                mb_safe_end,
+                VIEWPORT_MAX_BYTES,
+                mut scroll_buf,
+            )
             let mb_h = compute_minibuf_height(vm, mb_bid, mb_win_id, fcols, frows, scroll_buf.view_of())
             let mb_top: u16 = if frows > mb_h { frows - mb_h } else { 0u16 }
             vm.host[0].frame.windows.windows[mb_wi].left = 0u16
@@ -1683,8 +1952,7 @@ pub fn flush_live_frame_checked(
                 vm.host[0].frame.windows.windows[mb_wi].window_point + 1
             }
             let mb_pt_c = if raw_pt_mb < mb_begv_c { mb_begv_c } else if raw_pt_mb > mb_zv_c { mb_zv_c } else { raw_pt_mb }
-            let mb_pt_abs = vm.host[0].buffers.bufs[mtbi].gap.charpos_to_bytepos(mb_pt_c)
-            let mb_pt_rel = if mb_pt_abs >= mb_safe_beg && mb_pt_abs <= mb_safe_end { mb_pt_abs - mb_safe_beg } else { 0 }
+            let mb_pt_abs = vm.host[0].buffers.bufs[mtbi].gap.charpos_to_bytepos_cached(mb_pt_c)
             let mb_ctype = window_cursor_type_code(vm, mb_win_id, mb_bid, cur_b)
             let mb_nil_slot = vm.roots_stack.len()
             vm.roots_stack.push(runtime.value.V_NIL)
@@ -1701,17 +1969,19 @@ pub fn flush_live_frame_checked(
                 top: mb_top,
                 width: fcols,
                 height: mb_h,
+                text_h: mb_h,
                 left_margin: 0u16,
                 right_margin: 0u16,
                 tab_width: 8u16,
                 flags: mb_flags,
                 cursor_type: mb_ctype,
+                hscroll: 0u32,
                 ws_char: mb_begv_c,
                 pt_char: mb_pt_c,
-                pt_byte_rel: mb_pt_rel,
-                zv_char: mb_zv_c,
-                new_ws_rel: 0,
+                ws_b: mb_safe_beg,
+                pt_b: mb_pt_abs,
                 begv_b: mb_safe_beg,
+                zv_char: mb_zv_c,
                 zv_b: mb_safe_end,
                 ml_slot: mb_nil_slot,
                 hl_slot: mb_nil_slot,
@@ -1753,19 +2023,25 @@ pub fn flush_live_frame_checked(
 
         for i in 0..prepared.len() {
             if prepared[i].height == 0 { continue }
-            let tbi = prepared[i].text_bid.to_u64()
-            let beg_b = prepared[i].begv_b
-            let end_b = prepared[i].zv_b
-            let max_b = vm.host[0].buffers.bufs[tbi].gap.len_bytes()
-            let safe_beg = if beg_b > max_b { max_b } else { beg_b }
-            let safe_end = if end_b > max_b { max_b } else { end_b }
-            content_buf.clear()
-            if safe_end > safe_beg {
-                vm.host[0].buffers.bufs[tbi].gap.copy_range(safe_beg, safe_end, mut content_buf)
+            let vp = copy_viewport_slice(
+                vm,
+                prepared[i].bid,
+                prepared[i].text_bid,
+                prepared[i].cur_b,
+                prepared[i].ws_b,
+                prepared[i].ws_char,
+                prepared[i].zv_b,
+                prepared[i].text_h,
+                prepared[i].hscroll,
+                prepared[i].tab_width,
+                mut content_buf,
+            )
+            let vis = content_buf.view_of()
+            let pt_rel_vp = if prepared[i].pt_b >= vp.slice_base_byte {
+                prepared[i].pt_b - vp.slice_base_byte
+            } else {
+                0
             }
-            let cview = content_buf.view_of()
-            let ws_r = if prepared[i].new_ws_rel <= cview.len() { prepared[i].new_ws_rel } else { cview.len() }
-            let vis = cview[ws_r..cview.len()]
             let ml_slot = prepared[i].ml_slot
             let hl_slot = prepared[i].hl_slot
             let req = ui.redisplay.XdispWindowReq {
@@ -1782,12 +2058,19 @@ pub fn flush_live_frame_checked(
                 tab_width: prepared[i].tab_width,
                 flags: prepared[i].flags,
                 cursor_type: prepared[i].cursor_type,
-                ws_char: prepared[i].ws_char,
+                ws_char: vp.slice_base_char,
                 pt_char: prepared[i].pt_char,
-                pt_byte_rel: prepared[i].pt_byte_rel,
+                pt_byte_rel: pt_rel_vp,
                 zv_char: prepared[i].zv_char,
                 ml_val: vm.roots_stack[ml_slot],
                 hl_val: vm.roots_stack[hl_slot],
+                hscroll: vp.eff_hscroll,
+                first_line_hscroll: vp.first_line_hscroll,
+                ws_byte: prepared[i].ws_b,
+                pt_byte: prepared[i].pt_b,
+                begv_byte: prepared[i].begv_b,
+                zv_byte: prepared[i].zv_b,
+                has_byte_bounds: true,
             }
             let out = ui.redisplay.layout_window_xdisp(
                 vm,
@@ -1804,7 +2087,7 @@ pub fn flush_live_frame_checked(
                 out.text_top,
                 out.text_w,
                 out.text_h,
-                prepared[i].ws_char,
+                vp.slice_base_char,
                 vis,
                 cw,
                 ch,
@@ -1845,13 +2128,12 @@ pub fn flush_live_frame_checked(
         let popup_active = get_sym_val_or_nil(vm, "internal--menu-bar-active") != runtime.value.V_NIL
             || get_sym_val_or_nil(vm, "internal--popup-active") != runtime.value.V_NIL
 
-        let run_buf_gui = std.bytes.Bytes.with_capacity(512)
         render_matrix_to_pgtk_live(
-            gwid, gui_eng_vec[0], cw, ch, fringe_px,
+            gwid, mut gui_eng_vec[0], cw, ch, fringe_px,
             def_colors.0, def_colors.1, ml_colors.0, ml_colors.1, cur_colors.1,
             fr_colors.0, fr_colors.1,
             cur_x, cur_y, cur_style, focused,
-            images.view_of(), tip_text, popup_active, mut run_buf_gui,
+            images.view_of(), tip_text, popup_active,
         )
         // Composite visible Wayland-safe `parent-frame` childframes (Corfu / Flymake / Posframe)
         // directly onto the parent frame's Cairo surface BEFORE `pgtk_end_frame`!
@@ -1869,18 +2151,13 @@ pub fn flush_live_frame_checked(
                 if cf_bid != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(cf_bid) {
                     let cf_tbid = vm.host[0].buffers.text_buf_id(cf_bid)
                     let cbi_f = cf_bid.to_u64()
-                    let ctbi_f = cf_tbid.to_u64()
                     let cbeg_b = vm.host[0].buffers.bufs[cbi_f].begv_byte
                     let czv_b = vm.host[0].buffers.bufs[cbi_f].zv_byte
                     let cbeg_c = vm.host[0].buffers.bufs[cbi_f].begv_char
                     let czv_c = vm.host[0].buffers.bufs[cbi_f].zv_char
-                    let cmax_b = vm.host[0].buffers.bufs[ctbi_f].gap.len_bytes()
-                    let cs_beg = if cbeg_b > cmax_b { cmax_b } else { cbeg_b }
-                    let cs_end = if czv_b > cmax_b { cmax_b } else { czv_b }
-                    content_buf.clear()
-                    if cs_end > cs_beg {
-                        vm.host[0].buffers.bufs[ctbi_f].gap.copy_range(cs_beg, cs_end, mut content_buf)
-                    }
+                    let cf_vp = copy_viewport_slice(
+                        vm, cf_bid, cf_tbid, cur_b, cbeg_b, cbeg_c, czv_b, cf_rows, 0u32, 8u16, mut content_buf,
+                    )
                     let cf_eng = ui.redisplay.DisplayEngine.new(cf_cols, cf_rows)
                     let cf_req = ui.redisplay.XdispWindowReq {
                         wid: cf_wid,
@@ -1896,52 +2173,59 @@ pub fn flush_live_frame_checked(
                         tab_width: 8u16,
                         flags: ui.redisplay.XWIN_GUI | ui.redisplay.XWIN_TRUECOLOR | ui.redisplay.XWIN_TRUNCATE,
                         cursor_type: ui.redisplay.CURSOR_NONE,
-                        ws_char: cbeg_c,
-                        pt_char: cbeg_c,
+                        ws_char: cf_vp.slice_base_char,
+                        pt_char: cf_vp.slice_base_char,
                         pt_byte_rel: 0,
                         zv_char: czv_c,
                         ml_val: runtime.value.V_NIL,
                         hl_val: runtime.value.V_NIL,
+                        hscroll: cf_vp.eff_hscroll,
+                        first_line_hscroll: cf_vp.first_line_hscroll,
+                        ws_byte: cbeg_b,
+                        pt_byte: cbeg_b,
+                        begv_byte: cbeg_b,
+                        zv_byte: czv_b,
+                        has_byte_bounds: true,
                     }
                     let _ = ui.redisplay.layout_window_xdisp(vm, mut cf_eng, cf_req, content_buf.view_of(), empty_bar_cf, empty_bar_cf)
+                    cf_eng.build_display_list()
                     let cf_w_px = cf_cols.to_i32() * cw
                     let cf_h_px = cf_rows.to_i32() * ch
                     // 1px border + popup background
                     let _ = abi.bridge.AbiBridge.pgtk_fill_rect(gwid, cf_x - 1, cf_y - 1, cf_w_px + 2, cf_h_px + 2, ml_colors.1)
                     let _ = abi.bridge.AbiBridge.pgtk_fill_rect(gwid, cf_x, cf_y, cf_w_px, cf_h_px, def_colors.1)
-                    for cr in 0..cf_rows.to_u64() {
-                        let y_cf = cf_y + (cr.to_i32()) * ch
-                        let row_off_cf = cr * cf_cols.to_u64()
-                        let cc: u64 = 0
-                        while cc < cf_cols.to_u64() {
-                            let c0 = cf_eng.desired.cells[row_off_cf + cc]
-                            if c0.width == 0 { cc += 1; continue }
-                            let fg0 = c0.fg
-                            let bg0 = c0.bg
-                            let at0 = c0.attrs
-                            let c_start = cc
-                            run_buf_gui.clear()
-                            while cc < cf_cols.to_u64() {
-                                let c1 = cf_eng.desired.cells[row_off_cf + cc]
-                                if c1.width == 0 { cc += 1; continue }
-                                if c1.fg != fg0 || c1.bg != bg0 || c1.attrs != at0 { break }
-                                push_utf8_cp_gui(mut run_buf_gui, if c1.ch == 0 { 32u32 } else { c1.ch })
-                                cc += 1
-                            }
-                            let x_cf = cf_x + (c_start.to_i32()) * cw
-                            let rcols_cf = (cc - c_start).to_i32()
-                            let f_rgb = resolve_cell_rgb_themed(fg0, true, def_colors.0, def_colors.1)
-                            let b_rgb = resolve_cell_rgb_themed(bg0, false, def_colors.0, def_colors.1)
-                            if b_rgb != def_colors.1 {
-                                let _ = abi.bridge.AbiBridge.pgtk_fill_rect(gwid, x_cf, y_cf, rcols_cf * cw, ch, b_rgb)
-                            }
-                            if run_buf_gui.len() > 0 {
-                                let st_cf: u32 = (if (at0 & ui.redisplay.ATTR_BOLD) != 0 { 1u32 } else { 0u32 })
-                                    | (if (at0 & ui.redisplay.ATTR_ITALIC) != 0 { 2u32 } else { 0u32 })
-                                let _ = abi.bridge.AbiBridge.pgtk_draw_text(gwid, x_cf, y_cf, run_buf_gui.view_of(), f_rgb, b_rgb, st_cf)
+                    {
+                        let cf_ubuf = cf_eng.display_list.utf8_buf.view_of()
+                        let cf_ulen = cf_ubuf.len()
+                        let cf_splen = cf_eng.display_list.spans.len()
+                        for cr in 0..cf_eng.display_list.rows.len() {
+                            let drow_cf = cf_eng.display_list.rows[cr]
+                            let y_cf = cf_y + (drow_cf.y.to_i32()) * ch
+                            let cs0 = drow_cf.span_start.to_u64()
+                            let cs1 = cs0 + drow_cf.span_count.to_u64()
+                            let clim = if cs1 <= cf_splen { cs1 } else { cf_splen }
+                            for csi in cs0..clim {
+                                let csp = cf_eng.display_list.spans[csi]
+                                let x_cf = cf_x + (csp.col.to_i32()) * cw
+                                let rcols_cf = csp.width_cols.to_i32()
+                                let f_rgb = resolve_cell_rgb_themed(csp.fg, true, def_colors.0, def_colors.1)
+                                let b_rgb = resolve_cell_rgb_themed(csp.bg, false, def_colors.0, def_colors.1)
+                                if b_rgb != def_colors.1 {
+                                    let _ = abi.bridge.AbiBridge.pgtk_fill_rect(gwid, x_cf, y_cf, rcols_cf * cw, ch, b_rgb)
+                                }
+                                if (csp.flags & ui.redisplay.SPAN_FLAG_HAS_INK) != 0 && csp.text_len > 0u32 {
+                                    let off_c = csp.text_off.to_u64()
+                                    let end_c = off_c + csp.text_len.to_u64()
+                                    if end_c <= cf_ulen {
+                                        let st_cf: u32 = (if (csp.attrs & ui.redisplay.ATTR_BOLD) != 0 { 1u32 } else { 0u32 })
+                                            | (if (csp.attrs & ui.redisplay.ATTR_ITALIC) != 0 { 2u32 } else { 0u32 })
+                                        let _ = abi.bridge.AbiBridge.pgtk_draw_text(gwid, x_cf, y_cf, cf_ubuf[off_c..end_c], f_rgb, b_rgb, st_cf)
+                                    }
+                                }
                             }
                         }
                     }
+                    cf_eng.commit_display_list()
                 }
             }
         }
@@ -1966,19 +2250,25 @@ pub fn flush_live_frame_checked(
     let cur_style: u8 = ui.redisplay.CURSOR_BOX
     for i in 0..prepared.len() {
         if prepared[i].height == 0 { continue }
-        let tbi = prepared[i].text_bid.to_u64()
-        let beg_b = prepared[i].begv_b
-        let end_b = prepared[i].zv_b
-        let max_b = vm.host[0].buffers.bufs[tbi].gap.len_bytes()
-        let safe_beg = if beg_b > max_b { max_b } else { beg_b }
-        let safe_end = if end_b > max_b { max_b } else { end_b }
-        content_buf.clear()
-        if safe_end > safe_beg {
-            vm.host[0].buffers.bufs[tbi].gap.copy_range(safe_beg, safe_end, mut content_buf)
+        let vp = copy_viewport_slice(
+            vm,
+            prepared[i].bid,
+            prepared[i].text_bid,
+            prepared[i].cur_b,
+            prepared[i].ws_b,
+            prepared[i].ws_char,
+            prepared[i].zv_b,
+            prepared[i].text_h,
+            prepared[i].hscroll,
+            prepared[i].tab_width,
+            mut content_buf,
+        )
+        let vis = content_buf.view_of()
+        let pt_rel_vp = if prepared[i].pt_b >= vp.slice_base_byte {
+            prepared[i].pt_b - vp.slice_base_byte
+        } else {
+            0
         }
-        let cview = content_buf.view_of()
-        let ws_r = if prepared[i].new_ws_rel <= cview.len() { prepared[i].new_ws_rel } else { cview.len() }
-        let vis = cview[ws_r..cview.len()]
         let ml_slot = prepared[i].ml_slot
         let hl_slot = prepared[i].hl_slot
         let req = ui.redisplay.XdispWindowReq {
@@ -1995,12 +2285,19 @@ pub fn flush_live_frame_checked(
             tab_width: prepared[i].tab_width,
             flags: prepared[i].flags,
             cursor_type: prepared[i].cursor_type,
-            ws_char: prepared[i].ws_char,
+            ws_char: vp.slice_base_char,
             pt_char: prepared[i].pt_char,
-            pt_byte_rel: prepared[i].pt_byte_rel,
+            pt_byte_rel: pt_rel_vp,
             zv_char: prepared[i].zv_char,
             ml_val: vm.roots_stack[ml_slot],
             hl_val: vm.roots_stack[hl_slot],
+            hscroll: vp.eff_hscroll,
+            first_line_hscroll: vp.first_line_hscroll,
+            ws_byte: prepared[i].ws_b,
+            pt_byte: prepared[i].pt_b,
+            begv_byte: prepared[i].begv_b,
+            zv_byte: prepared[i].zv_b,
+            has_byte_bounds: true,
         }
         let out = ui.redisplay.layout_window_xdisp(
             vm,
