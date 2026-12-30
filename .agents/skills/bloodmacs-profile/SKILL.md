@@ -14,6 +14,8 @@ HARD GATE: Never guess performance causes from code reading or quote metrics fro
 
 | Script | Purpose | Mutates state? |
 |---|---|---|
+| `/home/veschin/work/bloodmacs/scripts/audit/poc_h3_layered_invariants.py` | Layered L1–L5 invariants + 500 KiB mid-edit gap-search latency ratio vs Oracle GNU Emacs 32.0.50 | No |
+| `/home/veschin/work/bloodmacs/scripts/audit/measure_delta.py` | 5-axis non-compensatory Pareto snapshot/diff/gate against `artifacts/audit/baseline_b0.json` (incl. `l3_gap_cliff_500k` and idle wakeups Hz) | No (writes only to `--out`) |
 | `/home/veschin/work/bloodmacs/.agents/skills/bloodmacs-profile/scripts/scout-env.py` | Probe binaries, `.bdmp` flags (`post_inited`, `native_comp`), PMU/tool availability (JSON) | No |
 | `/home/veschin/work/bloodmacs/.agents/skills/bloodmacs-profile/scripts/profile-workflow.py` | Paired ABBA PMU, `--alloc`, PTY first-frame boot, and `execve` profiling across user workflows | No (unless `--allow-mutate` for live `doom-sync`/`doom-sync-u`) |
 | `/home/veschin/work/bloodmacs/.agents/skills/bloodmacs-profile/scripts/profile-elisp.py` | Ranked Elisp `load`, `call-process`, and GC breakdown vs GNU Emacs 32 (JSON) | No |

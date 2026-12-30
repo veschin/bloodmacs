@@ -119,7 +119,7 @@ Before opening your PR:
 Core implementation work follows strict Zero-Trust rules against the frozen GNU Emacs 32.0.50 oracle.
 
 1. Read [`AGENTS.md`](AGENTS.md) completely before editing any `.blood` file.
-2. Read the project engineering skills in [`.agents/skills/`](.agents/skills/) (`bloodmacs-integrity`, `bloodmacs-task-loop`, `emacs-parity`, `bloodmacs-bench`).
+2. Read the project engineering skills in [`.agents/skills/`](.agents/skills/) (`bloodmacs-integrity`, `bloodmacs-debug`, `bloodmacs-profile`, `emacs-parity`, `bloodmacs-bench`).
 3. Verify Frozen Judge and honest benchmarks before opening a PR:
    ```sh
    python3 scripts/judge.py verify-freeze
