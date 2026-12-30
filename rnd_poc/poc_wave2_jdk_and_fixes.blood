@@ -1,0 +1,2228 @@
+namespace rnd_poc
+
+// ============================================================================
+// Wave-2 Hardcore PoCs:
+// - PoC-27: Real OpenJDK 23 corpus benchmark & honest scanner unresolved audit
+// - PoC-28: Hardened Editor-DBMS (all 6 Wave-1 fixes: precomputed call closure
+//           via graph.DiGraph bfs_tree, ORM @Entity/@Table alias resolution,
+//           java_config definition vs reference, safe_delete blocking_items,
+//           lexer-aware rename with SQL guard & zero secret leakage, field refs)
+// - PoC-31: Incremental 1-file retract + re-parse + insert + closure update
+//           benchmark on 500 Java files (100k LOC) in RAM
+// - PoC-32: Lexer-aware rename + real javac 23 compile/run verification
+// ============================================================================
+
+// ============================================================================
+// Shared Wave-2 Helpers (prefixed `w2_` to avoid namespace collisions)
+// ============================================================================
+
+priv fn w2_bool_int(v: bool) -> u64 {
+    if v { 1u64 } else { 0u64 }
+}
+
+@inline(always)
+priv fn w2_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+@inline(always)
+priv fn w2_is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8
+}
+
+@inline(always)
+priv fn w2_is_ident_char(b: u8) -> bool {
+    w2_is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+@inline(always)
+priv fn w2_is_yaml_key_char(b: u8) -> bool {
+    w2_is_ident_char(b) || b == 45u8 || b == 46u8
+}
+
+priv fn w2_slice_owned(s: str, a: u64, b: u64) -> str {
+    let n: u64 = s.len()
+    if a >= b || a >= n {
+        return ""
+    }
+    let end: u64 = if b > n { n } else { b }
+    let sa: u64 = s.floor_char_boundary(a)
+    let sb: u64 = s.floor_char_boundary(end)
+    if sa >= sb {
+        return ""
+    }
+    let v: view str = s[sa..sb]
+    v.to_owned()
+}
+
+priv fn w2_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    let hex: [u8] = "0123456789abcdef"
+    out.push_byte(34u8)
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 15u8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn w2_push_blob_hex_json(mut out: std.bytes.Bytes, data: [u8]) {
+    let hex: [u8] = "0123456789abcdef"
+    out.push_byte(34u8)
+    for i in 0u64..data.len() {
+        let b: u8 = data[i]
+        out.push_byte(hex[(b >> 4).to_u64()])
+        out.push_byte(hex[(b & 15u8).to_u64()])
+    }
+    out.push_byte(34u8)
+}
+
+priv fn w2_push_val_json(mut out: std.bytes.Bytes, rs: bsqlite.RowSet, row_idx: u64, col_idx: u64) {
+    match rs.rows[row_idx].vals[col_idx] {
+        .Null => out.push_str("null"),
+        .Int(v) => out.push_i64(v),
+        .Real(v) => {
+            if std.f64.is_nan(v) || std.f64.is_infinite(v) {
+                out.push_str("null")
+            } else {
+                out.push_str("$v")
+            }
+        },
+        .Text(bs) => {
+            let s = std.text.from_utf8_lossy(bs.view_of())
+            w2_push_json_str(mut out, s)
+        },
+        .Blob(bs) => {
+            w2_push_blob_hex_json(mut out, bs.view_of())
+        },
+    }
+}
+
+priv fn w2_row_text(rs: bsqlite.RowSet, row_idx: u64, col_idx: u64) -> str {
+    match rs.rows[row_idx].vals[col_idx] {
+        .Text(bs) => std.text.from_utf8_lossy(bs.view_of()),
+        .Int(v) => "$v",
+        .Real(v) => "$v",
+        .Null => "",
+        .Blob(_) => "<blob>",
+    }
+}
+
+priv fn w2_query_i64(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } {
+    let res = try db.query(sql)
+    match move res {
+        .Err(_) => 0i64,
+        .Ok(rs) => {
+            if rs.rows.len() == 0u64 || rs.rows[0u64].vals.len() == 0u64 {
+                return 0i64
+            }
+            match rs.rows[0u64].vals[0u64] {
+                .Int(v) => v,
+                _ => 0i64,
+            }
+        },
+    }
+}
+
+priv fn w2_sha256_text(s: str) -> str {
+    let bs: [u8] = s
+    sha256_hex(bs)
+}
+
+priv fn w2_capitalize_first(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let first: u8 = bs[0u64]
+    if first >= 97u8 && first <= 122u8 {
+        out.push_byte(first - 32u8)
+    } else {
+        out.push_byte(first)
+    }
+    for i in 1u64..n {
+        out.push_byte(bs[i])
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+priv fn w2_is_secret_line(line: str) -> bool {
+    let up: str = std.text.ascii_upper_str(line)
+    up.contains("API-KEY")
+        || up.contains("API_KEY")
+        || up.contains("APIKEY")
+        || up.contains("PASSWORD")
+        || up.contains("PASSWD")
+        || up.contains("SECRET")
+        || up.contains("SK_LIVE_")
+        || up.contains("SK_TEST_")
+        || up.contains("PRIVATE-KEY")
+        || up.contains("PRIVATE_KEY")
+        || up.contains("TOKEN")
+        || up.contains("-DDB.PASSWORD=")
+}
+
+priv fn w2_redact_line_if_secret(line: str) -> (str, bool) {
+    if !w2_is_secret_line(line) {
+        return (line.clone(), false)
+    }
+    let bs: [u8] = line
+    let n: u64 = bs.len()
+    let colon_pos: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == 58u8 {
+            colon_pos = i
+            break
+        }
+        i += 1u64
+    }
+    if colon_pos < n {
+        let prefix: str = w2_slice_owned(line, 0u64, colon_pos + 1u64)
+        let raw_val: str = w2_slice_owned(line, colon_pos + 1u64, n).trim()
+        let (sentinel, _, _) = redact_secret_json(raw_val)
+        return ("$prefix $sentinel", true)
+    }
+    let (sentinel, _, _) = redact_secret_json(line)
+    (sentinel, true)
+}
+
+priv fn w2_count_plaintext_secret_leaks(payload: str) -> u64 {
+    let leaks: u64 = 0u64
+    if payload.contains("demo_secret_token_") { leaks += 1u64 }
+    if payload.contains("SuperSecretDbPassword") { leaks += 1u64 }
+    if payload.contains("JvmPropSecret") { leaks += 1u64 }
+    if payload.contains("-Ddb.password=") { leaks += 1u64 }
+    leaks
+}
+
+priv fn w2_looks_like_sql(s: str) -> bool {
+    let up: str = std.text.ascii_upper_str(s)
+    (up.contains("SELECT ") && up.contains(" FROM "))
+        || up.contains("INSERT INTO ")
+        || (up.contains("UPDATE ") && up.contains(" SET "))
+        || up.contains("DELETE FROM ")
+}
+
+priv fn w2_contains_whole_ident(haystack: str, tok: str) -> bool {
+    let hbs: [u8] = haystack
+    let hn: u64 = hbs.len()
+    let tn: u64 = tok.len()
+    if tn == 0u64 || hn < tn {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < hn {
+        if w2_is_ident_start(hbs[i]) {
+            let start: u64 = i
+            i += 1u64
+            while i < hn && w2_is_ident_char(hbs[i]) {
+                i += 1u64
+            }
+            if i - start == tn {
+                let word: str = w2_slice_owned(haystack, start, i)
+                if word == tok {
+                    return true
+                }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn w2_replace_whole_ident(haystack: str, from_tok: str, to_tok: str) -> (str, u64) {
+    let hbs: [u8] = haystack
+    let hn: u64 = hbs.len()
+    let tn: u64 = from_tok.len()
+    if tn == 0u64 || hn < tn {
+        return (haystack.clone(), 0u64)
+    }
+    let out = std.bytes.Bytes.with_capacity(hn + 32u64)
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < hn {
+        if w2_is_ident_start(hbs[i]) {
+            let start: u64 = i
+            i += 1u64
+            while i < hn && w2_is_ident_char(hbs[i]) {
+                i += 1u64
+            }
+            if i - start == tn && w2_slice_owned(haystack, start, i) == from_tok {
+                out.push_str(to_tok)
+                count += 1u64
+            } else {
+                for k in start..i {
+                    out.push_byte(hbs[k])
+                }
+            }
+        } else {
+            out.push_byte(hbs[i])
+            i += 1u64
+        }
+    }
+    let res = out.to_str() catch { _ => haystack.clone() }
+    (res, count)
+}
+
+priv fn w2_split_lines(s: str) -> Vec<str> {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let lines: Vec<str> = Vec.with_capacity<str>(32u64)
+    let pos: u64 = 0u64
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && bs[pos] != 10u8 {
+            pos += 1u64
+        }
+        let end: u64 = pos
+        if pos < n && bs[pos] == 10u8 {
+            pos += 1u64
+        }
+        if end > start && bs[end - 1u64] == 13u8 {
+            end -= 1u64
+        }
+        lines.push(w2_slice_owned(s, start, end))
+    }
+    lines
+}
+
+priv fn w2_normalize_target_name(hint: str) -> str {
+    if hint.starts_with("db://") {
+        let tail: view str = hint[5u64..hint.len()]
+        return tail.to_owned()
+    }
+    if hint.starts_with("kafka://") {
+        let bs: [u8] = hint
+        let last_slash: u64 = 0u64
+        for i in 0u64..bs.len() {
+            if bs[i] == 47u8 {
+                last_slash = i
+            }
+        }
+        if last_slash + 1u64 < bs.len() {
+            let tail: view str = hint[(last_slash + 1u64)..bs.len()]
+            return tail.to_owned()
+        }
+    }
+    hint.clone()
+}
+
+priv fn w2_extract_table_annotation_name(anns: str) -> Option<str> {
+    let tpos_opt: Option<u64> = try { .Some(anns.find("@Table")?) } catch { _ => .None }
+    let .Some(tpos) = tpos_opt else {
+        return .None
+    }
+    let tail: str = w2_slice_owned(anns, tpos, anns.len())
+    let bs: [u8] = tail
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    // Advance to '('
+    while i < n && bs[i] != 40u8 {
+        i += 1u64
+    }
+    if i >= n {
+        return .None
+    }
+    // Find first quoted string inside @Table(...) (handles both @Table(name = "orders") and @Table("orders"))
+    let q_start: u64 = n
+    let k: u64 = i + 1u64
+    while k < n && bs[k] != 41u8 {
+        if bs[k] == 34u8 {
+            q_start = k + 1u64
+            break
+        }
+        k += 1u64
+    }
+    if q_start >= n {
+        return .None
+    }
+    let q_end: u64 = q_start
+    while q_end < n && bs[q_end] != 34u8 {
+        q_end += 1u64
+    }
+    if q_end > q_start {
+        return .Some(w2_slice_owned(tail, q_start, q_end))
+    }
+    .None
+}
+
+priv fn w2_intern_graph_node(
+    mut g: graph.DiGraph<str, u64>,
+    mut node_ids: Map<str, graph.NodeId>,
+    mut id_to_label: Vec<str>,
+    label: str,
+) -> graph.NodeId {
+    let existing: Option<graph.NodeId> = node_ids.get_cloned_str(label)
+    if existing is .Some(id) {
+        return id
+    }
+    let id: graph.NodeId = try {
+        g.add_node(label.clone())?
+    } catch {
+        _ => graph.NodeId.from_u32(0u32),
+    }
+    node_ids.insert(label.clone(), id)
+    id_to_label.push(label.clone())
+    id
+}
+
+priv fn w2_add_weighted_edge(
+    mut g: graph.DiGraph<str, u64>,
+    from: graph.NodeId,
+    to: graph.NodeId,
+    tx_bug: u64,
+) {
+    let existing_opt: Option<graph.EdgeId> = g.find_edge(from, to)
+    match existing_opt {
+        .Some(eid) => {
+            if tx_bug == 1u64 {
+                let _ = try {
+                    g.set_edge_weight(eid, 1u64)?
+                } catch {
+                    _ => 0u64,
+                }
+            }
+        },
+        .None => {
+            let _ = try {
+                g.add_edge(from, to, tx_bug)?
+            } catch {
+                _ => graph.EdgeId.from_u32(0u32),
+            }
+        },
+    }
+}
+
+priv fn w2_run_cmd(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => output,
+        _ => ?,
+    }
+}
+
+priv fn w2_exit_is_zero(status: std.sys.Exit) -> bool {
+    match status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        std.sys.Exit.Signal { .. } => false,
+        std.sys.Exit.Unknown => false,
+    }
+}
+
+priv fn w2_exit_code_i64(status: std.sys.Exit) -> i64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => 0i64 - number.to_i64(),
+        std.sys.Exit.Unknown => -1i64,
+    }
+}
+
+// ============================================================================
+// PoC-27: Real OpenJDK 23 Corpus Benchmark & Honest Unresolved Breakdown
+// ============================================================================
+
+pub fn run_poc27_real_jdk_corpus(jdk_root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let empty_forks: Map<str, str> = Map.new<str, str>()
+    let t0: u64 = std.sys.Clock.now()
+    let idx: JavaIndex = index_java_workspace(jdk_root, "untrusted", empty_forks)?
+    let t1: u64 = std.sys.Clock.now()
+
+    let elapsed_ns: u64 = if t1 > t0 { t1 - t0 } else { 1u64 }
+    let elapsed_us: u64 = elapsed_ns / 1000u64
+    let elapsed_ms: f64 = elapsed_ns.to_f64() / 1_000_000.0
+    let loc_per_sec: u64 = ((idx.lines_scanned.to_f64() * 1_000_000_000.0) / elapsed_ns.to_f64()).to_u64()
+
+    let by_kind: Map<str, u64> = Map.new<str, u64>()
+    let kind_order: Vec<str> = Vec.with_capacity<str>(8u64)
+    let unbalanced_samples_uri: Vec<str> = Vec.with_capacity<str>(10u64)
+    let unbalanced_samples_expr: Vec<str> = Vec.with_capacity<str>(10u64)
+
+    for i in 0u64..idx.unresolved.len() {
+        let k: str = idx.unresolved[i].kind.clone()
+        let prev_opt: Option<u64> = by_kind.get_cloned_str(k)
+        match prev_opt {
+            .Some(cnt) => {
+                by_kind.insert(k.clone(), cnt + 1u64)
+            },
+            .None => {
+                by_kind.insert(k.clone(), 1u64)
+                kind_order.push(k.clone())
+            },
+        }
+        if k == "unbalanced_braces" && unbalanced_samples_uri.len() < 10u64 {
+            unbalanced_samples_uri.push(idx.unresolved[i].uri.clone())
+            unbalanced_samples_expr.push(idx.unresolved[i].raw_expr.clone())
+        }
+    }
+
+    let unbalanced_count: u64 = by_kind.get_cloned_str("unbalanced_braces") ?? 0u64
+    let unbalanced_pct: f64 = if idx.files_scanned > 0u64 {
+        (unbalanced_count.to_f64() * 100.0) / idx.files_scanned.to_f64()
+    } else {
+        0.0
+    }
+
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"poc_id\":\"PoC-27\",\"jdk_root\":")
+    w2_push_json_str(mut out, jdk_root)
+    out.push_str(",\"trust_state\":")
+    w2_push_json_str(mut out, idx.trust_state)
+    out.push_str(",\"processes_spawned\":")
+    out.push_u64(idx.processes_spawned)
+    out.push_str(",\"files_scanned\":")
+    out.push_u64(idx.files_scanned)
+    out.push_str(",\"lines_scanned\":")
+    out.push_u64(idx.lines_scanned)
+    out.push_str(",\"elapsed_ms\":$elapsed_ms,\"elapsed_us\":")
+    out.push_u64(elapsed_us)
+    out.push_str(",\"loc_per_sec\":")
+    out.push_u64(loc_per_sec)
+    out.push_str(",\"symbols\":")
+    out.push_u64(idx.symbols.len())
+    out.push_str(",\"endpoints\":")
+    out.push_u64(idx.endpoints.len())
+    out.push_str(",\"calls\":")
+    out.push_u64(idx.calls.len())
+    out.push_str(",\"io_ops\":")
+    out.push_u64(idx.io_ops.len())
+    out.push_str(",\"configs\":")
+    out.push_u64(idx.configs.len())
+    out.push_str(",\"unresolved_total\":")
+    out.push_u64(idx.unresolved.len())
+    out.push_str(",\"unresolved_by_kind\":{")
+    for ki in 0u64..kind_order.len() {
+        if ki > 0u64 { out.push_byte(44u8) }
+        let kname: str = kind_order[ki].clone()
+        let cnt: u64 = by_kind.get_cloned_str(kname) ?? 0u64
+        w2_push_json_str(mut out, kname)
+        out.push_byte(58u8)
+        out.push_u64(cnt)
+    }
+    out.push_str("},\"unbalanced_braces_count\":")
+    out.push_u64(unbalanced_count)
+    out.push_str(",\"unbalanced_braces_file_pct\":$unbalanced_pct,\"unbalanced_braces_samples\":[")
+    for si in 0u64..unbalanced_samples_uri.len() {
+        if si > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"uri\":")
+        w2_push_json_str(mut out, unbalanced_samples_uri[si])
+        out.push_str(",\"raw_expr\":")
+        w2_push_json_str(mut out, unbalanced_samples_expr[si])
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// PoC-28: Hardened Editor-DBMS (All 6 Wave-1 Fixes)
+// ============================================================================
+
+pub fn open_hardened_dbms(idx: JavaIndex) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    errdefer bsqlite.Database.close(move db)
+
+    let _ = db.exec("CREATE TABLE java_symbols(uri TEXT, pkg TEXT, class_name TEXT, symbol_name TEXT, symbol_key TEXT, kind TEXT, line INT, annotations TEXT, signature TEXT, confidence TEXT)")?
+    let _ = db.exec("CREATE TABLE java_endpoints(route TEXT, http_method TEXT, class_name TEXT, handler_name TEXT, handler_key TEXT, file TEXT, line INT)")?
+    let _ = db.exec("CREATE TABLE java_calls(caller_key TEXT, callee_key TEXT, line INT, in_tx INT, self_invocation_tx_bug INT)")?
+    let _ = db.exec("CREATE TABLE java_call_closure(src_key TEXT, dst_key TEXT, depth INT, via_tx_bug INT)")?
+    let _ = db.exec("CREATE TABLE java_io_ops(fn_key TEXT, kind TEXT, raw_expr TEXT, target_uri_hint TEXT, target_name TEXT, resolution_status TEXT, file TEXT, line INT)")?
+    let _ = db.exec("CREATE TABLE java_config(key TEXT, source TEXT, entry_kind TEXT, secret INT, value_or_redacted TEXT, fingerprint_sha256 TEXT, byte_length INT)")?
+    let _ = db.exec("CREATE TABLE java_unresolved(uri TEXT, kind TEXT, raw_expr TEXT, impact TEXT)")?
+    let _ = db.exec("CREATE TABLE pg_tables(uri TEXT, schema_name TEXT, table_name TEXT, row_estimate INT, has_pk INT)")?
+    let _ = db.exec("CREATE TABLE pg_columns(table_name TEXT, col_name TEXT, col_type TEXT, nullable INT)")?
+    let _ = db.exec("CREATE TABLE kafka_topics(uri TEXT, topic_name TEXT, partitions INT, consumer_lag INT)")?
+
+    // Build ORM @Entity/@Table(name = "...") alias map and short_method -> Class.Method map
+    let entity_table_map: Map<str, str> = Map.new<str, str>()
+    let short_to_full: Map<str, str> = Map.new<str, str>()
+    for i in 0u64..idx.symbols.len() {
+        let skind: str = idx.symbols[i].kind.clone()
+        if skind == "class" {
+            let anns: str = idx.symbols[i].annotations.clone()
+            let tbl_opt: Option<str> = w2_extract_table_annotation_name(anns)
+            if tbl_opt is .Some(tbl_name) {
+                entity_table_map.insert(idx.symbols[i].class_name.clone(), tbl_name)
+            }
+        } else if skind == "method" {
+            let mname: str = idx.symbols[i].name.clone()
+            if !short_to_full.contains(mname) {
+                let cls: str = idx.symbols[i].class_name.clone()
+                short_to_full.insert(mname.clone(), "$cls.$mname")
+            }
+        }
+    }
+
+    let _ = db.exec("BEGIN")?
+
+    // Seed sibling PostgreSQL Inspector tables
+    let _ = db.exec("INSERT INTO pg_tables VALUES ('pg://local/orders/public.orders', 'public', 'orders', 1482000, 1)")?
+    let _ = db.exec("INSERT INTO pg_columns VALUES ('orders', 'id', 'uuid', 0)")?
+    let _ = db.exec("INSERT INTO pg_columns VALUES ('orders', 'total', 'numeric(20,6)', 0)")?
+    let _ = db.exec("INSERT INTO pg_columns VALUES ('orders', 'status', 'text', 0)")?
+
+    // Seed sibling Kafka Inspector topics
+    let _ = db.exec("INSERT INTO kafka_topics VALUES ('kafka://local/orders.created', 'orders.created', 12, 0)")?
+    let _ = db.exec("INSERT INTO kafka_topics VALUES ('kafka://local/orders.retry', 'orders.retry', 6, 47)")?
+
+    // Seed java_symbols
+    for i in 0u64..idx.symbols.len() {
+        let u = sql_escape(idx.symbols[i].uri)
+        let p = sql_escape(idx.symbols[i].pkg)
+        let c = sql_escape(idx.symbols[i].class_name)
+        let n = sql_escape(idx.symbols[i].name)
+        let sk = if idx.symbols[i].class_name.is_empty() || idx.symbols[i].kind == "class" { n.clone() } else { "$c.$n" }
+        let k = sql_escape(idx.symbols[i].kind)
+        let ln = idx.symbols[i].line
+        let a = sql_escape(idx.symbols[i].annotations)
+        let sig = sql_escape(idx.symbols[i].signature)
+        let conf = sql_escape(idx.symbols[i].confidence)
+        let _ = db.exec("INSERT INTO java_symbols VALUES ('$u', '$p', '$c', '$n', '$sk', '$k', $ln, '$a', '$sig', '$conf')")?
+    }
+
+    // Build pure-Blood graph.DiGraph for transitive call closure
+    let g: graph.DiGraph<str, u64> = graph.DiGraph.new<str, u64>()
+    let node_ids: Map<str, graph.NodeId> = Map.new<str, graph.NodeId>()
+    let id_to_label: Vec<str> = Vec.with_capacity<str>(64u64)
+
+    // Seed java_endpoints
+    for i in 0u64..idx.endpoints.len() {
+        let route = sql_escape(idx.endpoints[i].route)
+        let method = sql_escape(idx.endpoints[i].http_method)
+        let cls = sql_escape(idx.endpoints[i].class_name)
+        let handler = sql_escape(idx.endpoints[i].handler)
+        let raw_hkey = "${idx.endpoints[i].class_name}.${idx.endpoints[i].handler}"
+        let hkey = sql_escape(raw_hkey)
+        let file = sql_escape(idx.endpoints[i].file)
+        let ln = idx.endpoints[i].line
+        let _ = db.exec("INSERT INTO java_endpoints VALUES ('$route', '$method', '$cls', '$handler', '$hkey', '$file', $ln)")?
+        let _ = w2_intern_graph_node(mut g, mut node_ids, mut id_to_label, raw_hkey)
+    }
+
+    // Seed java_calls and wire DiGraph edges
+    for i in 0u64..idx.calls.len() {
+        let raw_caller = "${idx.calls[i].caller_class}.${idx.calls[i].caller_fn}"
+        let raw_callee_in: str = idx.calls[i].callee_name.clone()
+        let raw_callee: str = if raw_callee_in.contains(".") {
+            raw_callee_in
+        } else {
+            match short_to_full.get_cloned_str(raw_callee_in) {
+                .Some(full) => full,
+                .None => raw_callee_in,
+            }
+        }
+        let caller_esc = sql_escape(raw_caller)
+        let callee_esc = sql_escape(raw_callee)
+        let ln = idx.calls[i].line
+        let in_tx = w2_bool_int(idx.calls[i].in_tx)
+        let tx_bug = w2_bool_int(idx.calls[i].self_invocation_tx_bug)
+        let _ = db.exec("INSERT INTO java_calls VALUES ('$caller_esc', '$callee_esc', $ln, $in_tx, $tx_bug)")?
+
+        let u_id = w2_intern_graph_node(mut g, mut node_ids, mut id_to_label, raw_caller)
+        let v_id = w2_intern_graph_node(mut g, mut node_ids, mut id_to_label, raw_callee)
+        w2_add_weighted_edge(mut g, u_id, v_id, tx_bug)
+    }
+
+    // Seed java_io_ops with ORM @Entity/@Table alias resolution
+    for i in 0u64..idx.io_ops.len() {
+        let raw_fn = idx.io_ops[i].fn_name.clone()
+        let fn_esc = sql_escape(raw_fn)
+        let kind = sql_escape(idx.io_ops[i].kind)
+        let raw_expr = sql_escape(idx.io_ops[i].raw_expr)
+        let hint = sql_escape(idx.io_ops[i].target_hint)
+        let norm_name: str = w2_normalize_target_name(idx.io_ops[i].target_hint)
+        let resolved_name: str = match entity_table_map.get_cloned_str(norm_name) {
+            .Some(tbl) => tbl,
+            .None => norm_name,
+        }
+        let tname_esc = sql_escape(resolved_name)
+        let status = sql_escape(idx.io_ops[i].resolution_status)
+        let file = sql_escape(idx.io_ops[i].file)
+        let ln = idx.io_ops[i].line
+        let _ = db.exec("INSERT INTO java_io_ops VALUES ('$fn_esc', '$kind', '$raw_expr', '$hint', '$tname_esc', '$status', '$file', $ln)")?
+        let _ = w2_intern_graph_node(mut g, mut node_ids, mut id_to_label, raw_fn)
+    }
+
+    // Precompute transitive java_call_closure using graph.DiGraph bfs_tree from every node
+    let n_nodes: u64 = g.node_count()
+    for si in 0u64..n_nodes {
+        let src_id: graph.NodeId = graph.NodeId.from_u32(si.to_u32())
+        let src_key: str = sql_escape(id_to_label[si])
+        // Depth 0 self-reachability so direct endpoint IO ops join cleanly
+        let _ = db.exec("INSERT INTO java_call_closure VALUES ('$src_key', '$src_key', 0, 0)")?
+
+        let out_deg: u64 = try { g.out_degree(src_id)? } catch { _ => 0u64 }
+        if out_deg == 0u64 {
+            continue
+        }
+
+        let bfs_tree_res: Result<graph.BfsTree, graph.Error> = try g.bfs_tree(src_id)
+        let reached_res: Result<Vec<graph.NodeId>, graph.Error> = try g.bfs(src_id)
+        if bfs_tree_res is .Ok(tree) {
+            if reached_res is .Ok(reached) {
+                for ri in 0u64..reached.len() {
+                    let dst_id: graph.NodeId = reached[ri]
+                    let di: u64 = dst_id.index()
+                    if di == si {
+                        continue
+                    }
+                    let dist: u64 = tree.distance(dst_id) ?? 0u64
+                    if dist == 0u64 {
+                        continue
+                    }
+                    let via_tx_bug: u64 = 0u64
+                    let path_opt: Option<Vec<graph.NodeId>> = tree.path_to(dst_id)
+                    if path_opt is .Some(pnodes) {
+                        let plen: u64 = pnodes.len()
+                        if plen >= 2u64 {
+                            for pi in 0u64..(plen - 1u64) {
+                                let eid_opt: Option<graph.EdgeId> = g.find_edge(pnodes[pi], pnodes[pi + 1u64])
+                                if eid_opt is .Some(eid) {
+                                    let w_opt: Option<view u64> = g.edge_weight(eid)
+                                    if w_opt is .Some(w) {
+                                        if w.to_owned() == 1u64 {
+                                            via_tx_bug = 1u64
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let dst_key: str = sql_escape(id_to_label[di])
+                    let _ = db.exec("INSERT INTO java_call_closure VALUES ('$src_key', '$dst_key', $dist, $via_tx_bug)")?
+                }
+            }
+        }
+    }
+
+    // Seed java_config distinguishing "definition" (YAML/properties) vs "reference" (@Value in .java)
+    for i in 0u64..idx.configs.len() {
+        let key = sql_escape(idx.configs[i].key)
+        let raw_src = idx.configs[i].source.clone()
+        let src = sql_escape(raw_src)
+        let entry_kind: str = if raw_src.ends_with(".java") { "reference" } else { "definition" }
+        let sec = w2_bool_int(idx.configs[i].secret)
+        let val = sql_escape(idx.configs[i].value_or_redacted)
+        let fp = sql_escape(idx.configs[i].fingerprint_sha256)
+        let blen = idx.configs[i].byte_length
+        let _ = db.exec("INSERT INTO java_config VALUES ('$key', '$src', '$entry_kind', $sec, '$val', '$fp', $blen)")?
+    }
+
+    // Seed java_unresolved
+    for i in 0u64..idx.unresolved.len() {
+        let u = sql_escape(idx.unresolved[i].uri)
+        let k = sql_escape(idx.unresolved[i].kind)
+        let raw = sql_escape(idx.unresolved[i].raw_expr)
+        let imp = sql_escape(idx.unresolved[i].impact)
+        let _ = db.exec("INSERT INTO java_unresolved VALUES ('$u', '$k', '$raw', '$imp')")?
+    }
+
+    let _ = db.exec("COMMIT")?
+    db
+}
+
+pub fn hardened_safe_delete_check(mut db: bsqlite.Database, target_fn: str) -> str needs { std.sys.Fs } {
+    let esc: str = sql_escape(target_fn)
+    let direct_refs: i64 = w2_query_i64(
+        mut db,
+        "SELECT count(*) FROM java_calls WHERE callee_key = '$esc' OR callee_key LIKE '%.$esc'",
+    )
+    let transitive_callers: i64 = w2_query_i64(
+        mut db,
+        "SELECT count(*) FROM java_call_closure WHERE depth > 0 AND (dst_key = '$esc' OR dst_key LIKE '%.$esc')",
+    )
+
+    let unres_res = try db.query("SELECT uri, kind, impact FROM java_unresolved ORDER BY uri, kind")
+    let out = std.bytes.Bytes.with_capacity(512u64)
+
+    let unresolved_count: u64 = 0u64
+    let items_buf = std.bytes.Bytes.with_capacity(512u64)
+    items_buf.push_byte(91u8)
+    let item_written: u64 = 0u64
+
+    // Include live call references as blocking items if present
+    if direct_refs > 0i64 {
+        let call_res = try db.query("SELECT caller_key, callee_key, line FROM java_calls WHERE callee_key = '$esc' OR callee_key LIKE '%.$esc' ORDER BY line")
+        match move call_res {
+            .Ok(crs) => {
+                for r in 0u64..crs.rows.len() {
+                    if item_written > 0u64 { items_buf.push_byte(44u8) }
+                    let ckey = w2_row_text(crs, r, 0u64)
+                    let cline = w2_row_text(crs, r, 2u64)
+                    items_buf.push_str("{\"uri\":")
+                    w2_push_json_str(mut items_buf, "$ckey:$cline")
+                    items_buf.push_str(",\"kind\":\"live_call_reference\",\"impact\":\"caller_invokes_target_directly\"}")
+                    item_written += 1u64
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+
+    // Include all unresolved dynamic hazards with exact uri, kind, impact
+    match move unres_res {
+        .Ok(urs) => {
+            unresolved_count = urs.rows.len()
+            for r in 0u64..urs.rows.len() {
+                if item_written > 0u64 { items_buf.push_byte(44u8) }
+                items_buf.push_str("{\"uri\":")
+                w2_push_val_json(mut items_buf, urs, r, 0u64)
+                items_buf.push_str(",\"kind\":")
+                w2_push_val_json(mut items_buf, urs, r, 1u64)
+                items_buf.push_str(",\"impact\":")
+                w2_push_val_json(mut items_buf, urs, r, 2u64)
+                items_buf.push_byte(125u8)
+                item_written += 1u64
+            }
+        },
+        .Err(_) => {},
+    }
+    items_buf.push_byte(93u8)
+    let blocking_items_json: str = std.text.from_utf8_lossy(items_buf.view_of())
+
+    let allowed: bool = direct_refs == 0i64 && transitive_callers == 0i64 && unresolved_count == 0u64
+    let reason: str = if direct_refs > 0i64 || transitive_callers > 0i64 {
+        "live_call_references_exist"
+    } else if unresolved_count > 0u64 {
+        "unresolved_references_block_safe_delete"
+    } else {
+        "verified_zero_refs_and_zero_unresolved"
+    }
+
+    out.push_str("{\"allowed\":$allowed,\"target\":")
+    w2_push_json_str(mut out, target_fn)
+    out.push_str(",\"reason\":")
+    w2_push_json_str(mut out, reason)
+    out.push_str(",\"direct_refs\":")
+    out.push_i64(direct_refs)
+    out.push_str(",\"transitive_callers\":")
+    out.push_i64(transitive_callers)
+    out.push_str(",\"unresolved_count\":")
+    out.push_u64(unresolved_count)
+    out.push_str(",\"blocking_items\":")
+    out.push_str(blocking_items_json)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// Lexer-Aware Java & YAML Renamer + Field Reference Scanner
+// ============================================================================
+
+priv struct W2RenameWarning {
+    kind: str
+    path: str
+    line: u64
+    message: str
+}
+
+priv struct W2DiffHunk {
+    line: u64
+    before_line: str
+    after_line: str
+    redacted: bool
+}
+
+priv struct W2LexRenameOutcome {
+    new_text: str
+    replacements: u64
+    skipped_in_comments: u64
+    skipped_in_sql: u64
+    warnings: Vec<W2RenameWarning>
+}
+
+priv struct W2FieldRef {
+    file: str
+    line: u64
+    col: u64
+    category: str
+    snippet: str
+}
+
+// Java lexer state machine:
+// state 0 = Code, 1 = LineComment, 2 = BlockComment, 3 = StringLit, 4 = CharLit, 5 = TextBlock
+priv fn w2_lex_java_rename(
+    path: str,
+    src: str,
+    from_tok: str,
+    to_tok: str,
+    allow_sql_col_rename: bool,
+) -> W2LexRenameOutcome {
+    let bs: [u8] = src
+    let n: u64 = bs.len()
+    let tn: u64 = from_tok.len()
+    let out = std.bytes.Bytes.with_capacity(n + 64u64)
+    let warnings: Vec<W2RenameWarning> = Vec.with_capacity<W2RenameWarning>(4u64)
+    let replacements: u64 = 0u64
+    let skipped_comments: u64 = 0u64
+    let skipped_sql: u64 = 0u64
+    let has_lombok: bool = src.contains("@Data") || src.contains("@Builder")
+        || src.contains("@Getter") || src.contains("@Setter")
+
+    let line_num: u64 = 1u64
+    let i: u64 = 0u64
+
+    while i < n {
+        let ch: u8 = bs[i]
+
+        // Line comment: // ... \n
+        if ch == 47u8 && i + 1u64 < n && bs[i + 1u64] == 47u8 {
+            let start: u64 = i
+            i += 2u64
+            while i < n && bs[i] != 10u8 {
+                i += 1u64
+            }
+            let ctxt: str = w2_slice_owned(src, start, i)
+            if w2_contains_whole_ident(ctxt, from_tok) {
+                skipped_comments += 1u64
+            }
+            for k in start..i {
+                out.push_byte(bs[k])
+            }
+            continue
+        }
+
+        // Block comment: /* ... */
+        if ch == 47u8 && i + 1u64 < n && bs[i + 1u64] == 42u8 {
+            let start: u64 = i
+            i += 2u64
+            while i < n {
+                if bs[i] == 10u8 {
+                    line_num += 1u64
+                }
+                if bs[i] == 42u8 && i + 1u64 < n && bs[i + 1u64] == 47u8 {
+                    i += 2u64
+                    break
+                }
+                i += 1u64
+            }
+            let ctxt: str = w2_slice_owned(src, start, i)
+            if w2_contains_whole_ident(ctxt, from_tok) {
+                skipped_comments += 1u64
+            }
+            for k in start..i {
+                out.push_byte(bs[k])
+            }
+            continue
+        }
+
+        // Text block: """ ... """
+        if ch == 34u8 && i + 2u64 < n && bs[i + 1u64] == 34u8 && bs[i + 2u64] == 34u8 {
+            let start: u64 = i
+            let lit_line: u64 = line_num
+            i += 3u64
+            while i < n {
+                if bs[i] == 10u8 {
+                    line_num += 1u64
+                }
+                if bs[i] == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if bs[i] == 34u8 && i + 2u64 < n && bs[i + 1u64] == 34u8 && bs[i + 2u64] == 34u8 {
+                    i += 3u64
+                    break
+                }
+                i += 1u64
+            }
+            let raw_lit: str = w2_slice_owned(src, start, i)
+            if w2_looks_like_sql(raw_lit) && w2_contains_whole_ident(raw_lit, from_tok) {
+                if allow_sql_col_rename {
+                    let (mutated, cnt) = w2_replace_whole_ident(raw_lit, from_tok, to_tok)
+                    out.push_str(mutated)
+                    replacements += cnt
+                    warnings.push(W2RenameWarning {
+                        kind: "sql_column_renamed_migration_needed",
+                        path: path.clone(),
+                        line: lit_line,
+                        message: "Renamed SQL column '$from_tok' -> '$to_tok' inside text block; ensure DB schema migration is applied",
+                    })
+                } else {
+                    out.push_str(raw_lit)
+                    skipped_sql += 1u64
+                    warnings.push(W2RenameWarning {
+                        kind: "cross_schema_migration_required",
+                        path: path.clone(),
+                        line: lit_line,
+                        message: "SQL text block references column '$from_tok' — untouched while allow_sql_col_rename=false",
+                    })
+                }
+            } else {
+                for k in start..i {
+                    out.push_byte(bs[k])
+                }
+            }
+            continue
+        }
+
+        // Standard string literal: "..."
+        if ch == 34u8 {
+            let start: u64 = i
+            let lit_line: u64 = line_num
+            i += 1u64
+            while i < n {
+                if bs[i] == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if bs[i] == 34u8 {
+                    i += 1u64
+                    break
+                }
+                if bs[i] == 10u8 {
+                    line_num += 1u64
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            let raw_lit: str = w2_slice_owned(src, start, i)
+            if w2_looks_like_sql(raw_lit) && w2_contains_whole_ident(raw_lit, from_tok) {
+                if allow_sql_col_rename {
+                    let (mutated, cnt) = w2_replace_whole_ident(raw_lit, from_tok, to_tok)
+                    out.push_str(mutated)
+                    replacements += cnt
+                    warnings.push(W2RenameWarning {
+                        kind: "sql_column_renamed_migration_needed",
+                        path: path.clone(),
+                        line: lit_line,
+                        message: "Renamed SQL column '$from_tok' -> '$to_tok' inside SQL literal; DB schema migration required",
+                    })
+                } else {
+                    out.push_str(raw_lit)
+                    skipped_sql += 1u64
+                    warnings.push(W2RenameWarning {
+                        kind: "cross_schema_migration_required",
+                        path: path.clone(),
+                        line: lit_line,
+                        message: "SQL literal references column '$from_tok' — untouched while allow_sql_col_rename=false; explicit DB migration required",
+                    })
+                }
+            } else {
+                for k in start..i {
+                    out.push_byte(bs[k])
+                }
+            }
+            continue
+        }
+
+        // Char literal: '...'
+        if ch == 39u8 {
+            let start: u64 = i
+            i += 1u64
+            while i < n {
+                if bs[i] == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if bs[i] == 39u8 {
+                    i += 1u64
+                    break
+                }
+                if bs[i] == 10u8 {
+                    line_num += 1u64
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            for k in start..i {
+                out.push_byte(bs[k])
+            }
+            continue
+        }
+
+        // Code identifier
+        if w2_is_ident_start(ch) {
+            let start: u64 = i
+            i += 1u64
+            while i < n && w2_is_ident_char(bs[i]) {
+                i += 1u64
+            }
+            if i - start == tn && w2_slice_owned(src, start, i) == from_tok {
+                out.push_str(to_tok)
+                replacements += 1u64
+            } else {
+                for k in start..i {
+                    out.push_byte(bs[k])
+                }
+            }
+            continue
+        }
+
+        if ch == 10u8 {
+            line_num += 1u64
+        }
+        out.push_byte(ch)
+        i += 1u64
+    }
+
+    if has_lombok && replacements > 0u64 {
+        let cap_from: str = w2_capitalize_first(from_tok)
+        let cap_to: str = w2_capitalize_first(to_tok)
+        warnings.push(W2RenameWarning {
+            kind: "lombok_accessor_warning",
+            path: path.clone(),
+            line: 1u64,
+            message: "Lombok @Data/@Builder synthesizes get${cap_from}/set${cap_from} -> get${cap_to}/set${cap_to} at javac time; update generated accessor callers",
+        })
+    }
+
+    let new_text = out.to_str() catch { _ => src.clone() }
+    W2LexRenameOutcome {
+        new_text: new_text,
+        replacements: replacements,
+        skipped_in_comments: skipped_comments,
+        skipped_in_sql: skipped_sql,
+        warnings: warnings,
+    }
+}
+
+// YAML lexer renamer:
+// NEVER corrupts YAML keys (e.g. `total-field` stays `total-field`), comments, or secret lines.
+// Only renames exact value token matching `from_tok` on non-secret lines.
+priv fn w2_lex_yaml_rename(
+    path: str,
+    src: str,
+    from_tok: str,
+    to_tok: str,
+) -> W2LexRenameOutcome {
+    let lines: Vec<str> = w2_split_lines(src)
+    let out = std.bytes.Bytes.with_capacity(src.len() + 32u64)
+    let warnings: Vec<W2RenameWarning> = Vec.with_capacity<W2RenameWarning>(2u64)
+    let replacements: u64 = 0u64
+    let skipped_comments: u64 = 0u64
+
+    for li in 0u64..lines.len() {
+        if li > 0u64 {
+            out.push_byte(10u8)
+        }
+        let line: str = lines[li].clone()
+        // Never touch secret lines
+        if w2_is_secret_line(line) {
+            out.push_str(line)
+            continue
+        }
+        let lbs: [u8] = line
+        let ln: u64 = lbs.len()
+        // Find comment '#' outside quotes and key-value ':'
+        let in_sq: bool = false
+        let in_dq: bool = false
+        let colon_pos: u64 = ln
+        let hash_pos: u64 = ln
+        let k: u64 = 0u64
+        while k < ln {
+            let b: u8 = lbs[k]
+            if b == 34u8 && !in_sq {
+                in_dq = !in_dq
+            } else if b == 39u8 && !in_dq {
+                in_sq = !in_sq
+            } else if !in_sq && !in_dq {
+                if b == 35u8 {
+                    hash_pos = k
+                    break
+                }
+                if b == 58u8 && colon_pos == ln && (k + 1u64 == ln || w2_is_ws(lbs[k + 1u64])) {
+                    colon_pos = k
+                }
+            }
+            k += 1u64
+        }
+        if hash_pos < ln {
+            let cmt: str = w2_slice_owned(line, hash_pos, ln)
+            if w2_contains_whole_ident(cmt, from_tok) {
+                skipped_comments += 1u64
+            }
+        }
+        if colon_pos < ln {
+            // Preserve key part verbatim (so `total-field:` is NEVER corrupted!)
+            let key_part: str = w2_slice_owned(line, 0u64, colon_pos + 1u64)
+            let val_raw: str = w2_slice_owned(line, colon_pos + 1u64, hash_pos)
+            let cmt_part: str = w2_slice_owned(line, hash_pos, ln)
+            let trimmed_val: str = val_raw.trim()
+            if trimmed_val == from_tok {
+                let (new_val, cnt) = w2_replace_whole_ident(val_raw, from_tok, to_tok)
+                out.push_str(key_part)
+                out.push_str(new_val)
+                out.push_str(cmt_part)
+                replacements += cnt
+            } else {
+                out.push_str(line)
+            }
+        } else {
+            out.push_str(line)
+        }
+    }
+
+    let bs_src: [u8] = src
+    if bs_src.len() > 0u64 && bs_src[bs_src.len() - 1u64] == 10u8 {
+        out.push_byte(10u8)
+    }
+
+    let new_text = out.to_str() catch { _ => src.clone() }
+    W2LexRenameOutcome {
+        new_text: new_text,
+        replacements: replacements,
+        skipped_in_comments: skipped_comments,
+        skipped_in_sql: 0u64,
+        warnings: warnings,
+    }
+}
+
+priv fn w2_compute_redacted_hunks(orig: str, staged: str) -> Vec<W2DiffHunk> {
+    let orig_lines: Vec<str> = w2_split_lines(orig)
+    let new_lines: Vec<str> = w2_split_lines(staged)
+    let max_len: u64 = if orig_lines.len() > new_lines.len() { orig_lines.len() } else { new_lines.len() }
+    let hunks: Vec<W2DiffHunk> = Vec.with_capacity<W2DiffHunk>(8u64)
+    for i in 0u64..max_len {
+        let before: str = if i < orig_lines.len() { orig_lines[i].clone() } else { "" }
+        let after: str = if i < new_lines.len() { new_lines[i].clone() } else { "" }
+        if before != after {
+            let (b_safe, b_red) = w2_redact_line_if_secret(before)
+            let (a_safe, a_red) = w2_redact_line_if_secret(after)
+            hunks.push(W2DiffHunk {
+                line: i + 1u64,
+                before_line: b_safe,
+                after_line: a_safe,
+                redacted: b_red || a_red,
+            })
+        }
+    }
+    hunks
+}
+
+pub fn hardened_mutate_rename_redacted(
+    paths: Vec<str>,
+    from_tok: str,
+    to_tok: str,
+    env: str,
+    allow_sql_col_rename: bool,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if env == "prod" {
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_str("{\"dry_run\":true,\"env\":\"prod\",\"blocked_by_policy\":true,\"block_reason\":\"prod_policy_blocked\",\"disk_bytes_written\":0,\"plaintext_secrets_in_response\":0,\"files\":[],\"warnings\":[]}")
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+
+    let files_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let all_warnings: Vec<W2RenameWarning> = Vec.with_capacity<W2RenameWarning>(8u64)
+    let total_hunks: u64 = 0u64
+    let total_replacements: u64 = 0u64
+
+    files_buf.push_byte(91u8)
+    for pi in 0u64..paths.len() {
+        if pi > 0u64 { files_buf.push_byte(44u8) }
+        let path: str = paths[pi].clone()
+        let disk_text: str = std.sys.Fs.read_text(path)?
+        let disk_sha: str = w2_sha256_text(disk_text)
+
+        let outcome: W2LexRenameOutcome = if path.ends_with(".yml") || path.ends_with(".yaml") {
+            w2_lex_yaml_rename(path, disk_text, from_tok, to_tok)
+        } else {
+            w2_lex_java_rename(path, disk_text, from_tok, to_tok, allow_sql_col_rename)
+        }
+
+        let hunks: Vec<W2DiffHunk> = w2_compute_redacted_hunks(disk_text, outcome.new_text)
+        total_hunks += hunks.len()
+        total_replacements += outcome.replacements
+
+        for wi in 0u64..outcome.warnings.len() {
+            all_warnings.push(W2RenameWarning {
+                kind: outcome.warnings[wi].kind.clone(),
+                path: outcome.warnings[wi].path.clone(),
+                line: outcome.warnings[wi].line,
+                message: outcome.warnings[wi].message.clone(),
+            })
+        }
+
+        files_buf.push_str("{\"path\":")
+        w2_push_json_str(mut files_buf, path)
+        files_buf.push_str(",\"expected_disk_sha256\":")
+        w2_push_json_str(mut files_buf, disk_sha)
+        files_buf.push_str(",\"replacements\":")
+        files_buf.push_u64(outcome.replacements)
+        files_buf.push_str(",\"skipped_in_comments\":")
+        files_buf.push_u64(outcome.skipped_in_comments)
+        files_buf.push_str(",\"skipped_in_sql\":")
+        files_buf.push_u64(outcome.skipped_in_sql)
+        files_buf.push_str(",\"hunks\":[")
+        for hi in 0u64..hunks.len() {
+            if hi > 0u64 { files_buf.push_byte(44u8) }
+            files_buf.push_str("{\"line\":")
+            files_buf.push_u64(hunks[hi].line)
+            files_buf.push_str(",\"before_line\":")
+            w2_push_json_str(mut files_buf, hunks[hi].before_line)
+            files_buf.push_str(",\"after_line\":")
+            w2_push_json_str(mut files_buf, hunks[hi].after_line)
+            let hred = hunks[hi].redacted
+            files_buf.push_str(",\"redacted\":$hred}")
+        }
+        files_buf.push_str("]}")
+    }
+    files_buf.push_byte(93u8)
+
+    let warn_buf = std.bytes.Bytes.with_capacity(512u64)
+    warn_buf.push_byte(91u8)
+    for wi in 0u64..all_warnings.len() {
+        if wi > 0u64 { warn_buf.push_byte(44u8) }
+        warn_buf.push_str("{\"kind\":")
+        w2_push_json_str(mut warn_buf, all_warnings[wi].kind)
+        warn_buf.push_str(",\"path\":")
+        w2_push_json_str(mut warn_buf, all_warnings[wi].path)
+        warn_buf.push_str(",\"line\":")
+        warn_buf.push_u64(all_warnings[wi].line)
+        warn_buf.push_str(",\"message\":")
+        w2_push_json_str(mut warn_buf, all_warnings[wi].message)
+        warn_buf.push_byte(125u8)
+    }
+    warn_buf.push_byte(93u8)
+
+    let files_json: str = std.text.from_utf8_lossy(files_buf.view_of())
+    let warnings_json: str = std.text.from_utf8_lossy(warn_buf.view_of())
+    let leak_count: u64 = w2_count_plaintext_secret_leaks(files_json) + w2_count_plaintext_secret_leaks(warnings_json)
+
+    let out = std.bytes.Bytes.with_capacity(files_json.len() + warnings_json.len() + 256u64)
+    out.push_str("{\"dry_run\":true,\"env\":")
+    w2_push_json_str(mut out, env)
+    out.push_str(",\"from_tok\":")
+    w2_push_json_str(mut out, from_tok)
+    out.push_str(",\"to_tok\":")
+    w2_push_json_str(mut out, to_tok)
+    out.push_str(",\"allow_sql_col_rename\":$allow_sql_col_rename,\"blocked_by_policy\":false,\"disk_bytes_written\":0,\"files_scanned\":")
+    out.push_u64(paths.len())
+    out.push_str(",\"total_replacements\":")
+    out.push_u64(total_replacements)
+    out.push_str(",\"total_hunks\":")
+    out.push_u64(total_hunks)
+    out.push_str(",\"plaintext_secrets_in_response\":")
+    out.push_u64(leak_count)
+    out.push_str(",\"warnings\":")
+    out.push_str(warnings_json)
+    out.push_str(",\"files\":")
+    out.push_str(files_json)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Lexer-based field/token reference scanner across Java and YAML files
+priv fn w2_scan_java_refs(mut refs: Vec<W2FieldRef>, path: str, src: str, token: str) {
+    let lines: Vec<str> = w2_split_lines(src)
+    let bs: [u8] = src
+    let n: u64 = bs.len()
+    let tn: u64 = token.len()
+    if tn == 0u64 {
+        return
+    }
+    let line_num: u64 = 1u64
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < n {
+        let ch: u8 = bs[i]
+
+        // Line comment
+        if ch == 47u8 && i + 1u64 < n && bs[i + 1u64] == 47u8 {
+            let start: u64 = i
+            let col: u64 = (i - line_start) + 1u64
+            i += 2u64
+            while i < n && bs[i] != 10u8 {
+                i += 1u64
+            }
+            let ctxt: str = w2_slice_owned(src, start, i)
+            if w2_contains_whole_ident(ctxt, token) {
+                let li: u64 = line_num - 1u64
+                let raw_line: str = if li < lines.len() { lines[li].trim() } else { "" }
+                let (safe_line, _) = w2_redact_line_if_secret(raw_line)
+                refs.push(W2FieldRef {
+                    file: path.clone(),
+                    line: line_num,
+                    col: col,
+                    category: "java_comment",
+                    snippet: safe_line,
+                })
+            }
+            continue
+        }
+
+        // Block comment
+        if ch == 47u8 && i + 1u64 < n && bs[i + 1u64] == 42u8 {
+            let start: u64 = i
+            let start_line: u64 = line_num
+            let col: u64 = (i - line_start) + 1u64
+            i += 2u64
+            while i < n {
+                if bs[i] == 10u8 {
+                    line_num += 1u64
+                    line_start = i + 1u64
+                }
+                if bs[i] == 42u8 && i + 1u64 < n && bs[i + 1u64] == 47u8 {
+                    i += 2u64
+                    break
+                }
+                i += 1u64
+            }
+            let ctxt: str = w2_slice_owned(src, start, i)
+            if w2_contains_whole_ident(ctxt, token) {
+                let li: u64 = start_line - 1u64
+                let raw_line: str = if li < lines.len() { lines[li].trim() } else { "" }
+                let (safe_line, _) = w2_redact_line_if_secret(raw_line)
+                refs.push(W2FieldRef {
+                    file: path.clone(),
+                    line: start_line,
+                    col: col,
+                    category: "java_comment",
+                    snippet: safe_line,
+                })
+            }
+            continue
+        }
+
+        // String literal (including text block)
+        if ch == 34u8 {
+            let start: u64 = i
+            let start_line: u64 = line_num
+            let col: u64 = (i - line_start) + 1u64
+            let is_tb: bool = i + 2u64 < n && bs[i + 1u64] == 34u8 && bs[i + 2u64] == 34u8
+            if is_tb {
+                i += 3u64
+                while i < n {
+                    if bs[i] == 10u8 {
+                        line_num += 1u64
+                        line_start = i + 1u64
+                    }
+                    if bs[i] == 92u8 && i + 1u64 < n {
+                        i += 2u64
+                        continue
+                    }
+                    if bs[i] == 34u8 && i + 2u64 < n && bs[i + 1u64] == 34u8 && bs[i + 2u64] == 34u8 {
+                        i += 3u64
+                        break
+                    }
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+                while i < n {
+                    if bs[i] == 92u8 && i + 1u64 < n {
+                        i += 2u64
+                        continue
+                    }
+                    if bs[i] == 34u8 {
+                        i += 1u64
+                        break
+                    }
+                    if bs[i] == 10u8 {
+                        line_num += 1u64
+                        line_start = i + 1u64
+                        i += 1u64
+                        break
+                    }
+                    i += 1u64
+                }
+            }
+            let lit: str = w2_slice_owned(src, start, i)
+            if w2_contains_whole_ident(lit, token) {
+                let cat: str = if w2_looks_like_sql(lit) { "sql_string_literal" } else { "java_string_literal" }
+                let li: u64 = start_line - 1u64
+                let raw_line: str = if li < lines.len() { lines[li].trim() } else { "" }
+                let (safe_line, _) = w2_redact_line_if_secret(raw_line)
+                refs.push(W2FieldRef {
+                    file: path.clone(),
+                    line: start_line,
+                    col: col,
+                    category: cat,
+                    snippet: safe_line,
+                })
+            }
+            continue
+        }
+
+        // Char literal
+        if ch == 39u8 {
+            i += 1u64
+            while i < n {
+                if bs[i] == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if bs[i] == 39u8 {
+                    i += 1u64
+                    break
+                }
+                if bs[i] == 10u8 {
+                    line_num += 1u64
+                    line_start = i + 1u64
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+
+        // Code identifier
+        if w2_is_ident_start(ch) {
+            let start: u64 = i
+            let col: u64 = (i - line_start) + 1u64
+            i += 1u64
+            while i < n && w2_is_ident_char(bs[i]) {
+                i += 1u64
+            }
+            if i - start == tn && w2_slice_owned(src, start, i) == token {
+                let li: u64 = line_num - 1u64
+                let raw_line: str = if li < lines.len() { lines[li].trim() } else { "" }
+                let (safe_line, _) = w2_redact_line_if_secret(raw_line)
+                refs.push(W2FieldRef {
+                    file: path.clone(),
+                    line: line_num,
+                    col: col,
+                    category: "java_identifier",
+                    snippet: safe_line,
+                })
+            }
+            continue
+        }
+
+        if ch == 10u8 {
+            line_num += 1u64
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn w2_scan_yaml_refs(mut refs: Vec<W2FieldRef>, path: str, src: str, token: str) {
+    let lines: Vec<str> = w2_split_lines(src)
+    for li in 0u64..lines.len() {
+        let line: str = lines[li].clone()
+        let (safe_line, _) = w2_redact_line_if_secret(line.trim())
+        let lbs: [u8] = line
+        let ln: u64 = lbs.len()
+        let in_sq: bool = false
+        let in_dq: bool = false
+        let colon_pos: u64 = ln
+        let hash_pos: u64 = ln
+        let k: u64 = 0u64
+        while k < ln {
+            let b: u8 = lbs[k]
+            if b == 34u8 && !in_sq {
+                in_dq = !in_dq
+            } else if b == 39u8 && !in_dq {
+                in_sq = !in_sq
+            } else if !in_sq && !in_dq {
+                if b == 35u8 {
+                    hash_pos = k
+                    break
+                }
+                if b == 58u8 && colon_pos == ln && (k + 1u64 == ln || w2_is_ws(lbs[k + 1u64])) {
+                    colon_pos = k
+                }
+            }
+            k += 1u64
+        }
+        if colon_pos < ln {
+            let key_str: str = w2_slice_owned(line, 0u64, colon_pos).trim()
+            if key_str == token {
+                refs.push(W2FieldRef {
+                    file: path.clone(),
+                    line: li + 1u64,
+                    col: 1u64,
+                    category: "yaml_key",
+                    snippet: safe_line.clone(),
+                })
+            }
+            let val_str: str = w2_slice_owned(line, colon_pos + 1u64, hash_pos)
+            if w2_contains_whole_ident(val_str, token) {
+                refs.push(W2FieldRef {
+                    file: path.clone(),
+                    line: li + 1u64,
+                    col: colon_pos + 2u64,
+                    category: "yaml_value",
+                    snippet: safe_line.clone(),
+                })
+            }
+        }
+        if hash_pos < ln {
+            let cmt_str: str = w2_slice_owned(line, hash_pos, ln)
+            if w2_contains_whole_ident(cmt_str, token) {
+                refs.push(W2FieldRef {
+                    file: path.clone(),
+                    line: li + 1u64,
+                    col: hash_pos + 1u64,
+                    category: "yaml_comment",
+                    snippet: safe_line.clone(),
+                })
+            }
+        }
+    }
+}
+
+pub fn hardened_field_refs(fixture_root: str, token: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let refs: Vec<W2FieldRef> = Vec.with_capacity<W2FieldRef>(16u64)
+    let dirs: Vec<str> = Vec.with_capacity<str>(16u64)
+    dirs.push(fixture_root.clone())
+    let head: u64 = 0u64
+    let files_scanned: u64 = 0u64
+
+    while head < dirs.len() {
+        let cur_dir: str = dirs[head].clone()
+        head += 1u64
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(cur_dir)?
+        for e in entries {
+            let name: str = e.name.clone()
+            if name == ".git" || name == "target" || name == "build" || name == ".blood" {
+                continue
+            }
+            let child: str = std.path.join(cur_dir, name)
+            match e.kind {
+                .Dir => {
+                    dirs.push(move child)
+                },
+                .File => {
+                    if name.ends_with(".java") {
+                        files_scanned += 1u64
+                        let src = std.sys.Fs.read_text(child)?
+                        w2_scan_java_refs(mut refs, child, src, token)
+                    } else if name.ends_with(".yml") || name.ends_with(".yaml") {
+                        files_scanned += 1u64
+                        let src = std.sys.Fs.read_text(child)?
+                        w2_scan_yaml_refs(mut refs, child, src, token)
+                    }
+                },
+                .Symlink => {},
+                .Other => {},
+            }
+        }
+    }
+
+    let cat_counts: Map<str, u64> = Map.new<str, u64>()
+    let cat_order: Vec<str> = Vec.with_capacity<str>(8u64)
+    for i in 0u64..refs.len() {
+        let c: str = refs[i].category.clone()
+        let prev_opt: Option<u64> = cat_counts.get_cloned_str(c)
+        match prev_opt {
+            .Some(v) => cat_counts.insert(c.clone(), v + 1u64),
+            .None => {
+                cat_counts.insert(c.clone(), 1u64)
+                cat_order.push(c.clone())
+            },
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"token\":")
+    w2_push_json_str(mut out, token)
+    out.push_str(",\"files_scanned\":")
+    out.push_u64(files_scanned)
+    out.push_str(",\"total_refs\":")
+    out.push_u64(refs.len())
+    out.push_str(",\"counts_by_category\":{")
+    for ci in 0u64..cat_order.len() {
+        if ci > 0u64 { out.push_byte(44u8) }
+        let cname: str = cat_order[ci].clone()
+        let cnt: u64 = cat_counts.get_cloned_str(cname) ?? 0u64
+        w2_push_json_str(mut out, cname)
+        out.push_byte(58u8)
+        out.push_u64(cnt)
+    }
+    out.push_str("},\"refs\":[")
+    for i in 0u64..refs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"file\":")
+        w2_push_json_str(mut out, refs[i].file)
+        out.push_str(",\"line\":")
+        out.push_u64(refs[i].line)
+        out.push_str(",\"col\":")
+        out.push_u64(refs[i].col)
+        out.push_str(",\"category\":")
+        w2_push_json_str(mut out, refs[i].category)
+        out.push_str(",\"snippet\":")
+        w2_push_json_str(mut out, refs[i].snippet)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn run_poc28_hardened_dbms(fixture_root: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, bsqlite.Error } {
+    let t0: u64 = std.sys.Clock.now()
+    let empty_forks: Map<str, str> = Map.new<str, str>()
+    let idx: JavaIndex = index_java_workspace(fixture_root, "untrusted", empty_forks)?
+    let db = open_hardened_dbms(idx)?
+    defer bsqlite.Database.close(move db)
+
+    // Fix 1: 1-line flat SQL JOIN using precomputed java_call_closure (ZERO WITH RECURSIVE!)
+    let flat_join_sql = "SELECT DISTINCT e.http_method, e.route, e.handler_key, cl.dst_key AS io_fn, cl.depth, cl.via_tx_bug, io.kind AS io_kind, io.target_name, io.resolution_status, pg.table_name AS pg_table, pg.row_estimate AS pg_row_estimate, k.topic_name AS kafka_topic, k.partitions AS kafka_partitions FROM java_endpoints e JOIN java_call_closure cl ON cl.src_key = e.handler_key JOIN java_io_ops io ON io.fn_key = cl.dst_key LEFT JOIN pg_tables pg ON pg.table_name = io.target_name LEFT JOIN kafka_topics k ON k.topic_name = io.target_name ORDER BY e.route, cl.depth, io.kind, io.target_name"
+    let flat_join_json = dbms_exec_sql_json(mut db, flat_join_sql)
+
+    // Fix 2: ORM @Entity/@Table(name="orders") alias resolution verified via SQL JOIN to pg_tables
+    let orm_alias_sql = "SELECT io.fn_key, io.raw_expr, io.target_uri_hint, io.target_name, pg.table_name, pg.row_estimate FROM java_io_ops io JOIN pg_tables pg ON pg.table_name = io.target_name WHERE io.target_uri_hint LIKE '%OrderEntity%' ORDER BY io.fn_key"
+    let orm_alias_json = dbms_exec_sql_json(mut db, orm_alias_sql)
+
+    // Fix 3: java_config definition vs reference cross-link
+    let cfg_link_sql = "SELECT r.key, r.entry_kind AS ref_kind, r.source AS ref_source, d.entry_kind AS def_kind, d.source AS def_source, d.secret FROM java_config r LEFT JOIN java_config d ON d.key = r.key AND d.entry_kind = 'definition' WHERE r.entry_kind = 'reference' ORDER BY r.key"
+    let cfg_link_json = dbms_exec_sql_json(mut db, cfg_link_sql)
+
+    // Fix 4: hardened_safe_delete_check returns exact blocking_items array
+    let safe_del_json = hardened_safe_delete_check(mut db, "legacyUnusedHook")
+
+    // Fix 5: Lexer-aware rename with SQL column guard + Lombok warning + ZERO secret leakage
+    let rename_paths: Vec<str> = [
+        "$fixture_root/src/main/java/com/acme/orders/model/OrderEntity.java",
+        "$fixture_root/src/main/java/com/acme/orders/repo/OrderRepository.java",
+        "$fixture_root/src/main/resources/application.yml",
+    ]
+    let rename_dry_run_json = hardened_mutate_rename_redacted(rename_paths, "total", "gross", "dev", false)?
+
+    // Fix 6: Lexer-based field references across Java identifiers, SQL literals, comments, YAML
+    let field_refs_json = hardened_field_refs(fixture_root, "total")?
+
+    let closure_rows: i64 = w2_query_i64(mut db, "SELECT count(*) FROM java_call_closure")
+    let t1: u64 = std.sys.Clock.now()
+    let elapsed_us: u64 = if t1 > t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\"poc_id\":\"PoC-28\",\"elapsed_us\":")
+    out.push_u64(elapsed_us)
+    out.push_str(",\"closure_rows\":")
+    out.push_i64(closure_rows)
+    out.push_str(",\"fix1_flat_closure_join\":")
+    out.push_str(flat_join_json)
+    out.push_str(",\"fix2_orm_entity_alias_join\":")
+    out.push_str(orm_alias_json)
+    out.push_str(",\"fix3_config_def_vs_ref\":")
+    out.push_str(cfg_link_json)
+    out.push_str(",\"fix4_safe_delete_blocking_items\":")
+    out.push_str(safe_del_json)
+    out.push_str(",\"fix5_redacted_lexer_rename\":")
+    out.push_str(rename_dry_run_json)
+    out.push_str(",\"fix6_field_refs_total\":")
+    out.push_str(field_refs_json)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// PoC-31: Incremental Single-File Re-Index Benchmark (500 files / 100k LOC)
+// ============================================================================
+
+priv fn w2_pad4(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    let d3: u8 = ((n / 1000u64) % 10u64).to_u8() + 48u8
+    let d2: u8 = ((n / 100u64) % 10u64).to_u8() + 48u8
+    let d1: u8 = ((n / 10u64) % 10u64).to_u8() + 48u8
+    let d0: u8 = (n % 10u64).to_u8() + 48u8
+    b.push_byte(d3)
+    b.push_byte(d2)
+    b.push_byte(d1)
+    b.push_byte(d0)
+    b.to_str() catch { _ => "0000" }
+}
+
+// Synthesizes 200 LOC realistic Spring service with intra-file multi-hop call chain
+// (handleOp0 -> handleOp1 -> repo.fetchRow, etc.) so closure has real depth >= 2.
+priv fn w2_synth_file_200_loc(cid: u64, with_hotfix: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(6400u64)
+    b.push_str("package com.acme.bench.svc")
+    b.push_u64(cid)
+    b.push_str(";\n\n")
+    b.push_str("import org.springframework.web.bind.annotation.*;\n")
+    b.push_str("import org.springframework.transaction.annotation.Transactional;\n")
+    b.push_str("import org.springframework.beans.factory.annotation.Value;\n\n")
+    b.push_str("@RestController\n")
+    b.push_str("@RequestMapping(\"/api/v1/svc")
+    b.push_u64(cid)
+    b.push_str("\")\n")
+    b.push_str("public class File")
+    b.push_str(w2_pad4(cid))
+    b.push_str(" {\n")
+    b.push_str("    private final BenchRepo")
+    b.push_u64(cid)
+    b.push_str(" repo;\n")
+    b.push_str("    @Value(\"$${bench.svc")
+    b.push_u64(cid)
+    b.push_str(".rate:10}\")\n")
+    b.push_str("    private String rate;\n")
+    b.push_str("    public File")
+    b.push_str(w2_pad4(cid))
+    b.push_str("(BenchRepo")
+    b.push_u64(cid)
+    b.push_str(" repo) {\n")
+    b.push_str("        this.repo = repo;\n")
+    b.push_str("    }\n")
+
+    let method_count: u64 = if with_hotfix { 22u64 } else { 23u64 }
+    for m in 0u64..method_count {
+        if (m & 1u64) == 0u64 {
+            b.push_str("    @GetMapping(\"/op")
+            b.push_u64(m)
+            b.push_str("\")\n")
+        } else {
+            b.push_str("    @Transactional\n")
+        }
+        b.push_str("    public String handleOp")
+        b.push_u64(m)
+        b.push_str("(String id) {\n")
+        b.push_str("        String sql = \"SELECT id, total FROM bench_tbl_")
+        b.push_u64(cid)
+        b.push_str(" WHERE id = ?\";\n")
+        if (m & 1u64) == 0u64 && m + 1u64 < method_count {
+            b.push_str("        handleOp")
+            b.push_u64(m + 1u64)
+            b.push_str("(id);\n")
+        } else {
+            b.push_str("        repo.fetchRow(id);\n")
+        }
+        b.push_str("        kafkaTemplate.send(\"bench.events.")
+        b.push_u64(cid)
+        b.push_str("\", id);\n")
+        b.push_str("        String out = sql;\n")
+        b.push_str("        return out;\n")
+        b.push_str("    }\n")
+    }
+    if with_hotfix {
+        b.push_str("    @PostMapping(\"/hotfix\")\n")
+        b.push_str("    public String handleHotfix42(String id) {\n")
+        b.push_str("        String sql = \"INSERT INTO bench_hotfix_42 (id, total) VALUES (?, ?)\";\n")
+        b.push_str("        handleOp1(id);\n")
+        b.push_str("        kafkaTemplate.send(\"bench.hotfix.42\", id);\n")
+        b.push_str("        String out = sql;\n")
+        b.push_str("        return out;\n")
+        b.push_str("    }\n")
+    }
+    b.push_str("}\n")
+    b.to_str() catch { _ => "" }
+}
+
+priv fn w2_flush_batch(mut db: bsqlite.Database, prefix: str, mut tuples: Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if tuples.is_empty() {
+        return
+    }
+    let sql = std.bytes.Bytes.with_capacity(tuples.len() * 80u64 + prefix.len() + 8u64)
+    sql.push_str(prefix)
+    for i in 0u64..tuples.len() {
+        if i > 0u64 { sql.push_byte(44u8) }
+        sql.push_str(tuples[i])
+    }
+    let stmt = std.text.from_utf8_lossy(sql.view_of())
+    let _ = db.exec(stmt)?
+    tuples.clear()
+}
+
+priv fn w2_insert_file_index_into_db(
+    mut db: bsqlite.Database,
+    file_path: str,
+    idx: JavaIndex,
+    sym_start: u64,
+    ep_start: u64,
+    call_start: u64,
+    io_start: u64,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let fesc: str = sql_escape(file_path)
+    let batch_limit: u64 = 40u64
+    let tuples: Vec<str> = Vec.with_capacity<str>(batch_limit)
+
+    // 1. java_symbols
+    for i in sym_start..idx.symbols.len() {
+        let u = sql_escape(idx.symbols[i].uri)
+        let c = sql_escape(idx.symbols[i].class_name)
+        let n = sql_escape(idx.symbols[i].name)
+        let sk = if idx.symbols[i].class_name.is_empty() || idx.symbols[i].kind == "class" { n.clone() } else { "$c.$n" }
+        let k = sql_escape(idx.symbols[i].kind)
+        let ln = idx.symbols[i].line
+        tuples.push("('$fesc','$u','$c','$n','$sk','$k',$ln)")
+        if tuples.len() >= batch_limit {
+            w2_flush_batch(mut db, "INSERT INTO java_symbols VALUES ", mut tuples)?
+        }
+    }
+    w2_flush_batch(mut db, "INSERT INTO java_symbols VALUES ", mut tuples)?
+
+    // Build per-file DiGraph for fast O(|V|+|E|) sparse closure calculation
+    let g: graph.DiGraph<str, u64> = graph.DiGraph.new<str, u64>()
+    let node_ids: Map<str, graph.NodeId> = Map.new<str, graph.NodeId>()
+    let id_to_label: Vec<str> = Vec.with_capacity<str>(64u64)
+
+    // 2. java_endpoints
+    for i in ep_start..idx.endpoints.len() {
+        let route = sql_escape(idx.endpoints[i].route)
+        let method = sql_escape(idx.endpoints[i].http_method)
+        let raw_hkey = "${idx.endpoints[i].class_name}.${idx.endpoints[i].handler}"
+        let hkey = sql_escape(raw_hkey)
+        let ln = idx.endpoints[i].line
+        tuples.push("('$fesc','$route','$method','$hkey',$ln)")
+        let _ = w2_intern_graph_node(mut g, mut node_ids, mut id_to_label, raw_hkey)
+        if tuples.len() >= batch_limit {
+            w2_flush_batch(mut db, "INSERT INTO java_endpoints VALUES ", mut tuples)?
+        }
+    }
+    w2_flush_batch(mut db, "INSERT INTO java_endpoints VALUES ", mut tuples)?
+
+    // 3. java_calls
+    for i in call_start..idx.calls.len() {
+        let raw_caller = "${idx.calls[i].caller_class}.${idx.calls[i].caller_fn}"
+        let raw_callee = idx.calls[i].callee_name.clone()
+        let ck = sql_escape(raw_caller)
+        let ek = sql_escape(raw_callee)
+        let ln = idx.calls[i].line
+        let tx_bug = w2_bool_int(idx.calls[i].self_invocation_tx_bug)
+        tuples.push("('$fesc','$ck','$ek',$ln,$tx_bug)")
+        let u = w2_intern_graph_node(mut g, mut node_ids, mut id_to_label, raw_caller)
+        let v = w2_intern_graph_node(mut g, mut node_ids, mut id_to_label, raw_callee)
+        w2_add_weighted_edge(mut g, u, v, tx_bug)
+        if tuples.len() >= batch_limit {
+            w2_flush_batch(mut db, "INSERT INTO java_calls VALUES ", mut tuples)?
+        }
+    }
+    w2_flush_batch(mut db, "INSERT INTO java_calls VALUES ", mut tuples)?
+
+    // 4. java_io_ops
+    for i in io_start..idx.io_ops.len() {
+        let raw_fn = idx.io_ops[i].fn_name.clone()
+        let fk = sql_escape(raw_fn)
+        let kind = sql_escape(idx.io_ops[i].kind)
+        let tname = sql_escape(w2_normalize_target_name(idx.io_ops[i].target_hint))
+        let ln = idx.io_ops[i].line
+        tuples.push("('$fesc','$fk','$kind','$tname',$ln)")
+        let _ = w2_intern_graph_node(mut g, mut node_ids, mut id_to_label, raw_fn)
+        if tuples.len() >= batch_limit {
+            w2_flush_batch(mut db, "INSERT INTO java_io_ops VALUES ", mut tuples)?
+        }
+    }
+    w2_flush_batch(mut db, "INSERT INTO java_io_ops VALUES ", mut tuples)?
+
+    // 5. java_call_closure via sparse BFS over graph.DiGraph (O(|Reach(v)|) per node)
+    let closure_inserted: u64 = 0u64
+    let n_nodes: u64 = g.node_count()
+    let q_nodes: Vec<graph.NodeId> = Vec.with_capacity<graph.NodeId>(16u64)
+    let q_depth: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    let q_txbug: Vec<u64> = Vec.with_capacity<u64>(16u64)
+
+    for si in 0u64..n_nodes {
+        let src_id: graph.NodeId = graph.NodeId.from_u32(si.to_u32())
+        let src_esc: str = sql_escape(id_to_label[si])
+        tuples.push("('$fesc','$src_esc','$src_esc',0,0)")
+        closure_inserted += 1u64
+
+        q_nodes.clear()
+        q_depth.clear()
+        q_txbug.clear()
+        let visited: Set<u64> = Set.new<u64>()
+        let _ = visited.insert(si)
+        q_nodes.push(src_id)
+        q_depth.push(0u64)
+        q_txbug.push(0u64)
+
+        let qh: u64 = 0u64
+        while qh < q_nodes.len() {
+            let cur_id: graph.NodeId = q_nodes[qh]
+            let cur_d: u64 = q_depth[qh]
+            let cur_bug: u64 = q_txbug[qh]
+            qh += 1u64
+
+            let edges_res: Result<Vec<graph.EdgeRef>, graph.Error> = try g.edges_from(cur_id)
+            if edges_res is .Ok(er_list) {
+                for ei in 0u64..er_list.len() {
+                    let nxt_id: graph.NodeId = er_list[ei].to
+                    let nxt_idx: u64 = nxt_id.index()
+                    if !visited.contains(nxt_idx) {
+                        let _ = visited.insert(nxt_idx)
+                        let ew: u64 = match g.edge_weight(er_list[ei].id) {
+                            .Some(w) => w.to_owned(),
+                            .None => 0u64,
+                        }
+                        let nxt_bug: u64 = if cur_bug == 1u64 || ew == 1u64 { 1u64 } else { 0u64 }
+                        let nxt_d: u64 = cur_d + 1u64
+                        q_nodes.push(nxt_id)
+                        q_depth.push(nxt_d)
+                        q_txbug.push(nxt_bug)
+                        let dst_esc: str = sql_escape(id_to_label[nxt_idx])
+                        tuples.push("('$fesc','$src_esc','$dst_esc',$nxt_d,$nxt_bug)")
+                        closure_inserted += 1u64
+                        if tuples.len() >= batch_limit {
+                            w2_flush_batch(mut db, "INSERT INTO java_call_closure VALUES ", mut tuples)?
+                        }
+                    }
+                }
+            }
+        }
+        if tuples.len() >= batch_limit {
+            w2_flush_batch(mut db, "INSERT INTO java_call_closure VALUES ", mut tuples)?
+        }
+    }
+    w2_flush_batch(mut db, "INSERT INTO java_call_closure VALUES ", mut tuples)?
+    closure_inserted
+}
+
+pub fn run_poc31_incremental_reindex() -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let file_count: u64 = 500u64
+    let paths: Vec<str> = Vec.with_capacity<str>(file_count)
+    let sources: Vec<str> = Vec.with_capacity<str>(file_count)
+    for i in 0u64..file_count {
+        let p4: str = w2_pad4(i)
+        paths.push("src/main/java/com/acme/bench/File$p4.java")
+        sources.push(w2_synth_file_200_loc(i, false))
+    }
+
+    let db = bsqlite.Database.open_memory_rw()?
+    defer bsqlite.Database.close(move db)
+
+    let _ = db.exec("CREATE TABLE java_symbols(file TEXT, uri TEXT, class_name TEXT, symbol_name TEXT, symbol_key TEXT, kind TEXT, line INT)")?
+    let _ = db.exec("CREATE TABLE java_endpoints(file TEXT, route TEXT, http_method TEXT, handler_key TEXT, line INT)")?
+    let _ = db.exec("CREATE TABLE java_calls(file TEXT, caller_key TEXT, callee_key TEXT, line INT, self_invocation_tx_bug INT)")?
+    let _ = db.exec("CREATE TABLE java_io_ops(file TEXT, fn_key TEXT, kind TEXT, target_name TEXT, line INT)")?
+    let _ = db.exec("CREATE TABLE java_call_closure(file TEXT, src_key TEXT, dst_key TEXT, depth INT, via_tx_bug INT)")?
+    let _ = db.exec("CREATE INDEX idx_p31_sym_file ON java_symbols(file)")?
+    let _ = db.exec("CREATE INDEX idx_p31_ep_file ON java_endpoints(file)")?
+    let _ = db.exec("CREATE INDEX idx_p31_call_file ON java_calls(file)")?
+    let _ = db.exec("CREATE INDEX idx_p31_io_file ON java_io_ops(file)")?
+    let _ = db.exec("CREATE INDEX idx_p31_cl_file ON java_call_closure(file)")?
+
+    // Phase 1: Cold full load of 500 files (100,000 LOC) into bsqlite + java_call_closure
+    let t_cold0: u64 = std.sys.Clock.now()
+    let cold_idx: JavaIndex = JavaIndex.empty("benchmark")
+    let cold_closure_rows: u64 = 0u64
+    let _ = db.exec("BEGIN")?
+    for i in 0u64..file_count {
+        let sym_s: u64 = cold_idx.symbols.len()
+        let ep_s: u64 = cold_idx.endpoints.len()
+        let call_s: u64 = cold_idx.calls.len()
+        let io_s: u64 = cold_idx.io_ops.len()
+        index_java_source(mut cold_idx, paths[i], sources[i])
+        cold_closure_rows += w2_insert_file_index_into_db(mut db, paths[i], cold_idx, sym_s, ep_s, call_s, io_s)?
+    }
+    let _ = db.exec("COMMIT")?
+    let t_cold1: u64 = std.sys.Clock.now()
+
+    let cold_ns: u64 = if t_cold1 > t_cold0 { t_cold1 - t_cold0 } else { 1u64 }
+    let cold_ms: f64 = cold_ns.to_f64() / 1_000_000.0
+
+    // Phase 2: Mutate 1 single file (File0042.java) in RAM and measure incremental update
+    let target_path: str = paths[42u64].clone()
+    let target_esc: str = sql_escape(target_path)
+    let mutated_src: str = w2_synth_file_200_loc(42u64, true)
+
+    let t_inc0: u64 = std.sys.Clock.now()
+    let _ = db.exec("BEGIN")?
+    let _ = db.exec("DELETE FROM java_symbols WHERE file = '$target_esc'")?
+    let _ = db.exec("DELETE FROM java_endpoints WHERE file = '$target_esc'")?
+    let _ = db.exec("DELETE FROM java_calls WHERE file = '$target_esc'")?
+    let _ = db.exec("DELETE FROM java_io_ops WHERE file = '$target_esc'")?
+    let _ = db.exec("DELETE FROM java_call_closure WHERE file = '$target_esc'")?
+
+    let inc_idx: JavaIndex = JavaIndex.empty("incremental")
+    index_java_source(mut inc_idx, target_path, mutated_src)
+    let inc_closure_rows: u64 = w2_insert_file_index_into_db(mut db, target_path, inc_idx, 0u64, 0u64, 0u64, 0u64)?
+    let _ = db.exec("COMMIT")?
+    let t_inc1: u64 = std.sys.Clock.now()
+
+    let inc_ns: u64 = if t_inc1 > t_inc0 { t_inc1 - t_inc0 } else { 1u64 }
+    let inc_us: u64 = inc_ns / 1000u64
+    let inc_ms: f64 = inc_ns.to_f64() / 1_000_000.0
+    let speedup: f64 = cold_ns.to_f64() / inc_ns.to_f64()
+
+    // Live SQL verification of incremental update correctness
+    let hotfix_ep_visible: i64 = w2_query_i64(
+        mut db,
+        "SELECT count(*) FROM java_endpoints WHERE route = '/api/v1/svc42/hotfix'",
+    )
+    let hotfix_io_reachable: i64 = w2_query_i64(
+        mut db,
+        "SELECT count(*) FROM java_endpoints e JOIN java_call_closure cl ON cl.src_key = e.handler_key JOIN java_io_ops io ON io.fn_key = cl.dst_key WHERE e.route = '/api/v1/svc42/hotfix'",
+    )
+    let neighbor_file_intact: i64 = w2_query_i64(
+        mut db,
+        "SELECT count(*) FROM java_endpoints WHERE file = 'src/main/java/com/acme/bench/File0043.java'",
+    )
+    let total_closure_after: i64 = w2_query_i64(mut db, "SELECT count(*) FROM java_call_closure")
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"poc_id\":\"PoC-31\",\"files\":")
+    out.push_u64(cold_idx.files_scanned)
+    out.push_str(",\"total_loc\":")
+    out.push_u64(cold_idx.lines_scanned)
+    out.push_str(",\"cold_ms\":$cold_ms,\"cold_symbols\":")
+    out.push_u64(cold_idx.symbols.len())
+    out.push_str(",\"cold_endpoints\":")
+    out.push_u64(cold_idx.endpoints.len())
+    out.push_str(",\"cold_calls\":")
+    out.push_u64(cold_idx.calls.len())
+    out.push_str(",\"cold_io_ops\":")
+    out.push_u64(cold_idx.io_ops.len())
+    out.push_str(",\"cold_closure_rows\":")
+    out.push_u64(cold_closure_rows)
+    out.push_str(",\"mutated_file\":")
+    w2_push_json_str(mut out, target_path)
+    out.push_str(",\"incremental_us\":")
+    out.push_u64(inc_us)
+    out.push_str(",\"incremental_ms\":$inc_ms,\"speedup_factor\":$speedup,\"incremental_closure_rows\":")
+    out.push_u64(inc_closure_rows)
+    out.push_str(",\"total_closure_after\":")
+    out.push_i64(total_closure_after)
+    out.push_str(",\"hotfix_endpoint_visible\":")
+    out.push_i64(hotfix_ep_visible)
+    out.push_str(",\"hotfix_closure_reaches_io\":")
+    out.push_i64(hotfix_io_reachable)
+    out.push_str(",\"neighbor_file_intact\":")
+    out.push_i64(neighbor_file_intact)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// PoC-32: Lexer-Aware Rename + Real javac 23 Compilation & Execution Proof
+// ============================================================================
+
+pub fn run_poc32_lexer_rename_javac_verify(standalone_java: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let t0: u64 = std.sys.Clock.now()
+    let work_dir: str = "/tmp/bloodmacs-poc32-javac"
+    let _ = try { std.sys.Fs.remove_tree(work_dir)? } catch { _ => () }
+    std.sys.Fs.make_dir_all(work_dir)?
+
+    // Optional integrity check that standalone_java stays untouched on disk
+    let base_sha_before: str = ""
+    if !standalone_java.is_empty() {
+        let base_opt: Option<str> = try { .Some(std.sys.Fs.read_text(standalone_java)?) } catch { _ => .None }
+        if base_opt is .Some(txt) {
+            base_sha_before = w2_sha256_text(txt)
+        }
+    }
+
+    let tb = std.bytes.Bytes.with_capacity(1024u64)
+    tb.push_str("public class TrickyOrderRename {\n")
+    tb.push_str("    // total amount before discount must not be corrupted in comments\n")
+    tb.push_str("    /* total in block comment stays untouched */\n")
+    tb.push_str("    private long total;\n")
+    tb.push_str("    private long subtotal = 50L;\n\n")
+    tb.push_str("    public TrickyOrderRename(long total) {\n")
+    tb.push_str("        this.total = total;\n")
+    tb.push_str("    }\n\n")
+    tb.push_str("    public long computeFinal() {\n")
+    tb.push_str("        String sql = \"SELECT total FROM orders WHERE total > 0\";\n")
+    tb.push_str("        if (sql.contains(\"total\")) {\n")
+    tb.push_str("            return this.total + subtotal;\n")
+    tb.push_str("        }\n")
+    tb.push_str("        return 0L;\n")
+    tb.push_str("    }\n\n")
+    tb.push_str("    public static void main(String[] args) {\n")
+    tb.push_str("        TrickyOrderRename r = new TrickyOrderRename(100L);\n")
+    tb.push_str("        System.out.println(\"FINAL=\" + r.computeFinal());\n")
+    tb.push_str("    }\n")
+    tb.push_str("}\n")
+    let tricky_src: str = tb.to_str() catch { _ => "" }
+
+    let java_path: str = "$work_dir/TrickyOrderRename.java"
+    std.sys.write_text(java_path, tricky_src)?
+
+    // Exercise the redacted dry-run API on the tricky file (zero disk writes)
+    let dry_paths: Vec<str> = [java_path.clone()]
+    let dry_run_json: str = hardened_mutate_rename_redacted(dry_paths, "total", "gross", "dev", false)?
+
+    // Run lexer-aware rename and assert all 5 semantic invariants
+    let outcome: W2LexRenameOutcome = w2_lex_java_rename(java_path, tricky_src, "total", "gross", false)
+    let renamed: str = outcome.new_text.clone()
+
+    let identifier_renamed: bool = renamed.contains("private long gross;")
+        && renamed.contains("this.gross = gross;")
+        && renamed.contains("return this.gross + subtotal;")
+    let subtotal_untouched: bool = renamed.contains("private long subtotal = 50L;")
+        && !renamed.contains("subgross")
+    let comments_untouched: bool = renamed.contains("// total amount before discount must not be corrupted in comments")
+        && renamed.contains("/* total in block comment stays untouched */")
+    let sql_literal_untouched: bool = renamed.contains("String sql = \"SELECT total FROM orders WHERE total > 0\";")
+    let sql_warning_emitted: bool = false
+    for wi in 0u64..outcome.warnings.len() {
+        if outcome.warnings[wi].kind == "cross_schema_migration_required" {
+            sql_warning_emitted = true
+            break
+        }
+    }
+
+    // Write renamed source into isolated ephemeral /tmp dir and compile + execute with real javac/java
+    std.sys.write_text(java_path, renamed)?
+
+    let t_comp0: u64 = std.sys.Clock.now()
+    let javac_cmd = std.sys.command("javac")
+    std.sys.arg(mut javac_cmd, "-d")
+    std.sys.arg(mut javac_cmd, work_dir)
+    std.sys.arg(mut javac_cmd, java_path)
+    let comp_out = w2_run_cmd(javac_cmd)?
+    let t_comp1: u64 = std.sys.Clock.now()
+    let javac_ms: u64 = if t_comp1 > t_comp0 { (t_comp1 - t_comp0) / 1_000_000u64 } else { 0u64 }
+    let javac_ok: bool = w2_exit_is_zero(comp_out.status)
+    let javac_code: i64 = w2_exit_code_i64(comp_out.status)
+
+    let java_run_ok: bool = false
+    let java_stdout: str = ""
+    let combined_stderr: str = comp_out.stderr.clone()
+    if javac_ok {
+        let java_cmd = std.sys.command("java")
+        std.sys.arg(mut java_cmd, "-cp")
+        std.sys.arg(mut java_cmd, work_dir)
+        std.sys.arg(mut java_cmd, "TrickyOrderRename")
+        let run_out = w2_run_cmd(java_cmd)?
+        java_run_ok = w2_exit_is_zero(run_out.status)
+        java_stdout = run_out.stdout.trim()
+        if !run_out.stderr.is_empty() {
+            combined_stderr = run_out.stderr.clone()
+        }
+    }
+
+    let standalone_untouched: bool = true
+    if !base_sha_before.is_empty() {
+        let after_opt: Option<str> = try { .Some(std.sys.Fs.read_text(standalone_java)?) } catch { _ => .None }
+        if after_opt is .Some(txt2) {
+            standalone_untouched = w2_sha256_text(txt2) == base_sha_before
+        }
+    }
+
+    let _ = try { std.sys.Fs.remove_tree(work_dir)? } catch { _ => () }
+    let t1: u64 = std.sys.Clock.now()
+    let elapsed_ms: u64 = if t1 > t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+
+    let all_passed: bool = identifier_renamed && subtotal_untouched && comments_untouched
+        && sql_literal_untouched && sql_warning_emitted && javac_ok && java_run_ok
+        && java_stdout == "FINAL=150" && standalone_untouched
+
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"poc_id\":\"PoC-32\",\"passed\":$all_passed,\"identifier_renamed\":$identifier_renamed,\"subtotal_untouched\":$subtotal_untouched,\"comments_untouched\":$comments_untouched,\"sql_literal_untouched\":$sql_literal_untouched,\"sql_warning_emitted\":$sql_warning_emitted,\"replacements\":")
+    out.push_u64(outcome.replacements)
+    out.push_str(",\"skipped_in_comments\":")
+    out.push_u64(outcome.skipped_in_comments)
+    out.push_str(",\"skipped_in_sql\":")
+    out.push_u64(outcome.skipped_in_sql)
+    out.push_str(",\"javac_compile_ok\":$javac_ok,\"javac_exit_code\":")
+    out.push_i64(javac_code)
+    out.push_str(",\"javac_ms\":")
+    out.push_u64(javac_ms)
+    out.push_str(",\"java_run_ok\":$java_run_ok,\"java_stdout\":")
+    w2_push_json_str(mut out, java_stdout)
+    out.push_str(",\"stderr\":")
+    w2_push_json_str(mut out, combined_stderr)
+    out.push_str(",\"standalone_untouched\":$standalone_untouched,\"elapsed_ms\":")
+    out.push_u64(elapsed_ms)
+    out.push_str(",\"dry_run_report\":")
+    out.push_str(dry_run_json)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}

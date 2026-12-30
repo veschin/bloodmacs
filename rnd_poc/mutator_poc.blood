@@ -1,0 +1,858 @@
+namespace rnd_poc
+
+@derive(std.Json)
+pub struct StagedFile {
+    pub path: str
+    pub expected_disk_sha256: str
+    pub original_content: str
+    pub staged_content: str
+    pub had_dirty_ram_fork: bool
+    pub added_lines: u64
+    pub removed_lines: u64
+}
+
+@derive(std.Json)
+pub struct MutatorPlan {
+    pub plan_id: str
+    pub env: str
+    pub reversibility: str
+    pub blocked_by_policy: bool
+    pub block_reason: str
+    pub files: Vec<StagedFile>
+}
+
+@derive(std.Json)
+pub struct HistoryEntry {
+    pub step_id: str
+    pub files: Vec<StagedFile>
+}
+
+@derive(std.Json)
+pub struct PlaygroundReport {
+    pub poc_id: str
+    pub base_java_path: str
+    pub play_dir: str
+    pub snippet_expr: str
+    pub compile_ok: bool
+    pub run_ok: bool
+    pub compile_exit_code: i64
+    pub run_exit_code: i64
+    pub compile_ms: u64
+    pub run_ms: u64
+    pub elapsed_ms: u64
+    pub result_value: str
+    pub stdout: str
+    pub stderr: str
+    pub base_sha256_before: str
+    pub base_sha256_after: str
+    pub repo_untouched: bool
+    pub disk_bytes_written_to_repo: u64
+}
+
+@derive(std.Json)
+pub struct VariantRunMetrics {
+    pub label: str
+    pub work_dir: str
+    pub code_sha256: str
+    pub compile_ok: bool
+    pub run_ok: bool
+    pub tests_passed: bool
+    pub iterations: u64
+    pub ns_per_op: u64
+    pub bench_elapsed_ns: u64
+    pub compile_ms: u64
+    pub run_ms: u64
+    pub checksum: str
+    pub stdout: str
+    pub stderr: str
+}
+
+@derive(std.Json)
+pub struct SpeculativeAbReport {
+    pub poc_id: str
+    pub isolated_dirs: bool
+    pub distinct_variant_sha256: bool
+    pub checksums_match: bool
+    pub winner: str
+    pub loser_discarded: bool
+    pub loser_trace_exists: bool
+    pub total_elapsed_ms: u64
+    pub variant_a: VariantRunMetrics
+    pub variant_b: VariantRunMetrics
+}
+
+@derive(std.Json)
+pub struct PocCheckResult {
+    pub poc_id: str
+    pub name: str
+    pub passed: bool
+    pub elapsed_ms: u64
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct MutatorPocSuiteReport {
+    pub suite: str
+    pub all_passed: bool
+    pub passed_count: u64
+    pub total_count: u64
+    pub total_elapsed_ms: u64
+    pub checks: Vec<PocCheckResult>
+    pub playground: PlaygroundReport
+    pub speculative_ab: SpeculativeAbReport
+}
+
+priv fn sha256_text(s: str) -> str {
+    let bs: [u8] = s
+    sha256_hex(bs)
+}
+
+priv fn diff_line_counts(orig_text: str, new_text: str) -> (u64, u64) {
+    let orig_bytes: [u8] = orig_text
+    let new_bytes: [u8] = new_text
+    let edits = diff.diff_lines(orig_bytes, new_bytes)
+    let added: u64 = 0u64
+    let removed: u64 = 0u64
+    for k in 0..edits.len() {
+        match edits[k].op {
+            diff.EditOp.Insert => { added += edits[k].b_len },
+            diff.EditOp.Delete => { removed += edits[k].a_len },
+            diff.EditOp.Equal => {},
+        }
+    }
+    (added, removed)
+}
+
+priv fn elapsed_ms_since(t0: u64, t1: u64) -> u64 {
+    if t1 >= t0 {
+        (t1 - t0) / 1_000_000u64
+    } else {
+        0u64
+    }
+}
+
+priv fn exit_is_zero(status: std.sys.Exit) -> bool {
+    match status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        std.sys.Exit.Signal { .. } => false,
+        std.sys.Exit.Unknown => false,
+    }
+}
+
+priv fn exit_code_i64(status: std.sys.Exit) -> i64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => 0i64 - number.to_i64(),
+        std.sys.Exit.Unknown => -1i64,
+    }
+}
+
+priv fn run_cmd(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => output,
+        _ => ?,
+    }
+}
+
+priv fn basename_of(path: str) -> str {
+    let bs: [u8] = path
+    let n: u64 = bs.len()
+    let last_slash: u64 = n
+    for i in 0..n {
+        if bs[i] == 47u8 {
+            last_slash = i
+        }
+    }
+    if last_slash < n && last_slash + 1u64 < n {
+        let start: u64 = last_slash + 1u64
+        let out = std.bytes.Bytes.with_capacity(n - start)
+        for i in start..n {
+            out.push_byte(bs[i])
+        }
+        try { out.to_str()? } catch { std.Malformed { .. } => path.clone() }
+    } else {
+        path.clone()
+    }
+}
+
+priv fn extract_kv(stdout: str, prefix: str) -> str {
+    let lines = stdout.lines()
+    let plen: u64 = prefix.len()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with(prefix) {
+            let bs: [u8] = line
+            let n: u64 = bs.len()
+            let out = std.bytes.Bytes.with_capacity(n - plen)
+            for k in plen..n {
+                out.push_byte(bs[k])
+            }
+            return try { out.to_str()? } catch { std.Malformed { .. } => "" }
+        }
+    }
+    ""
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fallback,
+    }
+}
+
+pub fn stage_multifile_rename(
+    paths: Vec<str>,
+    ram_forks: Map<str, str>,
+    from_tok: str,
+    to_tok: str,
+    env: str
+) -> MutatorPlan needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if env == "prod" {
+        return MutatorPlan {
+            plan_id: "plan-blocked-prod",
+            env: env.clone(),
+            reversibility: "blocked",
+            blocked_by_policy: true,
+            block_reason: "prod_policy_blocked",
+            files: [],
+        }
+    }
+    let files: Vec<StagedFile> = Vec.with_capacity<StagedFile>(paths.len())
+    for i in 0..paths.len() {
+        let path = paths[i].clone()
+        let disk_text = std.sys.Fs.read_text(path)?
+        let disk_sha = sha256_text(disk_text)
+        let had_dirty: bool = false
+        let base_content: str = match ram_forks.get_cloned(path) {
+            .Some(fork_text) => {
+                had_dirty = true
+                fork_text
+            },
+            .None => disk_text.clone(),
+        }
+        let staged_content = base_content.replace(from_tok, to_tok)
+        let (added, removed) = diff_line_counts(disk_text, staged_content)
+        let sf = StagedFile {
+            path: path,
+            expected_disk_sha256: disk_sha,
+            original_content: disk_text,
+            staged_content: staged_content,
+            had_dirty_ram_fork: had_dirty,
+            added_lines: added,
+            removed_lines: removed,
+        }
+        files.push(move sf)
+    }
+    MutatorPlan {
+        plan_id: "plan-rename-$from_tok-to-$to_tok",
+        env: env.clone(),
+        reversibility: "reversible_atomic",
+        blocked_by_policy: false,
+        block_reason: "",
+        files: files,
+    }
+}
+
+pub fn commit_plan(
+    plan: MutatorPlan,
+    mut history: Vec<HistoryEntry>
+) -> (bool, str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if plan.blocked_by_policy {
+        let reason = if plan.block_reason.is_empty() {
+            "prod_policy_blocked"
+        } else {
+            plan.block_reason.clone()
+        }
+        return (false, reason)
+    }
+    // Pass 1: optimistic SHA-256 verification before writing a single byte.
+    for i in 0..plan.files.len() {
+        let path = plan.files[i].path.clone()
+        let current_text = std.sys.Fs.read_text(path)?
+        let current_sha = sha256_text(current_text)
+        if current_sha != plan.files[i].expected_disk_sha256 {
+            return (false, "optimistic_hash_conflict:$path")
+        }
+    }
+    // Pass 2: write all staged files and append rollback entry.
+    let saved_files: Vec<StagedFile> = Vec.with_capacity<StagedFile>(plan.files.len())
+    for i in 0..plan.files.len() {
+        std.sys.write_text(plan.files[i].path, plan.files[i].staged_content)?
+        let sf = StagedFile {
+            path: plan.files[i].path.clone(),
+            expected_disk_sha256: plan.files[i].expected_disk_sha256.clone(),
+            original_content: plan.files[i].original_content.clone(),
+            staged_content: plan.files[i].staged_content.clone(),
+            had_dirty_ram_fork: plan.files[i].had_dirty_ram_fork,
+            added_lines: plan.files[i].added_lines,
+            removed_lines: plan.files[i].removed_lines,
+        }
+        saved_files.push(move sf)
+    }
+    let step_num: u64 = history.len() + 1u64
+    let entry = HistoryEntry {
+        step_id: "${plan.plan_id}#$step_num",
+        files: saved_files,
+    }
+    history.push(move entry)
+    (true, "committed")
+}
+
+pub fn rollback_last(
+    mut history: Vec<HistoryEntry>
+) -> (bool, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if history.is_empty() {
+        return (false, "empty_history")
+    }
+    let entry_opt: Option<HistoryEntry> = try {
+        .Some(history.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(entry) = entry_opt else {
+        return (false, "empty_history")
+    }
+    for i in 0..entry.files.len() {
+        std.sys.write_text(entry.files[i].path, entry.files[i].original_content)?
+    }
+    let step_id = entry.step_id.clone()
+    (true, "rolled_back:$step_id")
+}
+
+priv fn build_playground_runner_java(snippet_expr: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("public class PlaygroundRunner {\n")
+    b.push_str("    public static void main(String[] args) {\n")
+    b.push_str("        Object __res = (")
+    b.push_str(snippet_expr)
+    b.push_str(");\n")
+    b.push_str("        System.out.println(\"PLAYGROUND_RESULT=\" + String.valueOf(__res));\n")
+    b.push_str("    }\n")
+    b.push_str("}\n")
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn run_ephemeral_java_playground_report(
+    base_java_path: str,
+    snippet_expr: str
+) -> PlaygroundReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let t0: u64 = std.sys.Clock.now()
+    let play_dir = "/tmp/bloodmacs-poc-play"
+    let base_src = std.sys.Fs.read_text(base_java_path)?
+    let sha_before = sha256_text(base_src)
+
+    std.sys.Fs.remove_tree(play_dir)?
+    std.sys.Fs.make_dir_all(play_dir)?
+
+    let base_name = basename_of(base_java_path)
+    let copied_base_path = "$play_dir/$base_name"
+    let runner_java_path = "$play_dir/PlaygroundRunner.java"
+    std.sys.write_text(copied_base_path, base_src)?
+    let runner_src = build_playground_runner_java(snippet_expr)
+    std.sys.write_text(runner_java_path, runner_src)?
+
+    let t_comp0: u64 = std.sys.Clock.now()
+    let javac_cmd = std.sys.command("javac")
+    std.sys.arg(mut javac_cmd, "-d")
+    std.sys.arg(mut javac_cmd, play_dir)
+    std.sys.arg(mut javac_cmd, copied_base_path)
+    std.sys.arg(mut javac_cmd, runner_java_path)
+    let comp_out = run_cmd(javac_cmd)?
+    let comp_ms: u64 = elapsed_ms_since(t_comp0, std.sys.Clock.now())
+    let compile_ok = exit_is_zero(comp_out.status)
+    let compile_code = exit_code_i64(comp_out.status)
+
+    let run_ok: bool = false
+    let run_code: i64 = -1i64
+    let run_ms: u64 = 0u64
+    let run_stdout: str = ""
+    let combined_stderr: str = comp_out.stderr.clone()
+    let result_value: str = ""
+
+    if compile_ok {
+        let t_run0: u64 = std.sys.Clock.now()
+        let java_cmd = std.sys.command("java")
+        std.sys.arg(mut java_cmd, "-cp")
+        std.sys.arg(mut java_cmd, play_dir)
+        std.sys.arg(mut java_cmd, "PlaygroundRunner")
+        let run_out = run_cmd(java_cmd)?
+        run_ms = elapsed_ms_since(t_run0, std.sys.Clock.now())
+        run_ok = exit_is_zero(run_out.status)
+        run_code = exit_code_i64(run_out.status)
+        run_stdout = run_out.stdout.clone()
+        if !run_out.stderr.is_empty() {
+            combined_stderr = run_out.stderr.clone()
+        }
+        result_value = extract_kv(run_stdout, "PLAYGROUND_RESULT=")
+    }
+
+    let base_src_after = std.sys.Fs.read_text(base_java_path)?
+    let sha_after = sha256_text(base_src_after)
+    let repo_untouched = sha_before == sha_after
+    let disk_written: u64 = if repo_untouched { 0u64 } else { 1u64 }
+    std.sys.Fs.remove_tree(play_dir)?
+    let total_ms: u64 = elapsed_ms_since(t0, std.sys.Clock.now())
+
+    PlaygroundReport {
+        poc_id: "PoC-15",
+        base_java_path: base_java_path.clone(),
+        play_dir: play_dir,
+        snippet_expr: snippet_expr.clone(),
+        compile_ok: compile_ok,
+        run_ok: run_ok,
+        compile_exit_code: compile_code,
+        run_exit_code: run_code,
+        compile_ms: comp_ms,
+        run_ms: run_ms,
+        elapsed_ms: total_ms,
+        result_value: result_value,
+        stdout: run_stdout,
+        stderr: combined_stderr,
+        base_sha256_before: sha_before,
+        base_sha256_after: sha_after,
+        repo_untouched: repo_untouched,
+        disk_bytes_written_to_repo: disk_written,
+    }
+}
+
+pub fn run_ephemeral_java_playground(
+    base_java_path: str,
+    snippet_expr: str
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let report = run_ephemeral_java_playground_report(base_java_path, snippet_expr)?
+    std.json.encode(report)
+}
+
+priv fn run_java_variant(
+    dir: str,
+    label: str,
+    code: str
+) -> VariantRunMetrics needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let code_sha = sha256_text(code)
+    std.sys.Fs.remove_tree(dir)?
+    std.sys.Fs.make_dir_all(dir)?
+    let src_file = "$dir/BenchVariant.java"
+    std.sys.write_text(src_file, code)?
+
+    let t_comp0: u64 = std.sys.Clock.now()
+    let javac_cmd = std.sys.command("javac")
+    std.sys.arg(mut javac_cmd, "-d")
+    std.sys.arg(mut javac_cmd, dir)
+    std.sys.arg(mut javac_cmd, src_file)
+    let comp_out = run_cmd(javac_cmd)?
+    let comp_ms: u64 = elapsed_ms_since(t_comp0, std.sys.Clock.now())
+    let compile_ok = exit_is_zero(comp_out.status)
+
+    if !compile_ok {
+        return VariantRunMetrics {
+            label: label.clone(),
+            work_dir: dir.clone(),
+            code_sha256: code_sha,
+            compile_ok: false,
+            run_ok: false,
+            tests_passed: false,
+            iterations: 0u64,
+            ns_per_op: 0u64,
+            bench_elapsed_ns: 0u64,
+            compile_ms: comp_ms,
+            run_ms: 0u64,
+            checksum: "",
+            stdout: comp_out.stdout.clone(),
+            stderr: comp_out.stderr.clone(),
+        }
+    }
+
+    let t_run0: u64 = std.sys.Clock.now()
+    let java_cmd = std.sys.command("java")
+    std.sys.arg(mut java_cmd, "-cp")
+    std.sys.arg(mut java_cmd, dir)
+    std.sys.arg(mut java_cmd, "BenchVariant")
+    let run_out = run_cmd(java_cmd)?
+    let run_ns_wall: u64 = std.sys.Clock.now()
+    let run_ms: u64 = elapsed_ms_since(t_run0, run_ns_wall)
+    let run_ok = exit_is_zero(run_out.status)
+
+    let passed_raw = extract_kv(run_out.stdout, "TESTS_PASSED=")
+    let tests_passed = run_ok && (passed_raw == "true" || passed_raw == "1")
+    let iters = parse_u64_or(extract_kv(run_out.stdout, "ITERATIONS="), 1_000_000u64)
+    let fallback_ns: u64 = if run_ns_wall >= t_run0 { run_ns_wall - t_run0 } else { 0u64 }
+    let bench_elapsed_ns = parse_u64_or(extract_kv(run_out.stdout, "ELAPSED_NS="), fallback_ns)
+    let default_ns_per_op: u64 = if iters > 0u64 { bench_elapsed_ns / iters } else { 0u64 }
+    let ns_per_op = parse_u64_or(extract_kv(run_out.stdout, "NS_PER_OP="), default_ns_per_op)
+    let checksum = extract_kv(run_out.stdout, "CHECKSUM=")
+
+    VariantRunMetrics {
+        label: label.clone(),
+        work_dir: dir.clone(),
+        code_sha256: code_sha,
+        compile_ok: true,
+        run_ok: run_ok,
+        tests_passed: tests_passed,
+        iterations: iters,
+        ns_per_op: ns_per_op,
+        bench_elapsed_ns: bench_elapsed_ns,
+        compile_ms: comp_ms,
+        run_ms: run_ms,
+        checksum: checksum,
+        stdout: run_out.stdout.clone(),
+        stderr: run_out.stderr.clone(),
+    }
+}
+
+priv fn run_speculative_ab_java_forks_report(
+    variant_a_code: str,
+    variant_b_code: str
+) -> SpeculativeAbReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let t0: u64 = std.sys.Clock.now()
+    let dir_a = "/tmp/bloodmacs-poc-var-a"
+    let dir_b = "/tmp/bloodmacs-poc-var-b"
+
+    let res_a = run_java_variant(dir_a, "variant_a", variant_a_code)?
+    let res_b = run_java_variant(dir_b, "variant_b", variant_b_code)?
+
+    let distinct_sha = res_a.code_sha256 != res_b.code_sha256
+    let checksums_match = !res_a.checksum.is_empty() && res_a.checksum == res_b.checksum
+
+    let winner: str = if res_a.tests_passed && res_b.tests_passed {
+        if res_b.ns_per_op < res_a.ns_per_op {
+            "variant_b"
+        } else if res_a.ns_per_op < res_b.ns_per_op {
+            "variant_a"
+        } else if res_b.bench_elapsed_ns <= res_a.bench_elapsed_ns {
+            "variant_b"
+        } else {
+            "variant_a"
+        }
+    } else if res_b.tests_passed {
+        "variant_b"
+    } else if res_a.tests_passed {
+        "variant_a"
+    } else {
+        "none"
+    }
+
+    let loser_dir: str = if winner == "variant_a" { dir_b } else { dir_a }
+    std.sys.Fs.remove_tree(loser_dir)?
+    let loser_exists = std.sys.Fs.exists(loser_dir)?
+    let total_ms: u64 = elapsed_ms_since(t0, std.sys.Clock.now())
+
+    SpeculativeAbReport {
+        poc_id: "PoC-16",
+        isolated_dirs: dir_a != dir_b,
+        distinct_variant_sha256: distinct_sha,
+        checksums_match: checksums_match,
+        winner: winner,
+        loser_discarded: !loser_exists,
+        loser_trace_exists: loser_exists,
+        total_elapsed_ms: total_ms,
+        variant_a: res_a,
+        variant_b: res_b,
+    }
+}
+
+pub fn run_speculative_ab_java_forks(
+    variant_a_code: str,
+    variant_b_code: str
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let report = run_speculative_ab_java_forks_report(variant_a_code, variant_b_code)?
+    std.json.encode(report)
+}
+
+priv fn build_variant_a_java() -> str {
+    let b = std.bytes.Bytes.with_capacity(1400u64)
+    b.push_str("import java.math.BigDecimal;\n")
+    b.push_str("import java.math.RoundingMode;\n")
+    b.push_str("public class BenchVariant {\n")
+    b.push_str("    static long applyDiscountCents(long totalCents, boolean vip, long flatDiscountCents) {\n")
+    b.push_str("        if (totalCents < 0L) throw new IllegalArgumentException(\"negative_total\");\n")
+    b.push_str("        BigDecimal tot = BigDecimal.valueOf(totalCents);\n")
+    b.push_str("        BigDecimal disc = vip ? tot.divide(BigDecimal.TEN, 0, RoundingMode.DOWN) : BigDecimal.valueOf(flatDiscountCents);\n")
+    b.push_str("        long raw = Long.parseLong(tot.subtract(disc).toPlainString());\n")
+    b.push_str("        return raw < 0L ? 0L : raw;\n")
+    b.push_str("    }\n")
+    b.push_str("    static boolean runTests() {\n")
+    b.push_str("        if (applyDiscountCents(10000L, true, 0L) != 9000L) return false;\n")
+    b.push_str("        if (applyDiscountCents(10000L, false, 250L) != 9750L) return false;\n")
+    b.push_str("        if (applyDiscountCents(100L, false, 500L) != 0L) return false;\n")
+    b.push_str("        try { applyDiscountCents(-1L, true, 0L); return false; } catch (IllegalArgumentException ok) {}\n")
+    b.push_str("        return true;\n")
+    b.push_str("    }\n")
+    b.push_str("    public static void main(String[] args) {\n")
+    b.push_str("        boolean ok = runTests();\n")
+    b.push_str("        final int iters = 1_000_000;\n")
+    b.push_str("        long warm = 0L;\n")
+    b.push_str("        for (int i = 0; i < 20_000; i++) warm += applyDiscountCents(10000L + (i % 97), (i & 1) == 0, 250L);\n")
+    b.push_str("        long t0 = System.nanoTime();\n")
+    b.push_str("        long sum = 0L;\n")
+    b.push_str("        for (int i = 0; i < iters; i++) {\n")
+    b.push_str("            sum += applyDiscountCents(10000L + (i % 97), (i & 1) == 0, 250L);\n")
+    b.push_str("        }\n")
+    b.push_str("        long elapsed = System.nanoTime() - t0;\n")
+    b.push_str("        long nsPerOp = elapsed / iters;\n")
+    b.push_str("        if (warm == -1L) System.out.println(\"impossible\");\n")
+    b.push_str("        System.out.println(\"TESTS_PASSED=\" + ok);\n")
+    b.push_str("        System.out.println(\"ITERATIONS=\" + iters);\n")
+    b.push_str("        System.out.println(\"ELAPSED_NS=\" + elapsed);\n")
+    b.push_str("        System.out.println(\"NS_PER_OP=\" + nsPerOp);\n")
+    b.push_str("        System.out.println(\"CHECKSUM=\" + sum);\n")
+    b.push_str("    }\n")
+    b.push_str("}\n")
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn build_variant_b_java() -> str {
+    let b = std.bytes.Bytes.with_capacity(1200u64)
+    b.push_str("public class BenchVariant {\n")
+    b.push_str("    static long applyDiscountCents(long totalCents, boolean vip, long flatDiscountCents) {\n")
+    b.push_str("        if (totalCents < 0L) throw new IllegalArgumentException(\"negative_total\");\n")
+    b.push_str("        long discount = vip ? (totalCents / 10L) : flatDiscountCents;\n")
+    b.push_str("        long result = totalCents - discount;\n")
+    b.push_str("        return result < 0L ? 0L : result;\n")
+    b.push_str("    }\n")
+    b.push_str("    static boolean runTests() {\n")
+    b.push_str("        if (applyDiscountCents(10000L, true, 0L) != 9000L) return false;\n")
+    b.push_str("        if (applyDiscountCents(10000L, false, 250L) != 9750L) return false;\n")
+    b.push_str("        if (applyDiscountCents(100L, false, 500L) != 0L) return false;\n")
+    b.push_str("        try { applyDiscountCents(-1L, true, 0L); return false; } catch (IllegalArgumentException ok) {}\n")
+    b.push_str("        return true;\n")
+    b.push_str("    }\n")
+    b.push_str("    public static void main(String[] args) {\n")
+    b.push_str("        boolean ok = runTests();\n")
+    b.push_str("        final int iters = 1_000_000;\n")
+    b.push_str("        long warm = 0L;\n")
+    b.push_str("        for (int i = 0; i < 20_000; i++) warm += applyDiscountCents(10000L + (i % 97), (i & 1) == 0, 250L);\n")
+    b.push_str("        long t0 = System.nanoTime();\n")
+    b.push_str("        long sum = 0L;\n")
+    b.push_str("        for (int i = 0; i < iters; i++) {\n")
+    b.push_str("            sum += applyDiscountCents(10000L + (i % 97), (i & 1) == 0, 250L);\n")
+    b.push_str("        }\n")
+    b.push_str("        long elapsed = System.nanoTime() - t0;\n")
+    b.push_str("        long nsPerOp = elapsed / iters;\n")
+    b.push_str("        if (warm == -1L) System.out.println(\"impossible\");\n")
+    b.push_str("        System.out.println(\"TESTS_PASSED=\" + ok);\n")
+    b.push_str("        System.out.println(\"ITERATIONS=\" + iters);\n")
+    b.push_str("        System.out.println(\"ELAPSED_NS=\" + elapsed);\n")
+    b.push_str("        System.out.println(\"NS_PER_OP=\" + nsPerOp);\n")
+    b.push_str("        System.out.println(\"CHECKSUM=\" + sum);\n")
+    b.push_str("    }\n")
+    b.push_str("}\n")
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn run_mutator_pocs(
+    tmp_work_dir: str,
+    standalone_java_path: str
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let t_suite0: u64 = std.sys.Clock.now()
+    let work_dir = "$tmp_work_dir/mutator_poc_work"
+    std.sys.Fs.remove_tree(work_dir)?
+    std.sys.Fs.make_dir_all(work_dir)?
+
+    let svc_path = "$work_dir/OrderService.java"
+    let repo_path = "$work_dir/OrderRepository.java"
+    let yml_path = "$work_dir/application.yml"
+
+    let init_svc = "public class OrderService {\n    public long compute(long total) {\n        return total * 100L;\n    }\n}\n"
+    let init_repo = "public interface OrderRepository {\n    @Query(\"SELECT o.total FROM orders o WHERE o.total > 0\")\n    long sumOrderTotal();\n}\n"
+    let init_yml = "billing:\n  total_limit: 10000\n  metric_field: total\n"
+
+    std.sys.write_text(svc_path, init_svc)?
+    std.sys.write_text(repo_path, init_repo)?
+    std.sys.write_text(yml_path, init_yml)?
+
+    let init_svc_sha = sha256_text(init_svc)
+    let init_repo_sha = sha256_text(init_repo)
+    let init_yml_sha = sha256_text(init_yml)
+
+    let paths: Vec<str> = Vec.with_capacity<str>(3u64)
+    paths.push(svc_path.clone())
+    paths.push(repo_path.clone())
+    paths.push(yml_path.clone())
+
+    let checks: Vec<PocCheckResult> = Vec.with_capacity<PocCheckResult>(6u64)
+    let history: Vec<HistoryEntry> = Vec.with_capacity<HistoryEntry>(4u64)
+
+    // --- PoC-12: Multi-file rename dry-run (0 disk bytes) -> commit -> rollback byte-for-byte ---
+    let t12: u64 = std.sys.Clock.now()
+    let empty_forks: Map<str, str> = Map.new()
+    let plan12 = stage_multifile_rename(paths, empty_forks, "total", "gross", "local")?
+    let dry_unchanged = sha256_text(std.sys.Fs.read_text(svc_path)?) == init_svc_sha
+        && sha256_text(std.sys.Fs.read_text(repo_path)?) == init_repo_sha
+        && sha256_text(std.sys.Fs.read_text(yml_path)?) == init_yml_sha
+    let total_added12: u64 = 0u64
+    let total_removed12: u64 = 0u64
+    for i in 0..plan12.files.len() {
+        total_added12 += plan12.files[i].added_lines
+        total_removed12 += plan12.files[i].removed_lines
+    }
+    let (commit12_ok, commit12_msg) = commit_plan(plan12, mut history)?
+    let committed_ok12 = std.sys.Fs.read_text(svc_path)?.contains("gross")
+        && !std.sys.Fs.read_text(svc_path)?.contains("total")
+        && std.sys.Fs.read_text(repo_path)?.contains("o.gross")
+        && std.sys.Fs.read_text(yml_path)?.contains("gross_limit")
+    let (rb12_ok, rb12_msg) = rollback_last(mut history)?
+    let restored_exact12 = sha256_text(std.sys.Fs.read_text(svc_path)?) == init_svc_sha
+        && sha256_text(std.sys.Fs.read_text(repo_path)?) == init_repo_sha
+        && sha256_text(std.sys.Fs.read_text(yml_path)?) == init_yml_sha
+    let poc12_pass = !plan12.blocked_by_policy
+        && plan12.files.len() == 3u64
+        && total_added12 > 0u64
+        && total_removed12 > 0u64
+        && dry_unchanged
+        && commit12_ok
+        && committed_ok12
+        && rb12_ok
+        && restored_exact12
+    let poc12_ms: u64 = elapsed_ms_since(t12, std.sys.Clock.now())
+    let chk12 = PocCheckResult {
+        poc_id: "PoC-12",
+        name: "multifile_rename_dryrun_commit_rollback",
+        passed: poc12_pass,
+        elapsed_ms: poc12_ms,
+        detail: "files=${plan12.files.len()} added=$total_added12 removed=$total_removed12 commit=$commit12_msg rollback=$rb12_msg exact_restore=$restored_exact12",
+    }
+    checks.push(move chk12)
+
+    // --- PoC-13: Unsaved human edit in RAM fork merged cleanly with multi-file rename ---
+    let t13: u64 = std.sys.Clock.now()
+    let dirty_forks: Map<str, str> = Map.new()
+    let dirty_svc = "// HUMAN_UNSAVED_EDIT_42\npublic class OrderService {\n    public long compute(long total) {\n        return total * 100L + 7L;\n    }\n}\n"
+    let fk13 = svc_path.clone()
+    let fv13 = dirty_svc.clone()
+    dirty_forks.insert(move fk13, move fv13)
+    let plan13 = stage_multifile_rename(paths, dirty_forks, "total", "gross", "local")?
+    let merged_flag13 = plan13.files.len() == 3u64 && plan13.files[0u64].had_dirty_ram_fork
+    let (commit13_ok, commit13_msg) = commit_plan(plan13, mut history)?
+    let svc_after13 = std.sys.Fs.read_text(svc_path)?
+    let human_preserved13 = svc_after13.contains("HUMAN_UNSAVED_EDIT_42")
+        && svc_after13.contains("gross * 100L + 7L")
+        && !svc_after13.contains("total")
+    let (rb13_ok, _rb13_msg) = rollback_last(mut history)?
+    let poc13_pass = merged_flag13 && commit13_ok && human_preserved13 && rb13_ok
+    let poc13_ms: u64 = elapsed_ms_since(t13, std.sys.Clock.now())
+    let chk13 = PocCheckResult {
+        poc_id: "PoC-13",
+        name: "ram_fork_dirty_edit_merge",
+        passed: poc13_pass,
+        elapsed_ms: poc13_ms,
+        detail: "had_dirty_ram_fork=$merged_flag13 commit=$commit13_msg human_edit_preserved=$human_preserved13",
+    }
+    checks.push(move chk13)
+
+    // --- PoC-14: External disk edit between dry-run and commit -> optimistic_hash_conflict, 0 disk bytes overwritten ---
+    let t14: u64 = std.sys.Clock.now()
+    let plan14 = stage_multifile_rename(paths, empty_forks, "total", "gross", "local")?
+    let external_repo = "public interface OrderRepository {\n    // EXTERNAL_DISK_EDIT_CONFLICT\n    @Query(\"SELECT o.total FROM orders o WHERE o.total > 0\")\n    long sumOrderTotal();\n}\n"
+    std.sys.write_text(repo_path, external_repo)?
+    let pre_commit_svc_sha = sha256_text(std.sys.Fs.read_text(svc_path)?)
+    let pre_commit_repo_sha = sha256_text(std.sys.Fs.read_text(repo_path)?)
+    let pre_commit_yml_sha = sha256_text(std.sys.Fs.read_text(yml_path)?)
+    let (commit14_ok, commit14_msg) = commit_plan(plan14, mut history)?
+    let zero_bytes_overwritten14 = sha256_text(std.sys.Fs.read_text(svc_path)?) == pre_commit_svc_sha
+        && sha256_text(std.sys.Fs.read_text(repo_path)?) == pre_commit_repo_sha
+        && sha256_text(std.sys.Fs.read_text(yml_path)?) == pre_commit_yml_sha
+    let ram_fork_preserved14 = plan14.files.len() == 3u64
+        && plan14.files[0u64].staged_content.contains("gross")
+    let poc14_pass = !commit14_ok
+        && commit14_msg.starts_with("optimistic_hash_conflict:")
+        && zero_bytes_overwritten14
+        && ram_fork_preserved14
+    let poc14_ms: u64 = elapsed_ms_since(t14, std.sys.Clock.now())
+    let chk14 = PocCheckResult {
+        poc_id: "PoC-14",
+        name: "optimistic_hash_conflict_atomic_abort",
+        passed: poc14_pass,
+        elapsed_ms: poc14_ms,
+        detail: "commit_ok=$commit14_ok msg=$commit14_msg zero_overwritten=$zero_bytes_overwritten14 ram_preserved=$ram_fork_preserved14",
+    }
+    checks.push(move chk14)
+
+    // --- PoC-15: Ephemeral Java Playground (javac + java in isolated tmp overlay, 0 repo dirt) ---
+    let play_report = run_ephemeral_java_playground_report(
+        standalone_java_path,
+        "OrderPricing.applyDiscountCents(10000L, true, 0L)"
+    )?
+    let poc15_pass = play_report.compile_ok
+        && play_report.run_ok
+        && play_report.result_value == "9000"
+        && play_report.repo_untouched
+        && play_report.disk_bytes_written_to_repo == 0u64
+    let chk15 = PocCheckResult {
+        poc_id: "PoC-15",
+        name: "ephemeral_java_playground",
+        passed: poc15_pass,
+        elapsed_ms: play_report.elapsed_ms,
+        detail: "compile_ok=${play_report.compile_ok} run_ok=${play_report.run_ok} result=${play_report.result_value} repo_untouched=${play_report.repo_untouched}",
+    }
+    checks.push(move chk15)
+
+    // --- PoC-16: Speculative A/B Java Forks (2 isolated overlays, 1M iters each, discard loser) ---
+    let var_a_code = build_variant_a_java()
+    let var_b_code = build_variant_b_java()
+    let ab_report = run_speculative_ab_java_forks_report(var_a_code, var_b_code)?
+    let poc16_pass = ab_report.isolated_dirs
+        && ab_report.distinct_variant_sha256
+        && ab_report.checksums_match
+        && ab_report.variant_a.tests_passed
+        && ab_report.variant_b.tests_passed
+        && ab_report.winner == "variant_b"
+        && ab_report.loser_discarded
+        && !ab_report.loser_trace_exists
+    let chk16 = PocCheckResult {
+        poc_id: "PoC-16",
+        name: "speculative_ab_java_forks",
+        passed: poc16_pass,
+        elapsed_ms: ab_report.total_elapsed_ms,
+        detail: "winner=${ab_report.winner} a_ns_op=${ab_report.variant_a.ns_per_op} b_ns_op=${ab_report.variant_b.ns_per_op} loser_discarded=${ab_report.loser_discarded}",
+    }
+    checks.push(move chk16)
+
+    // --- PoC-17: Policy Gate (env=prod hard-blocked with 0 side effects; env=local succeeds) ---
+    let t17: u64 = std.sys.Clock.now()
+    let hist_len_before17: u64 = history.len()
+    let prod_plan = stage_multifile_rename(paths, empty_forks, "total", "gross", "prod")?
+    let (prod_commit_ok, prod_commit_msg) = commit_plan(prod_plan, mut history)?
+    let local_plan = stage_multifile_rename(paths, empty_forks, "total", "gross", "local")?
+    let poc17_pass = prod_plan.blocked_by_policy
+        && prod_plan.block_reason == "prod_policy_blocked"
+        && prod_plan.files.len() == 0u64
+        && !prod_commit_ok
+        && prod_commit_msg == "prod_policy_blocked"
+        && history.len() == hist_len_before17
+        && !local_plan.blocked_by_policy
+        && local_plan.files.len() == 3u64
+    let poc17_ms: u64 = elapsed_ms_since(t17, std.sys.Clock.now())
+    let chk17 = PocCheckResult {
+        poc_id: "PoC-17",
+        name: "policy_gate_prod_blocked_local_allowed",
+        passed: poc17_pass,
+        elapsed_ms: poc17_ms,
+        detail: "prod_blocked=${prod_plan.blocked_by_policy} prod_commit=$prod_commit_msg local_files=${local_plan.files.len()}",
+    }
+    checks.push(move chk17)
+
+    let passed_count: u64 = 0u64
+    for i in 0..checks.len() {
+        if checks[i].passed {
+            passed_count += 1u64
+        }
+    }
+    let total_count: u64 = checks.len()
+    let all_passed = passed_count == total_count
+    let total_elapsed_ms: u64 = elapsed_ms_since(t_suite0, std.sys.Clock.now())
+
+    let suite = MutatorPocSuiteReport {
+        suite: "mutator_poc_12_to_17",
+        all_passed: all_passed,
+        passed_count: passed_count,
+        total_count: total_count,
+        total_elapsed_ms: total_elapsed_ms,
+        checks: checks,
+        playground: play_report,
+        speculative_ab: ab_report,
+    }
+    std.json.encode(suite)
+}

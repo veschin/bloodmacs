@@ -1,0 +1,787 @@
+namespace rnd_poc
+
+// Wave 2 PoCs:
+// - PoC-35: Real pkg/sketch O(1)-RAM streaming meta.stats over 1,000,000 rows with k=5 privacy suppression.
+// - PoC-38: 10 MiB single-line poison pill truncation (64 KiB) + runaway JVM infinite-loop timeout kill.
+// - PoC-36: Live Typed-Hole TDD + FIM loop harness backed by real javac/java in isolated /tmp overlay.
+
+@derive(std.Json)
+pub struct Wave2CategoryStat {
+    pub label: str
+    pub estimated_count: u64
+}
+
+@derive(std.Json)
+pub struct Wave2PiiProbeCheck {
+    pub probe_id: str
+    pub sha256: str
+    pub true_count: u64
+    pub estimated_count: u64
+    pub emitted_in_top_k: bool
+    pub suppressed_to_other: bool
+}
+
+@derive(std.Json)
+pub struct Wave2Poc35Report {
+    pub poc: str
+    pub rows_streamed: u64
+    pub elapsed_ms: f64
+    pub rows_per_sec: u64
+    pub hll_distinct_est: f64
+    pub true_distinct_users: u64
+    pub kll_p50: f64
+    pub kll_p95: f64
+    pub kll_p99: f64
+    pub hll_memory_bytes: u64
+    pub cm_memory_bytes: u64
+    pub kll_memory_bytes: u64
+    pub total_sketch_memory_bytes: u64
+    pub k_privacy_threshold: u64
+    pub suppressed_other_count: u64
+    pub rare_pii_leaked: u64
+    pub o1_ram_streaming: bool
+    pub top_k: Vec<Wave2CategoryStat>
+    pub rare_pii_probes: Vec<Wave2PiiProbeCheck>
+    pub passed: bool
+}
+
+@derive(std.Json)
+pub struct Wave2PoisonPillReport {
+    pub status: str
+    pub original_bytes: u64
+    pub retained_bytes: u64
+    pub max_line_bytes: u64
+    pub truncated: bool
+    pub newline_free_input: bool
+    pub elapsed_us: u64
+}
+
+@derive(std.Json)
+pub struct Wave2TimeoutKillReport {
+    pub status: str
+    pub compile_ok: bool
+    pub exit_code: i64
+    pub timed_out: bool
+    pub elapsed_ms: u64
+    pub leaked_processes: u64
+    pub cleanup_ok: bool
+}
+
+@derive(std.Json)
+pub struct Wave2Poc38Report {
+    pub poc: str
+    pub part_a_poison_pill: Wave2PoisonPillReport
+    pub part_b_timeout_kill: Wave2TimeoutKillReport
+    pub total_elapsed_ms: u64
+    pub passed: bool
+}
+
+@derive(std.Json)
+pub struct Wave2TddScaffoldReport {
+    pub poc: str
+    pub hole_id: str
+    pub tdd_dir: str
+    pub signature: str
+    pub rules: Vec<str>
+    pub compile_ok: bool
+    pub initial_passed: u64
+    pub initial_failed: u64
+    pub failing_tests: Vec<str>
+    pub elapsed_ms: u64
+}
+
+@derive(std.Json)
+pub struct Wave2TddFimReport {
+    pub compile_ok: bool
+    pub compile_err: str
+    pub passed: u64
+    pub failed: u64
+    pub all_green: bool
+    pub stdout: str
+    pub elapsed_ms: u64
+}
+
+priv fn w2st_elapsed_ms(t0: u64, t1: u64) -> u64 {
+    if t1 >= t0 {
+        (t1 - t0) / 1_000_000u64
+    } else {
+        0u64
+    }
+}
+
+priv fn w2st_elapsed_us(t0: u64, t1: u64) -> u64 {
+    if t1 >= t0 {
+        (t1 - t0) / 1_000u64
+    } else {
+        0u64
+    }
+}
+
+priv fn w2st_exit_is_zero(status: std.sys.Exit) -> bool {
+    match status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        std.sys.Exit.Signal { .. } => false,
+        std.sys.Exit.Unknown => false,
+    }
+}
+
+priv fn w2st_exit_code_i64(status: std.sys.Exit) -> i64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => 128i64 + number.to_i64(),
+        std.sys.Exit.Unknown => -1i64,
+    }
+}
+
+priv fn w2st_run_cmd(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => output,
+        _ => ?,
+    }
+}
+
+priv fn w2st_slice_owned(s: str, a: u64, b: u64) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let lo: u64 = if a > n { n } else { a }
+    let hi: u64 = if b > n { n } else { b }
+    if hi <= lo {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push_byte(bs[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// PoC-35: Real pkg/sketch Streaming meta.stats over 1,000,000 Rows (k=5 PII)
+// ============================================================================
+
+priv fn w2st_top_k_contains(top_k: Vec<Wave2CategoryStat>, needle: str) -> bool {
+    for i in 0..top_k.len() {
+        if top_k[i].label == needle || top_k[i].label.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn w2st_run_poc35_inner() -> str needs { std.sys.Clock } fails { sketch.Error } {
+    let total_rows: u64 = 1_000_000u64
+    let true_distinct: u64 = 50_000u64
+    let k_threshold: u64 = 5u64
+
+    let hll = sketch.HyperLogLog.new(12u8, 42u64)?
+    let cm = sketch.CountMin.with_error(0.001, 0.01, 42u64)?
+    let kll = sketch.Kll.new(200u16, 42u64)?
+
+    let st_paid: [u8] = "PAID"
+    let st_shipped: [u8] = "SHIPPED"
+    let st_pending: [u8] = "PENDING"
+    let st_cancelled: [u8] = "CANCELLED"
+    let st_refunded: [u8] = "REFUNDED"
+    let pii_1: [u8] = "vip-ssn-991"
+    let pii_2: [u8] = "ceo-email-rare"
+    let pii_3: [u8] = "one-off-iban"
+
+    let t0: u64 = std.sys.Clock.now()
+
+    // Pure O(1)-RAM streaming pass over 1,000,000 synthetic order records (zero row Vec buffering).
+    for i in 0..total_rows {
+        let user_id: u64 = i % true_distinct
+        hll.add_u64(user_id)
+
+        if i == 111_111u64 {
+            cm.add_conservative_bytes(pii_1, 1u64)
+        } else if i == 222_222u64 || i == 222_223u64 {
+            cm.add_conservative_bytes(pii_2, 1u64)
+        } else if i == 333_333u64 || i == 333_334u64 || i == 333_335u64 {
+            cm.add_conservative_bytes(pii_3, 1u64)
+        } else {
+            let m: u64 = i % 20u64
+            if m < 10u64 {
+                cm.add_conservative_bytes(st_paid, 1u64)
+            } else if m < 15u64 {
+                cm.add_conservative_bytes(st_shipped, 1u64)
+            } else if m < 18u64 {
+                cm.add_conservative_bytes(st_pending, 1u64)
+            } else if m == 18u64 {
+                cm.add_conservative_bytes(st_cancelled, 1u64)
+            } else {
+                cm.add_conservative_bytes(st_refunded, 1u64)
+            }
+        }
+
+        let bucket: u64 = i % 100u64
+        let cents_var: f64 = ((i * 7919u64 + 104_729u64) % 1000u64).to_f64()
+        let amount: f64 = if bucket < 90u64 {
+            10.0 + bucket.to_f64() + (cents_var / 100.0)
+        } else if bucket < 98u64 {
+            200.0 + ((bucket - 90u64).to_f64() * 35.0) + (cents_var / 10.0)
+        } else {
+            1000.0 + ((bucket - 98u64).to_f64() * 1500.0) + cents_var
+        }
+        kll.add(amount)?
+    }
+
+    let hll_est: f64 = hll.estimate()
+    let kll_view = kll.sorted_view()
+    let p50: f64 = kll_view.quantile(0.50)?
+    let p95: f64 = kll_view.quantile(0.95)?
+    let p99: f64 = kll_view.quantile(0.99)?
+
+    // Apply k >= 5 privacy suppression across all observed categories (statuses + rare PII).
+    let candidates: Vec<str> = [
+        "PAID",
+        "SHIPPED",
+        "PENDING",
+        "CANCELLED",
+        "REFUNDED",
+        "vip-ssn-991",
+        "ceo-email-rare",
+        "one-off-iban",
+    ]
+    let top_k: Vec<Wave2CategoryStat> = Vec.with_capacity<Wave2CategoryStat>(8u64)
+    let suppressed_other_count: u64 = 0u64
+
+    for c in 0..candidates.len() {
+        let est: u64 = {
+            let lbs: [u8] = candidates[c]
+            cm.estimate_bytes(lbs)
+        }
+        if est >= k_threshold {
+            top_k.push(Wave2CategoryStat {
+                label: candidates[c].clone(),
+                estimated_count: est,
+            })
+        } else {
+            suppressed_other_count += est
+        }
+    }
+
+    if suppressed_other_count > 0u64 {
+        top_k.push(Wave2CategoryStat {
+            label: "other",
+            estimated_count: suppressed_other_count,
+        })
+    }
+
+    // Explicitly verify all 3 rare PII strings were suppressed (0 verbatim PII leaks in top_k or JSON).
+    let est_pii_1: u64 = cm.estimate_bytes(pii_1)
+    let est_pii_2: u64 = cm.estimate_bytes(pii_2)
+    let est_pii_3: u64 = cm.estimate_bytes(pii_3)
+
+    let emitted_1: bool = w2st_top_k_contains(top_k, "vip-ssn-991")
+    let emitted_2: bool = w2st_top_k_contains(top_k, "ceo-email-rare")
+    let emitted_3: bool = w2st_top_k_contains(top_k, "one-off-iban")
+
+    let leaked: u64 = 0u64
+    if emitted_1 { leaked += 1u64 }
+    if emitted_2 { leaked += 1u64 }
+    if emitted_3 { leaked += 1u64 }
+
+    let probes: Vec<Wave2PiiProbeCheck> = Vec.with_capacity<Wave2PiiProbeCheck>(3u64)
+    probes.push(Wave2PiiProbeCheck {
+        probe_id: "rare_pii_1",
+        sha256: sha256_hex(pii_1),
+        true_count: 1u64,
+        estimated_count: est_pii_1,
+        emitted_in_top_k: emitted_1,
+        suppressed_to_other: !emitted_1,
+    })
+    probes.push(Wave2PiiProbeCheck {
+        probe_id: "rare_pii_2",
+        sha256: sha256_hex(pii_2),
+        true_count: 2u64,
+        estimated_count: est_pii_2,
+        emitted_in_top_k: emitted_2,
+        suppressed_to_other: !emitted_2,
+    })
+    probes.push(Wave2PiiProbeCheck {
+        probe_id: "rare_pii_3",
+        sha256: sha256_hex(pii_3),
+        true_count: 3u64,
+        estimated_count: est_pii_3,
+        emitted_in_top_k: emitted_3,
+        suppressed_to_other: !emitted_3,
+    })
+
+    let hll_mem: u64 = hll.memory_bytes()
+    let cm_mem: u64 = cm.memory_bytes()
+    let kll_mem: u64 = kll.memory_bytes()
+    let total_mem: u64 = hll_mem + cm_mem + kll_mem
+
+    let t1: u64 = std.sys.Clock.now()
+    let elapsed_ns: u64 = if t1 >= t0 { t1 - t0 } else { 1u64 }
+    let elapsed_ms: f64 = elapsed_ns.to_f64() / 1_000_000.0
+    let rows_per_sec: u64 = if elapsed_ns > 0u64 {
+        ((total_rows.to_f64() * 1_000_000_000.0) / elapsed_ns.to_f64()).to_u64()
+    } else {
+        0u64
+    }
+
+    let passed: bool =
+        leaked == 0u64
+        && !emitted_1
+        && !emitted_2
+        && !emitted_3
+        && est_pii_1 < k_threshold
+        && est_pii_2 < k_threshold
+        && est_pii_3 < k_threshold
+        && suppressed_other_count == (est_pii_1 + est_pii_2 + est_pii_3)
+        && total_mem > 0u64
+        && p50 < p95
+        && p95 < p99
+
+    let report = Wave2Poc35Report {
+        poc: "PoC-35",
+        rows_streamed: total_rows,
+        elapsed_ms: elapsed_ms,
+        rows_per_sec: rows_per_sec,
+        hll_distinct_est: hll_est,
+        true_distinct_users: true_distinct,
+        kll_p50: p50,
+        kll_p95: p95,
+        kll_p99: p99,
+        hll_memory_bytes: hll_mem,
+        cm_memory_bytes: cm_mem,
+        kll_memory_bytes: kll_mem,
+        total_sketch_memory_bytes: total_mem,
+        k_privacy_threshold: k_threshold,
+        suppressed_other_count: suppressed_other_count,
+        rare_pii_leaked: leaked,
+        o1_ram_streaming: true,
+        top_k: top_k,
+        rare_pii_probes: probes,
+        passed: passed,
+    }
+    std.json.encode(report)
+}
+
+pub fn run_poc35_sketch_1m_stats() -> str needs { std.sys.Clock } {
+    try {
+        w2st_run_poc35_inner()?
+    } catch {
+        _ => "{\"poc\":\"PoC-35\",\"passed\":false,\"error\":\"sketch_error\"}",
+    }
+}
+
+// ============================================================================
+// PoC-38: 10 MiB Single-Line Poison Pill + Runaway Infinite-Loop Timeout Kill
+// ============================================================================
+
+priv fn w2st_read_line_bounded(stream: [u8], max_bytes: u64) -> (std.bytes.Bytes, u64, bool) {
+    let n: u64 = stream.len()
+    let cap: u64 = if n < max_bytes { n } else { max_bytes }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..cap {
+        let b: u8 = stream[i]
+        if b == 10u8 {
+            return (out, i, false)
+        }
+        out.push_byte(b)
+    }
+    if n <= max_bytes {
+        return (out, n, false)
+    }
+    for j in cap..n {
+        if stream[j] == 10u8 {
+            return (out, j, j > max_bytes)
+        }
+    }
+    (out, n, true)
+}
+
+priv fn w2st_count_leaked_timeout_procs() -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "pgrep -f '[/]tmp/bloodmacs-poc-timeout InfiniteLoop' | wc -l")
+    let out = w2st_run_cmd(cmd)?
+    let trimmed = out.stdout.trim()
+    try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0u64,
+    }
+}
+
+pub fn run_poc38_poison_and_timeout() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let t_total_0: u64 = std.sys.Clock.now()
+
+    // Part A: 10 MiB single-line poison pill (zero '\n') bounded to 64 KiB.
+    let orig_len: u64 = 10_485_760u64
+    let max_line_bytes: u64 = 65_536u64
+    let poison = std.bytes.Bytes.with_capacity(orig_len)
+    poison.resize(orig_len, 65u8)
+
+    let t_read_0: u64 = std.sys.Clock.now()
+    let (retained_buf, scanned_len, was_truncated) = w2st_read_line_bounded(poison.view_of(), max_line_bytes)
+    let t_read_1: u64 = std.sys.Clock.now()
+    let read_us: u64 = w2st_elapsed_us(t_read_0, t_read_1)
+    let retained_len: u64 = retained_buf.len()
+    let part_a_status: str = if was_truncated && retained_len == max_line_bytes {
+        "stream_line_truncated_64k"
+    } else {
+        "unexpected_read_result"
+    }
+    let part_a = Wave2PoisonPillReport {
+        status: part_a_status,
+        original_bytes: scanned_len,
+        retained_bytes: retained_len,
+        max_line_bytes: max_line_bytes,
+        truncated: was_truncated,
+        newline_free_input: scanned_len == orig_len,
+        elapsed_us: read_us,
+    }
+
+    // Part B: Runaway infinite-loop JVM killed cleanly by bounded timeout with 0 leaks.
+    let timeout_dir = "/tmp/bloodmacs-poc-timeout"
+    std.sys.Fs.remove_tree(timeout_dir)?
+    std.sys.Fs.make_dir_all(timeout_dir)?
+
+    let loop_java_path = "$timeout_dir/InfiniteLoop.java"
+    let loop_java_src = r#"public class InfiniteLoop {
+    public static void main(String[] a) {
+        long x = 0;
+        while (true) {
+            x++;
+            if (x == 0) System.out.println(x);
+        }
+    }
+}
+"#
+    std.sys.write_text(loop_java_path, loop_java_src)?
+
+    let comp_cmd = std.sys.command("javac")
+    std.sys.arg(mut comp_cmd, "-d")
+    std.sys.arg(mut comp_cmd, timeout_dir)
+    std.sys.arg(mut comp_cmd, loop_java_path)
+    let comp_out = w2st_run_cmd(comp_cmd)?
+    let compile_ok: bool = w2st_exit_is_zero(comp_out.status)
+
+    let run_exit: i64 = -1i64
+    let run_ms: u64 = 0u64
+    let timed_out_hit: bool = false
+
+    if compile_ok {
+        let t_run_0: u64 = std.sys.Clock.now()
+        let run_cmd = std.sys.command("timeout")
+        std.sys.arg(mut run_cmd, "-k")
+        std.sys.arg(mut run_cmd, "1")
+        std.sys.arg(mut run_cmd, "1")
+        std.sys.arg(mut run_cmd, "java")
+        std.sys.arg(mut run_cmd, "-cp")
+        std.sys.arg(mut run_cmd, timeout_dir)
+        std.sys.arg(mut run_cmd, "InfiniteLoop")
+        let run_out = w2st_run_cmd(run_cmd)?
+        let t_run_1: u64 = std.sys.Clock.now()
+        run_ms = w2st_elapsed_ms(t_run_0, t_run_1)
+        run_exit = w2st_exit_code_i64(run_out.status)
+        timed_out_hit = run_exit == 124i64 || run_exit == 137i64 || run_out.timed_out
+    }
+
+    let leaked_procs: u64 = w2st_count_leaked_timeout_procs()?
+    std.sys.Fs.remove_tree(timeout_dir)?
+    let still_exists: bool = std.sys.Fs.exists(timeout_dir)?
+    let cleanup_ok: bool = !still_exists
+
+    let part_b_status: str = if timed_out_hit {
+        "eval_interrupted_timeout"
+    } else if !compile_ok {
+        "compile_failed"
+    } else {
+        "unexpected_exit"
+    }
+    let part_b = Wave2TimeoutKillReport {
+        status: part_b_status,
+        compile_ok: compile_ok,
+        exit_code: run_exit,
+        timed_out: timed_out_hit,
+        elapsed_ms: run_ms,
+        leaked_processes: leaked_procs,
+        cleanup_ok: cleanup_ok,
+    }
+
+    let total_ms: u64 = w2st_elapsed_ms(t_total_0, std.sys.Clock.now())
+    let passed: bool =
+        part_a.status == "stream_line_truncated_64k"
+        && part_a.original_bytes == orig_len
+        && part_a.retained_bytes == max_line_bytes
+        && part_b.compile_ok
+        && part_b.status == "eval_interrupted_timeout"
+        && part_b.timed_out
+        && part_b.leaked_processes == 0u64
+        && part_b.cleanup_ok
+
+    let report = Wave2Poc38Report {
+        poc: "PoC-38",
+        part_a_poison_pill: part_a,
+        part_b_timeout_kill: part_b,
+        total_elapsed_ms: total_ms,
+        passed: passed,
+    }
+    std.json.encode(report)
+}
+
+// ============================================================================
+// PoC-36: Live Typed-Hole TDD + FIM Loop Harness (Real javac 23 Red -> Green)
+// ============================================================================
+
+priv fn w2st_order_discount_scaffold_java() -> str {
+    r#"public class OrderDiscount {
+    public static long applyDiscount(long totalCents, boolean vip, long couponCents) {
+        // @HOLE_START
+        throw new UnsupportedOperationException("@hole:OrderDiscount.applyDiscount");
+        // @HOLE_END
+    }
+}
+"#
+}
+
+priv fn w2st_order_discount_test_java() -> str {
+    r#"public class OrderDiscountTest {
+    public static void main(String[] args) {
+        int passed = 0;
+        int failed = 0;
+
+        try {
+            long r = OrderDiscount.applyDiscount(-100L, false, 0L);
+            System.out.println("TEST_FAIL bad_negative_total expected_IllegalArgumentException_got_" + r);
+            failed++;
+        } catch (IllegalArgumentException e) {
+            System.out.println("TEST_PASS bad_negative_total");
+            passed++;
+        } catch (Throwable t) {
+            System.out.println("TEST_FAIL bad_negative_total wrong_exception_" + t.getClass().getSimpleName());
+            failed++;
+        }
+
+        try {
+            long r = OrderDiscount.applyDiscount(1000L, false, -50L);
+            System.out.println("TEST_FAIL bad_negative_coupon expected_IllegalArgumentException_got_" + r);
+            failed++;
+        } catch (IllegalArgumentException e) {
+            System.out.println("TEST_PASS bad_negative_coupon");
+            passed++;
+        } catch (Throwable t) {
+            System.out.println("TEST_FAIL bad_negative_coupon wrong_exception_" + t.getClass().getSimpleName());
+            failed++;
+        }
+
+        try {
+            long r = OrderDiscount.applyDiscount(1000L, false, 2500L);
+            if (r == 0L) {
+                System.out.println("TEST_PASS bad_clamp_zero");
+                passed++;
+            } else {
+                System.out.println("TEST_FAIL bad_clamp_zero expected_0_got_" + r);
+                failed++;
+            }
+        } catch (Throwable t) {
+            System.out.println("TEST_FAIL bad_clamp_zero threw_" + t.getClass().getSimpleName());
+            failed++;
+        }
+
+        try {
+            long r = OrderDiscount.applyDiscount(10000L, true, 500L);
+            if (r == 8500L) {
+                System.out.println("TEST_PASS happy_vip_and_coupon");
+                passed++;
+            } else {
+                System.out.println("TEST_FAIL happy_vip_and_coupon expected_8500_got_" + r);
+                failed++;
+            }
+        } catch (Throwable t) {
+            System.out.println("TEST_FAIL happy_vip_and_coupon threw_" + t.getClass().getSimpleName());
+            failed++;
+        }
+
+        System.exit(failed == 0 && passed == 4 ? 0 : 1);
+    }
+}
+"#
+}
+
+priv fn w2st_parse_tdd_results(stdout: str) -> (u64, u64, Vec<str>) {
+    let lines = stdout.lines()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let failing: Vec<str> = Vec.with_capacity<str>(4u64)
+
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("TEST_PASS ") {
+            passed += 1u64
+        } else if line.starts_with("TEST_FAIL ") {
+            failed += 1u64
+            let rest = w2st_slice_owned(line, 10u64, line.len())
+            let rbs: [u8] = rest
+            let end_idx: u64 = rbs.len()
+            for k in 0..rbs.len() {
+                if rbs[k] == 32u8 {
+                    end_idx = k
+                    break
+                }
+            }
+            failing.push(w2st_slice_owned(rest, 0u64, end_idx))
+        }
+    }
+    (passed, failed, failing)
+}
+
+priv fn w2st_replace_hole_region(src: str, fim_body: str) -> Option<str> {
+    let start_marker = "// @HOLE_START"
+    let end_marker = "// @HOLE_END"
+    let .Ok(start_pos) = (try src.find(start_marker)) else { return .None }
+    let after_start: u64 = start_pos + start_marker.len()
+    let .Ok(end_pos) = (try src.find_from(end_marker, after_start)) else { return .None }
+
+    let out = std.bytes.Bytes.with_capacity(src.len() + fim_body.len() + 32u64)
+    out.push_str_range(src, 0u64, after_start)
+    out.push_byte(10u8)
+    out.push_str(fim_body)
+    if !fim_body.ends_with("\n") {
+        out.push_byte(10u8)
+    }
+    out.push_str("        ")
+    out.push_str_range(src, end_pos, src.len() - end_pos)
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+pub fn run_tdd_scaffold(tdd_dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let t0: u64 = std.sys.Clock.now()
+
+    std.sys.Fs.remove_tree(tdd_dir)?
+    std.sys.Fs.make_dir_all(tdd_dir)?
+
+    let impl_path = "$tdd_dir/OrderDiscount.java"
+    let test_path = "$tdd_dir/OrderDiscountTest.java"
+    std.sys.write_text(impl_path, w2st_order_discount_scaffold_java())?
+    std.sys.write_text(test_path, w2st_order_discount_test_java())?
+
+    let comp_cmd = std.sys.command("javac")
+    std.sys.arg(mut comp_cmd, "-d")
+    std.sys.arg(mut comp_cmd, tdd_dir)
+    std.sys.arg(mut comp_cmd, impl_path)
+    std.sys.arg(mut comp_cmd, test_path)
+    let comp_out = w2st_run_cmd(comp_cmd)?
+    let compile_ok: bool = w2st_exit_is_zero(comp_out.status)
+
+    let initial_passed: u64 = 0u64
+    let initial_failed: u64 = 4u64
+    let failing_tests: Vec<str> = []
+
+    if compile_ok {
+        let run_cmd = std.sys.command("java")
+        std.sys.arg(mut run_cmd, "-cp")
+        std.sys.arg(mut run_cmd, tdd_dir)
+        std.sys.arg(mut run_cmd, "OrderDiscountTest")
+        let run_out = w2st_run_cmd(run_cmd)?
+        let (p, f, fails) = w2st_parse_tdd_results(run_out.stdout)
+        initial_passed = p
+        initial_failed = f
+        failing_tests = fails
+    }
+
+    let rules: Vec<str> = [
+        "Throw IllegalArgumentException if totalCents < 0",
+        "Throw IllegalArgumentException if couponCents < 0",
+        "If vip is true, apply 10% VIP discount first (totalCents - totalCents / 10), then subtract couponCents",
+        "Clamp final payable result to at least 0 (never negative)",
+    ]
+
+    let report = Wave2TddScaffoldReport {
+        poc: "PoC-36-scaffold",
+        hole_id: "@hole:OrderDiscount.applyDiscount",
+        tdd_dir: tdd_dir.clone(),
+        signature: "public static long applyDiscount(long totalCents, boolean vip, long couponCents)",
+        rules: rules,
+        compile_ok: compile_ok,
+        initial_passed: initial_passed,
+        initial_failed: initial_failed,
+        failing_tests: failing_tests,
+        elapsed_ms: w2st_elapsed_ms(t0, std.sys.Clock.now()),
+    }
+    std.json.encode(report)
+}
+
+pub fn run_tdd_fim(tdd_dir: str, fim_body: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let t0: u64 = std.sys.Clock.now()
+
+    let impl_path = "$tdd_dir/OrderDiscount.java"
+    let test_path = "$tdd_dir/OrderDiscountTest.java"
+    let src = std.sys.Fs.read_text(impl_path)?
+
+    let patched_opt: Option<str> = w2st_replace_hole_region(src, fim_body)
+    let .Some(patched_src) = patched_opt else {
+        let err_report = Wave2TddFimReport {
+            compile_ok: false,
+            compile_err: "hole_markers_not_found",
+            passed: 0u64,
+            failed: 4u64,
+            all_green: false,
+            stdout: "",
+            elapsed_ms: w2st_elapsed_ms(t0, std.sys.Clock.now()),
+        }
+        return std.json.encode(err_report)
+    }
+
+    std.sys.write_text(impl_path, patched_src)?
+
+    let comp_cmd = std.sys.command("javac")
+    std.sys.arg(mut comp_cmd, "-d")
+    std.sys.arg(mut comp_cmd, tdd_dir)
+    std.sys.arg(mut comp_cmd, impl_path)
+    std.sys.arg(mut comp_cmd, test_path)
+    let comp_out = w2st_run_cmd(comp_cmd)?
+    let compile_ok: bool = w2st_exit_is_zero(comp_out.status)
+
+    if !compile_ok {
+        let stderr_trim = comp_out.stderr.trim()
+        let comp_err = if !stderr_trim.is_empty() {
+            stderr_trim
+        } else {
+            comp_out.stdout.trim()
+        }
+        let fail_report = Wave2TddFimReport {
+            compile_ok: false,
+            compile_err: comp_err,
+            passed: 0u64,
+            failed: 4u64,
+            all_green: false,
+            stdout: "",
+            elapsed_ms: w2st_elapsed_ms(t0, std.sys.Clock.now()),
+        }
+        return std.json.encode(fail_report)
+    }
+
+    let run_cmd = std.sys.command("java")
+    std.sys.arg(mut run_cmd, "-cp")
+    std.sys.arg(mut run_cmd, tdd_dir)
+    std.sys.arg(mut run_cmd, "OrderDiscountTest")
+    let run_out = w2st_run_cmd(run_cmd)?
+    let run_ok: bool = w2st_exit_is_zero(run_out.status)
+
+    let (parsed_passed, parsed_failed, _failing) = w2st_parse_tdd_results(run_out.stdout)
+    let final_failed: u64 = if parsed_passed + parsed_failed == 0u64 {
+        4u64
+    } else {
+        parsed_failed
+    }
+    let all_green: bool = compile_ok && run_ok && parsed_passed == 4u64 && final_failed == 0u64
+
+    let report = Wave2TddFimReport {
+        compile_ok: true,
+        compile_err: "",
+        passed: parsed_passed,
+        failed: final_failed,
+        all_green: all_green,
+        stdout: run_out.stdout.clone(),
+        elapsed_ms: w2st_elapsed_ms(t0, std.sys.Clock.now()),
+    }
+    std.json.encode(report)
+}

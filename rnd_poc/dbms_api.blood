@@ -1,0 +1,446 @@
+namespace rnd_poc
+
+// Editor-DBMS API over pure-Blood in-memory bsqlite (PoC-08, PoC-09, PoC-10, PoC-11).
+
+priv fn dbms_bool_int(v: bool) -> u64 {
+    if v { 1 } else { 0 }
+}
+
+priv fn dbms_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    let hex: [u8] = "0123456789abcdef"
+    out.push_byte(34u8)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 15u8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn dbms_push_blob_hex_json(mut out: std.bytes.Bytes, data: [u8]) {
+    let hex: [u8] = "0123456789abcdef"
+    out.push_byte(34u8)
+    for i in 0..data.len() {
+        let b = data[i]
+        out.push_byte(hex[(b >> 4).to_u64()])
+        out.push_byte(hex[(b & 15u8).to_u64()])
+    }
+    out.push_byte(34u8)
+}
+
+priv fn dbms_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn dbms_is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+priv fn dbms_is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn dbms_is_forbidden_kw(tok: str) -> bool {
+    tok == "INSERT" || tok == "UPDATE" || tok == "DELETE" || tok == "DROP" ||
+    tok == "ALTER" || tok == "CREATE" || tok == "REPLACE" || tok == "ATTACH" ||
+    tok == "DETACH" || tok == "VACUUM" || tok == "REINDEX"
+}
+
+// Rejects mutating SQL tokens outside string literals, quoted identifiers, and comments.
+priv fn dbms_is_mutating_sql(sql: str) -> bool {
+    let bs: [u8] = sql
+    let n = bs.len()
+    let i: u64 = 0
+    let word = std.bytes.Bytes.with_capacity(32)
+    while i < n {
+        let b = bs[i]
+        // Single-quoted SQL string literal
+        if b == 39u8 {
+            i += 1
+            while i < n {
+                if bs[i] == 39u8 {
+                    if i + 1 < n && bs[i + 1] == 39u8 {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        // Double-quoted SQL identifier
+        if b == 34u8 {
+            i += 1
+            while i < n {
+                if bs[i] == 34u8 {
+                    if i + 1 < n && bs[i + 1] == 34u8 {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        // Line comment: -- ...\n
+        if b == 45u8 && i + 1 < n && bs[i + 1] == 45u8 {
+            i += 2
+            while i < n && bs[i] != 10u8 {
+                i += 1
+            }
+            continue
+        }
+        // Block comment: /* ... */
+        if b == 47u8 && i + 1 < n && bs[i + 1] == 42u8 {
+            i += 2
+            while i + 1 < n {
+                if bs[i] == 42u8 && bs[i + 1] == 47u8 {
+                    i += 2
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        // Identifier / keyword
+        if dbms_is_ident_start(b) {
+            word.clear()
+            while i < n && dbms_is_ident_byte(bs[i]) {
+                if word.len() < 32 {
+                    word.push_byte(dbms_upper_byte(bs[i]))
+                }
+                i += 1
+            }
+            let kw = std.text.from_utf8_lossy(word.view_of())
+            if dbms_is_forbidden_kw(kw) {
+                return true
+            }
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn dbms_query_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } {
+    let res = try db.query(sql)
+    match move res {
+        .Err(_) => 0,
+        .Ok(rs) => {
+            if rs.rows.len() == 0 || rs.rows[0].vals.len() == 0 {
+                return 0
+            }
+            match rs.rows[0].vals[0] {
+                .Int(v) => v,
+                _ => 0,
+            }
+        },
+    }
+}
+
+priv fn dbms_push_owned_val_json(mut out: std.bytes.Bytes, rs: bsqlite.RowSet, row_idx: u64, col_idx: u64) {
+    match rs.rows[row_idx].vals[col_idx] {
+        .Null => out.push_str("null"),
+        .Int(v) => out.push_i64(v),
+        .Real(v) => {
+            if std.f64.is_nan(v) || std.f64.is_infinite(v) {
+                out.push_str("null")
+            } else {
+                out.push_str("$v")
+            }
+        },
+        .Text(bs) => {
+            let s = std.text.from_utf8_lossy(bs.view_of())
+            dbms_push_json_str(mut out, s)
+        },
+        .Blob(bs) => {
+            dbms_push_blob_hex_json(mut out, bs.view_of())
+        },
+    }
+}
+
+priv fn dbms_normalize_target_name(hint: str) -> str {
+    if hint.starts_with("db://") {
+        let tail: view str = hint[5..hint.len()]
+        return tail.to_owned()
+    }
+    if hint.starts_with("kafka://") {
+        let bs: [u8] = hint
+        let last_slash: u64 = 0
+        for i in 0..bs.len() {
+            if bs[i] == 47u8 {
+                last_slash = i
+            }
+        }
+        if last_slash + 1 < bs.len() {
+            let tail: view str = hint[(last_slash + 1)..bs.len()]
+            return tail.to_owned()
+        }
+    }
+    hint.clone()
+}
+
+pub fn open_and_seed_dbms(idx: JavaIndex) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    errdefer bsqlite.Database.close(move db)
+
+    let _ = db.exec("CREATE TABLE java_symbols(uri TEXT, pkg TEXT, class_name TEXT, name TEXT, symbol_key TEXT, kind TEXT, line INT, annotations TEXT, signature TEXT, confidence TEXT)")?
+    let _ = db.exec("CREATE TABLE java_endpoints(route TEXT, http_method TEXT, class_name TEXT, handler TEXT, handler_key TEXT, file TEXT, line INT)")?
+    let _ = db.exec("CREATE TABLE java_calls(caller_class TEXT, caller_fn TEXT, caller_key TEXT, callee_name TEXT, line INT, in_tx INT, self_invocation_tx_bug INT)")?
+    let _ = db.exec("CREATE TABLE java_io_ops(fn_name TEXT, kind TEXT, raw_expr TEXT, target_hint TEXT, target_name TEXT, resolution_status TEXT, file TEXT, line INT)")?
+    let _ = db.exec("CREATE TABLE java_unresolved(uri TEXT, kind TEXT, raw_expr TEXT, impact TEXT)")?
+    let _ = db.exec("CREATE TABLE java_config(key TEXT, source TEXT, secret INT, value_or_redacted TEXT, fingerprint_sha256 TEXT, byte_length INT)")?
+    let _ = db.exec("CREATE TABLE pg_tables(uri TEXT, schema_name TEXT, table_name TEXT, row_estimate INT, has_pk INT)")?
+    let _ = db.exec("CREATE TABLE pg_columns(table_name TEXT, col_name TEXT, col_type TEXT, nullable INT)")?
+    let _ = db.exec("CREATE TABLE kafka_topics(uri TEXT, topic_name TEXT, partitions INT, consumer_lag INT)")?
+
+    let _ = db.exec("BEGIN")?
+
+    // Seed sibling PostgreSQL Inspector tables
+    let _ = db.exec("INSERT INTO pg_tables VALUES ('pg://local/orders/public.orders', 'public', 'orders', 1482000, 1)")?
+    let _ = db.exec("INSERT INTO pg_columns VALUES ('orders', 'id', 'uuid', 0)")?
+    let _ = db.exec("INSERT INTO pg_columns VALUES ('orders', 'total', 'numeric(20,6)', 0)")?
+    let _ = db.exec("INSERT INTO pg_columns VALUES ('orders', 'status', 'text', 0)")?
+
+    // Seed sibling Kafka Inspector topics
+    let _ = db.exec("INSERT INTO kafka_topics VALUES ('kafka://local/orders.created', 'orders.created', 12, 0)")?
+    let _ = db.exec("INSERT INTO kafka_topics VALUES ('kafka://local/orders.retry', 'orders.retry', 6, 47)")?
+
+    // Seed Java symbols
+    for i in 0..idx.symbols.len() {
+        let u = sql_escape(idx.symbols[i].uri)
+        let p = sql_escape(idx.symbols[i].pkg)
+        let c = sql_escape(idx.symbols[i].class_name)
+        let n = sql_escape(idx.symbols[i].name)
+        let sk = if idx.symbols[i].class_name.is_empty() || idx.symbols[i].kind == "class" { n.clone() } else { "$c.$n" }
+        let k = sql_escape(idx.symbols[i].kind)
+        let ln = idx.symbols[i].line
+        let a = sql_escape(idx.symbols[i].annotations)
+        let sig = sql_escape(idx.symbols[i].signature)
+        let conf = sql_escape(idx.symbols[i].confidence)
+        let _ = db.exec("INSERT INTO java_symbols VALUES ('$u', '$p', '$c', '$n', '$sk', '$k', $ln, '$a', '$sig', '$conf')")?
+    }
+
+    // Seed Java HTTP endpoints
+    for i in 0..idx.endpoints.len() {
+        let route = sql_escape(idx.endpoints[i].route)
+        let method = sql_escape(idx.endpoints[i].http_method)
+        let cls = sql_escape(idx.endpoints[i].class_name)
+        let handler = sql_escape(idx.endpoints[i].handler)
+        let hkey = "$cls.$handler"
+        let file = sql_escape(idx.endpoints[i].file)
+        let ln = idx.endpoints[i].line
+        let _ = db.exec("INSERT INTO java_endpoints VALUES ('$route', '$method', '$cls', '$handler', '$hkey', '$file', $ln)")?
+    }
+
+    // Seed Java call edges
+    for i in 0..idx.calls.len() {
+        let cc = sql_escape(idx.calls[i].caller_class)
+        let cf = sql_escape(idx.calls[i].caller_fn)
+        let ckey = "$cc.$cf"
+        let callee = sql_escape(idx.calls[i].callee_name)
+        let ln = idx.calls[i].line
+        let in_tx = dbms_bool_int(idx.calls[i].in_tx)
+        let tx_bug = dbms_bool_int(idx.calls[i].self_invocation_tx_bug)
+        let _ = db.exec("INSERT INTO java_calls VALUES ('$cc', '$cf', '$ckey', '$callee', $ln, $in_tx, $tx_bug)")?
+    }
+
+    // Seed Java IO operations (SQL / Kafka / etc.)
+    for i in 0..idx.io_ops.len() {
+        let fn_n = sql_escape(idx.io_ops[i].fn_name)
+        let kind = sql_escape(idx.io_ops[i].kind)
+        let raw = sql_escape(idx.io_ops[i].raw_expr)
+        let hint = sql_escape(idx.io_ops[i].target_hint)
+        let tname = sql_escape(dbms_normalize_target_name(idx.io_ops[i].target_hint))
+        let status = sql_escape(idx.io_ops[i].resolution_status)
+        let file = sql_escape(idx.io_ops[i].file)
+        let ln = idx.io_ops[i].line
+        let _ = db.exec("INSERT INTO java_io_ops VALUES ('$fn_n', '$kind', '$raw', '$hint', '$tname', '$status', '$file', $ln)")?
+    }
+
+    // Seed unresolved dynamic hazards
+    for i in 0..idx.unresolved.len() {
+        let u = sql_escape(idx.unresolved[i].uri)
+        let k = sql_escape(idx.unresolved[i].kind)
+        let raw = sql_escape(idx.unresolved[i].raw_expr)
+        let imp = sql_escape(idx.unresolved[i].impact)
+        let _ = db.exec("INSERT INTO java_unresolved VALUES ('$u', '$k', '$raw', '$imp')")?
+    }
+
+    // Seed configuration entries (already redacted by scanner)
+    for i in 0..idx.configs.len() {
+        let key = sql_escape(idx.configs[i].key)
+        let src = sql_escape(idx.configs[i].source)
+        let sec = dbms_bool_int(idx.configs[i].secret)
+        let val = sql_escape(idx.configs[i].value_or_redacted)
+        let fp = sql_escape(idx.configs[i].fingerprint_sha256)
+        let blen = idx.configs[i].byte_length
+        let _ = db.exec("INSERT INTO java_config VALUES ('$key', '$src', $sec, '$val', '$fp', $blen)")?
+    }
+
+    let _ = db.exec("COMMIT")?
+    db
+}
+
+pub fn dbms_get_schema_json(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name")?
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"engine\":\"bloodmacs-editor-dbms\",\"read_only_sql_endpoint\":\"query\",\"tables\":[")
+    for r in 0..rs.rows.len() {
+        if r > 0 { out.push_byte(44u8) }
+        out.push_str("{\"name\":")
+        dbms_push_owned_val_json(mut out, rs, r, 0)
+        out.push_str(",\"sql\":")
+        dbms_push_owned_val_json(mut out, rs, r, 1)
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"procedures\":[")
+    out.push_str("{\"name\":\"safe_delete\",\"args\":[\"target_fn\"],\"read_only\":false,\"guards\":[\"blocks_on_live_refs\",\"blocks_on_unresolved_gt_0\",\"prod_policy_gate\"],\"description\":\"Refuses deletion when live call references or unresolved reflection/APT hazards exist\"},")
+    out.push_str("{\"name\":\"rename_dry_run\",\"args\":[\"symbol\",\"new_name\",\"scope\"],\"read_only\":true,\"guards\":[\"ram_fork_only\",\"zero_disk_writes\",\"optimistic_sha256_lock\"],\"description\":\"Applies cross-file symbol rename in an MVCC RAM fork and returns diff + optimistic hash lock\"},")
+    out.push_str("{\"name\":\"fim_fill\",\"args\":[\"uri\",\"hole_id\",\"replacement\"],\"read_only\":false,\"guards\":[\"ram_fork_only\",\"compile_verify_before_commit\"],\"description\":\"Fills a targeted @hole region inside an MVCC RAM fork without loading full source files\"},")
+    out.push_str("{\"name\":\"playground_eval\",\"args\":[\"snippet\",\"classpath_overlay\"],\"read_only\":true,\"guards\":[\"ephemeral_tmp_overlay\",\"zero_git_dirt\",\"blocked_in_prod\"],\"description\":\"Compiles and evaluates an ephemeral Java snippet over project classes in an isolated overlay\"}")
+    out.push_str("]}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn dbms_exec_sql_json(mut db: bsqlite.Database, sql: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if dbms_is_mutating_sql(sql) {
+        return "{\"ok\":false,\"error\":\"read_only_query_endpoint\"}"
+    }
+    let t0 = std.sys.Clock.now()
+    let rs_res = try db.query(sql)
+    match move rs_res {
+        .Err(e) => {
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"ok\":false,\"error\":")
+            dbms_push_json_str(mut out, bsqlite.error_text(e))
+            out.push_byte(125u8)
+            std.text.from_utf8_lossy(out.view_of())
+        },
+        .Ok(rs) => {
+            let unresolved_count = dbms_query_count(mut db, "SELECT count(*) FROM java_unresolved")
+            let t1 = std.sys.Clock.now()
+            let elapsed_us: u64 = if t1 >= t0 { (t1 - t0) / 1000 } else { 0 }
+            let rows_count = rs.rows.len()
+
+            let out = std.bytes.Bytes.with_capacity(1024)
+            out.push_str("{\"ok\":true,\"columns\":[")
+            for c in 0..rs.columns.len() {
+                if c > 0 { out.push_byte(44u8) }
+                dbms_push_json_str(mut out, rs.columns[c].name)
+            }
+            out.push_str("],\"rows\":[")
+            for r in 0..rs.rows.len() {
+                if r > 0 { out.push_byte(44u8) }
+                out.push_byte(91u8)
+                let nvals = rs.rows[r].vals.len()
+                for c in 0..nvals {
+                    if c > 0 { out.push_byte(44u8) }
+                    dbms_push_owned_val_json(mut out, rs, r, c)
+                }
+                out.push_byte(93u8)
+            }
+            out.push_str("],\"meta\":{\"unresolved_count\":")
+            out.push_i64(unresolved_count)
+            out.push_str(",\"elapsed_us\":")
+            out.push_u64(elapsed_us)
+            out.push_str(",\"rows_count\":")
+            out.push_u64(rows_count)
+            out.push_str("}}")
+            std.text.from_utf8_lossy(out.view_of())
+        },
+    }
+}
+
+pub fn dbms_safe_delete_check(mut db: bsqlite.Database, target_fn: str) -> str needs { std.sys.Fs } {
+    let esc = sql_escape(target_fn)
+    let refs = dbms_query_count(mut db, "SELECT count(*) FROM java_calls WHERE callee_name = '$esc'")
+    let blocking_unresolved = dbms_query_count(
+        mut db,
+        "SELECT count(*) FROM java_unresolved WHERE kind IN ('java_reflection', 'lombok_apt_generated')",
+    )
+    let total_unresolved = dbms_query_count(mut db, "SELECT count(*) FROM java_unresolved")
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    if refs > 0 {
+        out.push_str("{\"allowed\":false,\"target\":")
+        dbms_push_json_str(mut out, target_fn)
+        out.push_str(",\"reason\":\"live_call_references_exist\",\"direct_refs\":")
+        out.push_i64(refs)
+        out.push_str(",\"unresolved_count\":")
+        out.push_i64(total_unresolved)
+        out.push_byte(125u8)
+    } else if blocking_unresolved > 0 || total_unresolved > 0 {
+        out.push_str("{\"allowed\":false,\"target\":")
+        dbms_push_json_str(mut out, target_fn)
+        out.push_str(",\"reason\":\"unresolved_references_block_safe_delete\",\"direct_refs\":0,\"blocking_unresolved\":")
+        out.push_i64(blocking_unresolved)
+        out.push_str(",\"unresolved_count\":")
+        out.push_i64(total_unresolved)
+        out.push_byte(125u8)
+    } else {
+        out.push_str("{\"allowed\":true,\"target\":")
+        dbms_push_json_str(mut out, target_fn)
+        out.push_str(",\"reason\":\"verified_zero_refs_and_zero_unresolved\",\"direct_refs\":0,\"unresolved_count\":0}")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn run_dbms_pocs(idx: JavaIndex) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_and_seed_dbms(idx)?
+    defer bsqlite.Database.close(move db)
+
+    // PoC-09 & PoC-10: compact schema + Mutator procedure catalog for LLM (0 raw files)
+    let schema_json = dbms_get_schema_json(mut db)?
+
+    // PoC-08: Multi-hop cross-domain SQL JOIN across java_endpoints, java_calls, java_io_ops, pg_tables, kafka_topics
+    let join_sql = "WITH reach(route, http_method, handler_key, fn_name, hop, tx_bug) AS (SELECT e.route, e.http_method, e.handler_key, e.handler_key, 0, 0 FROM java_endpoints e UNION ALL SELECT e.route, e.http_method, e.handler_key, c1.callee_name, 1, c1.self_invocation_tx_bug FROM java_endpoints e JOIN java_calls c1 ON c1.caller_key = e.handler_key UNION ALL SELECT e.route, e.http_method, e.handler_key, c2.callee_name, 2, CASE WHEN c1.self_invocation_tx_bug = 1 OR c2.self_invocation_tx_bug = 1 THEN 1 ELSE 0 END FROM java_endpoints e JOIN java_calls c1 ON c1.caller_key = e.handler_key JOIN java_calls c2 ON c2.caller_key = c1.callee_name UNION ALL SELECT e.route, e.http_method, e.handler_key, c3.callee_name, 3, CASE WHEN c1.self_invocation_tx_bug = 1 OR c2.self_invocation_tx_bug = 1 OR c3.self_invocation_tx_bug = 1 THEN 1 ELSE 0 END FROM java_endpoints e JOIN java_calls c1 ON c1.caller_key = e.handler_key JOIN java_calls c2 ON c2.caller_key = c1.callee_name JOIN java_calls c3 ON c3.caller_key = c2.callee_name UNION ALL SELECT e.route, e.http_method, e.handler_key, c4.callee_name, 4, CASE WHEN c1.self_invocation_tx_bug = 1 OR c2.self_invocation_tx_bug = 1 OR c3.self_invocation_tx_bug = 1 OR c4.self_invocation_tx_bug = 1 THEN 1 ELSE 0 END FROM java_endpoints e JOIN java_calls c1 ON c1.caller_key = e.handler_key JOIN java_calls c2 ON c2.caller_key = c1.callee_name JOIN java_calls c3 ON c3.caller_key = c2.callee_name JOIN java_calls c4 ON c4.caller_key = c3.callee_name) SELECT DISTINCT r.http_method, r.route, r.handler_key, r.fn_name AS io_fn, io.kind AS io_kind, io.target_name, io.resolution_status, r.tx_bug AS self_invocation_tx_bug, pg.table_name AS pg_table, pg.row_estimate AS pg_row_estimate, k.topic_name AS kafka_topic, k.partitions AS kafka_partitions FROM reach r JOIN java_io_ops io ON io.fn_name = r.fn_name LEFT JOIN pg_tables pg ON pg.table_name = io.target_name LEFT JOIN kafka_topics k ON k.topic_name = io.target_name ORDER BY r.route, io.kind, io.target_name"
+    let poc08_join_json = dbms_exec_sql_json(mut db, join_sql)
+
+    // Explicit Spring @Transactional self-invocation bug discovery query
+    let tx_bug_sql = "SELECT caller_class, caller_fn, callee_name, line, in_tx, self_invocation_tx_bug FROM java_calls WHERE self_invocation_tx_bug = 1 ORDER BY line"
+    let poc08_tx_bugs_json = dbms_exec_sql_json(mut db, tx_bug_sql)
+
+    // PoC-11: safe_delete refuses when unresolved reflection/APT exists
+    let poc11_safe_delete_json = dbms_safe_delete_check(mut db, "legacyUnusedHook")
+
+    // Read-only SQL guard test: mutating SQL MUST be rejected on query endpoint
+    let ro_guard_json = dbms_exec_sql_json(mut db, "DELETE FROM pg_tables")
+    let pg_tables_after_guard = dbms_query_count(mut db, "SELECT count(*) FROM pg_tables")
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\"poc_group\":\"editor_dbms_pocs\",\"poc08_cross_domain_join\":")
+    out.push_str(poc08_join_json)
+    out.push_str(",\"poc08_tx_self_invocation_bugs\":")
+    out.push_str(poc08_tx_bugs_json)
+    out.push_str(",\"poc09_poc10_schema_and_procedures\":")
+    out.push_str(schema_json)
+    out.push_str(",\"poc11_safe_delete_check\":")
+    out.push_str(poc11_safe_delete_json)
+    out.push_str(",\"ro_guard_check\":")
+    out.push_str(ro_guard_json)
+    out.push_str(",\"pg_tables_intact_count\":")
+    out.push_i64(pg_tables_after_guard)
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}

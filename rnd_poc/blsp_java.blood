@@ -1,0 +1,1739 @@
+namespace rnd_poc
+
+// ============================================================================
+// Pure Blood 0.0.22 Java / Spring / JPA / Kafka Byte-Scanner & Flow Analyzer
+// Covers: PoC-01, PoC-02, PoC-03, PoC-04, PoC-05, PoC-07, PoC-25
+// Zero JVM, zero external processes (statically enforced by Blood effects).
+// ============================================================================
+
+priv struct YamlKeyFrame {
+    indent: u64
+    key: str
+}
+
+@derive(std.Json)
+pub struct FlowEndpointTrace {
+    pub endpoint: str
+    pub reachable_nodes: u64
+    pub sinks: Vec<str>
+    pub paths: Vec<str>
+}
+
+@derive(std.Json)
+pub struct FlowGraphReport {
+    pub nodes: u64
+    pub edges: u64
+    pub acyclic: bool
+    pub cycles: u64
+    pub module_cycles: u64
+    pub endpoints: Vec<FlowEndpointTrace>
+    pub tx_self_invocation_bugs: u64
+    pub unresolved_count: u64
+}
+
+@derive(std.Json)
+pub struct BenchBlspResult {
+    pub files: u64
+    pub lines: u64
+    pub elapsed_ms: f64
+    pub loc_per_sec: u64
+    pub symbols: u64
+    pub endpoints: u64
+    pub unresolved: u64
+}
+
+// ============================================================================
+// Low-level ASCII / Byte / String Helpers (Zero-Copy Views where possible)
+// ============================================================================
+
+@inline(always)
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+@inline(always)
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8
+}
+
+@inline(always)
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn slice_owned(s: str, a: u64, b: u64) -> str {
+    let n: u64 = s.len()
+    if a >= b || a >= n {
+        return ""
+    }
+    let end: u64 = if b > n { n } else { b }
+    let sa: u64 = s.floor_char_boundary(a)
+    let sb: u64 = s.floor_char_boundary(end)
+    if sa >= sb {
+        return ""
+    }
+    let v: view str = s[sa..sb]
+    v.to_owned()
+}
+
+priv fn is_java_keyword(w: str) -> bool {
+    w == "if" || w == "for" || w == "while" || w == "switch" || w == "catch"
+        || w == "return" || w == "throw" || w == "new" || w == "try" || w == "else"
+        || w == "do" || w == "case" || w == "synchronized" || w == "assert"
+        || w == "super" || w == "this" || w == "class" || w == "interface"
+        || w == "enum" || w == "record" || w == "extends" || w == "implements"
+        || w == "package" || w == "import" || w == "static" || w == "final"
+        || w == "public" || w == "private" || w == "protected" || w == "abstract"
+        || w == "void" || w == "boolean" || w == "byte" || w == "short"
+        || w == "int" || w == "long" || w == "char" || w == "float" || w == "double"
+        || w == "null" || w == "true" || w == "false" || w == "instanceof"
+        || w == "throws" || w == "default" || w == "native" || w == "transient"
+        || w == "volatile" || w == "strictfp" || w == "yield" || w == "var"
+}
+
+priv fn extract_first_quoted(s: str) -> Option<str> {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n && bs[i] != 34u8 {
+        i += 1u64
+    }
+    if i >= n {
+        return .None
+    }
+    let start: u64 = i + 1u64
+    let j: u64 = start
+    while j < n {
+        let ch: u8 = bs[j]
+        if ch == 92u8 && j + 1u64 < n {
+            j += 2u64
+            continue
+        }
+        if ch == 34u8 {
+            return .Some(slice_owned(s, start, j))
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn extract_attr_value(s: str, key: str) -> Option<str> {
+    let pos_opt: Option<u64> = try { .Some(s.find(key)?) } catch { _ => .None }
+    if pos_opt is .Some(pos) {
+        let bs: [u8] = s
+        let n: u64 = bs.len()
+        let i: u64 = pos + key.len()
+        while i < n && (is_ws(bs[i]) || bs[i] == 61u8) {
+            i += 1u64
+        }
+        if i < n && bs[i] == 34u8 {
+            let tail: view str = s[i..n]
+            return extract_first_quoted(tail)
+        }
+    }
+    extract_first_quoted(s)
+}
+
+priv fn combine_routes(prefix: str, sub: str) -> str {
+    if sub.is_empty() {
+        if prefix.is_empty() {
+            return "/"
+        }
+        return prefix.clone()
+    }
+    if prefix.is_empty() {
+        return sub.clone()
+    }
+    let p_slash: bool = prefix.ends_with("/")
+    let s_slash: bool = sub.starts_with("/")
+    if p_slash && s_slash {
+        let tail: view str = sub[1u64..sub.len()]
+        return "$prefix$tail"
+    }
+    if !p_slash && !s_slash {
+        return "$prefix/$sub"
+    }
+    "$prefix$sub"
+}
+
+priv fn join_annotations(anns: Vec<str>) -> str {
+    if anns.is_empty() {
+        return ""
+    }
+    std.text.join(anns, " ")
+}
+
+priv fn is_secret_key_name(key: str) -> bool {
+    let low: str = std.text.ascii_lower_str(key)
+    low.contains("password")
+        || low.contains("passwd")
+        || low.contains("api-key")
+        || low.contains("api_key")
+        || low.contains("apikey")
+        || low.contains("secret")
+        || low.contains("token")
+        || low.contains("private-key")
+        || low.contains("private_key")
+        || low.contains("credential")
+}
+
+priv fn is_secret_value(val: str) -> bool {
+    let low: str = std.text.ascii_lower_str(val)
+    low.contains("bearer ")
+        || low.contains("password=")
+        || low.contains("-ddb.password=")
+        || low.contains("secret=")
+        || low.contains("token=")
+        || low.contains("api-key=")
+        || low.contains("api_key=")
+        || low.contains("demo_secret_token_")
+        || low.contains("sk_live_")
+        || low.contains("sk_test_")
+        || low.contains("ghp_")
+        || low.contains("xoxb-")
+}
+
+priv fn has_plus_outside_quotes(s: str) -> bool {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let in_str: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = bs[i]
+        if in_str {
+            if ch == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if ch == 34u8 {
+                in_str = false
+            }
+        } else {
+            if ch == 34u8 {
+                in_str = true
+            } else if ch == 43u8 {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn extract_next_ident(s: str, from: u64) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = from
+    while i < n && (is_ws(bs[i]) || bs[i] == 96u8 || bs[i] == 34u8) {
+        i += 1u64
+    }
+    if i >= n || !is_ident_start(bs[i]) {
+        return ""
+    }
+    let start: u64 = i
+    while i < n && (is_ident_char(bs[i]) || bs[i] == 46u8) {
+        i += 1u64
+    }
+    slice_owned(s, start, i)
+}
+
+priv fn looks_like_sql(up: str) -> bool {
+    up.contains("SELECT ") || up.contains("INSERT INTO ") || up.contains("UPDATE ") || up.contains("DELETE FROM ")
+}
+
+priv fn sql_kind_of(up: str) -> str {
+    if up.contains("INSERT INTO ") {
+        return "sql_insert"
+    }
+    if up.contains("UPDATE ") {
+        return "sql_update"
+    }
+    if up.contains("DELETE FROM ") {
+        return "sql_delete"
+    }
+    "sql_select"
+}
+
+priv fn extract_sql_table(sql: str) -> Option<(str, str)> {
+    let up: str = std.text.ascii_upper_str(sql)
+    let ins_opt: Option<u64> = try { .Some(up.find("INSERT INTO ")?) } catch { _ => .None }
+    if ins_opt is .Some(pos) {
+        let tbl: str = extract_next_ident(sql, pos + 12u64)
+        if !tbl.is_empty() {
+            return .Some(("sql_insert", tbl))
+        }
+        return .None
+    }
+    let del_opt: Option<u64> = try { .Some(up.find("DELETE FROM ")?) } catch { _ => .None }
+    if del_opt is .Some(pos) {
+        let tbl: str = extract_next_ident(sql, pos + 12u64)
+        if !tbl.is_empty() {
+            return .Some(("sql_delete", tbl))
+        }
+        return .None
+    }
+    let upd_opt: Option<u64> = try { .Some(up.find("UPDATE ")?) } catch { _ => .None }
+    if upd_opt is .Some(pos) {
+        let tbl: str = extract_next_ident(sql, pos + 7u64)
+        if !tbl.is_empty() {
+            return .Some(("sql_update", tbl))
+        }
+        return .None
+    }
+    let from_opt: Option<u64> = try { .Some(up.find(" FROM ")?) } catch { _ => .None }
+    if from_opt is .Some(pos) {
+        let tbl: str = extract_next_ident(sql, pos + 6u64)
+        if !tbl.is_empty() {
+            return .Some(("sql_select", tbl))
+        }
+        return .None
+    }
+    .None
+}
+
+// Finds `class Name`, `interface Name`, `enum Name`, or `record Name` outside quotes.
+priv fn extract_type_decl_name(line: str) -> str {
+    let bs: [u8] = line
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    let in_str: bool = false
+    while i < n {
+        let ch: u8 = bs[i]
+        if in_str {
+            if ch == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if ch == 34u8 {
+                in_str = false
+            }
+            i += 1u64
+            continue
+        }
+        if ch == 34u8 {
+            in_str = true
+            i += 1u64
+            continue
+        }
+        if is_ident_start(ch) {
+            let start: u64 = i
+            while i < n && is_ident_char(bs[i]) {
+                i += 1u64
+            }
+            let tok: view str = line[start..i]
+            if tok == "class" || tok == "interface" || tok == "enum" || tok == "record" {
+                let name: str = extract_next_ident(line, i)
+                if !name.is_empty() && !is_java_keyword(name) {
+                    return name
+                }
+            }
+            continue
+        }
+        i += 1u64
+    }
+    ""
+}
+
+// Extracts method/constructor name from a class-level declaration line.
+priv fn extract_method_decl_name(line: str) -> str {
+    let bs: [u8] = line
+    let n: u64 = bs.len()
+    let lparen: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = bs[i]
+        if ch == 61u8 || ch == 34u8 {
+            // '=' or '"' before '(' means a field initializer, not a method signature.
+            return ""
+        }
+        if ch == 40u8 {
+            lparen = i
+            break
+        }
+        i += 1u64
+    }
+    if lparen == n || lparen == 0u64 {
+        return ""
+    }
+    let end: u64 = lparen
+    while end > 0u64 && is_ws(bs[end - 1u64]) {
+        end -= 1u64
+    }
+    let start: u64 = end
+    while start > 0u64 && is_ident_char(bs[start - 1u64]) {
+        start -= 1u64
+    }
+    if start >= end {
+        return ""
+    }
+    let name: str = slice_owned(line, start, end)
+    if is_java_keyword(name) {
+        return ""
+    }
+    name
+}
+
+// Extracts (field_type, field_name) from a class-level field declaration line.
+priv fn extract_field_decl(line: str) -> (str, str) {
+    let bs: [u8] = line
+    let n: u64 = bs.len()
+    // Stop at '=' or ';'
+    let stop: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = bs[i]
+        if ch == 61u8 || ch == 59u8 {
+            stop = i
+            break
+        }
+        i += 1u64
+    }
+    // Trim trailing whitespace
+    while stop > 0u64 && is_ws(bs[stop - 1u64]) {
+        stop -= 1u64
+    }
+    // Read field name from right
+    let name_end: u64 = stop
+    let name_start: u64 = name_end
+    while name_start > 0u64 && is_ident_char(bs[name_start - 1u64]) {
+        name_start -= 1u64
+    }
+    if name_start >= name_end {
+        return ("", "")
+    }
+    let fname: str = slice_owned(line, name_start, name_end)
+    if is_java_keyword(fname) {
+        return ("", "")
+    }
+    // Skip whitespace and optional array brackets/generics to find type name
+    let t_end: u64 = name_start
+    while t_end > 0u64 && (is_ws(bs[t_end - 1u64]) || bs[t_end - 1u64] == 91u8 || bs[t_end - 1u64] == 93u8) {
+        t_end -= 1u64
+    }
+    if t_end > 0u64 && bs[t_end - 1u64] == 62u8 {
+        // Skip generic <...>
+        let angle: i64 = 0i64
+        while t_end > 0u64 {
+            t_end -= 1u64
+            if bs[t_end] == 62u8 {
+                angle += 1i64
+            } else if bs[t_end] == 60u8 {
+                angle -= 1i64
+                if angle <= 0i64 {
+                    break
+                }
+            }
+        }
+    }
+    let t_start: u64 = t_end
+    while t_start > 0u64 && is_ident_char(bs[t_start - 1u64]) {
+        t_start -= 1u64
+    }
+    let ftype: str = slice_owned(line, t_start, t_end)
+    (ftype, fname)
+}
+
+// Parses Spring `@Value("${key:default}")` into (key, default_value).
+priv fn parse_spring_value_expr(raw: str) -> (str, str) {
+    let bs: [u8] = raw
+    let n: u64 = bs.len()
+    let start: u64 = 0u64
+    let end: u64 = n
+    if n >= 3u64 && bs[0u64] == 36u8 && bs[1u64] == 123u8 && bs[n - 1u64] == 125u8 {
+        start = 2u64
+        end = n - 1u64
+    }
+    let colon: u64 = end
+    let i: u64 = start
+    while i < end {
+        if bs[i] == 58u8 {
+            colon = i
+            break
+        }
+        i += 1u64
+    }
+    let key: str = slice_owned(raw, start, colon)
+    let def_val: str = if colon < end { slice_owned(raw, colon + 1u64, end) } else { "" }
+    (key, def_val)
+}
+
+// Scans a line inside a method body for call expressions `foo(...)` or `recv.foo(...)`,
+// skipping string/char literals and `new Type(...)` constructor calls.
+priv fn scan_calls_in_line(
+    mut idx: JavaIndex,
+    mut same_class_flags: Vec<bool>,
+    mut callee_shorts: Vec<str>,
+    field_types: Map<str, str>,
+    cur_class: str,
+    cur_method: str,
+    in_tx: bool,
+    line: str,
+    line_num: u64,
+) {
+    let bs: [u8] = line
+    let n: u64 = bs.len()
+    let in_str: bool = false
+    let in_char: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = bs[i]
+        if in_str {
+            if ch == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if ch == 34u8 {
+                in_str = false
+            }
+            i += 1u64
+            continue
+        }
+        if in_char {
+            if ch == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if ch == 39u8 {
+                in_char = false
+            }
+            i += 1u64
+            continue
+        }
+        if ch == 34u8 {
+            in_str = true
+            i += 1u64
+            continue
+        }
+        if ch == 39u8 {
+            in_char = true
+            i += 1u64
+            continue
+        }
+        if ch == 40u8 && i > 0u64 {
+            let fn_end: u64 = i
+            while fn_end > 0u64 && is_ws(bs[fn_end - 1u64]) {
+                fn_end -= 1u64
+            }
+            let fn_start: u64 = fn_end
+            while fn_start > 0u64 && is_ident_char(bs[fn_start - 1u64]) {
+                fn_start -= 1u64
+            }
+            if fn_start < fn_end {
+                let fn_tok: str = slice_owned(line, fn_start, fn_end)
+                if !is_java_keyword(fn_tok) {
+                    let prev_idx: u64 = fn_start
+                    while prev_idx > 0u64 && is_ws(bs[prev_idx - 1u64]) {
+                        prev_idx -= 1u64
+                    }
+                    if prev_idx > 0u64 && bs[prev_idx - 1u64] == 46u8 {
+                        // Qualified call: recv.fn_tok(...)
+                        let r_end: u64 = prev_idx - 1u64
+                        while r_end > 0u64 && is_ws(bs[r_end - 1u64]) {
+                            r_end -= 1u64
+                        }
+                        let r_start: u64 = r_end
+                        while r_start > 0u64 && is_ident_char(bs[r_start - 1u64]) {
+                            r_start -= 1u64
+                        }
+                        let recv: str = slice_owned(line, r_start, r_end)
+                        let callee_full: str = ""
+                        let is_same: bool = false
+                        if recv == "this" {
+                            callee_full = "$cur_class.$fn_tok"
+                            is_same = true
+                        } else if !recv.is_empty() {
+                            let ft_opt: Option<str> = field_types.get_cloned_str(recv)
+                            if ft_opt is .Some(rtype) {
+                                callee_full = "$rtype.$fn_tok"
+                                is_same = rtype == cur_class
+                            } else {
+                                callee_full = "$recv.$fn_tok"
+                                is_same = false
+                            }
+                        } else {
+                            callee_full = fn_tok.clone()
+                            is_same = false
+                        }
+                        idx.calls.push(JavaCallEdge {
+                            caller_class: cur_class.clone(),
+                            caller_fn: cur_method.clone(),
+                            callee_name: callee_full,
+                            line: line_num,
+                            in_tx: in_tx,
+                            self_invocation_tx_bug: false,
+                        })
+                        same_class_flags.push(is_same)
+                        callee_shorts.push(move fn_tok)
+                    } else {
+                        // Bare call: check if preceded by `new` keyword (skip constructor allocations)
+                        let w_end: u64 = prev_idx
+                        let w_start: u64 = w_end
+                        while w_start > 0u64 && is_ident_char(bs[w_start - 1u64]) {
+                            w_start -= 1u64
+                        }
+                        let prev_word: str = slice_owned(line, w_start, w_end)
+                        if prev_word != "new" {
+                            let callee_full: str = if cur_class.is_empty() {
+                                fn_tok.clone()
+                            } else {
+                                "$cur_class.$fn_tok"
+                            }
+                            idx.calls.push(JavaCallEdge {
+                                caller_class: cur_class.clone(),
+                                caller_fn: cur_method.clone(),
+                                callee_name: callee_full,
+                                line: line_num,
+                                in_tx: in_tx,
+                                self_invocation_tx_bug: false,
+                            })
+                            same_class_flags.push(true)
+                            callee_shorts.push(move fn_tok)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+// ============================================================================
+// 1. Core Java Source Scanner (PoC-01, PoC-02, PoC-03, PoC-07)
+// ============================================================================
+
+pub fn index_java_source(mut idx: JavaIndex, file_path: str, src: str) {
+    idx.files_scanned += 1u64
+
+    let src_bytes: [u8] = src
+    let n: u64 = src_bytes.len()
+
+    let pkg: str = ""
+    let cur_class: str = ""
+    let class_depth: i64 = -1i64
+    let class_base_route: str = ""
+    let class_is_tx: bool = false
+
+    let cur_method: str = ""
+    let method_depth: i64 = -1i64
+    let cur_method_in_tx: bool = false
+
+    let depth: i64 = 0i64
+    let went_negative: bool = false
+    let neg_line: u64 = 0u64
+    let in_block_comment: bool = false
+
+    let pending_anns: Vec<str> = Vec.with_capacity<str>(8u64)
+    let pending_tx: bool = false
+    let pending_has_http: bool = false
+    let pending_http_method: str = ""
+    let pending_http_route: str = ""
+    let pending_kafka_topic: str = ""
+    let pending_query_sql: str = ""
+    let pending_query_line: u64 = 0u64
+    let pending_value_expr: str = ""
+    let pending_request_mapping: str = ""
+
+    let field_types: Map<str, str> = Map.new<str, str>()
+    let file_tx_methods: Set<str> = Set.new<str>()
+    let call_start: u64 = idx.calls.len()
+    let same_class_flags: Vec<bool> = Vec.with_capacity<bool>(32u64)
+    let callee_shorts: Vec<str> = Vec.with_capacity<str>(32u64)
+
+    let pos: u64 = 0u64
+    let line_num: u64 = 0u64
+
+    while pos < n {
+        let line_start: u64 = pos
+        while pos < n && src_bytes[pos] != 10u8 {
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        if pos < n && src_bytes[pos] == 10u8 {
+            pos += 1u64
+        }
+        if line_end > line_start && src_bytes[line_end - 1u64] == 13u8 {
+            line_end -= 1u64
+        }
+        line_num += 1u64
+        idx.lines_scanned += 1u64
+
+        // Single-pass brace/comment scan over raw bytes of the line (zero alloc)
+        let delta: i64 = 0i64
+        let in_str: bool = false
+        let in_char: bool = false
+        let code_end: u64 = line_end
+        let started_in_block: bool = in_block_comment
+        let k: u64 = line_start
+        while k < line_end {
+            let ch: u8 = src_bytes[k]
+            if in_block_comment {
+                if ch == 42u8 && k + 1u64 < line_end && src_bytes[k + 1u64] == 47u8 {
+                    in_block_comment = false
+                    k += 2u64
+                    continue
+                }
+                k += 1u64
+                continue
+            }
+            if in_str {
+                if ch == 92u8 && k + 1u64 < line_end {
+                    k += 2u64
+                    continue
+                }
+                if ch == 34u8 {
+                    in_str = false
+                }
+                k += 1u64
+                continue
+            }
+            if in_char {
+                if ch == 92u8 && k + 1u64 < line_end {
+                    k += 2u64
+                    continue
+                }
+                if ch == 39u8 {
+                    in_char = false
+                }
+                k += 1u64
+                continue
+            }
+            if ch == 47u8 && k + 1u64 < line_end {
+                let nxt: u8 = src_bytes[k + 1u64]
+                if nxt == 47u8 {
+                    code_end = k
+                    break
+                }
+                if nxt == 42u8 {
+                    in_block_comment = true
+                    k += 2u64
+                    continue
+                }
+            }
+            if ch == 34u8 {
+                in_str = true
+            } else if ch == 39u8 {
+                in_char = true
+            } else if ch == 123u8 {
+                delta += 1i64
+            } else if ch == 125u8 {
+                delta -= 1i64
+                if depth + delta < 0i64 {
+                    went_negative = true
+                    if neg_line == 0u64 {
+                        neg_line = line_num
+                    }
+                }
+            }
+            k += 1u64
+        }
+
+        let depth_before: i64 = depth
+        let depth_after: i64 = depth + delta
+
+        if started_in_block && in_block_comment {
+            depth = depth_after
+            continue
+        }
+
+        // Trim whitespace on [line_start..code_end]
+        let t_start: u64 = line_start
+        while t_start < code_end && is_ws(src_bytes[t_start]) {
+            t_start += 1u64
+        }
+        let t_end: u64 = code_end
+        while t_end > t_start && is_ws(src_bytes[t_end - 1u64]) {
+            t_end -= 1u64
+        }
+
+        if t_start >= t_end {
+            depth = depth_after
+            if !cur_method.is_empty() && depth < method_depth {
+                cur_method = ""
+                method_depth = -1i64
+                cur_method_in_tx = false
+            }
+            if !cur_class.is_empty() && depth < class_depth {
+                cur_class = ""
+                class_depth = -1i64
+                class_base_route = ""
+                class_is_tx = false
+            }
+            continue
+        }
+
+        let st_safe: u64 = src.floor_char_boundary(t_start)
+        let en_safe: u64 = src.floor_char_boundary(t_end)
+        let trimmed: view str = src[st_safe..en_safe]
+        let first_byte: u8 = src_bytes[st_safe]
+
+        // Package declaration
+        if first_byte == 112u8 && trimmed.starts_with("package ") {
+            let p_end: u64 = trimmed.len()
+            if trimmed.ends_with(";") {
+                p_end -= 1u64
+            }
+            pkg = slice_owned(trimmed, 8u64, p_end).trim()
+            depth = depth_after
+            continue
+        }
+
+        // Import statement
+        if first_byte == 105u8 && trimmed.starts_with("import ") {
+            depth = depth_after
+            continue
+        }
+
+        // Annotation line (`@...`)
+        if first_byte == 64u8 {
+            pending_anns.push(trimmed.to_owned())
+
+            if trimmed == "@Data" || trimmed.starts_with("@Data(")
+                || trimmed == "@Builder" || trimmed.starts_with("@Builder(")
+            {
+                idx.unresolved.push(JavaUnresolved {
+                    uri: "$file_path:$line_num",
+                    kind: "lombok_apt_generated",
+                    raw_expr: trimmed.to_owned(),
+                    impact: "getters_setters_builders_synthesized_at_javac",
+                })
+            }
+
+            if trimmed == "@Transactional" || trimmed.starts_with("@Transactional(") {
+                pending_tx = true
+            }
+
+            if trimmed.starts_with("@RequestMapping") {
+                let r_opt: Option<str> = extract_attr_value(trimmed, "path")
+                let route_val: str = match r_opt {
+                    .Some(v) => v,
+                    .None => match extract_attr_value(trimmed, "value") {
+                        .Some(v2) => v2,
+                        .None => "",
+                    },
+                }
+                if cur_class.is_empty() {
+                    pending_request_mapping = route_val
+                } else {
+                    pending_has_http = true
+                    pending_http_method = "REQUEST"
+                    pending_http_route = route_val
+                }
+            } else if trimmed.starts_with("@GetMapping") {
+                pending_has_http = true
+                pending_http_method = "GET"
+                pending_http_route = extract_attr_value(trimmed, "value") ?? ""
+            } else if trimmed.starts_with("@PostMapping") {
+                pending_has_http = true
+                pending_http_method = "POST"
+                pending_http_route = extract_attr_value(trimmed, "value") ?? ""
+            } else if trimmed.starts_with("@PutMapping") {
+                pending_has_http = true
+                pending_http_method = "PUT"
+                pending_http_route = extract_attr_value(trimmed, "value") ?? ""
+            } else if trimmed.starts_with("@DeleteMapping") {
+                pending_has_http = true
+                pending_http_method = "DELETE"
+                pending_http_route = extract_attr_value(trimmed, "value") ?? ""
+            } else if trimmed.starts_with("@PatchMapping") {
+                pending_has_http = true
+                pending_http_method = "PATCH"
+                pending_http_route = extract_attr_value(trimmed, "value") ?? ""
+            } else if trimmed.starts_with("@KafkaListener") {
+                pending_kafka_topic = extract_attr_value(trimmed, "topics") ?? ""
+            } else if trimmed.starts_with("@Query") {
+                pending_query_sql = extract_attr_value(trimmed, "value") ?? ""
+                pending_query_line = line_num
+            } else if trimmed.starts_with("@Value") {
+                pending_value_expr = extract_first_quoted(trimmed) ?? ""
+            }
+
+            depth = depth_after
+            continue
+        }
+
+        // Class / interface / enum / record declaration
+        if cur_method.is_empty()
+            && (trimmed.contains("class ") || trimmed.contains("interface ")
+                || trimmed.contains("enum ") || trimmed.contains("record "))
+        {
+            let cname: str = extract_type_decl_name(trimmed)
+            if !cname.is_empty() {
+                cur_class = cname.clone()
+                class_depth = if delta > 0i64 { depth_after } else { depth_before + 1i64 }
+                class_base_route = pending_request_mapping.clone()
+                class_is_tx = pending_tx
+                let ann_str: str = join_annotations(pending_anns)
+                idx.symbols.push(JavaSymbol {
+                    uri: "$file_path:$line_num",
+                    pkg: pkg.clone(),
+                    class_name: cur_class.clone(),
+                    name: cur_class.clone(),
+                    kind: "class",
+                    line: line_num,
+                    annotations: ann_str,
+                    signature: trimmed.to_owned(),
+                    confidence: "exact",
+                })
+                pending_anns.clear()
+                pending_tx = false
+                pending_has_http = false
+                pending_http_method = ""
+                pending_http_route = ""
+                pending_kafka_topic = ""
+                pending_query_sql = ""
+                pending_query_line = 0u64
+                pending_value_expr = ""
+                pending_request_mapping = ""
+                depth = depth_after
+                continue
+            }
+        }
+
+        // Class-level member declarations (methods, constructors, fields)
+        if !cur_class.is_empty() && cur_method.is_empty() && depth_before == class_depth {
+            let mname: str = extract_method_decl_name(trimmed)
+            if !mname.is_empty() {
+                let mkind: str = if mname == cur_class { "constructor" } else { "method" }
+                let ann_str: str = join_annotations(pending_anns)
+                let is_tx: bool = pending_tx || class_is_tx
+                idx.symbols.push(JavaSymbol {
+                    uri: "$file_path:$line_num",
+                    pkg: pkg.clone(),
+                    class_name: cur_class.clone(),
+                    name: mname.clone(),
+                    kind: mkind,
+                    line: line_num,
+                    annotations: ann_str,
+                    signature: trimmed.to_owned(),
+                    confidence: "exact",
+                })
+                if is_tx {
+                    let _ = file_tx_methods.insert("$cur_class.$mname")
+                }
+                if pending_has_http {
+                    let full_route: str = combine_routes(class_base_route, pending_http_route)
+                    idx.endpoints.push(JavaEndpoint {
+                        route: full_route,
+                        http_method: pending_http_method.clone(),
+                        class_name: cur_class.clone(),
+                        handler: mname.clone(),
+                        file: file_path.clone(),
+                        line: line_num,
+                    })
+                }
+                if !pending_kafka_topic.is_empty() {
+                    idx.endpoints.push(JavaEndpoint {
+                        route: pending_kafka_topic.clone(),
+                        http_method: "KAFKA",
+                        class_name: cur_class.clone(),
+                        handler: mname.clone(),
+                        file: file_path.clone(),
+                        line: line_num,
+                    })
+                }
+                if !pending_query_sql.is_empty() {
+                    let q_tbl_opt: Option<(str, str)> = extract_sql_table(pending_query_sql)
+                    let target: str = match q_tbl_opt {
+                        .Some((_, tbl)) => "db://$tbl",
+                        .None => "db://<query>",
+                    }
+                    idx.io_ops.push(JavaIoOp {
+                        fn_name: "$cur_class.$mname",
+                        kind: "sql_query",
+                        raw_expr: pending_query_sql.clone(),
+                        target_hint: target,
+                        resolution_status: "exact",
+                        file: file_path.clone(),
+                        line: pending_query_line,
+                    })
+                }
+                if delta > 0i64 {
+                    cur_method = mname
+                    method_depth = depth_after
+                    cur_method_in_tx = is_tx
+                }
+                pending_anns.clear()
+                pending_tx = false
+                pending_has_http = false
+                pending_http_method = ""
+                pending_http_route = ""
+                pending_kafka_topic = ""
+                pending_query_sql = ""
+                pending_query_line = 0u64
+                pending_value_expr = ""
+                depth = depth_after
+                continue
+            }
+
+            if trimmed.ends_with(";") {
+                let (ftype, fname) = extract_field_decl(trimmed)
+                if !fname.is_empty() {
+                    let ann_str: str = join_annotations(pending_anns)
+                    idx.symbols.push(JavaSymbol {
+                        uri: "$file_path:$line_num",
+                        pkg: pkg.clone(),
+                        class_name: cur_class.clone(),
+                        name: fname.clone(),
+                        kind: "field",
+                        line: line_num,
+                        annotations: ann_str,
+                        signature: trimmed.to_owned(),
+                        confidence: "exact",
+                    })
+                    if !ftype.is_empty() {
+                        field_types.insert(fname.clone(), ftype.clone())
+                    }
+                    if !pending_value_expr.is_empty() {
+                        let (cfg_key, def_val) = parse_spring_value_expr(pending_value_expr)
+                        let is_sec: bool = is_secret_key_name(cfg_key) || is_secret_value(def_val)
+                        if is_sec && !def_val.is_empty() {
+                            let (redacted, fp, blen) = redact_secret_json(def_val)
+                            idx.configs.push(JavaConfigEntry {
+                                key: cfg_key,
+                                source: file_path.clone(),
+                                secret: true,
+                                value_or_redacted: redacted,
+                                fingerprint_sha256: fp,
+                                byte_length: blen,
+                            })
+                        } else {
+                            let shown: str = if def_val.is_empty() {
+                                pending_value_expr.clone()
+                            } else {
+                                def_val.clone()
+                            }
+                            let sbs: [u8] = shown
+                            idx.configs.push(JavaConfigEntry {
+                                key: cfg_key,
+                                source: file_path.clone(),
+                                secret: is_sec,
+                                value_or_redacted: shown.clone(),
+                                fingerprint_sha256: "",
+                                byte_length: sbs.len(),
+                            })
+                        }
+                    }
+                }
+                pending_anns.clear()
+                pending_tx = false
+                pending_has_http = false
+                pending_http_method = ""
+                pending_http_route = ""
+                pending_kafka_topic = ""
+                pending_query_sql = ""
+                pending_query_line = 0u64
+                pending_value_expr = ""
+                depth = depth_after
+                continue
+            }
+        }
+
+        // Method body statements: reflection, Kafka, SQL (static & dynamic), call edges
+        if !cur_method.is_empty() {
+            // Reflection detection (PoC-02)
+            if trimmed.contains("Class.forName(") || trimmed.contains(".getDeclaredMethod(") {
+                idx.unresolved.push(JavaUnresolved {
+                    uri: "$file_path:$line_num",
+                    kind: "java_reflection",
+                    raw_expr: trimmed.to_owned(),
+                    impact: "dynamic_class_loading_blocks_safe_delete",
+                })
+            }
+
+            // Kafka produce detection (PoC-01, PoC-03)
+            if trimmed.contains("kafkaTemplate.send(") {
+                let topic: str = extract_first_quoted(trimmed) ?? "<dynamic>"
+                let status: str = if topic == "<dynamic>" { "unresolved_dynamic" } else { "exact" }
+                idx.io_ops.push(JavaIoOp {
+                    fn_name: "$cur_class.$cur_method",
+                    kind: "kafka_produce",
+                    raw_expr: trimmed.to_owned(),
+                    target_hint: "kafka://dev/$topic",
+                    resolution_status: status,
+                    file: file_path.clone(),
+                    line: line_num,
+                })
+            }
+
+            // SQL detection (static & dynamic)
+            if trimmed.contains("\"") {
+                let lit_opt: Option<str> = extract_first_quoted(trimmed)
+                if lit_opt is .Some(lit) {
+                    let up_lit: str = std.text.ascii_upper_str(lit)
+                    if looks_like_sql(up_lit) {
+                        let tbl_opt: Option<(str, str)> = extract_sql_table(lit)
+                        let has_concat: bool = has_plus_outside_quotes(trimmed)
+                        match tbl_opt {
+                            .Some((skind, tbl)) => {
+                                idx.io_ops.push(JavaIoOp {
+                                    fn_name: "$cur_class.$cur_method",
+                                    kind: skind,
+                                    raw_expr: trimmed.to_owned(),
+                                    target_hint: "db://$tbl",
+                                    resolution_status: "exact",
+                                    file: file_path.clone(),
+                                    line: line_num,
+                                })
+                            },
+                            .None => {
+                                if has_concat {
+                                    idx.io_ops.push(JavaIoOp {
+                                        fn_name: "$cur_class.$cur_method",
+                                        kind: sql_kind_of(up_lit),
+                                        raw_expr: trimmed.to_owned(),
+                                        target_hint: "db://<dynamic>",
+                                        resolution_status: "unresolved_dynamic",
+                                        file: file_path.clone(),
+                                        line: line_num,
+                                    })
+                                    idx.unresolved.push(JavaUnresolved {
+                                        uri: "$file_path:$line_num",
+                                        kind: "dynamic_sql_table",
+                                        raw_expr: trimmed.to_owned(),
+                                        impact: "external_table_name_runtime_only",
+                                    })
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+
+            // Call-edge scanning
+            if trimmed.contains("(") {
+                scan_calls_in_line(
+                    mut idx,
+                    mut same_class_flags,
+                    mut callee_shorts,
+                    field_types,
+                    cur_class,
+                    cur_method,
+                    cur_method_in_tx,
+                    trimmed,
+                    line_num,
+                )
+            }
+        }
+
+        // Update brace depth and unwind closed scopes
+        depth = depth_after
+        if !cur_method.is_empty() && depth < method_depth {
+            cur_method = ""
+            method_depth = -1i64
+            cur_method_in_tx = false
+        }
+        if !cur_class.is_empty() && depth < class_depth {
+            cur_class = ""
+            class_depth = -1i64
+            class_base_route = ""
+            class_is_tx = false
+        }
+    }
+
+    // Post-pass 1: Unbalanced braces check (PoC-02)
+    if depth != 0i64 || went_negative {
+        let err_line: u64 = if went_negative { neg_line } else { line_num }
+        idx.unresolved.push(JavaUnresolved {
+            uri: "$file_path:$err_line",
+            kind: "unbalanced_braces",
+            raw_expr: "brace_depth=$depth",
+            impact: "partial_file_ast_unavailable",
+        })
+    }
+
+    // Post-pass 2: Spring @Transactional self-invocation detection (handles forward references)
+    let added_calls: u64 = same_class_flags.len()
+    for ci in 0u64..added_calls {
+        if same_class_flags[ci] {
+            let call_idx: u64 = call_start + ci
+            let caller_in_tx: bool = idx.calls[call_idx].in_tx
+            if !caller_in_tx {
+                let caller_cls: str = idx.calls[call_idx].caller_class.clone()
+                let short_callee: str = callee_shorts[ci].clone()
+                let target_key: str = "$caller_cls.$short_callee"
+                if file_tx_methods.contains(target_key) {
+                    idx.calls[call_idx].self_invocation_tx_bug = true
+                    let caller_fn: str = idx.calls[call_idx].caller_fn.clone()
+                    let cline: u64 = idx.calls[call_idx].line
+                    idx.unresolved.push(JavaUnresolved {
+                        uri: "$file_path:$cline",
+                        kind: "spring_aop_self_invocation",
+                        raw_expr: "$caller_cls.$caller_fn -> $short_callee",
+                        impact: "transactional_proxy_bypassed_at_runtime",
+                    })
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. Redacted YAML Config Scanner (PoC-05)
+// ============================================================================
+
+priv fn strip_yaml_quotes(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n >= 2u64 {
+        let first: u8 = bs[0u64]
+        let last: u8 = bs[n - 1u64]
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return slice_owned(s, 1u64, n - 1u64)
+        }
+    }
+    s.clone()
+}
+
+pub fn index_yaml_config_redacted(mut idx: JavaIndex, file_path: str, src: str) {
+    idx.files_scanned += 1u64
+    let src_bytes: [u8] = src
+    let n: u64 = src_bytes.len()
+    let stack: Vec<YamlKeyFrame> = Vec.with_capacity<YamlKeyFrame>(16u64)
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let line_start: u64 = pos
+        while pos < n && src_bytes[pos] != 10u8 {
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        if pos < n && src_bytes[pos] == 10u8 {
+            pos += 1u64
+        }
+        if line_end > line_start && src_bytes[line_end - 1u64] == 13u8 {
+            line_end -= 1u64
+        }
+        idx.lines_scanned += 1u64
+
+        // Count leading indentation spaces
+        let indent: u64 = 0u64
+        let p: u64 = line_start
+        while p < line_end && (src_bytes[p] == 32u8 || src_bytes[p] == 9u8) {
+            indent += 1u64
+            p += 1u64
+        }
+        if p >= line_end || src_bytes[p] == 35u8 {
+            continue
+        }
+
+        // Find YAML key-value separator `:` followed by whitespace or EOL
+        let colon_pos: u64 = line_end
+        let k: u64 = p
+        while k < line_end {
+            if src_bytes[k] == 58u8 {
+                if k + 1u64 == line_end || is_ws(src_bytes[k + 1u64]) {
+                    colon_pos = k
+                    break
+                }
+            }
+            k += 1u64
+        }
+        if colon_pos == line_end {
+            continue
+        }
+
+        let raw_key: str = slice_owned(src, p, colon_pos).trim()
+        if raw_key.is_empty() || raw_key == "---" {
+            continue
+        }
+
+        // Unwind stack to parent indentation
+        while !stack.is_empty() {
+            let top_idx: u64 = stack.len() - 1u64
+            if stack[top_idx].indent >= indent {
+                stack.truncate(top_idx)
+            } else {
+                break
+            }
+        }
+
+        let raw_val_part: str = slice_owned(src, colon_pos + 1u64, line_end).trim()
+        if raw_val_part.is_empty() || raw_val_part.starts_with("#") {
+            stack.push(YamlKeyFrame { indent: indent, key: raw_key })
+            continue
+        }
+
+        // Build full dotted YAML key path
+        let full_key: str = ""
+        for fi in 0u64..stack.len() {
+            if !full_key.is_empty() {
+                full_key.push(".")
+            }
+            full_key.push(stack[fi].key)
+        }
+        if !full_key.is_empty() {
+            full_key.push(".")
+        }
+        full_key.push(raw_key)
+
+        let clean_val: str = strip_yaml_quotes(raw_val_part)
+        let is_sec: bool = is_secret_key_name(full_key) || is_secret_value(clean_val)
+        if is_sec {
+            let (redacted, fp, blen) = redact_secret_json(clean_val)
+            idx.configs.push(JavaConfigEntry {
+                key: full_key,
+                source: file_path.clone(),
+                secret: true,
+                value_or_redacted: redacted,
+                fingerprint_sha256: fp,
+                byte_length: blen,
+            })
+        } else {
+            let vbs: [u8] = clean_val
+            idx.configs.push(JavaConfigEntry {
+                key: full_key,
+                source: file_path.clone(),
+                secret: false,
+                value_or_redacted: clean_val.clone(),
+                fingerprint_sha256: "",
+                byte_length: vbs.len(),
+            })
+        }
+    }
+}
+
+// ============================================================================
+// 3. Zero-Process Workspace Indexer with In-RAM Dirty Buffer Overlay (PoC-04)
+// ============================================================================
+
+priv fn lookup_ram_fork(
+    ram_forks: Map<str, str>,
+    mut applied_keys: Set<str>,
+    full_path: str,
+    rel_path: str,
+    name: str,
+) -> Option<str> {
+    let opt1: Option<str> = ram_forks.get_cloned_str(full_path)
+    if opt1 is .Some(v) {
+        let _ = applied_keys.insert(full_path.clone())
+        return .Some(v)
+    }
+    let opt2: Option<str> = ram_forks.get_cloned_str(rel_path)
+    if opt2 is .Some(v) {
+        let _ = applied_keys.insert(rel_path.clone())
+        return .Some(v)
+    }
+    let opt3: Option<str> = ram_forks.get_cloned_str(name)
+    if opt3 is .Some(v) {
+        let _ = applied_keys.insert(name.clone())
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn index_java_workspace(
+    root: str,
+    trust_state: str,
+    ram_forks: Map<str, str>,
+) -> JavaIndex needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let idx: JavaIndex = JavaIndex.empty(trust_state)
+    let applied_keys: Set<str> = Set.new<str>()
+
+    let dirs: Vec<str> = Vec.with_capacity<str>(32u64)
+    let rels: Vec<str> = Vec.with_capacity<str>(32u64)
+    dirs.push(root.clone())
+    rels.push("")
+
+    let head: u64 = 0u64
+    while head < dirs.len() {
+        let cur_dir: str = dirs[head].clone()
+        let cur_rel: str = rels[head].clone()
+        head += 1u64
+
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(cur_dir)?
+        for e in entries {
+            let name: str = e.name.clone()
+            if name == ".git" || name == "target" || name == "build" || name == ".blood" {
+                continue
+            }
+            let child_path: str = std.path.join(cur_dir, name)
+            let child_rel: str = if cur_rel.is_empty() {
+                name.clone()
+            } else {
+                std.path.join(cur_rel, name)
+            }
+            match e.kind {
+                .Dir => {
+                    dirs.push(move child_path)
+                    rels.push(move child_rel)
+                },
+                .File => {
+                    if name.ends_with(".java") {
+                        let fork_opt: Option<str> = lookup_ram_fork(ram_forks, mut applied_keys, child_path, child_rel, name)
+                        let src: str = match fork_opt {
+                            .Some(v) => v,
+                            .None => std.sys.Fs.read_text(child_path)?,
+                        }
+                        index_java_source(mut idx, child_path, src)
+                    } else if name == "application.yml" || name == "application.yaml"
+                        || name.ends_with(".yml") || name.ends_with(".yaml")
+                    {
+                        let fork_opt: Option<str> = lookup_ram_fork(ram_forks, mut applied_keys, child_path, child_rel, name)
+                        let src: str = match fork_opt {
+                            .Some(v) => v,
+                            .None => std.sys.Fs.read_text(child_path)?,
+                        }
+                        index_yaml_config_redacted(mut idx, child_path, src)
+                    }
+                    // pom.xml and other build files are NEVER executed: processes_spawned == 0.
+                },
+                .Symlink => {},
+                .Other => {},
+            }
+        }
+    }
+
+    // Index any virtual/unsaved RAM-only forks not present on disk
+    let fork_keys: [str] = ram_forks.keys_view()
+    for fi in 0u64..fork_keys.len() {
+        let fk: str = fork_keys[fi].clone()
+        if !applied_keys.contains(fk) {
+            let fv_opt: Option<str> = ram_forks.get_cloned_str(fk)
+            if fv_opt is .Some(fsrc) {
+                if fk.ends_with(".java") {
+                    index_java_source(mut idx, fk, fsrc)
+                } else if fk.ends_with(".yml") || fk.ends_with(".yaml") {
+                    index_yaml_config_redacted(mut idx, fk, fsrc)
+                }
+            }
+        }
+    }
+
+    idx
+}
+
+// ============================================================================
+// 4. Directed Flow Graph & Cycle Report via Blood `graph.DiGraph` (PoC-03)
+// ============================================================================
+
+priv fn intern_graph_node(
+    mut g: graph.DiGraph<str, str>,
+    mut node_ids: Map<str, graph.NodeId>,
+    label: str,
+) -> graph.NodeId {
+    let existing: Option<graph.NodeId> = node_ids.get_cloned_str(label)
+    if existing is .Some(id) {
+        return id
+    }
+    let id: graph.NodeId = try {
+        g.add_node(label.clone())?
+    } catch {
+        _ => graph.NodeId.from_u32(0u32),
+    }
+    node_ids.insert(label.clone(), id)
+    id
+}
+
+priv fn add_unique_edge(
+    mut g: graph.DiGraph<str, str>,
+    from: graph.NodeId,
+    to: graph.NodeId,
+    label: str,
+) {
+    if !g.contains_edge(from, to) {
+        let _ = try {
+            g.add_edge(from, to, label.clone())?
+        } catch {
+            _ => graph.EdgeId.from_u32(0u32),
+        }
+    }
+}
+
+priv fn count_graph_cycles(g: graph.DiGraph<str, str>) -> u64 {
+    let scc: graph.Components = g.tarjan_scc()
+    let cycles: u64 = 0u64
+    for ci in 0u64..scc.len() {
+        let comp: [graph.NodeId] = scc.component(ci)
+        if comp.len() > 1u64 {
+            cycles += 1u64
+        } else if comp.len() == 1u64 && g.contains_edge(comp[0u64], comp[0u64]) {
+            cycles += 1u64
+        }
+    }
+    cycles
+}
+
+pub fn build_flow_graph_report(idx: JavaIndex) -> str {
+    let g: graph.DiGraph<str, str> = graph.DiGraph.new<str, str>()
+    let node_ids: Map<str, graph.NodeId> = Map.new<str, graph.NodeId>()
+
+    // Map short method name -> Class.Method and Class -> package for cross-class resolution
+    let short_to_full: Map<str, str> = Map.new<str, str>()
+    let class_to_pkg: Map<str, str> = Map.new<str, str>()
+    for sym in idx.symbols {
+        if sym.kind == "class" && !sym.pkg.is_empty() {
+            class_to_pkg.insert(sym.class_name.clone(), sym.pkg.clone())
+        } else if sym.kind == "method" {
+            if !short_to_full.contains(sym.name) {
+                short_to_full.insert(sym.name.clone(), "${sym.class_name}.${sym.name}")
+            }
+        }
+    }
+
+    // 1. Endpoint -> Handler (Class.Method)
+    let ep_node_ids: Vec<graph.NodeId> = Vec.with_capacity<graph.NodeId>(idx.endpoints.len())
+    let ep_labels: Vec<str> = Vec.with_capacity<str>(idx.endpoints.len())
+    for ep in idx.endpoints {
+        let ep_label: str = "${ep.http_method} ${ep.route}"
+        let fn_label: str = "${ep.class_name}.${ep.handler}"
+        let ep_id: graph.NodeId = intern_graph_node(mut g, mut node_ids, ep_label)
+        let fn_id: graph.NodeId = intern_graph_node(mut g, mut node_ids, fn_label)
+        add_unique_edge(mut g, ep_id, fn_id, "handles")
+        ep_node_ids.push(ep_id)
+        ep_labels.push(move ep_label)
+    }
+
+    // 2. Caller (Class.Method) -> Callee + package/module dependency graph
+    let pkg_g: graph.DiGraph<str, str> = graph.DiGraph.new<str, str>()
+    let pkg_ids: Map<str, graph.NodeId> = Map.new<str, graph.NodeId>()
+    let tx_bugs: u64 = 0u64
+
+    for c in idx.calls {
+        if c.self_invocation_tx_bug {
+            tx_bugs += 1u64
+        }
+        let caller_label: str = "${c.caller_class}.${c.caller_fn}"
+        let callee_label: str = if c.callee_name.contains(".") {
+            c.callee_name.clone()
+        } else {
+            match short_to_full.get_cloned_str(c.callee_name) {
+                .Some(full) => full,
+                .None => c.callee_name.clone(),
+            }
+        }
+        let u: graph.NodeId = intern_graph_node(mut g, mut node_ids, caller_label)
+        let v: graph.NodeId = intern_graph_node(mut g, mut node_ids, callee_label)
+        let elabel: str = if c.self_invocation_tx_bug {
+            "calls_tx_self_invocation_bug"
+        } else {
+            "calls"
+        }
+        add_unique_edge(mut g, u, v, elabel)
+
+        // Package/module-level edge
+        let dot_opt: Option<u64> = try { .Some(callee_label.find(".")?) } catch { _ => .None }
+        if dot_opt is .Some(dpos) {
+            let callee_cls: str = slice_owned(callee_label, 0u64, dpos)
+            let p_from_opt: Option<str> = class_to_pkg.get_cloned_str(c.caller_class)
+            let p_to_opt: Option<str> = class_to_pkg.get_cloned_str(callee_cls)
+            if p_from_opt is .Some(pf) {
+                if p_to_opt is .Some(pt) {
+                    if pf != pt {
+                        let pu: graph.NodeId = intern_graph_node(mut pkg_g, mut pkg_ids, pf)
+                        let pv: graph.NodeId = intern_graph_node(mut pkg_g, mut pkg_ids, pt)
+                        add_unique_edge(mut pkg_g, pu, pv, "depends_on")
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Function (Class.Method) -> DB / Kafka I/O sinks
+    let sink_labels: Vec<str> = Vec.with_capacity<str>(idx.io_ops.len())
+    let sink_seen: Set<str> = Set.new<str>()
+    for io in idx.io_ops {
+        let fn_id: graph.NodeId = intern_graph_node(mut g, mut node_ids, io.fn_name)
+        let sink_id: graph.NodeId = intern_graph_node(mut g, mut node_ids, io.target_hint)
+        add_unique_edge(mut g, fn_id, sink_id, io.kind)
+        if !sink_seen.contains(io.target_hint) {
+            let _ = sink_seen.insert(io.target_hint.clone())
+            sink_labels.push(io.target_hint.clone())
+        }
+    }
+
+    // 4. Topological sort & cycle verification
+    let topo_ok: bool = match try g.toposort() {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let cycles: u64 = count_graph_cycles(g)
+    if !topo_ok && cycles == 0u64 {
+        cycles = 1u64
+    }
+
+    let pkg_topo_ok: bool = match try pkg_g.toposort() {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let module_cycles: u64 = count_graph_cycles(pkg_g)
+    if !pkg_topo_ok && module_cycles == 0u64 {
+        module_cycles = 1u64
+    }
+
+    // 5. BFS reachability & concrete end-to-end paths from each endpoint
+    let traces: Vec<FlowEndpointTrace> = Vec.with_capacity<FlowEndpointTrace>(ep_node_ids.len())
+    for ei in 0u64..ep_node_ids.len() {
+        let ep_id: graph.NodeId = ep_node_ids[ei]
+        let ep_label: str = ep_labels[ei].clone()
+        let reached: u64 = 0u64
+        let ep_sinks: Vec<str> = Vec.with_capacity<str>(4u64)
+        let ep_paths: Vec<str> = Vec.with_capacity<str>(4u64)
+
+        let bfs_res: Result<graph.BfsTree, graph.Error> = try g.bfs_tree(ep_id)
+        if bfs_res is .Ok(tree) {
+            reached = tree.reached_count()
+            for si in 0u64..sink_labels.len() {
+                let slabel: str = sink_labels[si].clone()
+                let sid_opt: Option<graph.NodeId> = node_ids.get_cloned_str(slabel)
+                if sid_opt is .Some(sid) {
+                    if tree.is_reachable(sid) {
+                        ep_sinks.push(move slabel)
+                        let path_opt: Option<Vec<graph.NodeId>> = tree.path_to(sid)
+                        if path_opt is .Some(pnodes) {
+                            let parts: Vec<str> = Vec.with_capacity<str>(pnodes.len())
+                            for pi in 0u64..pnodes.len() {
+                                let w: str = match g.node_weight(pnodes[pi]) {
+                                    .Some(v) => v.to_owned(),
+                                    .None => "?",
+                                }
+                                parts.push(move w)
+                            }
+                            ep_paths.push(std.text.join(parts, " -> "))
+                        }
+                    }
+                }
+            }
+        }
+
+        traces.push(FlowEndpointTrace {
+            endpoint: ep_label,
+            reachable_nodes: reached,
+            sinks: ep_sinks,
+            paths: ep_paths,
+        })
+    }
+
+    let report: FlowGraphReport = FlowGraphReport {
+        nodes: g.node_count(),
+        edges: g.edge_count(),
+        acyclic: topo_ok && cycles == 0u64,
+        cycles: cycles,
+        module_cycles: module_cycles,
+        endpoints: traces,
+        tx_self_invocation_bugs: tx_bugs,
+        unresolved_count: idx.unresolved.len(),
+    }
+    std.json.encode(report)
+}
+
+// ============================================================================
+// 5. BLSP Code Navigation: Go-to-Definition & Find-References (PoC-25)
+// ============================================================================
+
+pub fn blsp_goto_def(idx: JavaIndex, name: str) -> Vec<JavaSymbol> {
+    let out: Vec<JavaSymbol> = Vec.with_capacity<JavaSymbol>(4u64)
+    for sym in idx.symbols {
+        let matched: bool = sym.name == name
+            || "${sym.class_name}.${sym.name}" == name
+            || (!sym.pkg.is_empty() && sym.kind == "class" && "${sym.pkg}.${sym.class_name}" == name)
+        if matched {
+            out.push(sym.clone())
+        }
+    }
+    out
+}
+
+pub fn blsp_find_refs(idx: JavaIndex, target: str) -> Vec<JavaCallEdge> {
+    let out: Vec<JavaCallEdge> = Vec.with_capacity<JavaCallEdge>(8u64)
+    let dot_target: str = ".$target"
+    for c in idx.calls {
+        if c.callee_name == target || c.callee_name.ends_with(dot_target) {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 6. 100,000 LOC Pure-Blood Indexing Benchmark (PoC-07)
+// ============================================================================
+
+// Synthesizes exactly 200 lines of realistic Spring/JPA/Kafka Java per class:
+// 15 header lines + 23 methods * 8 lines (184) + 1 closing brace = 200 lines.
+priv fn synth_java_class_200_loc(cid: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6144u64)
+    b.push_str("package com.acme.bench.svc")
+    b.push_u64(cid)
+    b.push_str(";\n\n")
+    b.push_str("import org.springframework.web.bind.annotation.*;\n")
+    b.push_str("import org.springframework.transaction.annotation.Transactional;\n")
+    b.push_str("import org.springframework.beans.factory.annotation.Value;\n\n")
+    b.push_str("@RestController\n")
+    b.push_str("@RequestMapping(\"/api/v1/svc")
+    b.push_u64(cid)
+    b.push_str("\")\n")
+    b.push_str("public class BenchService")
+    b.push_u64(cid)
+    b.push_str(" {\n")
+    b.push_str("    private final BenchRepo")
+    b.push_u64(cid)
+    b.push_str(" repo;\n")
+    b.push_str("    @Value(\"$${bench.svc")
+    b.push_u64(cid)
+    b.push_str(".rate:10}\")\n")
+    b.push_str("    private String rate;\n")
+    b.push_str("    public BenchService")
+    b.push_u64(cid)
+    b.push_str("(BenchRepo")
+    b.push_u64(cid)
+    b.push_str(" repo) {\n")
+    b.push_str("        this.repo = repo;\n")
+    b.push_str("    }\n")
+
+    for m in 0u64..23u64 {
+        if (m & 1u64) == 0u64 {
+            b.push_str("    @GetMapping(\"/op")
+            b.push_u64(m)
+            b.push_str("\")\n")
+        } else {
+            b.push_str("    @Transactional\n")
+        }
+        b.push_str("    public String handleOp")
+        b.push_u64(m)
+        b.push_str("(String id) {\n")
+        b.push_str("        String sql = \"SELECT id, total FROM bench_tbl_")
+        b.push_u64(cid)
+        b.push_str(" WHERE id = ?\";\n")
+        b.push_str("        repo.fetchRow(id);\n")
+        b.push_str("        kafkaTemplate.send(\"bench.events.")
+        b.push_u64(cid)
+        b.push_str("\", id);\n")
+        b.push_str("        String out = sql;\n")
+        b.push_str("        return out;\n")
+        b.push_str("    }\n")
+    }
+    b.push_str("}\n")
+    b.to_str() catch { _ => "" }
+}
+
+pub fn bench_blsp_100k_loc() -> str needs { std.sys.Clock } {
+    let file_count: u64 = 500u64
+    let paths: Vec<str> = Vec.with_capacity<str>(file_count)
+    let sources: Vec<str> = Vec.with_capacity<str>(file_count)
+    for i in 0u64..file_count {
+        paths.push("src/main/java/com/acme/bench/BenchService$i.java")
+        sources.push(synth_java_class_200_loc(i))
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let idx: JavaIndex = JavaIndex.empty("benchmark")
+    for i in 0u64..file_count {
+        index_java_source(mut idx, paths[i], sources[i])
+    }
+    let t1: u64 = std.sys.Clock.now()
+
+    let elapsed_ns: u64 = if t1 > t0 { t1 - t0 } else { 1u64 }
+    let elapsed_ms: f64 = elapsed_ns.to_f64() / 1_000_000.0
+    let loc_per_sec: u64 = ((idx.lines_scanned.to_f64() * 1_000_000_000.0) / elapsed_ns.to_f64()).to_u64()
+
+    let res: BenchBlspResult = BenchBlspResult {
+        files: idx.files_scanned,
+        lines: idx.lines_scanned,
+        elapsed_ms: elapsed_ms,
+        loc_per_sec: loc_per_sec,
+        symbols: idx.symbols.len(),
+        endpoints: idx.endpoints.len(),
+        unresolved: idx.unresolved.len(),
+    }
+    std.json.encode(res)
+}

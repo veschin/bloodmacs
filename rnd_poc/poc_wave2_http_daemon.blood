@@ -1,0 +1,365 @@
+namespace rnd_poc
+
+// ============================================================================
+// PoC-30: Live Pure-Blood pkg/http Editor-DBMS Service & Loopback Benchmark
+// Exposes live in-memory bsqlite Editor-DBMS over HTTP/1.1:
+//   GET  /health       -> 200 JSON {"status":"ok","engine":"bloodmacs-editor-dbms"}
+//   GET  /schema       -> 200 JSON from dbms_get_schema_json
+//   POST /query        -> 200 on "ok":true, 400 on "ok":false (RO guard / SQL error)
+//   POST /safe-delete  -> 200 JSON from dbms_safe_delete_check
+// ============================================================================
+
+priv const POC30_ROUTE_HEALTH: u32 = 1u32
+priv const POC30_ROUTE_SCHEMA: u32 = 2u32
+priv const POC30_ROUTE_QUERY: u32 = 3u32
+priv const POC30_ROUTE_SAFE_DELETE: u32 = 4u32
+
+@derive(std.Json)
+pub struct Poc30BenchReport {
+    pub id: str
+    pub passed: bool
+    pub transport: str
+    pub total_requests: u64
+    pub health_200: u64
+    pub schema_200: u64
+    pub query_join_200: u64
+    pub query_ro_guard_400: u64
+    pub safe_delete_200: u64
+    pub errors: u64
+    pub min_us: u64
+    pub p50_us: u64
+    pub p95_us: u64
+    pub max_us: u64
+    pub total_ms: f64
+    pub sample_health: str
+    pub sample_schema_has_tables: bool
+    pub sample_join_ok: bool
+    pub sample_ro_guard_status: u16
+    pub sample_safe_delete_blocked: bool
+}
+
+priv fn poc30_json_response(status: u16, move body_json: str) -> http.Response {
+    http.Response {
+        status,
+        content_type: "application/json",
+        headers: "",
+        body: http.Body.Text(body_json),
+    }
+}
+
+priv fn poc30_build_index(fixture_root: str) -> JavaIndex needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let empty_forks: Map<str, str> = Map.new()
+    index_java_workspace(fixture_root, "untrusted", empty_forks)?
+}
+
+priv fn poc30_sort_u64(mut xs: Vec<u64>) {
+    let n: u64 = xs.len()
+    if n < 2u64 {
+        return
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let key: u64 = xs[i]
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn poc30_percentile_us(sorted: Vec<u64>, pct: u64) -> u64 {
+    let n: u64 = sorted.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let num: u64 = n * pct
+    let idx: u64 = if num == 0u64 { 0u64 } else { (num - 1u64) / 100u64 }
+    let clamped: u64 = if idx >= n { n - 1u64 } else { idx }
+    sorted[clamped]
+}
+
+priv fn poc30_join_sql() -> str {
+    "WITH reach(route, http_method, handler_key, fn_name, hop, tx_bug) AS (SELECT e.route, e.http_method, e.handler_key, e.handler_key, 0, 0 FROM java_endpoints e UNION ALL SELECT e.route, e.http_method, e.handler_key, c1.callee_name, 1, c1.self_invocation_tx_bug FROM java_endpoints e JOIN java_calls c1 ON c1.caller_key = e.handler_key UNION ALL SELECT e.route, e.http_method, e.handler_key, c2.callee_name, 2, CASE WHEN c1.self_invocation_tx_bug = 1 OR c2.self_invocation_tx_bug = 1 THEN 1 ELSE 0 END FROM java_endpoints e JOIN java_calls c1 ON c1.caller_key = e.handler_key JOIN java_calls c2 ON c2.caller_key = c1.callee_name UNION ALL SELECT e.route, e.http_method, e.handler_key, c3.callee_name, 3, CASE WHEN c1.self_invocation_tx_bug = 1 OR c2.self_invocation_tx_bug = 1 OR c3.self_invocation_tx_bug = 1 THEN 1 ELSE 0 END FROM java_endpoints e JOIN java_calls c1 ON c1.caller_key = e.handler_key JOIN java_calls c2 ON c2.caller_key = c1.callee_name JOIN java_calls c3 ON c3.caller_key = c2.callee_name) SELECT DISTINCT r.http_method, r.route, r.handler_key, r.fn_name AS io_fn, io.kind AS io_kind, io.target_name, r.tx_bug AS self_invocation_tx_bug, pg.table_name AS pg_table, k.topic_name AS kafka_topic FROM reach r JOIN java_io_ops io ON io.fn_name = r.fn_name LEFT JOIN pg_tables pg ON pg.table_name = io.target_name LEFT JOIN kafka_topics k ON k.topic_name = io.target_name ORDER BY r.route, io.kind, io.target_name"
+}
+
+priv fn poc30_exec_call(req: http.ClientRequest) -> (u16, str, u64) needs { http.Call, std.sys.Clock } {
+    let t0: u64 = std.sys.Clock.now()
+    let res = try http.Call.execute(req)
+    let t1: u64 = std.sys.Clock.now()
+    let dt_us: u64 = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    match move res {
+        .Ok(resp) => {
+            let body_str: str = std.text.from_utf8_lossy(resp.body.view_of())
+            (resp.status, body_str, dt_us)
+        },
+        .Err(_) => (0u16, "", dt_us),
+    }
+}
+
+pub layer EditorDbmsHttp(
+    db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>,
+): http.App needs { std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/health", POC30_ROUTE_HEALTH)?
+        b.add(http.Method.Get, "/schema", POC30_ROUTE_SCHEMA)?
+        b.add(http.Method.Post, "/query", POC30_ROUTE_QUERY)?
+        b.add(http.Method.Post, "/safe-delete", POC30_ROUTE_SAFE_DELETE)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        let rid: u32 = req.route_id()
+        if rid == POC30_ROUTE_HEALTH {
+            let ok_body: str = "{\"status\":\"ok\",\"engine\":\"bloodmacs-editor-dbms\"}"
+            return poc30_json_response(200u16, move ok_body)
+        }
+        if rid == POC30_ROUTE_SCHEMA {
+            let schema_res: (u16, str) = std.sync.Shared.with_mutex<bsqlite.Database, (u16, str)>(db, |mut conn: bsqlite.Database| -> (u16, str) {
+                try {
+                    let body: str = dbms_get_schema_json(mut conn)?
+                    (200u16, body)
+                } catch {
+                    e => {
+                        let detail: str = std.json.encode(bsqlite.error_text(e))
+                        (500u16, "{\"ok\":false,\"error\":\"schema_failed\",\"detail\":$detail}")
+                    },
+                }
+            })
+            let (status, body) = move schema_res
+            return poc30_json_response(status, move body)
+        }
+        if rid == POC30_ROUTE_QUERY {
+            let raw_sql: str = std.text.from_utf8_lossy(req.body_bytes())
+            let trimmed: str = raw_sql.trim()
+            if trimmed.is_empty() {
+                let err_body: str = "{\"ok\":false,\"error\":\"empty_sql_body\"}"
+                return poc30_json_response(400u16, move err_body)
+            }
+            let body_json: str = std.sync.Shared.with_mutex<bsqlite.Database, str>(db, |mut conn: bsqlite.Database| -> str {
+                dbms_exec_sql_json(mut conn, trimmed)
+            })
+            let status: u16 = if body_json.starts_with("{\"ok\":true") { 200u16 } else { 400u16 }
+            return poc30_json_response(status, move body_json)
+        }
+        if rid == POC30_ROUTE_SAFE_DELETE {
+            let raw_target: str = std.text.from_utf8_lossy(req.body_bytes())
+            let target_fn: str = raw_target.trim()
+            if target_fn.is_empty() {
+                let err_body: str = "{\"allowed\":false,\"error\":\"empty_target_fn\"}"
+                return poc30_json_response(400u16, move err_body)
+            }
+            let body_json: str = std.sync.Shared.with_mutex<bsqlite.Database, str>(db, |mut conn: bsqlite.Database| -> str {
+                dbms_safe_delete_check(mut conn, target_fn)
+            })
+            return poc30_json_response(200u16, move body_json)
+        }
+        http.Response.status(404u16)
+    }
+}
+
+pub fn run_poc30_http_loopback_bench(
+    fixture_root: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.Malformed, http.RouteConflict } {
+    let idx: JavaIndex = poc30_build_index(fixture_root)?
+    let db_res = try open_and_seed_dbms(idx)
+    let db: bsqlite.Database = match move db_res {
+        .Ok(d) => d,
+        .Err(e) => {
+            let detail: str = std.json.encode(bsqlite.error_text(e))
+            return "{\"id\":\"PoC-30\",\"passed\":false,\"error\":\"dbms_open_failed\",\"detail\":$detail}"
+        },
+    }
+    let shared_db = std.sync.Shared.new_mutex<bsqlite.Database>(move db)
+    defer std.sync.Shared.release_mutex_with(move shared_db) { move conn => bsqlite.Database.close(move conn) }
+
+    let join_sql: str = poc30_join_sql()
+    let forbidden_sql: str = "DELETE FROM pg_tables"
+    let delete_target: str = "legacyUnusedHook"
+
+    let latencies: Vec<u64> = Vec.with_capacity<u64>(50u64)
+    let total_requests: u64 = 0u64
+    let health_200: u64 = 0u64
+    let schema_200: u64 = 0u64
+    let query_join_200: u64 = 0u64
+    let query_ro_guard_400: u64 = 0u64
+    let safe_delete_200: u64 = 0u64
+    let errors: u64 = 0u64
+    let sample_health: str = ""
+    let sample_schema_has_tables: bool = false
+    let sample_join_ok: bool = false
+    let sample_ro_guard_status: u16 = 0u16
+    let sample_safe_delete_blocked: bool = false
+
+    let t_start: u64 = std.sys.Clock.now()
+    provide { EditorDbmsHttp(shared_db), http.Call.Loopback } {
+        let _router: http.Router = http.compile_app()?
+
+        for cycle in 0u64..10u64 {
+            // 1. GET /health
+            let (st_h, body_h, dt_h) = poc30_exec_call(http.ClientRequest.get("http://local.test/health"))
+            latencies.push(dt_h)
+            total_requests += 1u64
+            if st_h == 200u16 && body_h.contains("bloodmacs-editor-dbms") {
+                health_200 += 1u64
+            } else {
+                errors += 1u64
+            }
+            if cycle == 0u64 {
+                sample_health = body_h
+            }
+
+            // 2. GET /schema
+            let (st_s, body_s, dt_s) = poc30_exec_call(http.ClientRequest.get("http://local.test/schema"))
+            latencies.push(dt_s)
+            total_requests += 1u64
+            if st_s == 200u16 && body_s.contains("java_endpoints") && body_s.contains("safe_delete") {
+                schema_200 += 1u64
+                if cycle == 0u64 {
+                    sample_schema_has_tables = true
+                }
+            } else {
+                errors += 1u64
+            }
+
+            // 3. POST /query with live cross-domain SQL JOIN
+            let req_join: http.ClientRequest = http.ClientRequest.post("http://local.test/query").with_text_body(join_sql)
+            let (st_j, body_j, dt_j) = poc30_exec_call(req_join)
+            latencies.push(dt_j)
+            total_requests += 1u64
+            if st_j == 200u16 && body_j.starts_with("{\"ok\":true") && body_j.contains("orders") {
+                query_join_200 += 1u64
+                if cycle == 0u64 {
+                    sample_join_ok = true
+                }
+            } else {
+                errors += 1u64
+            }
+
+            // 4. POST /query with forbidden DELETE FROM pg_tables -> HTTP 400
+            let req_ro: http.ClientRequest = http.ClientRequest.post("http://local.test/query").with_text_body(forbidden_sql)
+            let (st_r, body_r, dt_r) = poc30_exec_call(req_ro)
+            latencies.push(dt_r)
+            total_requests += 1u64
+            if cycle == 0u64 {
+                sample_ro_guard_status = st_r
+            }
+            if st_r == 400u16 && body_r.contains("read_only_query_endpoint") {
+                query_ro_guard_400 += 1u64
+            } else {
+                errors += 1u64
+            }
+
+            // 5. POST /safe-delete with legacyUnusedHook
+            let req_sd: http.ClientRequest = http.ClientRequest.post("http://local.test/safe-delete").with_text_body(delete_target)
+            let (st_d, body_d, dt_d) = poc30_exec_call(req_sd)
+            latencies.push(dt_d)
+            total_requests += 1u64
+            if st_d == 200u16 && body_d.contains("\"allowed\":false") {
+                safe_delete_200 += 1u64
+                if cycle == 0u64 {
+                    sample_safe_delete_blocked = true
+                }
+            } else {
+                errors += 1u64
+            }
+        }
+    }
+    let t_end: u64 = std.sys.Clock.now()
+    let total_ns: u64 = if t_end >= t_start { t_end - t_start } else { 0u64 }
+    let total_ms: f64 = total_ns.to_f64() / 1_000_000.0
+
+    poc30_sort_u64(mut latencies)
+    let min_us: u64 = if latencies.len() > 0u64 { latencies[0u64] } else { 0u64 }
+    let max_us: u64 = if latencies.len() > 0u64 { latencies[latencies.len() - 1u64] } else { 0u64 }
+    let p50_us: u64 = poc30_percentile_us(latencies, 50u64)
+    let p95_us: u64 = poc30_percentile_us(latencies, 95u64)
+
+    let passed: bool = total_requests == 50u64
+        && errors == 0u64
+        && health_200 == 10u64
+        && schema_200 == 10u64
+        && query_join_200 == 10u64
+        && query_ro_guard_400 == 10u64
+        && safe_delete_200 == 10u64
+
+    let report = Poc30BenchReport {
+        id: "PoC-30",
+        passed,
+        transport: "http.Call.Loopback",
+        total_requests,
+        health_200,
+        schema_200,
+        query_join_200,
+        query_ro_guard_400,
+        safe_delete_200,
+        errors,
+        min_us,
+        p50_us,
+        p95_us,
+        max_us,
+        total_ms,
+        sample_health,
+        sample_schema_has_tables,
+        sample_join_ok,
+        sample_ro_guard_status,
+        sample_safe_delete_blocked,
+    }
+    std.json.encode(report)
+}
+
+pub fn serve_http_daemon(
+    port: u16,
+    fixture_root: str,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let idx: JavaIndex = try {
+        poc30_build_index(fixture_root)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"index_io_error\"}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"index_malformed\"}")
+            return 1u8
+        },
+    }
+    let db_res = try open_and_seed_dbms(idx)
+    let db: bsqlite.Database = match move db_res {
+        .Ok(d) => d,
+        .Err(e) => {
+            let detail: str = std.json.encode(bsqlite.error_text(e))
+            std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"db_open_failed\",\"detail\":$detail}")
+            return 1u8
+        },
+    }
+    let shared_db = std.sync.Shared.new_mutex<bsqlite.Database>(move db)
+    defer std.sync.Shared.release_mutex_with(move shared_db) { move conn => bsqlite.Database.close(move conn) }
+
+    std.sys.Stdio.eprintln("{\"status\":\"listening\",\"engine\":\"bloodmacs-editor-dbms\",\"addr\":\"127.0.0.1\",\"port\":$port,\"routes\":[\"GET /health\",\"GET /schema\",\"POST /query\",\"POST /safe-delete\"]}")
+
+    provide { EditorDbmsHttp(shared_db) } {
+        try {
+            http.serve(port)?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"http_serve_io_error\",\"port\":$port}")
+                1u8
+            },
+            http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error\":\"http_route_conflict\"}")
+                1u8
+            },
+        }
+    }
+}

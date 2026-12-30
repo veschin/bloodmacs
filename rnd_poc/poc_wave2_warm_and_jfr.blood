@@ -1,0 +1,882 @@
+namespace rnd_poc
+
+// ============================================================================
+// Wave 2 Runtime PoCs (Blood 0.0.22):
+//   PoC-33: Cold javac (~221 ms) vs Persistent Warm In-Memory JavaCompiler Worker
+//   PoC-37: Real Deadlocked JVM + Real JFR (jcmd JFR.start/JFR.dump) + Failure Modes
+// ============================================================================
+
+@derive(std.Json)
+pub struct Poc33WarmJavaReport {
+    pub poc: str
+    pub compile_ok: bool
+    pub run_ok: bool
+    pub initial_compile_ms: u64
+    pub cold_javac_baseline_ms: f64
+    pub eval_count: u64
+    pub eval_expected_count: u64
+    pub all_results_verified: bool
+    pub eval_1_ms: f64
+    pub warm_count: u64
+    pub warm_min_ms: f64
+    pub warm_p50_ms: f64
+    pub warm_p95_ms: f64
+    pub warm_max_ms: f64
+    pub speedup_vs_cold_javac_p50: f64
+    pub speedup_vs_cold_javac_min: f64
+    pub under_30ms_p50: bool
+    pub class_files_before_eval: u64
+    pub class_files_after_eval: u64
+    pub eval_class_files_on_disk: u64
+    pub zero_class_files_per_eval: bool
+    pub cleaned_up: bool
+    pub total_elapsed_ms: u64
+    pub eval_timings_us: Vec<u64>
+    pub sample_results: Vec<str>
+    pub passed: bool
+    pub stderr: str
+}
+
+@derive(std.Json)
+pub struct Poc37DeadlockJfrReport {
+    pub poc: str
+    pub compile_ok: bool
+    pub harness_ok: bool
+    pub deadlock_pid: u64
+    pub deadlock_detected: bool
+    pub deadlocked_threads: Vec<str>
+    pub monitor_cycle: Vec<str>
+    pub monitor_cycle_verified: bool
+    pub jfr_ok: bool
+    pub jfr_bytes: u64
+    pub jfr_magic_ok: bool
+    pub jfr_start_rc: i64
+    pub jfr_dump_rc: i64
+    pub thread_print_rc: i64
+    pub leaked_jvms: u64
+    pub nonexistent_pid_exit_code: i64
+    pub nonexistent_pid_error: str
+    pub nonexistent_pid_raw_error: str
+    pub cleaned_up: bool
+    pub total_elapsed_ms: u64
+    pub passed: bool
+    pub stderr: str
+}
+
+// ============================================================================
+// Private Utilities (w2wj_ prefixed to avoid collisions in namespace rnd_poc)
+// ============================================================================
+
+priv fn w2wj_elapsed_ms(t0: u64, t1: u64) -> u64 {
+    if t1 >= t0 {
+        (t1 - t0) / 1_000_000u64
+    } else {
+        0u64
+    }
+}
+
+priv fn w2wj_exit_code_i64(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code(c) => c.to_i64(),
+        .Signal(s) => 128i64 + s.to_i64(),
+        .Unknown => -1i64,
+    }
+}
+
+priv fn w2wj_parse_u64_or(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn w2wj_parse_i64_or(s: str, fallback: i64) -> i64 {
+    try {
+        std.num.parse_i64(s.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn w2wj_slice_owned(s: str, a: u64, b: u64) -> str {
+    let n: u64 = s.len()
+    if a >= b || a >= n {
+        return ""
+    }
+    let end: u64 = if b > n { n } else { b }
+    let sa: u64 = s.floor_char_boundary(a)
+    let sb: u64 = s.floor_char_boundary(end)
+    if sa >= sb {
+        return ""
+    }
+    let v: view str = s[sa..sb]
+    v.to_owned()
+}
+
+priv fn w2wj_extract_section(text: str, marker: str, next_marker: str) -> str {
+    let .Ok(start_pos) = (try text.find(marker)) else { return "" }
+    let after: u64 = start_pos + marker.len()
+    let bs: [u8] = text
+    let blen: u64 = bs.len()
+    let body_start: u64 = after
+    while body_start < blen && (bs[body_start] == 10u8 || bs[body_start] == 13u8) {
+        body_start += 1u64
+    }
+    let body_end: u64 = blen
+    if !next_marker.is_empty() {
+        let next_pos: u64 = text.find_from(next_marker, body_start) catch { _ => blen }
+        body_end = next_pos
+    }
+    if body_start >= body_end {
+        return ""
+    }
+    w2wj_slice_owned(text, body_start, body_end).trim()
+}
+
+priv fn w2wj_extract_kv_line(text: str, prefix: str) -> str {
+    let lines: Vec<str> = text.lines()
+    let plen: u64 = prefix.len()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with(prefix) {
+            return w2wj_slice_owned(line, plen, line.len()).trim()
+        }
+    }
+    ""
+}
+
+priv fn w2wj_first_quoted(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n && bs[i] != 34u8 {
+        i += 1u64
+    }
+    if i >= n {
+        return ""
+    }
+    let start: u64 = i + 1u64
+    let j: u64 = start
+    while j < n && bs[j] != 34u8 {
+        j += 1u64
+    }
+    if j <= start || j >= n {
+        return ""
+    }
+    w2wj_slice_owned(s, start, j)
+}
+
+priv fn w2wj_vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn w2wj_sort_u64(mut xs: Vec<u64>) {
+    let n: u64 = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: u64 = xs[i]
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn w2wj_clean_dir(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.exists(dir)? {
+            std.sys.Fs.remove_tree(dir)?
+        }
+        !std.sys.Fs.exists(dir)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn w2wj_count_class_files(dir: str) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    let total_classes: u64 = 0u64
+    let eval_classes: u64 = 0u64
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if name.ends_with(".class") {
+            total_classes += 1u64
+            if name.starts_with("EvalCell_") {
+                eval_classes += 1u64
+            }
+        }
+    }
+    (total_classes, eval_classes)
+}
+
+// ============================================================================
+// PoC-33: Cold javac (~221 ms) vs Persistent Warm In-Memory JavaCompiler Worker
+// ============================================================================
+
+priv fn w2wj_build_warm_eval_worker_java() -> str {
+    r#"import javax.tools.*;
+import java.io.*;
+import java.net.URI;
+import java.util.*;
+
+public final class WarmEvalWorker {
+    static final class InMemorySource extends SimpleJavaFileObject {
+        private final String code;
+
+        InMemorySource(String className, String code) {
+            super(URI.create("string:///" + className.replace('.', '/') + Kind.SOURCE.extension), Kind.SOURCE);
+            this.code = code;
+        }
+
+        @Override
+        public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+            return code;
+        }
+    }
+
+    static final class InMemoryFileManager extends ForwardingJavaFileManager<StandardJavaFileManager> {
+        final Map<String, ByteArrayOutputStream> classBytes = new HashMap<>();
+
+        InMemoryFileManager(StandardJavaFileManager fileManager) {
+            super(fileManager);
+        }
+
+        @Override
+        public JavaFileObject getJavaFileForOutput(
+                Location location,
+                String className,
+                JavaFileObject.Kind kind,
+                FileObject sibling) {
+            final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            classBytes.put(className, baos);
+            return new SimpleJavaFileObject(
+                    URI.create("mem:///" + className.replace('.', '/') + kind.extension),
+                    kind) {
+                @Override
+                public OutputStream openOutputStream() {
+                    return baos;
+                }
+            };
+        }
+    }
+
+    static final class EphemeralClassLoader extends ClassLoader {
+        private final Map<String, byte[]> defs;
+
+        EphemeralClassLoader(ClassLoader parent, Map<String, byte[]> defs) {
+            super(parent);
+            this.defs = defs;
+        }
+
+        @Override
+        protected Class<?> findClass(String name) throws ClassNotFoundException {
+            byte[] bytes = defs.get(name);
+            if (bytes == null) {
+                throw new ClassNotFoundException(name);
+            }
+            return defineClass(name, bytes, 0, bytes.length);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) {
+            System.err.println("NO_SYSTEM_JAVA_COMPILER");
+            System.exit(2);
+        }
+
+        String cp = System.getProperty("java.class.path");
+        List<String> options = Arrays.asList("-classpath", cp, "-proc:none");
+
+        try (StandardJavaFileManager stdFm = compiler.getStandardFileManager(null, null, null);
+             BufferedReader reader = new BufferedReader(new InputStreamReader(System.in))) {
+            InMemoryFileManager memFm = new InMemoryFileManager(stdFm);
+            String line;
+            int idx = 0;
+
+            while ((line = reader.readLine()) != null) {
+                String expr = line.trim();
+                if (expr.isEmpty()) {
+                    continue;
+                }
+                idx++;
+                String className = "EvalCell_" + idx;
+                String source = "public final class " + className
+                        + " { public static Object eval() { return (" + expr + "); } }";
+
+                long t0 = System.nanoTime();
+                memFm.classBytes.clear();
+                DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
+                JavaCompiler.CompilationTask task = compiler.getTask(
+                        null,
+                        memFm,
+                        diags,
+                        options,
+                        null,
+                        Collections.singletonList(new InMemorySource(className, source)));
+                boolean ok = Boolean.TRUE.equals(task.call());
+                if (!ok) {
+                    long errUs = (System.nanoTime() - t0) / 1000L;
+                    StringBuilder sb = new StringBuilder();
+                    for (Diagnostic<? extends JavaFileObject> d : diags.getDiagnostics()) {
+                        sb.append(d.getMessage(Locale.ROOT)).append("; ");
+                    }
+                    System.out.println("EVAL_ERR " + idx + " " + errUs + " " + sb.toString().replace('\n', ' '));
+                    System.out.flush();
+                    continue;
+                }
+
+                Map<String, byte[]> defs = new HashMap<>(memFm.classBytes.size());
+                for (Map.Entry<String, ByteArrayOutputStream> e : memFm.classBytes.entrySet()) {
+                    defs.put(e.getKey(), e.getValue().toByteArray());
+                }
+
+                EphemeralClassLoader childCl = new EphemeralClassLoader(WarmEvalWorker.class.getClassLoader(), defs);
+                Class<?> evalClass = childCl.loadClass(className);
+                Object result = evalClass.getMethod("eval").invoke(null);
+                long elapsedUs = (System.nanoTime() - t0) / 1000L;
+
+                System.out.println("EVAL_OK " + idx + " " + elapsedUs + " " + String.valueOf(result));
+                System.out.flush();
+
+                evalClass = null;
+                childCl = null;
+            }
+        }
+    }
+}
+"#
+}
+
+priv fn w2wj_build_poc33_inputs_and_expected() -> (str, Vec<str>) {
+    let inputs = r#"OrderPricing.applyDiscountCents(10000L, true, 0L)
+OrderPricing.applyDiscountCents(25000L, false, 3500L)
+OrderPricing.applyDiscountCents(50000L, true, 1000L)
+OrderPricing.applyDiscountCents(1200L, false, 200L)
+OrderPricing.applyDiscountCents(9999L, true, 0L)
+OrderPricing.applyDiscountCents(500L, false, 999L)
+OrderPricing.applyDiscountCents(0L, true, 0L)
+OrderPricing.applyDiscountCents(88000L, true, 500L)
+OrderPricing.applyDiscountCents(15500L, false, 1500L)
+OrderPricing.applyDiscountCents(33330L, true, 0L)
+OrderPricing.applyDiscountCents(4200L, false, 4200L)
+OrderPricing.applyDiscountCents(75000L, false, 7500L)
+OrderPricing.applyDiscountCents(19990L, true, 100L)
+OrderPricing.applyDiscountCents(64000L, false, 4000L)
+OrderPricing.applyDiscountCents(100000L, true, 0L)
+OrderPricing.applyDiscountCents(2750L, false, 250L)
+OrderPricing.applyDiscountCents(123450L, true, 50L)
+OrderPricing.applyDiscountCents(8100L, false, 1100L)
+OrderPricing.applyDiscountCents(49500L, true, 0L)
+OrderPricing.applyDiscountCents(10000L, true, 0L) + OrderPricing.applyDiscountCents(25000L, false, 3500L)
+"#
+    let expected: Vec<str> = [
+        "9000",
+        "21500",
+        "45000",
+        "1000",
+        "9000",
+        "0",
+        "0",
+        "79200",
+        "14000",
+        "29997",
+        "0",
+        "67500",
+        "17991",
+        "60000",
+        "90000",
+        "2500",
+        "111105",
+        "7000",
+        "44550",
+        "30500",
+    ]
+    (inputs, expected)
+}
+
+pub fn run_poc33_warm_java_playground(
+    standalone_java_path: str
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let t_total_0: u64 = std.sys.Clock.now()
+    let work_dir = "/tmp/bloodmacs-poc-warm"
+    let cold_baseline_ms: f64 = 221.0
+
+    let _ = w2wj_clean_dir(work_dir)
+    std.sys.Fs.make_dir_all(work_dir)?
+
+    let order_src = std.sys.Fs.read_text(standalone_java_path)?
+    let order_path = "$work_dir/OrderPricing.java"
+    let worker_path = "$work_dir/WarmEvalWorker.java"
+    let inputs_path = "$work_dir/inputs.txt"
+
+    std.sys.write_text(order_path, order_src)?
+    std.sys.write_text(worker_path, w2wj_build_warm_eval_worker_java())?
+    let (inputs_text, expected_results) = w2wj_build_poc33_inputs_and_expected()
+    std.sys.write_text(inputs_path, inputs_text)?
+
+    // 1. Compile OrderPricing.java + WarmEvalWorker.java ONCE
+    let t_comp_0: u64 = std.sys.Clock.now()
+    let comp_cmd = std.sys.command("javac")
+    std.sys.arg(mut comp_cmd, "-d")
+    std.sys.arg(mut comp_cmd, work_dir)
+    std.sys.arg(mut comp_cmd, order_path)
+    std.sys.arg(mut comp_cmd, worker_path)
+    let comp_out = std.sys.Process.run_status(comp_cmd)?
+    let initial_compile_ms: u64 = w2wj_elapsed_ms(t_comp_0, std.sys.Clock.now())
+    let compile_ok = w2wj_exit_code_i64(comp_out.status) == 0i64
+
+    let (class_files_before, _) = w2wj_count_class_files(work_dir)?
+
+    let run_ok = false
+    let run_stdout = ""
+    let combined_stderr = comp_out.stderr.trim()
+
+    // 2. Run ONE persistent JVM worker feeding 20 expressions via stdin redirection
+    if compile_ok {
+        let run_cmd = std.sys.command("sh")
+        std.sys.arg(mut run_cmd, "-c")
+        std.sys.arg(mut run_cmd, "java -cp /tmp/bloodmacs-poc-warm WarmEvalWorker < /tmp/bloodmacs-poc-warm/inputs.txt")
+        let run_out = std.sys.Process.run_status(run_cmd)?
+        run_ok = w2wj_exit_code_i64(run_out.status) == 0i64
+        run_stdout = run_out.stdout.clone()
+        let rerr = run_out.stderr.trim()
+        if !rerr.is_empty() {
+            combined_stderr = rerr
+        }
+    }
+
+    // 3. Verify ZERO EvalCell_*.class files written to disk during evals
+    let (class_files_after, eval_class_files_named) = w2wj_count_class_files(work_dir)?
+    let extra_class_files: u64 = if class_files_after >= class_files_before {
+        class_files_after - class_files_before
+    } else {
+        0u64
+    }
+    let eval_class_files_on_disk: u64 = if eval_class_files_named > extra_class_files {
+        eval_class_files_named
+    } else {
+        extra_class_files
+    }
+    let zero_class_files_per_eval = compile_ok && eval_class_files_on_disk == 0u64
+
+    // 4. Parse all 20 EVAL_OK lines & verify results
+    let eval_timings_us: Vec<u64> = Vec.with_capacity<u64>(24u64)
+    let sample_results: Vec<str> = Vec.with_capacity<str>(24u64)
+    let all_results_verified = true
+    let out_lines: Vec<str> = run_stdout.lines()
+    for i in 0..out_lines.len() {
+        let line = out_lines[i].trim()
+        if line.starts_with("EVAL_OK ") {
+            let parts: Vec<str> = line.split(" ")
+            if parts.len() >= 4u64 {
+                let idx_num: u64 = w2wj_parse_u64_or(parts[1u64], 0u64)
+                let elapsed_us: u64 = w2wj_parse_u64_or(parts[2u64], 0u64)
+                let res_val = parts[3u64].clone()
+                eval_timings_us.push(elapsed_us)
+                if idx_num >= 1u64 && idx_num <= expected_results.len() {
+                    let exp_idx: u64 = idx_num - 1u64
+                    if res_val != expected_results[exp_idx] {
+                        all_results_verified = false
+                    }
+                } else {
+                    all_results_verified = false
+                }
+                sample_results.push(move res_val)
+            }
+        }
+    }
+
+    let eval_expected_count: u64 = expected_results.len()
+    let eval_count: u64 = eval_timings_us.len()
+    if eval_count != eval_expected_count {
+        all_results_verified = false
+    }
+
+    let eval_1_ms: f64 = if eval_count >= 1u64 {
+        eval_timings_us[0u64].to_f64() / 1000.0
+    } else {
+        0.0
+    }
+
+    let warm_us: Vec<u64> = Vec.with_capacity<u64>(eval_count)
+    if eval_count > 1u64 {
+        for k in 1u64..eval_count {
+            warm_us.push(eval_timings_us[k])
+        }
+    } else if eval_count == 1u64 {
+        warm_us.push(eval_timings_us[0u64])
+    }
+    w2wj_sort_u64(mut warm_us)
+
+    let warm_count: u64 = warm_us.len()
+    let warm_min_ms: f64 = 0.0
+    let warm_p50_ms: f64 = 0.0
+    let warm_p95_ms: f64 = 0.0
+    let warm_max_ms: f64 = 0.0
+    if warm_count > 0u64 {
+        let p50_idx: u64 = (warm_count - 1u64) / 2u64
+        let raw_p95_rank: u64 = (warm_count * 95u64 + 99u64) / 100u64
+        let p95_idx: u64 = if raw_p95_rank > 0u64 && raw_p95_rank <= warm_count {
+            raw_p95_rank - 1u64
+        } else {
+            warm_count - 1u64
+        }
+        warm_min_ms = warm_us[0u64].to_f64() / 1000.0
+        warm_p50_ms = warm_us[p50_idx].to_f64() / 1000.0
+        warm_p95_ms = warm_us[p95_idx].to_f64() / 1000.0
+        warm_max_ms = warm_us[warm_count - 1u64].to_f64() / 1000.0
+    }
+
+    let speedup_p50: f64 = if warm_p50_ms > 0.0 {
+        cold_baseline_ms / warm_p50_ms
+    } else {
+        0.0
+    }
+    let speedup_min: f64 = if warm_min_ms > 0.0 {
+        cold_baseline_ms / warm_min_ms
+    } else {
+        0.0
+    }
+    let under_30ms_p50 = warm_count > 0u64 && warm_p50_ms < 30.0
+
+    // 5. Clean up /tmp/bloodmacs-poc-warm cleanly
+    let cleaned_up = w2wj_clean_dir(work_dir)
+    let total_elapsed_ms: u64 = w2wj_elapsed_ms(t_total_0, std.sys.Clock.now())
+
+    let passed = compile_ok
+        && run_ok
+        && eval_count == eval_expected_count
+        && all_results_verified
+        && zero_class_files_per_eval
+        && cleaned_up
+
+    let report = Poc33WarmJavaReport {
+        poc: "PoC-33",
+        compile_ok: compile_ok,
+        run_ok: run_ok,
+        initial_compile_ms: initial_compile_ms,
+        cold_javac_baseline_ms: cold_baseline_ms,
+        eval_count: eval_count,
+        eval_expected_count: eval_expected_count,
+        all_results_verified: all_results_verified,
+        eval_1_ms: eval_1_ms,
+        warm_count: warm_count,
+        warm_min_ms: warm_min_ms,
+        warm_p50_ms: warm_p50_ms,
+        warm_p95_ms: warm_p95_ms,
+        warm_max_ms: warm_max_ms,
+        speedup_vs_cold_javac_p50: speedup_p50,
+        speedup_vs_cold_javac_min: speedup_min,
+        under_30ms_p50: under_30ms_p50,
+        class_files_before_eval: class_files_before,
+        class_files_after_eval: class_files_after,
+        eval_class_files_on_disk: eval_class_files_on_disk,
+        zero_class_files_per_eval: zero_class_files_per_eval,
+        cleaned_up: cleaned_up,
+        total_elapsed_ms: total_elapsed_ms,
+        eval_timings_us: eval_timings_us,
+        sample_results: sample_results,
+        passed: passed,
+        stderr: combined_stderr,
+    }
+    std.json.encode(report)
+}
+
+// ============================================================================
+// PoC-37: Real Deadlocked JVM + Real JFR (jcmd JFR.start/JFR.dump) + Failure Modes
+// ============================================================================
+
+priv fn w2wj_build_deadlock_demo_java() -> str {
+    r#"import java.util.concurrent.CountDownLatch;
+
+public final class DeadlockDemo {
+    private static final Object LOCK_A = new Object();
+    private static final Object LOCK_B = new Object();
+
+    public static void main(String[] args) throws Exception {
+        final CountDownLatch bothHeld = new CountDownLatch(2);
+
+        Thread alpha = new Thread(() -> {
+            synchronized (LOCK_A) {
+                bothHeld.countDown();
+                try {
+                    bothHeld.await();
+                } catch (InterruptedException ignored) {
+                }
+                synchronized (LOCK_B) {
+                    System.out.println("ALPHA_UNREACHABLE");
+                }
+            }
+        }, "Thread-Alpha");
+
+        Thread beta = new Thread(() -> {
+            synchronized (LOCK_B) {
+                bothHeld.countDown();
+                try {
+                    bothHeld.await();
+                } catch (InterruptedException ignored) {
+                }
+                synchronized (LOCK_A) {
+                    System.out.println("BETA_UNREACHABLE");
+                }
+            }
+        }, "Thread-Beta");
+
+        alpha.start();
+        beta.start();
+        bothHeld.await();
+
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        while (System.nanoTime() < deadline) {
+            if (alpha.getState() == Thread.State.BLOCKED && beta.getState() == Thread.State.BLOCKED) {
+                break;
+            }
+            Thread.sleep(5L);
+        }
+
+        long pid = ProcessHandle.current().pid();
+        System.out.println("DEADLOCK_READY PID=" + pid);
+        System.out.flush();
+
+        // 15s hard self-exit safety guard even if external killer fails
+        Thread.sleep(15_000L);
+        System.exit(0);
+    }
+}
+"#
+}
+
+priv fn w2wj_parse_deadlock_threads(threads_text: str) -> (bool, Vec<str>, Vec<str>, bool) {
+    let detected = threads_text.contains("Found one Java-level deadlock")
+    let deadlocked_threads: Vec<str> = Vec.with_capacity<str>(4u64)
+    let monitor_cycle: Vec<str> = Vec.with_capacity<str>(4u64)
+
+    if !detected {
+        return (false, deadlocked_threads, monitor_cycle, false)
+    }
+
+    let section = w2wj_extract_section(
+        threads_text,
+        "Found one Java-level deadlock",
+        "Java stack information"
+    )
+    let lines: Vec<str> = section.lines()
+    let current_waiter = ""
+
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("\"") && trimmed.ends_with("\":") {
+            let tname = w2wj_first_quoted(trimmed)
+            if !tname.is_empty() {
+                current_waiter = tname.clone()
+                if !w2wj_vec_contains_str(deadlocked_threads, tname) {
+                    deadlocked_threads.push(move tname)
+                }
+            }
+        } else if trimmed.contains("which is held by ") {
+            let holder = w2wj_first_quoted(trimmed)
+            if !holder.is_empty() {
+                if !w2wj_vec_contains_str(deadlocked_threads, holder) {
+                    deadlocked_threads.push(holder.clone())
+                }
+                if !current_waiter.is_empty() {
+                    let edge = "$current_waiter -> $holder"
+                    if !w2wj_vec_contains_str(monitor_cycle, edge) {
+                        monitor_cycle.push(move edge)
+                    }
+                }
+            }
+        }
+    }
+
+    let has_alpha = w2wj_vec_contains_str(deadlocked_threads, "Thread-Alpha")
+    let has_beta = w2wj_vec_contains_str(deadlocked_threads, "Thread-Beta")
+    let cycle_ab = w2wj_vec_contains_str(monitor_cycle, "Thread-Alpha -> Thread-Beta")
+    let cycle_ba = w2wj_vec_contains_str(monitor_cycle, "Thread-Beta -> Thread-Alpha")
+    let cycle_verified = has_alpha && has_beta && cycle_ab && cycle_ba
+
+    (detected, deadlocked_threads, monitor_cycle, cycle_verified)
+}
+
+pub fn run_poc37_deadlock_and_jfr() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let t_total_0: u64 = std.sys.Clock.now()
+    let work_dir = "/tmp/bloodmacs-poc-jfr"
+    let demo_path = "$work_dir/DeadlockDemo.java"
+    let threads_path = "$work_dir/threads.txt"
+    let jfr_path = "$work_dir/rec.jfr"
+
+    let _ = w2wj_clean_dir(work_dir)
+    std.sys.Fs.make_dir_all(work_dir)?
+    std.sys.write_text(demo_path, w2wj_build_deadlock_demo_java())?
+
+    // 1. Compile DeadlockDemo.java
+    let comp_cmd = std.sys.command("javac")
+    std.sys.arg(mut comp_cmd, "-d")
+    std.sys.arg(mut comp_cmd, work_dir)
+    std.sys.arg(mut comp_cmd, demo_path)
+    let comp_out = std.sys.Process.run_status(comp_cmd)?
+    let compile_ok = w2wj_exit_code_i64(comp_out.status) == 0i64
+    let combined_stderr = comp_out.stderr.trim()
+
+    let harness_ok = false
+    let deadlock_pid: u64 = 0u64
+    let jfr_start_rc: i64 = -1i64
+    let jfr_dump_rc: i64 = -1i64
+    let thread_print_rc: i64 = -1i64
+    let leaked_jvms: u64 = 0u64
+
+    // 2. Launch deadlocked JVM with EXIT trap (kill -9 + wait), capture JFR + thread dump
+    if compile_ok {
+        let harness_script = r#"rm -f /tmp/bloodmacs-poc-jfr/out.log /tmp/bloodmacs-poc-jfr/rec.jfr /tmp/bloodmacs-poc-jfr/threads.txt
+java -cp /tmp/bloodmacs-poc-jfr DeadlockDemo > /tmp/bloodmacs-poc-jfr/out.log 2>&1 &
+PID=$!
+trap 'kill -9 "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true' EXIT
+i=0
+while [ "$i" -lt 50 ]; do
+  if grep -q "DEADLOCK_READY" /tmp/bloodmacs-poc-jfr/out.log 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+  i=$((i + 1))
+done
+echo "===DEADLOCK_PID==="
+echo "$PID"
+echo "===OUT_LOG==="
+cat /tmp/bloodmacs-poc-jfr/out.log 2>/dev/null || true
+echo "===JFR_START==="
+jcmd "$PID" JFR.start name=poc filename=/tmp/bloodmacs-poc-jfr/rec.jfr settings=profile 2>&1
+echo "JFR_START_RC=$?"
+echo "===THREAD_PRINT==="
+jstack "$PID" > /tmp/bloodmacs-poc-jfr/threads.txt 2>&1 || jcmd "$PID" Thread.print > /tmp/bloodmacs-poc-jfr/threads.txt 2>&1
+echo "THREAD_RC=$?"
+sleep 0.2
+echo "===JFR_DUMP==="
+jcmd "$PID" JFR.dump name=poc filename=/tmp/bloodmacs-poc-jfr/rec.jfr 2>&1
+echo "JFR_DUMP_RC=$?"
+kill -9 "$PID" 2>/dev/null || true
+wait "$PID" 2>/dev/null || true
+echo "===ALIVE_CHECK==="
+if kill -0 "$PID" 2>/dev/null; then
+  echo "ALIVE=1"
+else
+  echo "ALIVE=0"
+fi
+echo "===DONE===""#
+
+        let sh_cmd = std.sys.command("sh")
+        std.sys.arg(mut sh_cmd, "-c")
+        std.sys.arg(mut sh_cmd, harness_script)
+        let sh_out = std.sys.Process.run_status(sh_cmd)?
+        harness_ok = w2wj_exit_code_i64(sh_out.status) == 0i64
+        let herr = sh_out.stderr.trim()
+        if !herr.is_empty() {
+            combined_stderr = herr
+        }
+
+        let pid_str = w2wj_extract_section(sh_out.stdout, "===DEADLOCK_PID===", "===OUT_LOG===")
+        deadlock_pid = w2wj_parse_u64_or(pid_str, 0u64)
+
+        let jfr_start_sec = w2wj_extract_section(sh_out.stdout, "===JFR_START===", "===THREAD_PRINT===")
+        jfr_start_rc = w2wj_parse_i64_or(w2wj_extract_kv_line(jfr_start_sec, "JFR_START_RC="), -1i64)
+
+        let thread_sec = w2wj_extract_section(sh_out.stdout, "===THREAD_PRINT===", "===JFR_DUMP===")
+        thread_print_rc = w2wj_parse_i64_or(w2wj_extract_kv_line(thread_sec, "THREAD_RC="), -1i64)
+
+        let jfr_dump_sec = w2wj_extract_section(sh_out.stdout, "===JFR_DUMP===", "===ALIVE_CHECK===")
+        jfr_dump_rc = w2wj_parse_i64_or(w2wj_extract_kv_line(jfr_dump_sec, "JFR_DUMP_RC="), -1i64)
+
+        let alive_sec = w2wj_extract_section(sh_out.stdout, "===ALIVE_CHECK===", "===DONE===")
+        let alive_val = w2wj_extract_kv_line(alive_sec, "ALIVE=")
+        leaked_jvms = if alive_val == "0" { 0u64 } else { 1u64 }
+    }
+
+    // 3. Parse threads.txt in pure Blood for Java-level deadlock + thread names + monitor cycle
+    let threads_text = if std.sys.Fs.exists(threads_path)? {
+        std.sys.Fs.read_text(threads_path)?
+    } else {
+        ""
+    }
+    let (deadlock_detected, deadlocked_threads, monitor_cycle, monitor_cycle_verified) = w2wj_parse_deadlock_threads(threads_text)
+
+    // 4. Inspect real JFR binary dump (size > 0 and FLR\0 header magic)
+    let jfr_bytes_vec: Vec<u8> = if std.sys.Fs.exists(jfr_path)? {
+        std.sys.Fs.read(jfr_path)?
+    } else {
+        []
+    }
+    let jfr_bytes: u64 = jfr_bytes_vec.len()
+    let jfr_magic_ok = jfr_bytes >= 4u64
+        && jfr_bytes_vec[0u64] == 70u8
+        && jfr_bytes_vec[1u64] == 76u8
+        && jfr_bytes_vec[2u64] == 82u8
+        && jfr_bytes_vec[3u64] == 0u8
+    let jfr_ok = jfr_start_rc == 0i64 && jfr_dump_rc == 0i64 && jfr_bytes > 0u64 && jfr_magic_ok
+
+    // 5. Bad-path failure mode: jcmd on nonexistent PID 999999999 -> clean "process_not_found"
+    let bad_cmd = std.sys.command("jcmd")
+    std.sys.arg(mut bad_cmd, "999999999")
+    std.sys.arg(mut bad_cmd, "Thread.print")
+    let bad_out = std.sys.Process.run_status(bad_cmd)?
+    let bad_rc: i64 = w2wj_exit_code_i64(bad_out.status)
+    let bad_raw = if !bad_out.stderr.trim().is_empty() {
+        bad_out.stderr.trim()
+    } else {
+        bad_out.stdout.trim()
+    }
+    let nonexistent_pid_error = if bad_rc != 0i64 {
+        "process_not_found"
+    } else {
+        "unexpected_success"
+    }
+
+    // 6. Clean up /tmp/bloodmacs-poc-jfr cleanly
+    let cleaned_up = w2wj_clean_dir(work_dir)
+    let total_elapsed_ms: u64 = w2wj_elapsed_ms(t_total_0, std.sys.Clock.now())
+
+    let passed = compile_ok
+        && harness_ok
+        && deadlock_pid > 0u64
+        && deadlock_detected
+        && monitor_cycle_verified
+        && jfr_ok
+        && leaked_jvms == 0u64
+        && bad_rc != 0i64
+        && nonexistent_pid_error == "process_not_found"
+        && cleaned_up
+
+    let report = Poc37DeadlockJfrReport {
+        poc: "PoC-37",
+        compile_ok: compile_ok,
+        harness_ok: harness_ok,
+        deadlock_pid: deadlock_pid,
+        deadlock_detected: deadlock_detected,
+        deadlocked_threads: deadlocked_threads,
+        monitor_cycle: monitor_cycle,
+        monitor_cycle_verified: monitor_cycle_verified,
+        jfr_ok: jfr_ok,
+        jfr_bytes: jfr_bytes,
+        jfr_magic_ok: jfr_magic_ok,
+        jfr_start_rc: jfr_start_rc,
+        jfr_dump_rc: jfr_dump_rc,
+        thread_print_rc: thread_print_rc,
+        leaked_jvms: leaked_jvms,
+        nonexistent_pid_exit_code: bad_rc,
+        nonexistent_pid_error: nonexistent_pid_error,
+        nonexistent_pid_raw_error: bad_raw,
+        cleaned_up: cleaned_up,
+        total_elapsed_ms: total_elapsed_ms,
+        passed: passed,
+        stderr: combined_stderr,
+    }
+    std.json.encode(report)
+}
