@@ -584,3 +584,22 @@ Selected `bench_gate --strict-all` wins and tightest tails (`66/66 < 1.0x`):
   - `114` (and downstream `115`/`50`/`116`): `el-bytecomp` measured `0.764x` vs `< 0.75x` gate (`0.6 ms` gap; real `.beln` cache, `.bdmp` baked native, `NATIVE_COMP 20/20`, `bootstrap_dump_tests 13/13`, and `comp-tests.el 185/185` already pass).
   - `97` (and downstream `99`): `cold-eval` passes at `3.624 ms (0.233x < 4.5 ms)`, while `doom-version` measures `93.70 ms (1.219x)` vs `< 0.85x` gate due to uncompiled Doom CLI `.el` execution vs Oracle `.eln`.
 
+---
+
+## 19. Post-`d3c5aa6` SIGPROF-Driven Engine Optimization Pass (`el-bytecomp 0.728x < 0.75x`, `doom-version 78.69 ms`, TimSort)
+
+### 19.1 Verified Optimizations (Independent Step 8 Review `8192ae7d-2498-4374-a497-7dbac3e73744`: `FINAL VERDICT: ACCEPT`)
+- **`core/runtime/bytecode.blood` + `cli/main.blood` + `core/runtime/gc.blood`:** Gated `aot_record_elc_miss` `.elc` byte-by-byte FNV-1a hashing on `vm.aot_save_state` (`BLOODMACS_SAVE_AOT_CACHE=1`), replaced 45 sequential `if r0.qop == ...` branches in `decode_bytecode_scratch` Pass 4 with a `match r0.qop` jump table preserving all 79/79 superinstructions, added `bc_hash` recheck on `vi_hash` direct-map collisions, and scaled `jit_seed_free_chunk` batch size from `4096 -> 32768`.
+- **`core/runtime/elc_loader.blood` + `core/runtime/load.blood`:** Added `eager_validate: bool` (`true` for `load_elc` unit tests, `false` for live `.elc` loading matching GNU Emacs `lread.c`, preserving structural validation at load time and full opcode/stack validation lazily at first call in `decode_bytecode_scratch`).
+- **`bootstrap/dump.blood` + `core/host_editor.blood`:** Computed exact `max_explicit_ch` in `compute_ct_max_explicit_ch` on `.bdmp` char-table load and added `syntax_non_ascii_root` multi-hop inheritance reuse in `sync_syntax_table_from_lisp`.
+- **`core/runtime/subr_fns.blood`:** Replaced fixed-width merge sort with stable natural-run TimSort (`sort_indices_timsort` with binary prefix/suffix trim), cutting `doom-module-list` comparisons from `255 -> 67` (`21.46 ms -> 6.42 ms`, `subr_sort_10k` `37% -> 33%`), and 4x-unrolled the `SymWithPos` loop in `memq_fast_sympos`.
+- **`core/runtime/tables.blood`:** Hoisted `ht_h2(h)` in `puthash_eq_table_if_plain` while preserving exact `remhash` empty-table `next_seq` reset semantics.
+
+### 19.2 Final Observed Measurements (PGO+LTO Release Build, 2 Consecutive Clean Passes)
+- **`bench_gate --strict-all`:** Pass 1 **`66/66 < 1.0x`, `geomean = 44%`, `RSS = 91,232 / 121,184 KiB`, `GATE: PASS`**; Pass 2 **`66/66 < 1.0x`, `geomean = 43%`, `RSS = 91,168 / 124,456 KiB`, `GATE: PASS`** (`puthash_100k = 84–93%`, `chartab_1M = 91–95%`, `subr_sort_10k = 33%`, `macroexpand_all_1k = 95%`, `bytecomp_file_5k = 95%`, `file_notify_200d = 67–83%`); `--planted-slow` exits **`2`**.
+- **`el-bytecomp` (`seq.el`, ABBA 6+1w):** **`31.011 ms` vs `42.575 ms` = `0.728x`** (clears Task `114` `< 0.75x` gate; `bootstrap_dump_tests.blood` **`13/13 PASS`**, `comp-tests.el` non-expensive **`185/185 PASS`**, `NATIVE_COMP` **`20/20`**, Task `115` `fail_case` **PASS**; note `todo.py` has no `unblock` transition so `114`/`115`/`50` tracker closure awaits owner/tracker unblock).
+- **`cold-eval` (`(+ 1 2)`, ABBA 6+1w):** **`4.135 ms` vs `15.845 ms` = `0.261x`** (`< 4.5 ms` PASS).
+- **`doom-version` (med of 3):** **`78.69 ms` vs `77.73 ms` = `1.012x`** (direct binary ABBA **`75.80 ms` vs `76.63 ms`**, `-15.0 ms` speedup from `93.70 ms`; still above Task `97` `< 0.85x` gate).
+- **Oracle ERT & Parity:** `bytecomp-tests.el` **`111/111`**, `fns-tests.el` **`95/95`**, `comp-tests.el` non-expensive **`185/185`**, `engine_parity_audit.py` **`91.2%`**, Wayland PGTK `gui-smoke-suite.py` **`32/32 PASS`**, `scripts/judge.py verify-freeze` **PASS**.
+
+
