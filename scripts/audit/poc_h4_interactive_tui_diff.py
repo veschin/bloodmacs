@@ -49,6 +49,13 @@ def sgr_count(ansi_lines: list[str]) -> int:
 
 
 def main() -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("out_pos", nargs="?", help="Optional output JSON path")
+    ap.add_argument("--out", help="Output JSON path")
+    ap.add_argument("--strict", action="store_true", help="Exit 2 on any cursor, menu-bar/text, mode-line, error, or startup stall divergence")
+    ns = ap.parse_args()
+
     sample = tempfile.mktemp(prefix="bm_h4_", suffix=".el")
     try:
         with open(sample, "w") as f:
@@ -67,6 +74,7 @@ def main() -> int:
             ("isearch_and_cancel", f"-Q {sample}", "C-s,TEXT:integerp,C-g"),
         ]
         results = []
+        strict_failures: list[str] = []
         for name, extra, keys in scenarios:
             cap = run_capture(extra, keys)
             ora = cap["oracle_emacs"]
@@ -83,14 +91,17 @@ def main() -> int:
             b_sgr_u = bscr.get("sgr_unique_count", 0)
             o_insp = ora.get("inspect_sexp") or ""
             b_insp = bm.get("inspect_sexp") or ""
-            # Compare first 6 buffer lines verbatim
-            o_lines = (oscr.get("plain_lines") or [])[:6]
-            b_lines = (bscr.get("plain_lines") or [])[:6]
+            o_all_lines = oscr.get("plain_lines") or []
+            b_all_lines = bscr.get("plain_lines") or []
+            o_lines = o_all_lines[:6]
+            b_lines = b_all_lines[:6]
             text_diffs = [
                 {"row": i, "ora": o_lines[i], "bm": b_lines[i]}
                 for i in range(min(len(o_lines), len(b_lines)))
                 if o_lines[i].rstrip() != b_lines[i].rstrip()
             ]
+            bm_echo = b_all_lines[-1].rstrip() if b_all_lines else ""
+            bm_ml = b_all_lines[-2].rstrip() if len(b_all_lines) >= 2 else ""
             rec = {
                 "scenario": name,
                 "cursor_ora": o_cur,
@@ -101,6 +112,8 @@ def main() -> int:
                 "sgr_unique_ora": o_sgr_u,
                 "sgr_unique_bm": b_sgr_u,
                 "top6_text_diffs": text_diffs,
+                "bm_mode_line": bm_ml,
+                "bm_echo": bm_echo,
                 "bm_has_backtrace": "(backtrace . \"\")" not in b_insp and "(backtrace ." in b_insp,
                 "bm_has_warnings": "(warnings . \"\")" not in b_insp and "(warnings ." in b_insp,
                 "ora_first_render_ms": ora.get("first_render_ms"),
@@ -116,12 +129,35 @@ def main() -> int:
                 f"first_render ORA={rec['ora_first_render_ms']}ms BM={rec['bm_first_render_ms']}ms",
                 flush=True,
             )
+            if not rec["cursor_match"]:
+                strict_failures.append(f"{name}: cursor mismatch ORA={o_cur} BM={b_cur}")
+            if text_diffs:
+                strict_failures.append(f"{name}: top6_text_diffs={text_diffs}")
+            if rec["bm_has_backtrace"]:
+                strict_failures.append(f"{name}: backtrace present")
+            if "Wrong type argument" in bm_echo:
+                strict_failures.append(f"{name}: error in echo area: {bm_echo!r}")
+            if "-%-" in bm_ml or "-U::" in bm_ml:
+                strict_failures.append(f"{name}: broken mode-line: {bm_ml!r}")
+            if (
+                rec["ora_first_render_ms"] is not None
+                and rec["bm_first_render_ms"] is not None
+                and rec["bm_first_render_ms"] > rec["ora_first_render_ms"] + 40.0
+            ):
+                strict_failures.append(
+                    f"{name}: startup stall BM={rec['bm_first_render_ms']}ms > ORA={rec['ora_first_render_ms']}ms + 40ms"
+                )
 
-        if len(sys.argv) > 1:
-            out_p = pathlib.Path(sys.argv[1])
+        out_arg = ns.out or ns.out_pos
+        if out_arg:
+            out_p = pathlib.Path(out_arg)
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(json.dumps({"scenarios": results}, indent=2))
             print(f"Wrote interactive TUI diff report to {out_p}")
+        if ns.strict and strict_failures:
+            for fmsg in strict_failures:
+                print(f"STRICT FAIL: {fmsg}", file=sys.stderr)
+            return 2
     finally:
         if os.path.exists(sample):
             os.remove(sample)
