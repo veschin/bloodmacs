@@ -44,7 +44,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
 
 - [ ] 17 M6: Viewport-only incremental DisplayList (0 whole-buffer redisplay copies, <15 ms on 30 MiB JSON) -- `tasks/17-m6-viewport-displaylist-no-whole-buf-copy.toml` -- G16 -> G17 -- inline fail_cases
   Bad paths: Redisplay copies the entire [begv_b, zv_b] buffer per frame causing multi-second stalls on 28 MiB / 1.17M-line files; DisplayList migration introduces I/O effects in core/ui/redisplay.blood or regresses live syntax/overlay/line-number rendering (`TZ.md` FR-06, FR-12, NFR-01, NFR-03).
-- [ ] 18 M8b: Clean official GTK3/Pango/Cairo C-bridge (0 raw GdkEvent offsets), Wayland ping/event pump, HiDPI & IM -- `tasks/18-m8b-clean-gtk3-pango-cairo-bridge-wayland.toml` -- G16 -> G18 -- inline fail_cases
+- [x] 18 M8b: Clean official GTK3/Pango/Cairo C-bridge (0 raw GdkEvent offsets), Wayland ping/event pump, HiDPI & IM -- `tasks/18-m8b-clean-gtk3-pango-cairo-bridge-wayland.toml` -- G16 -> G18 -- inline fail_cases
   Bad paths: pgtk_bridge.c uses hardcoded memcpy(..., p + N, ...) byte offsets to decode GdkEvent structs; Direct GTK3 linking slows down --batch cold start or GUI writes ANSI bytes to FD 1 stdout (`TZ.md` FR-06, FR-12, NFR-01, NFR-03).
 - [x] 19 Surface Debt Part 1: diff-fuzz 5 -> 0 (plist order), non-destructive string nreverse, and OS/libs stub cleanup -- `tasks/19-surface-diff-fuzz-zero-nreverse-stubs-part1.toml` -- G16 -> G19 -- inline fail_cases
   Bad paths: propertize / add-text-properties reverses plist key order causing 5 diff-fuzz and 1 targeted divergence; (nreverse str) mutates str in place instead of returning a fresh reversed string like GNU Emacs 32.0.50 (`TZ.md` FR-01, FR-03, FR-05, NFR-01, NFR-05).
