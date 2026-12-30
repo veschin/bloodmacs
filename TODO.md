@@ -14,7 +14,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Unimplemented primitive silently returns nil instead of signaling unimplemented-primitive; Duplicate register_subr silently shadows an earlier registration; HostState Lisp handle child_env_head collected by GC while referenced (`TZ.md` FR-01, NFR-02, NFR-05, NFR-10).
 - [x] 04 RETRO-W0-1: Hygiene, YAML architecture contracts, and fail-loud baseline audit -- `tasks/04-retro-w0-hygiene-arch-audit.toml` -- G03 -> G04 -- inline fail_cases
   Bad paths: Risk of rubber-stamping RETRO without running live checks — mitigated by executing measure_delta.py, check_arch_yaml.py, and todo.py validate inside verify. (`TZ.md` NFR-09, NFR-10).
-- [ ] 05 Fix all 6 upstream GNU Emacs ERT divergences (454/460 -> 460/460) -- `tasks/05-fix-six-upstream-ert-divergences.toml` -- G04 -> G05 -- inline fail_cases
+- [x] 05 Fix all 6 upstream GNU Emacs ERT divergences (454/460 -> 460/460) -- `tasks/05-fix-six-upstream-ert-divergences.toml` -- G04 -> G05 -- inline fail_cases
   Bad paths: Lexical closure parameter shadowed by defvar special binding (bug#47552); Special-form symbol marked SYM_SPECIAL breaks align-tests.el; Non-atomic replace corrupts save-excursion markers/overlays or quadratic regex/syntax times out (`TZ.md` FR-01, FR-03, FR-04, NFR-01, NFR-06).
 - [ ] 06 Fix the 4 live vanilla -Q -nw interactive bugs and 109 ms XTVERSION stall -- `tasks/06-fix-interactive-nw-bugs-stall.toml` -- G05 -> G06 -- inline fail_cases
   Bad paths: Pressing C-n in vanilla -Q -nw throws Wrong type argument: t; Menu-bar order is reversed or mode-line format diverges from Oracle; Startup stalls 109 ms waiting on XTVERSION reply (`TZ.md` FR-06, NFR-01, NFR-03).

@@ -97,6 +97,7 @@ pub struct RepeatSpec {
 pub struct CharSetData {
     pub bits: Vec<u64> // 4 x u64 = 256 bits for ASCII / Latin-1
     pub ranges: Vec<CharRange>
+    pub folded_ranges: Vec<CharRange>
     pub posix_mask: u32
     pub negated: bool
     pub case_fold: bool
@@ -189,10 +190,100 @@ priv fn charset_new(negated: bool, case_fold: bool) -> CharSetData {
     CharSetData {
         bits: Vec.filled(4, 0u64),
         ranges: Vec.with_capacity(4),
+        folded_ranges: Vec.new(),
         posix_mask: 0,
         negated: negated,
         case_fold: case_fold,
     }
+}
+
+priv fn sort_and_merge_ranges(mut rs: Vec<CharRange>) {
+    let n = rs.len()
+    if n <= 1 { return }
+    // Shell sort (zero allocations, fast on 200-500 Unicode ranges)
+    let gap = n >> 1
+    while gap > 0 {
+        for i in gap..n {
+            let cur = rs[i]
+            let j = i
+            while j >= gap {
+                let prev = rs[j - gap]
+                if prev.lo > cur.lo || (prev.lo == cur.lo && prev.hi > cur.hi) {
+                    rs[j] = prev
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+            rs[j] = cur
+        }
+        gap = gap >> 1
+    }
+    let out: u64 = 0
+    for i in 1..n {
+        let cur = rs[i]
+        let prev = rs[out]
+        if cur.lo <= prev.hi || (prev.hi < 0xFFFFFFFFu32 && cur.lo == prev.hi + 1) {
+            if cur.hi > prev.hi {
+                rs[out] = CharRange { lo: prev.lo, hi: cur.hi }
+            }
+        } else {
+            out += 1
+            rs[out] = cur
+        }
+    }
+    rs.truncate(out + 1)
+}
+
+priv fn finalize_charset(mut cs: CharSetData) {
+    if cs.ranges.len() > 1 {
+        sort_and_merge_ranges(mut cs.ranges)
+    }
+    if cs.case_fold && !cs.ranges.is_empty() {
+        let n = cs.ranges.len()
+        cs.folded_ranges.reserve(n)
+        for i in 0..n {
+            let r = cs.ranges[i]
+            if r.lo < RAW_BYTE_MIN && r.hi < RAW_BYTE_MIN {
+                let fl = editor.casefiddle.case_fold_char(r.lo)
+                let fh = editor.casefiddle.case_fold_char(r.hi)
+                if fl <= fh && (fh - fl) == (r.hi - r.lo) {
+                    cs.folded_ranges.push(CharRange { lo: fl, hi: fh })
+                } else if r.hi - r.lo <= 128 {
+                    let c = r.lo
+                    while c <= r.hi {
+                        let fc = editor.casefiddle.case_fold_char(c)
+                        cs.folded_ranges.push(CharRange { lo: fc, hi: fc })
+                        c += 1
+                    }
+                } else if fl <= fh {
+                    cs.folded_ranges.push(CharRange { lo: fl, hi: fh })
+                } else {
+                    cs.folded_ranges.push(CharRange { lo: fl, hi: fl })
+                    cs.folded_ranges.push(CharRange { lo: fh, hi: fh })
+                }
+            }
+        }
+        sort_and_merge_ranges(mut cs.folded_ranges)
+    }
+}
+
+@inline(always)
+priv fn bsearch_ranges(ranges: [CharRange], ch: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = ranges.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let r = ranges[mid]
+        if ch < r.lo {
+            hi = mid
+        } else if ch > r.hi {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
 }
 
 @overflow(wrap)
@@ -563,27 +654,20 @@ priv fn charset_matches(
         let found: bool = posix_matches_char(cs.posix_mask, cp, pos, cs.case_fold, tbl, runs, override_tables, tgt_mb)
         if !found {
             let is_raw = cp >= RAW_BYTE_MIN
-            let fcp = if cs.case_fold && !is_raw { editor.casefiddle.case_fold_char(cp) } else { cp }
-            for i in 0..cs.ranges.len() {
-                let r = cs.ranges[i]
-                if cp >= r.lo && cp <= r.hi {
-                    found = true
-                    break
-                }
-                if cs.case_fold && !is_raw && r.lo < RAW_BYTE_MIN && r.hi < RAW_BYTE_MIN {
-                    let fl = editor.casefiddle.case_fold_char(r.lo)
-                    let fh = editor.casefiddle.case_fold_char(r.hi)
-                    if (fl <= fh && fcp >= fl && fcp <= fh) || fcp == fl || fcp == fh {
-                        found = true
-                        break
-                    }
-                }
+            if !cs.ranges.is_empty() {
+                found = bsearch_ranges(cs.ranges.view_of(), cp)
             }
-            // Also check if a Unicode char case-folds into Latin-1 `bits[2..4]` (e.g. ẞ -> ß)
-            if !found && cs.case_fold && !is_raw && fcp < 256 {
-                let fb = fcp.to_u8()
-                if ((cs.bits[(fb >> 6).to_u64()] >> (fb & 63)) & 1) != 0 {
-                    found = true
+            if !found && cs.case_fold && !is_raw {
+                let fcp = editor.casefiddle.case_fold_char(cp)
+                if !cs.folded_ranges.is_empty() {
+                    found = bsearch_ranges(cs.folded_ranges.view_of(), fcp)
+                }
+                // Also check if a Unicode char case-folds into Latin-1 `bits[2..4]` (e.g. ẞ -> ß)
+                if !found && fcp < 256 {
+                    let fb = fcp.to_u8()
+                    if ((cs.bits[(fb >> 6).to_u64()] >> (fb & 63)) & 1) != 0 {
+                        found = true
+                    }
                 }
             }
         }
@@ -754,6 +838,7 @@ priv fn parse_charset(pat: [u8], mut c: Compiler) -> Result<u32, str> {
     if !closed {
         return .Err("invalid-regexp: Unmatched [ or [^")
     }
+    finalize_charset(mut cs)
     let idx = c.charsets.len().to_u32()
     c.charsets.push(cs)
     .Ok(idx)
