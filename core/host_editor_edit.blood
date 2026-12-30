@@ -3534,6 +3534,36 @@ priv fn find_overlay_handle_for_tid(mut vm: runtime.gc.Vm, bid: u32, target_tid:
     }
 }
 
+/// Reads overlay property `prop`, falling back to `(get (overlay-get ov 'category) prop)`
+/// (1:1 GNU Emacs `buffer.c:Foverlay_get` / `textprop.c:get_char_property_and_overlay`).
+priv fn overlay_get_with_category(vm: runtime.gc.Vm, otree: editor.overlay.OverlayTree, tid: u32, prop: u64) -> u64 {
+    let direct = editor.overlay.overlay_get(vm, otree, tid, prop)
+    if direct != runtime.value.V_NIL { return direct }
+    let cat_sym = if otree.sym_category != runtime.value.V_UNBOUND {
+        otree.sym_category
+    } else {
+        runtime.obarray.intern_soft_str(vm, "category") ?? runtime.value.V_NIL
+    }
+    if cat_sym == runtime.value.V_NIL || prop == cat_sym { return runtime.value.V_NIL }
+    let cat_v = editor.overlay.overlay_get(vm, otree, tid, cat_sym)
+    if runtime.symbol.sym_id_of(cat_v) is .Some(csid) {
+        let csi = csid.to_u64()
+        if csi < vm.syms.len() {
+            let pl = vm.syms[csi].plist
+            let steps: u32 = 0
+            while runtime.value.is_cons(pl) && steps < 512 {
+                let k = vm.car_fast(pl)
+                let rest = vm.cdr_fast(pl)
+                if !runtime.value.is_cons(rest) { break }
+                if k == prop { return vm.car_fast(rest) }
+                pl = vm.cdr_fast(rest)
+                steps += 1
+            }
+        }
+    }
+    runtime.value.V_NIL
+}
+
 /// Internal helper for `get-char-property` / `get-char-property-and-overlay` on buffer `bid`.
 priv fn get_char_prop_buf(
     mut vm: runtime.gc.Vm,
@@ -3552,7 +3582,7 @@ priv fn get_char_prop_buf(
         editor.overlay.overlays_at(otree, pos, mut tids)
         for i in 0..tids.len() {
             let tid = tids[i]
-            let tem = editor.overlay.overlay_get(vm, otree, tid, prop)
+            let tem = overlay_get_with_category(vm, otree, tid, prop)
             if tem == runtime.value.V_NIL { continue }
             let k = make_ov_sort_key(vm, otree, tid, q_priority)
             if best_tid == editor.overlay.NONE || ov_beats(best_key, k) {
@@ -3587,7 +3617,7 @@ priv fn get_pos_prop_buf(mut vm: runtime.gc.Vm, bid: u32, pos: u64, prop: u64) -
         editor.overlay.overlays_in_z(otree, q_beg, pos + 1, buf_z, mut tids)
         for i in 0..tids.len() {
             let tid = tids[i]
-            let tem = editor.overlay.overlay_get(vm, otree, tid, prop)
+            let tem = overlay_get_with_category(vm, otree, tid, prop)
             if tem == runtime.value.V_NIL { continue }
             let os = editor.overlay.overlay_start(otree, tid) ?? 0
             let oe = editor.overlay.overlay_end(otree, tid) ?? 0
@@ -3626,43 +3656,113 @@ priv fn get_pos_prop_buf(mut vm: runtime.gc.Vm, bid: u32, pos: u64, prop: u64) -
     }
 }
 
-/// Computes next or previous overlay boundary in buffer `bid` within `[begv, zv]` (1:1 `buffer.c`).
+/// Internal helper for `get-char-property` returning `(val, ov_beg, ov_end)` where `ov_beg/ov_end`
+/// are non-zero iff `val` came from a winning overlay (enabling O(log N) uniform-invisibility jumps).
+priv fn get_char_prop_buf_with_ov_bounds(
+    mut vm: runtime.gc.Vm,
+    bid: u32,
+    pos: u64,
+    prop: u64,
+) -> (u64, u64, u64) {
+    let q_priority = intern_or_nil(mut vm, "priority")
+    let best_tid: u32 = editor.overlay.NONE
+    let best_key = OvSortKey { tid: editor.overlay.NONE, beg: 0, end: 0, priority: 0, spriority: 0 }
+    let best_val = runtime.value.V_NIL
+
+    if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
+        let tids: Vec<u32> = Vec.with_capacity(8)
+        editor.overlay.overlays_at(otree, pos, mut tids)
+        for i in 0..tids.len() {
+            let tid = tids[i]
+            let tem = overlay_get_with_category(vm, otree, tid, prop)
+            if tem == runtime.value.V_NIL { continue }
+            let k = make_ov_sort_key(vm, otree, tid, q_priority)
+            if best_tid == editor.overlay.NONE || ov_beats(best_key, k) {
+                best_tid = tid
+                best_key = k
+                best_val = tem
+            }
+        }
+        if best_tid != editor.overlay.NONE && otree.invis_uniform_state == 1u8
+            && otree.sym_invisible != runtime.value.V_UNBOUND
+            && prop == otree.sym_invisible
+            && best_val == otree.invis_uniform_val
+        {
+            let span_beg = best_key.beg
+            let span_end = best_key.end
+            for i in 0..tids.len() {
+                let tid = tids[i]
+                if editor.overlay.overlay_get(vm, otree, tid, prop) == best_val {
+                    let ob = editor.overlay.overlay_start(otree, tid) ?? span_beg
+                    let oe = editor.overlay.overlay_end(otree, tid) ?? span_end
+                    if ob < span_beg { span_beg = ob }
+                    if oe > span_end { span_end = oe }
+                }
+            }
+            return (best_val, span_beg, span_end)
+        }
+    }
+    if best_tid != editor.overlay.NONE {
+        return (best_val, best_key.beg, best_key.end)
+    }
+    let tp_val = match vm.host[0].buf_intervals.get_view(bid) {
+        .Some(tree) => editor.intervals.get_text_property(vm, tree, pos, prop),
+        .None => runtime.value.V_NIL,
+    }
+    (tp_val, 0, 0)
+}
+
+/// Computes next or previous overlay boundary in buffer `bid` within `[begv, zv]` in O(log N)
+/// via `OverlayTree.next_overlay_change` / `previous_overlay_change` (1:1 `buffer.c`).
 priv fn next_overlay_change_buf(vm: runtime.gc.Vm, bid: u32, pos: u64) -> u64 {
     let zv = vm.host[0].buffers.bufs[bid.to_u64()].zv_char
     if pos >= zv { return zv }
-    let best = zv
-    if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
-        let tids: Vec<u32> = Vec.with_capacity(16)
-        let buf_z = vm.host[0].buffers.gap_len_chars_at(bid.to_u64()) + 1
-        editor.overlay.overlays_in_z(otree, pos, zv, buf_z, mut tids)
-        for i in 0..tids.len() {
-            let tid = tids[i]
-            let os = editor.overlay.overlay_start(otree, tid) ?? zv
-            let oe = editor.overlay.overlay_end(otree, tid) ?? zv
-            if os > pos && os < best { best = os }
-            if oe > pos && oe < best { best = oe }
-        }
+    match vm.host[0].buf_overlays.get_view(bid) {
+        .Some(otree) => editor.overlay.next_overlay_change(otree, pos.to_i64(), zv),
+        .None => zv,
     }
-    best
 }
 
 priv fn prev_overlay_change_buf(vm: runtime.gc.Vm, bid: u32, pos: u64) -> u64 {
     let begv = vm.host[0].buffers.bufs[bid.to_u64()].begv_char
     if pos <= begv { return begv }
-    let best = begv
-    if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
-        let tids: Vec<u32> = Vec.with_capacity(16)
-        let buf_z = vm.host[0].buffers.gap_len_chars_at(bid.to_u64()) + 1
-        editor.overlay.overlays_in_z(otree, begv, pos, buf_z, mut tids)
-        for i in 0..tids.len() {
-            let tid = tids[i]
-            let os = editor.overlay.overlay_start(otree, tid) ?? begv
-            let oe = editor.overlay.overlay_end(otree, tid) ?? begv
-            if os < pos && os > best { best = os }
-            if oe < pos && oe > best { best = oe }
-        }
+    match vm.host[0].buf_overlays.get_view(bid) {
+        .Some(otree) => editor.overlay.previous_overlay_change(otree, pos.to_i64(), begv),
+        .None => begv,
     }
-    best
+}
+
+priv fn next_single_char_prop_step_buf(vm: runtime.gc.Vm, bid: u32, pos: u64, prop: u64, lim: u64) -> u64 {
+    let zv = vm.host[0].buffers.bufs[bid.to_u64()].zv_char
+    let temp = next_overlay_change_buf(vm, bid, pos)
+    if lim < temp { temp = lim }
+    if temp <= pos { return temp }
+    match vm.host[0].buf_intervals.get_view(bid) {
+        .Some(tree) => editor.intervals.next_single_property_change(vm, tree, pos, prop, temp) ?? (if temp > zv { zv } else { temp }),
+        .None => temp,
+    }
+}
+
+priv fn prev_single_char_prop_step_buf(vm: runtime.gc.Vm, bid: u32, pos: u64, prop: u64, lim: u64) -> u64 {
+    let begv = vm.host[0].buffers.bufs[bid.to_u64()].begv_char
+    let temp = prev_overlay_change_buf(vm, bid, pos)
+    if lim > temp { temp = lim }
+    if temp >= pos { return temp }
+    match vm.host[0].buf_intervals.get_view(bid) {
+        .Some(tree) => editor.intervals.previous_single_property_change(vm, tree, pos, prop, temp) ?? (if temp < begv { begv } else { temp }),
+        .None => temp,
+    }
+}
+
+priv fn buf_invis_uniform_fast(vm: runtime.gc.Vm, bid: u32, prop: u64, init_val: u64) -> bool {
+    if init_val == runtime.value.V_NIL { return false }
+    match vm.host[0].buf_overlays.get_view(bid) {
+        .Some(otree) => otree.sym_invisible != runtime.value.V_UNBOUND
+            && prop == otree.sym_invisible
+            && otree.invis_uniform_state == 1u8
+            && init_val == otree.invis_uniform_val,
+        .None => false,
+    }
 }
 
 priv fn next_char_prop_change_buf(vm: runtime.gc.Vm, bid: u32, pos: u64, limit_opt: Option<u64>) -> u64 {
@@ -3697,15 +3797,23 @@ priv fn next_single_char_prop_buf(mut vm: runtime.gc.Vm, bid: u32, pos0: u64, pr
     if pos0 >= lim {
         return if lim > zv { zv } else { lim }
     }
-    let init_val = get_char_prop_buf(mut vm, bid, pos0, prop, false).0
+    let init_t = get_char_prop_buf_with_ov_bounds(mut vm, bid, pos0, prop)
+    let init_val = init_t.0
+    let cur_ov_end = init_t.2
+    let invis_fast = buf_invis_uniform_fast(vm, bid, prop, init_val)
     let pos = pos0
     while true {
-        pos = next_char_prop_change_buf(vm, bid, pos, .Some(lim))
+        if invis_fast && cur_ov_end > pos {
+            pos = if cur_ov_end < lim { cur_ov_end } else { lim }
+        } else {
+            pos = next_single_char_prop_step_buf(vm, bid, pos, prop, lim)
+        }
         if pos >= lim {
             return if lim > zv { zv } else { lim }
         }
-        let val = get_char_prop_buf(mut vm, bid, pos, prop, false).0
-        if val != init_val { return pos }
+        let step_t = get_char_prop_buf_with_ov_bounds(mut vm, bid, pos, prop)
+        if step_t.0 != init_val { return pos }
+        cur_ov_end = step_t.2
         if pos >= zv { return zv }
     }
     zv
@@ -3717,16 +3825,24 @@ priv fn prev_single_char_prop_buf(mut vm: runtime.gc.Vm, bid: u32, pos0: u64, pr
     if pos0 <= lim {
         return if lim < begv { begv } else { lim }
     }
-    let init_val = get_char_prop_buf(mut vm, bid, pos0 - 1, prop, false).0
+    let init_t = get_char_prop_buf_with_ov_bounds(mut vm, bid, pos0 - 1, prop)
+    let init_val = init_t.0
+    let cur_ov_beg = init_t.1
+    let invis_fast = buf_invis_uniform_fast(vm, bid, prop, init_val)
     let pos = pos0
     while true {
-        pos = prev_char_prop_change_buf(vm, bid, pos, .Some(lim))
+        if invis_fast && cur_ov_beg > 0 && cur_ov_beg < pos {
+            pos = if cur_ov_beg > lim { cur_ov_beg } else { lim }
+        } else {
+            pos = prev_single_char_prop_step_buf(vm, bid, pos, prop, lim)
+        }
         if pos <= lim {
             return if lim < begv { begv } else { lim }
         }
         if pos <= begv { return begv }
-        let val = get_char_prop_buf(mut vm, bid, pos - 1, prop, false).0
-        if val != init_val { return pos }
+        let step_t = get_char_prop_buf_with_ov_bounds(mut vm, bid, pos - 1, prop)
+        if step_t.0 != init_val { return pos }
+        cur_ov_beg = step_t.1
     }
     begv
 }
@@ -4042,15 +4158,26 @@ priv fn subr_next_prev_single_char_prop_change(
                 l
             }
             if forward {
-                let init_val = if p_i == zv { runtime.value.V_NIL } else { get_char_prop_buf(mut vm, bid, p_i.to_u64(), prop, false).0 }
+                let init_t = if p_i == zv {
+                    (runtime.value.V_NIL, 0u64, 0u64)
+                } else {
+                    get_char_prop_buf_with_ov_bounds(mut vm, bid, p_i.to_u64(), prop)
+                }
+                let init_val = init_t.0
+                let cur_ov_end = init_t.2
                 if p_i >= lim_i {
                     let r = if lim_i > zv { zv } else { lim_i }
                     return .Ok(runtime.value.mk_fix(r))
                 }
+                let invis_fast = buf_invis_uniform_fast(vm, bid, prop, init_val)
                 let pos = p_i.to_u64()
                 let lim_u = lim_i.to_u64()
                 while true {
-                    pos = next_char_prop_change_buf(vm, bid, pos, .Some(lim_u))
+                    if invis_fast && cur_ov_end > pos {
+                        pos = if cur_ov_end < lim_u { cur_ov_end } else { lim_u }
+                    } else {
+                        pos = next_single_char_prop_step_buf(vm, bid, pos, prop, lim_u)
+                    }
                     if pos >= lim_u {
                         let r = if lim_i > zv { zv } else { lim_i }
                         return .Ok(runtime.value.mk_fix(r))
@@ -4058,8 +4185,13 @@ priv fn subr_next_prev_single_char_prop_change(
                     if pos.to_i64() > zv {
                         return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.mk_fix(pos.to_i64()) }
                     }
-                    let val = if pos.to_i64() == zv { runtime.value.V_NIL } else { get_char_prop_buf(mut vm, bid, pos, prop, false).0 }
-                    if val != init_val { return .Ok(runtime.value.mk_fix(pos.to_i64())) }
+                    let step_t = if pos.to_i64() == zv {
+                        (runtime.value.V_NIL, 0u64, 0u64)
+                    } else {
+                        get_char_prop_buf_with_ov_bounds(mut vm, bid, pos, prop)
+                    }
+                    if step_t.0 != init_val { return .Ok(runtime.value.mk_fix(pos.to_i64())) }
+                    cur_ov_end = step_t.2
                     if pos.to_i64() >= zv { return .Ok(runtime.value.mk_fix(zv)) }
                 }
                 .Ok(runtime.value.mk_fix(zv))
@@ -4072,11 +4204,25 @@ priv fn subr_next_prev_single_char_prop_change(
                 if probe0 < begv || probe0 > zv {
                     return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.mk_fix(probe0) }
                 }
-                let init_val = if probe0 == zv { runtime.value.V_NIL } else { get_char_prop_buf(mut vm, bid, probe0.to_u64(), prop, false).0 }
+                let init_t = if probe0 == zv {
+                    (runtime.value.V_NIL, 0u64, 0u64)
+                } else {
+                    get_char_prop_buf_with_ov_bounds(mut vm, bid, probe0.to_u64(), prop)
+                }
+                let init_val = init_t.0
+                let cur_ov_beg = init_t.1
+                let invis_fast = buf_invis_uniform_fast(vm, bid, prop, init_val)
                 let pos = p_i.to_u64()
                 let lim_u = lim_i.to_u64()
                 while true {
-                    pos = prev_char_prop_change_buf(vm, bid, pos, .Some(lim_u))
+                    if invis_fast && cur_ov_beg > 0 && cur_ov_beg < pos {
+                        // Clamp floor to `begv` when `lim_u < begv` so narrowed `limit < BEGV`
+                        // still stops at `BEGV` and signals `args-out-of-range` (1:1 `textprop.c:953`).
+                        let floor = if lim_u < begv.to_u64() { begv.to_u64() } else { lim_u }
+                        pos = if cur_ov_beg > floor { cur_ov_beg } else { floor }
+                    } else {
+                        pos = prev_single_char_prop_step_buf(vm, bid, pos, prop, lim_u)
+                    }
                     if pos <= lim_u {
                         return .Ok(runtime.value.mk_fix(lim_i))
                     }
@@ -4086,8 +4232,9 @@ priv fn subr_next_prev_single_char_prop_change(
                     if probe < begv || probe > zv {
                         return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.mk_fix(probe) }
                     }
-                    let val = get_char_prop_buf(mut vm, bid, probe.to_u64(), prop, false).0
-                    if val != init_val { return .Ok(runtime.value.mk_fix(pos.to_i64())) }
+                    let step_t = get_char_prop_buf_with_ov_bounds(mut vm, bid, probe.to_u64(), prop)
+                    if step_t.0 != init_val { return .Ok(runtime.value.mk_fix(pos.to_i64())) }
+                    cur_ov_beg = step_t.1
                 }
                 .Ok(runtime.value.mk_fix(begv))
             }
