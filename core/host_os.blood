@@ -7333,7 +7333,9 @@ priv fn subr_coding_string_live(
             if dbi < vm.host[0].buffers.bufs.len() && vm.host[0].buffers.bufs[dbi].alive {
                 let inserted_len = out.len().to_i64()
                 let pt_b = vm.host[0].buffers.bufs[dbi].pt_byte
+                let dti = vm.host[0].buffers.text_buf_id(dst_bid).to_u64()
                 let _ = vm.host[0].buffers.bufs[dbi].gap.insert_bytes(pt_b, out.view_of())
+                vm.host[0].buffers.bufs[dti].note_ts_edit(pt_b, pt_b, pt_b + out.len())
                 return .Ok(runtime.value.mk_fix(inserted_len))
             }
         }
@@ -8909,9 +8911,151 @@ priv fn close_process_fds_only(mut vm: runtime.gc.Vm, idx: u64) needs { abi.brid
     vm.host[0].processes[idx].stdin_fd = -1
     vm.host[0].processes[idx].pipe_read_fd = -1
     vm.host[0].processes[idx].pipe_write_fd = -1
+    vm.host[0].processes[idx].write_queue.clear()
+    vm.host[0].processes[idx].write_off = 0u64
+    vm.host[0].processes[idx].eof_pending = false
     if sfd >= 0 { let _ = abi.bridge.AbiBridge.close_fd(sfd) }
     if rfd >= 0 && rfd != sfd { let _ = abi.bridge.AbiBridge.close_fd(rfd) }
     if wfd >= 0 && wfd != sfd && wfd != rfd { let _ = abi.bridge.AbiBridge.close_fd(wfd) }
+}
+
+/// Returns `true` iff any live process has queued outbound bytes or deferred EOF waiting on a valid `stdin_fd`.
+pub fn has_pending_process_writes(vm: runtime.gc.Vm) -> bool {
+    if vm.host.is_empty() { return false }
+    let np = vm.host[0].processes.len()
+    for i in 0..np {
+        if vm.host[0].processes[i].stdin_fd >= 0
+            && (vm.host[0].processes[i].write_off < vm.host[0].processes[i].write_queue.len()
+                || vm.host[0].processes[i].eof_pending)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn finish_deferred_eof_idx(mut vm: runtime.gc.Vm, idx: u64) needs { abi.bridge.AbiBridge } {
+    if vm.host.is_empty() || idx >= vm.host[0].processes.len() { return }
+    let sfd = vm.host[0].processes[idx].stdin_fd
+    let rfd = vm.host[0].processes[idx].pipe_read_fd
+    if sfd < 0 {
+        vm.host[0].processes[idx].eof_pending = false
+        return
+    }
+    if vm.host[0].processes[idx].in_is_pty {
+        let eot: [u8; 1] = [4u8]
+        let _ = abi.bridge.AbiBridge.set_nonblock(sfd)
+        let n = abi.bridge.AbiBridge.write_fd_nb(sfd, eot)
+        vm.host[0].processes[idx].eof_pending = n == 0
+    } else if vm.host[0].processes[idx].proc_type == "network" {
+        let _ = os_layer.net.shutdown_write_abi(sfd)
+        vm.host[0].processes[idx].stdin_fd = -1
+        vm.host[0].processes[idx].eof_pending = false
+    } else {
+        vm.host[0].processes[idx].stdin_fd = -1
+        vm.host[0].processes[idx].eof_pending = false
+        if sfd != rfd {
+            let _ = abi.bridge.AbiBridge.close_fd(sfd)
+        }
+    }
+}
+
+/// Non-blockingly drains up to 64 chunks / 4 MiB from `processes[idx].write_queue` onto `stdin_fd`,
+/// compacting consumed bytes and performing any deferred `process-send-eof` once empty.
+pub fn flush_process_write_queue(
+    mut vm: runtime.gc.Vm,
+    idx: u64
+) -> Result<bool, runtime.control.Control> needs { abi.bridge.AbiBridge } {
+    if vm.host.is_empty() || idx >= vm.host[0].processes.len() {
+        return .Ok(false)
+    }
+    let total = vm.host[0].processes[idx].write_queue.len()
+    let off = vm.host[0].processes[idx].write_off
+    if off >= total {
+        if total > 0 {
+            vm.host[0].processes[idx].write_queue.clear()
+            vm.host[0].processes[idx].write_off = 0u64
+        }
+        if vm.host[0].processes[idx].eof_pending {
+            finish_deferred_eof_idx(mut vm, idx)
+        }
+        return .Ok(false)
+    }
+    let sfd = vm.host[0].processes[idx].stdin_fd
+    let rfd = vm.host[0].processes[idx].pipe_read_fd
+    if sfd < 0 {
+        vm.host[0].processes[idx].write_queue.clear()
+        vm.host[0].processes[idx].write_off = 0u64
+        vm.host[0].processes[idx].eof_pending = false
+        return .Ok(false)
+    }
+    let made_progress = false
+    let written_this_tick: u64 = 0
+    let max_bytes_per_tick: u64 = 4_194_304u64
+    let iters: u32 = 0
+    while iters < 64u32 && off < total && written_this_tick < max_bytes_per_tick {
+        let rem = total - off
+        let step = if rem > 1_048_576u64 { 1_048_576u64 } else { rem }
+        let chunk = vm.host[0].processes[idx].write_queue.view_range(off, off + step)
+        let n = abi.bridge.AbiBridge.write_fd_nb(sfd, chunk)
+        if n > 0 {
+            let nu = n.to_u64()
+            off += nu
+            written_this_tick += nu
+            made_progress = true
+            iters += 1
+        } else if n == 0 {
+            break
+        } else {
+            let pname = vm.host[0].processes[idx].name.clone()
+            vm.host[0].processes[idx].write_queue.clear()
+            vm.host[0].processes[idx].write_off = 0u64
+            vm.host[0].processes[idx].eof_pending = false
+            vm.host[0].processes[idx].stdin_fd = -1
+            if sfd != rfd {
+                let _ = abi.bridge.AbiBridge.close_fd(sfd)
+            }
+            return .Err(sig_err_msg(mut vm, "Process ${pname} no longer connected to pipe; closed it"))
+        }
+    }
+    if off >= total {
+        vm.host[0].processes[idx].write_queue.clear()
+        vm.host[0].processes[idx].write_off = 0u64
+        if vm.host[0].processes[idx].eof_pending {
+            finish_deferred_eof_idx(mut vm, idx)
+        }
+    } else if off >= 262144u64 {
+        vm.host[0].processes[idx].write_queue.consume(off)
+        vm.host[0].processes[idx].write_off = 0u64
+    } else {
+        vm.host[0].processes[idx].write_off = off
+    }
+    .Ok(made_progress)
+}
+
+pub fn flush_process_write_queues_bg(mut vm: runtime.gc.Vm) -> bool needs { abi.bridge.AbiBridge } {
+    if vm.host.is_empty() { return false }
+    let any_progress = false
+    let np = vm.host[0].processes.len()
+    for i in 0..np {
+        if i >= vm.host[0].processes.len() { break }
+        if vm.host[0].processes[i].stdin_fd >= 0
+            && (vm.host[0].processes[i].write_off < vm.host[0].processes[i].write_queue.len()
+                || vm.host[0].processes[i].eof_pending)
+        {
+            let had_eof = vm.host[0].processes[i].eof_pending
+            if flush_process_write_queue(mut vm, i) is .Ok(prog) {
+                if prog || (had_eof && i < vm.host[0].processes.len() && !vm.host[0].processes[i].eof_pending) {
+                    any_progress = true
+                }
+            }
+        }
+    }
+    any_progress
+}
+
+priv fn flush_all_process_write_queues_bg(mut vm: runtime.gc.Vm) needs { abi.bridge.AbiBridge } {
+    let _ = flush_process_write_queues_bg(mut vm)
 }
 
 priv fn insert_raw_bytes_into_proc_buf(mut vm: runtime.gc.Vm, buf_v: u64, bs: [u8]) {
@@ -9300,6 +9444,9 @@ priv fn accept_network_client_on_server(
             exit_code: 0,
             status: "open",
             query_on_exit: srv_qoe,
+            write_queue: std.bytes.Bytes.new(),
+            write_off: 0u64,
+            eof_pending: false,
         })
         let _ = proc_internal_set(mut vm, cidx, ":host-proc-contact", cli_contact)
         if srv_coding != runtime.value.V_NIL {
@@ -9396,6 +9543,9 @@ priv fn accept_network_client_on_server(
         exit_code: 0,
         status: "open",
         query_on_exit: srv_qoe,
+        write_queue: std.bytes.Bytes.new(),
+        write_off: 0u64,
+        eof_pending: false,
     })
     let _ = proc_internal_set(mut vm, cidx, ":host-proc-contact", cli_contact)
     if srv_coding != runtime.value.V_NIL {
@@ -9578,6 +9728,9 @@ priv fn pump_one_process(
                 vm.host[0].processes[idx].pipe_read_fd = -1
                 if vm.host[0].processes[idx].stdin_fd == cur_rfd {
                     vm.host[0].processes[idx].stdin_fd = -1
+                    vm.host[0].processes[idx].write_queue.clear()
+                    vm.host[0].processes[idx].write_off = 0u64
+                    vm.host[0].processes[idx].eof_pending = false
                 }
                 if cur_rfd >= 0 {
                     let _ = abi.bridge.AbiBridge.close_fd(cur_rfd)
@@ -9604,6 +9757,9 @@ priv fn pump_one_process(
                     vm.host[0].processes[idx].os_pid = 0
                     let sfd = vm.host[0].processes[idx].stdin_fd
                     vm.host[0].processes[idx].stdin_fd = -1
+                    vm.host[0].processes[idx].write_queue.clear()
+                    vm.host[0].processes[idx].write_off = 0u64
+                    vm.host[0].processes[idx].eof_pending = false
                     if sfd >= 0 && sfd != cur_rfd {
                         let _ = abi.bridge.AbiBridge.close_fd(sfd)
                     }
@@ -9796,6 +9952,13 @@ priv fn pump_one_process_bounded(
     idx: u64,
     max_chunks: u32
 ) -> Result<bool, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if !vm.host.is_empty() && idx < vm.host[0].processes.len()
+        && vm.host[0].processes[idx].stdin_fd >= 0
+        && (vm.host[0].processes[idx].write_off < vm.host[0].processes[idx].write_queue.len()
+            || vm.host[0].processes[idx].eof_pending)
+    {
+        let _ = flush_process_write_queue(mut vm, idx)
+    }
     let any_got = false
     let chunks: u32 = 0
     while chunks < max_chunks {
@@ -9944,6 +10107,14 @@ priv fn register_all_host_fds_on_mux(
             {
                 needs_reap_poll = true
             }
+            let sfd = vm.host[0].processes[i].stdin_fd
+            if sfd >= 0
+                && (vm.host[0].processes[i].write_off < vm.host[0].processes[i].write_queue.len()
+                    || vm.host[0].processes[i].eof_pending)
+            {
+                let wtok = os_layer.process.encode_proc_mux_token(vm.host[0].processes[i].id, i)
+                mux.want_fd(sfd, wtok, true)
+            }
         }
     }
     needs_reap_poll
@@ -9979,6 +10150,7 @@ pub fn poll_processes_bounded_nonblock(
     mut vm: runtime.gc.Vm,
     max_chunks_per_proc: u32
 ) -> Result<bool, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    flush_all_process_write_queues_bg(mut vm)
     match core.host_libs_ext.yield_from_io(mut vm) {
         .Ok(_) => (),
         other => return .Err(other),
@@ -10020,6 +10192,7 @@ pub fn poll_processes_for_ms(
     timeout_ms: i32
 ) -> Result<bool, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if timeout_ms <= 0 {
+        flush_all_process_write_queues_bg(mut vm)
         match core.host_libs_ext.yield_from_io(mut vm) {
             .Ok(_) => (),
             other => return .Err(other),
@@ -10079,6 +10252,7 @@ priv fn poll_processes_until_poll(
     defer mux.close()
 
     while true {
+        flush_all_process_write_queues_bg(mut vm)
         match core.host_libs_ext.yield_from_io(mut vm) {
             .Ok(_) => (),
             other => return .Err(other),
@@ -10167,6 +10341,7 @@ priv fn sleep_processes_until_poll(
     defer mux.close()
 
     while true {
+        flush_all_process_write_queues_bg(mut vm)
         match core.host_libs_ext.yield_from_io(mut vm) {
             .Ok(_) => (),
             other => return .Err(other),
@@ -10370,7 +10545,16 @@ priv fn accept_process_output_poll(
             return .Ok(runtime.value.V_NIL)
         }
 
-        // 1. Check target process non-blockingly first.
+        // 1. Drain pending outbound writes and check target process non-blockingly first.
+        if just_wait_proc == 0 {
+            flush_all_process_write_queues_bg(mut vm)
+        } else if cur_idx < vm.host[0].processes.len()
+            && vm.host[0].processes[cur_idx].stdin_fd >= 0
+            && (vm.host[0].processes[cur_idx].write_off < vm.host[0].processes[cur_idx].write_queue.len()
+                || vm.host[0].processes[cur_idx].eof_pending)
+        {
+            let _ = flush_process_write_queue(mut vm, cur_idx)
+        }
         if !target_paused {
             let got_now = match pump_one_process(mut vm, cur_idx, 0) {
                 .Ok(g) => g,
@@ -10448,6 +10632,14 @@ priv fn accept_process_output_poll(
             {
                 needs_reap = true
             }
+            let tsfd = vm.host[0].processes[cur_idx2].stdin_fd
+            if tsfd >= 0
+                && (vm.host[0].processes[cur_idx2].write_off < vm.host[0].processes[cur_idx2].write_queue.len()
+                    || vm.host[0].processes[cur_idx2].eof_pending)
+            {
+                let twtok = os_layer.process.encode_proc_mux_token(vm.host[0].processes[cur_idx2].id, cur_idx2)
+                mux.want_fd(tsfd, twtok, true)
+            }
             let err_pid = vm.host[0].processes[cur_idx2].stderr_proc_id
             if err_pid != 0 {
                 for j in 0..vm.host[0].processes.len() {
@@ -10485,8 +10677,74 @@ priv fn accept_process_output_poll(
     .Ok(runtime.value.V_NIL)
 }
 
-/// Writes raw payload bytes to `processes[idx].stdin_fd`, applying the process's encoding EOL
-/// convention via `os_layer.coding_core.encode_bytes` (`process-send-string` & `process-send-region`).
+priv fn send_encoded_bytes_to_process_idx(
+    mut vm: runtime.gc.Vm,
+    idx: u64,
+    payload: [u8],
+    use_sendto: bool,
+    dst_raw: [u8]
+) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
+    let pname = vm.host[0].processes[idx].name.clone()
+    let sfd = vm.host[0].processes[idx].stdin_fd
+    let rfd = vm.host[0].processes[idx].pipe_read_fd
+    if use_sendto {
+        let rc = abi.bridge.AbiBridge.net_udp_sendto(sfd, payload, dst_raw)
+        if rc < 0 {
+            vm.host[0].processes[idx].stdin_fd = -1
+            if sfd != rfd {
+                let _ = abi.bridge.AbiBridge.close_fd(sfd)
+            }
+            return sig_err_msg(mut vm, "Process ${pname} no longer connected to pipe; closed it")
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+    if payload.is_empty() {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let _ = abi.bridge.AbiBridge.set_nonblock(sfd)
+    if vm.host[0].processes[idx].write_off >= vm.host[0].processes[idx].write_queue.len() {
+        if vm.host[0].processes[idx].write_queue.len() > 0 {
+            vm.host[0].processes[idx].write_queue.clear()
+            vm.host[0].processes[idx].write_off = 0u64
+        }
+        let plen = payload.len()
+        let sent: u64 = 0
+        let iters: u32 = 0
+        while iters < 16u32 && sent < plen {
+            let rem = plen - sent
+            let step = if rem > 1_048_576u64 { 1_048_576u64 } else { rem }
+            let n = abi.bridge.AbiBridge.write_fd_nb(sfd, payload[sent..sent + step])
+            if n > 0 {
+                sent += n.to_u64()
+                iters += 1
+            } else if n == 0 {
+                break
+            } else {
+                vm.host[0].processes[idx].stdin_fd = -1
+                vm.host[0].processes[idx].write_queue.clear()
+                vm.host[0].processes[idx].write_off = 0u64
+                vm.host[0].processes[idx].eof_pending = false
+                if sfd != rfd {
+                    let _ = abi.bridge.AbiBridge.close_fd(sfd)
+                }
+                return sig_err_msg(mut vm, "Process ${pname} no longer connected to pipe; closed it")
+            }
+        }
+        if sent < plen {
+            vm.host[0].processes[idx].write_queue.push_bytes(payload[sent..plen])
+        }
+        return .Ok(runtime.value.V_NIL)
+    }
+    vm.host[0].processes[idx].write_queue.push_bytes(payload)
+    match flush_process_write_queue(mut vm, idx) {
+        .Ok(_) => .Ok(runtime.value.V_NIL),
+        .Err(sig) => sig,
+    }
+}
+
+/// Writes raw payload bytes to `processes[idx].stdin_fd` non-blockingly, applying the process's
+/// encoding EOL convention via `os_layer.coding_core.encode_bytes` and queueing any EAGAIN tail
+/// on `write_queue` (`process-send-string` & `process-send-region`).
 pub fn send_bytes_to_process_idx(
     mut vm: runtime.gc.Vm,
     idx: u64,
@@ -10494,9 +10752,8 @@ pub fn send_bytes_to_process_idx(
 ) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     let pname = vm.host[0].processes[idx].name.clone()
     let sfd = vm.host[0].processes[idx].stdin_fd
-    let rfd = vm.host[0].processes[idx].pipe_read_fd
     let st = vm.host[0].processes[idx].status.clone()
-    if sfd < 0 || (st != "run" && st != "open" && st != "stop") {
+    if sfd < 0 || (vm.host[0].processes[idx].eof_pending && !vm.host[0].processes[idx].in_is_pty) || (st != "run" && st != "open" && st != "stop") {
         return sig_err_msg(mut vm, "Process ${pname} not running")
     }
     let cp = proc_internal_get(vm, idx, ":host-proc-coding")
@@ -10506,8 +10763,6 @@ pub fn send_bytes_to_process_idx(
         "utf-8-unix"
     }
     let cs_pair = proc_coding_core_of_name(enc_name, false)
-    let enc_buf = std.bytes.Bytes.with_capacity(raw_bs.len())
-    os_layer.coding_core.encode_bytes(raw_bs, cs_pair.0, mut enc_buf)
     let use_sendto = false
     let dst_raw: [u8; 20] = [0; 20]
     if vm.host[0].processes[idx].proc_type == "network" {
@@ -10598,19 +10853,18 @@ pub fn send_bytes_to_process_idx(
             }
         }
     }
-    let rc = if use_sendto {
-        abi.bridge.AbiBridge.net_udp_sendto(sfd, enc_buf.view_of(), dst_raw)
-    } else {
-        abi.bridge.AbiBridge.write_fd(sfd, enc_buf.view_of())
+    let is_identity_enc = match cs_pair.0 {
+        .Utf8Unix => true,
+        .RawText => true,
+        .NoConversion => true,
+        _ => false,
     }
-    if rc < 0 {
-        vm.host[0].processes[idx].stdin_fd = -1
-        if sfd != rfd {
-            let _ = abi.bridge.AbiBridge.close_fd(sfd)
-        }
-        return sig_err_msg(mut vm, "Process ${pname} no longer connected to pipe; closed it")
+    if is_identity_enc {
+        return send_encoded_bytes_to_process_idx(mut vm, idx, raw_bs, use_sendto, dst_raw)
     }
-    .Ok(runtime.value.V_NIL)
+    let enc_buf = std.bytes.Bytes.with_capacity(raw_bs.len())
+    os_layer.coding_core.encode_bytes(raw_bs, cs_pair.0, mut enc_buf)
+    send_encoded_bytes_to_process_idx(mut vm, idx, enc_buf.view_of(), use_sendto, dst_raw)
 }
 
 // 938: (process-send-string PROCESS STRING &optional FROM TO)
@@ -10629,8 +10883,12 @@ priv fn subr_process_send_string(
         }
         return sig_err_msg(mut vm, "Specified process does not exist")
     }
-    let bs = vm.str_bytes_clone(runtime.value.as_idx(sv))
-    send_bytes_to_process_idx(mut vm, idx, bs.view_of())
+    let si = runtime.value.as_idx(sv)
+    vm.str_ensure_owned(si)
+    let raw = std.mem.take(mut vm.strings[si].bytes)
+    let res = send_bytes_to_process_idx(mut vm, idx, raw.view_of())
+    vm.strings[si].bytes = move raw
+    res
 }
 
 // 939: (process-send-eof &optional PROCESS)
@@ -10649,19 +10907,14 @@ priv fn subr_process_send_eof(
     }
     let handle = vm.host[0].processes[idx].handle
     let sfd = vm.host[0].processes[idx].stdin_fd
-    let rfd = vm.host[0].processes[idx].pipe_read_fd
     if sfd >= 0 {
-        if vm.host[0].processes[idx].in_is_pty {
-            let eot: [u8; 1] = [4u8]
-            let _ = abi.bridge.AbiBridge.write_fd(sfd, eot)
-        } else if vm.host[0].processes[idx].proc_type == "network" {
-            let _ = os_layer.net.shutdown_write_abi(sfd)
-            vm.host[0].processes[idx].stdin_fd = -1
+        if vm.host[0].processes[idx].write_off < vm.host[0].processes[idx].write_queue.len() {
+            let _ = flush_process_write_queue(mut vm, idx)
+        }
+        if vm.host[0].processes[idx].write_off < vm.host[0].processes[idx].write_queue.len() {
+            vm.host[0].processes[idx].eof_pending = true
         } else {
-            vm.host[0].processes[idx].stdin_fd = -1
-            if sfd != rfd {
-                let _ = abi.bridge.AbiBridge.close_fd(sfd)
-            }
+            finish_deferred_eof_idx(mut vm, idx)
         }
     }
     .Ok(handle)
@@ -10782,6 +11035,9 @@ priv fn create_pipe_process_internal(
         exit_code: 0,
         status: status_s,
         query_on_exit: !noquery,
+        write_queue: std.bytes.Bytes.new(),
+        write_off: 0u64,
+        eof_pending: false,
     }
     vm.host[0].processes.push(entry)
     .Ok(handle)
@@ -11014,6 +11270,9 @@ priv fn spawn_host_process(
         exit_code: 0,
         status: "run",
         query_on_exit: !noquery,
+        write_queue: std.bytes.Bytes.new(),
+        write_off: 0u64,
+        eof_pending: false,
     }
     vm.host[0].processes.push(entry)
     .Ok(handle)

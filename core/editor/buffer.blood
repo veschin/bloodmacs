@@ -78,6 +78,14 @@ pub struct LocalBinding {
     pub val: u64
 }
 
+/// Pending byte-range edit recorded for incremental tree-sitter reparsing (`ts_tree_edit`).
+@derive(Copy, Eq, Show)
+pub struct TsPendingEdit {
+    pub start_byte: u64
+    pub old_end_byte: u64
+    pub new_end_byte: u64
+}
+
 /// Live Emacs text buffer holding gap storage, point, narrowing bounds (`begv`/`zv`), mark, and locals.
 pub struct Buffer {
     pub id: u32
@@ -104,6 +112,41 @@ pub struct Buffer {
     pub mark_id: u32
     pub locals: Vec<LocalBinding>
     pub locals_idx: Map<u32, u32>
+    pub ts_edits_tracked: bool
+    pub ts_edits_overflow: bool
+    pub ts_edit_seq: u64
+    pub ts_edits_base_seq: u64
+    pub ts_edits: Vec<TsPendingEdit>
+}
+
+/// Records an incremental byte-range edit `[start_byte, old_end_byte) -> [start_byte, new_end_byte)`
+/// for tree-sitter parsers attached to this text buffer. Zero overhead when untracked.
+@inline(always)
+pub fn Buffer.note_ts_edit(mut b: Buffer, start_byte: u64, old_end_byte: u64, new_end_byte: u64) {
+    if !b.ts_edits_tracked { return }
+    b.ts_edit_seq += 1
+    if b.ts_edits_overflow { return }
+    if b.ts_edits.len() >= 4096 {
+        b.ts_edits_overflow = true
+        b.ts_edits.clear()
+        b.ts_edits_base_seq = b.ts_edit_seq
+        return
+    }
+    b.ts_edits.push(TsPendingEdit {
+        start_byte: start_byte,
+        old_end_byte: old_end_byte,
+        new_end_byte: new_end_byte,
+    })
+}
+
+/// Marks the tree-sitter edit log as overflowed/invalidated, forcing a full reparse for live parsers.
+@inline(always)
+pub fn Buffer.invalidate_ts_edits(mut b: Buffer) {
+    if !b.ts_edits_tracked { return }
+    b.ts_edit_seq += 1
+    b.ts_edits_overflow = true
+    b.ts_edits.clear()
+    b.ts_edits_base_seq = b.ts_edit_seq
 }
 
 /// Registry of all buffers, current buffer selection, buffer-local defaults, and the unified `MarkerPool`.
@@ -476,6 +519,11 @@ pub fn BufferTable.get_buffer_create_with_multibyte(mut table: BufferTable, name
         mark_id: mark_id,
         locals: Vec.new(),
         locals_idx: Map.new(),
+        ts_edits_tracked: false,
+        ts_edits_overflow: false,
+        ts_edit_seq: 0,
+        ts_edits_base_seq: 0,
+        ts_edits: Vec.new(),
     }
     table.bufs.push(move b)
     let key = name.clone()
@@ -523,6 +571,11 @@ pub fn BufferTable.make_indirect_buffer(mut table: BufferTable, base_id: u32, na
         mark_id: mark_id,
         locals: Vec.new(),
         locals_idx: Map.new(),
+        ts_edits_tracked: false,
+        ts_edits_overflow: false,
+        ts_edit_seq: 0,
+        ts_edits_base_seq: 0,
+        ts_edits: Vec.new(),
     }
     table.bufs.push(move b)
     table.indirect_count += 1
@@ -599,6 +652,11 @@ pub fn BufferTable.kill_buffer(mut table: BufferTable, id: u32) -> bool {
     table.bufs[idx].name = ""
     table.bufs[idx].locals.clear()
     table.bufs[idx].locals_idx.clear()
+    table.bufs[idx].ts_edits_tracked = false
+    table.bufs[idx].ts_edits_overflow = false
+    table.bufs[idx].ts_edit_seq = 0
+    table.bufs[idx].ts_edits_base_seq = 0
+    table.bufs[idx].ts_edits.clear()
     let old_gap = std.mem.replace(mut table.bufs[idx].gap, editor.gap.GapBuf.with_capacity(0, true))
     if old_gap.buf.len() >= 1048576 {
         let reuse = old_gap.buf
@@ -810,6 +868,7 @@ priv fn insert_impl(mut table: BufferTable, src: [u8], before_markers: bool) -> 
     let new_bytes = table.bufs[ti].gap.len_bytes()
     let new_chars = table.bufs[ti].gap.len_chars()
     let delta_bytes = new_bytes - old_bytes
+    table.bufs[ti].note_ts_edit(old_pt_byte, old_pt_byte, old_pt_byte + delta_bytes)
 
     if !may_merge && new_chars >= old_chars {
         let delta_chars = new_chars - old_chars
@@ -947,6 +1006,7 @@ pub fn BufferTable.delete_region(mut table: BufferTable, start_char: u64, end_ch
 
     let old_chars = table.bufs[ti].gap.len_chars()
     table.bufs[ti].gap.delete_range(b_from, b_to)
+    table.bufs[ti].note_ts_edit(b_from, b_to, b_from)
     let del_bytes = b_to - b_from
     let new_chars = table.bufs[ti].gap.len_chars()
     let expected_del_chars = b - a
@@ -1350,6 +1410,7 @@ pub fn BufferTable.set_buffer_multibyte(mut table: BufferTable, multibyte: bool)
         }
     }
     table.bufs[ti].gap.set_multibyte(multibyte, mut poss)
+    table.bufs[ti].invalidate_ts_edits()
     for k in 0..bufs.len() {
         let bi = bufs[k].to_u64()
         let base = k * 3
@@ -1465,6 +1526,8 @@ pub fn BufferTable.swap_text(mut table: BufferTable, other_id: u32) -> Result<()
     let tmp_gap = std.mem.replace(mut table.bufs[ci].gap, editor.gap.GapBuf.with_capacity(0, true))
     let other_gap = std.mem.replace(mut table.bufs[oi].gap, move tmp_gap)
     table.bufs[ci].gap = move other_gap
+    table.bufs[ci].invalidate_ts_edits()
+    table.bufs[oi].invalidate_ts_edits()
 
     let tmp_pt_c = table.bufs[ci].pt_char
     let tmp_pt_b = table.bufs[ci].pt_byte
@@ -1835,6 +1898,7 @@ pub fn BufferTable.insert_owned_raw(mut table: BufferTable, move raw: Vec<u8>) -
     if table.bufs[ci].base_buf == BUF_NONE && !table.bufs[ci].gap.multibyte && table.bufs[ci].gap.len_bytes() == 0 {
         let n = raw.len()
         table.bufs[ci].gap.adopt_unibyte_vec(move raw)
+        table.bufs[ci].invalidate_ts_edits()
         table.bufs[ci].begv_char = 1
         table.bufs[ci].begv_byte = 0
         table.bufs[ci].zv_char = n + 1
@@ -1859,6 +1923,7 @@ pub fn BufferTable.commit_whole_unibyte_replace(mut table: BufferTable, old_pt: 
     let ci = cur.to_u64()
     let old_n = table.bufs[ci].zv_byte
     table.bufs[ci].gap.set_unibyte_prefix_len(new_len)
+    table.bufs[ci].invalidate_ts_edits()
     table.bufs[ci].begv_char = 1
     table.bufs[ci].begv_byte = 0
     table.bufs[ci].zv_char = new_len + 1

@@ -111,7 +111,8 @@ priv const P_CPARSER_HI: u64 = 16    // high 32 bits of TSParser*
 priv const P_CTREE_LO: u64 = 17      // low 32 bits of TSTree*
 priv const P_CTREE_HI: u64 = 18      // high 32 bits of TSTree*
 priv const P_IN_REPARSE: u64 = 19    // nil or t
-priv const P_LEN: u64 = 20
+priv const P_EDIT_SEQ: u64 = 20      // fixnum Buffer.ts_edit_seq at last parse (or -1 to force full parse)
+priv const P_LEN: u64 = 21
 
 // Compiled query state vector layout (`internal--treesit-queries[QID]`, 6 slots):
 priv const Q_LANG: u64 = 0
@@ -1351,7 +1352,10 @@ priv fn sync_visible_region(mut vm: runtime.gc.Vm, pid: u64) needs { abi.bridge.
 
     let old_vb = runtime.value.as_fix(pstate_get(vm, pid, P_VIS_BEG)).to_u64()
     let old_ve = runtime.value.as_fix(pstate_get(vm, pid, P_VIS_END)).to_u64()
-    if old_vb != begv_b || old_ve != zv_b {
+    if old_vb != begv_b {
+        pstate_set(mut vm, pid, P_EDIT_SEQ, runtime.value.mk_fix(-1))
+        pstate_set(mut vm, pid, P_NEED_REPARSE, runtime.value.V_T)
+    } else if old_ve != zv_b {
         pstate_set(mut vm, pid, P_NEED_REPARSE, runtime.value.V_T)
     }
     pstate_set(mut vm, pid, P_VIS_BEG, runtime.value.mk_fix(begv_b.to_i64()))
@@ -1404,6 +1408,62 @@ priv fn sync_visible_region(mut vm: runtime.gc.Vm, pid: u64) needs { abi.bridge.
     let _ = libs.treesit.ts_parser_set_ranges(cparser, ts_ranges.view_of())
 }
 
+priv fn prune_ts_edits_for_buf(mut vm: runtime.gc.Vm, tid: u32) {
+    let ti = tid.to_u64()
+    if vm.host.is_empty() || ti >= vm.host[0].buffers.bufs.len() { return }
+    if !vm.host[0].buffers.bufs[ti].ts_edits_tracked { return }
+    let cur_seq = vm.host[0].buffers.bufs[ti].ts_edit_seq
+    let base_seq = vm.host[0].buffers.bufs[ti].ts_edits_base_seq
+    let min_seq = cur_seq
+    let btbl = get_var(vm, "internal--treesit-buf-parsers")
+    let cur = vec_get(vm, btbl, ti)
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < MAX_LIST_STEPS {
+        let pv = vm.car_fast(cur)
+        if parser_pid_of(vm, pv) is .Some(p2) {
+            if pstate_get(vm, p2, P_DELETED) == runtime.value.V_NIL {
+                let t2 = unpack_ptr(pstate_get(vm, p2, P_CTREE_LO), pstate_get(vm, p2, P_CTREE_HI))
+                if t2 != 0 {
+                    let s2_v = pstate_get(vm, p2, P_EDIT_SEQ)
+                    if runtime.value.is_fix(s2_v) {
+                        let s2_i = runtime.value.as_fix(s2_v)
+                        if s2_i >= 0 {
+                            let s2 = s2_i.to_u64()
+                            if s2 < min_seq {
+                                min_seq = s2
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    if min_seq >= cur_seq {
+        vm.host[0].buffers.bufs[ti].ts_edits.clear()
+        vm.host[0].buffers.bufs[ti].ts_edits_base_seq = cur_seq
+        vm.host[0].buffers.bufs[ti].ts_edits_overflow = false
+        return
+    }
+    if !vm.host[0].buffers.bufs[ti].ts_edits_overflow && min_seq > base_seq {
+        let drop_n = min_seq - base_seq
+        let elen = vm.host[0].buffers.bufs[ti].ts_edits.len()
+        if drop_n >= elen {
+            vm.host[0].buffers.bufs[ti].ts_edits.clear()
+            vm.host[0].buffers.bufs[ti].ts_edits_base_seq = cur_seq
+        } else {
+            let keep = elen - drop_n
+            for k in 0..keep {
+                let ed = vm.host[0].buffers.bufs[ti].ts_edits[k + drop_n]
+                vm.host[0].buffers.bufs[ti].ts_edits[k] = ed
+            }
+            vm.host[0].buffers.bufs[ti].ts_edits.truncate(keep)
+            vm.host[0].buffers.bufs[ti].ts_edits_base_seq = min_seq
+        }
+    }
+}
+
 priv fn ensure_parsed(
     mut vm: runtime.gc.Vm,
     parser_v: u64,
@@ -1421,6 +1481,12 @@ priv fn ensure_parsed(
         return .Err(sig_named(mut vm, "treesit-parse-error", list1(mut vm, pstate_get(vm, pid, P_BUFFER))))
     }
     pstate_set(mut vm, pid, P_IN_REPARSE, runtime.value.V_T)
+
+    // Snapshot previous visible byte bounds BEFORE `sync_visible_region` overwrites them.
+    let old_vb_v = pstate_get(vm, pid, P_VIS_BEG)
+    let old_ve_v = pstate_get(vm, pid, P_VIS_END)
+    let old_vis_beg: u64 = if runtime.value.is_fix(old_vb_v) { runtime.value.as_fix(old_vb_v).to_u64() } else { 0u64 }
+    let old_vis_end: u64 = if runtime.value.is_fix(old_ve_v) { runtime.value.as_fix(old_ve_v).to_u64() } else { 0u64 }
 
     sync_visible_region(mut vm, pid)
 
@@ -1442,24 +1508,101 @@ priv fn ensure_parsed(
     let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
     let begv_c = vm.host[0].buffers.bufs[bi].begv_char
     let zv_c = vm.host[0].buffers.bufs[bi].zv_char
-
-    // Extract visible bytes `[begv_b .. zv_b)` cleanly (zero lossy UTF-8 replacement)
-    let text_buf = std.bytes.Bytes.new()
-    if zv_b > begv_b {
-        vm.host[0].buffers.bufs[ti].gap.copy_range(begv_b, zv_b, mut text_buf)
-    }
     let cparser = unpack_ptr(pstate_get(vm, pid, P_CPARSER_LO), pstate_get(vm, pid, P_CPARSER_HI))
 
-    // Re-apply included ranges relative to current `begv_b` if set
+    // Re-apply included ranges relative to current `begv_b` if set.
     let lr = pstate_get(vm, pid, P_RANGES)
     if lr != runtime.value.V_NIL {
         let ts_ranges = make_ts_ranges_for_parser(vm, lr, bid, begv_b)
         let _ = libs.treesit.ts_parser_set_ranges(cparser, ts_ranges.view_of())
     }
 
-    // Parse fresh (pass old_tree = 0 since edits happen directly in `host_editor` without per-edit ts_tree_edit)
-    let new_tree = libs.treesit.ts_parser_parse_bytes(cparser, 0, text_buf.view_of())
+    // Verify whether incremental `ts_tree_edit` + `ts_parser_parse(old_tree)` is valid.
+    let cur_seq = vm.host[0].buffers.bufs[ti].ts_edit_seq
+    let base_seq = vm.host[0].buffers.bufs[ti].ts_edits_base_seq
+    let overflow = vm.host[0].buffers.bufs[ti].ts_edits_overflow
+    let last_seq_v = pstate_get(vm, pid, P_EDIT_SEQ)
+    let last_seq_i: i64 = if runtime.value.is_fix(last_seq_v) { runtime.value.as_fix(last_seq_v) } else { -1 }
+    let track_lc_v = pstate_get(vm, pid, P_TRACK_LC)
+
+    let can_incremental = false
+    let start_edit_idx: u64 = 0
+    let edit_count: u64 = vm.host[0].buffers.bufs[ti].ts_edits.len()
+    if ctree != 0
+        && !overflow
+        && track_lc_v == runtime.value.V_NIL
+        && lr == runtime.value.V_NIL
+        && old_vis_beg == begv_b
+        && zv_b >= begv_b
+        && (zv_b - begv_b) <= 0xFFFFFFFFu64
+        && last_seq_i >= 0
+    {
+        let last_seq = last_seq_i.to_u64()
+        if last_seq >= base_seq && last_seq <= cur_seq {
+            let s_idx = last_seq - base_seq
+            if s_idx <= edit_count && (cur_seq - base_seq) == edit_count {
+                let sim_ve = old_vis_end
+                let valid = true
+                for ei in s_idx..edit_count {
+                    let ed = vm.host[0].buffers.bufs[ti].ts_edits[ei]
+                    if ed.start_byte < begv_b
+                        || ed.old_end_byte > sim_ve
+                        || ed.start_byte > ed.old_end_byte
+                        || ed.start_byte > ed.new_end_byte
+                    {
+                        valid = false
+                        break
+                    }
+                    let rel_old_e = ed.old_end_byte - begv_b
+                    let rel_new_e = ed.new_end_byte - begv_b
+                    if rel_old_e > 0xFFFFFFFFu64 || rel_new_e > 0xFFFFFFFFu64 {
+                        valid = false
+                        break
+                    }
+                    sim_ve = sim_ve - (ed.old_end_byte - ed.start_byte) + (ed.new_end_byte - ed.start_byte)
+                }
+                if valid && sim_ve == zv_b {
+                    can_incremental = true
+                    start_edit_idx = s_idx
+                }
+            }
+        }
+    }
+
+    if can_incremental {
+        for ei in start_edit_idx..edit_count {
+            let ed = vm.host[0].buffers.bufs[ti].ts_edits[ei]
+            let rel_s = (ed.start_byte - begv_b).to_u32()
+            let rel_old_e = (ed.old_end_byte - begv_b).to_u32()
+            let rel_new_e = (ed.new_end_byte - begv_b).to_u32()
+            libs.treesit.ts_tree_edit(
+                ctree,
+                rel_s,
+                rel_old_e,
+                rel_new_e,
+                0u32,
+                rel_s,
+                0u32,
+                rel_old_e,
+                0u32,
+                rel_new_e,
+            )
+        }
+    }
+
+    // Zero-copy parse directly over `GapBuf`'s accessible 2-segment view `[begv_b .. zv_b)`.
+    let old_tree_arg: u64 = if can_incremental { ctree } else { 0u64 }
+    let view = vm.host[0].buffers.bufs[ti].gap.accessible_view(begv_b, zv_b)
+    let new_tree: u64 = {
+        let raw = vm.host[0].buffers.bufs[ti].gap.buf.view_of()
+        let seg1 = raw[view.seg1_lo..view.seg1_hi]
+        let seg2 = raw[view.seg2_lo..view.seg2_hi]
+        libs.treesit.ts_parser_parse_gap(cparser, old_tree_arg, seg1, seg2)
+    }
     if new_tree == 0 {
+        if can_incremental {
+            pstate_set(mut vm, pid, P_EDIT_SEQ, runtime.value.mk_fix(-1))
+        }
         pstate_set(mut vm, pid, P_IN_REPARSE, runtime.value.V_NIL)
         return .Err(sig_named(mut vm, "treesit-parse-error", list1(mut vm, pstate_get(vm, pid, P_BUFFER))))
     }
@@ -1471,16 +1614,41 @@ priv fn ensure_parsed(
     pstate_set(mut vm, pid, P_LAST_MODIFF, runtime.value.mk_fix(cur_modiff))
     pstate_set(mut vm, pid, P_VIS_BEG, runtime.value.mk_fix(begv_b.to_i64()))
     pstate_set(mut vm, pid, P_VIS_END, runtime.value.mk_fix(zv_b.to_i64()))
+    pstate_set(mut vm, pid, P_EDIT_SEQ, runtime.value.mk_fix(cur_seq.to_i64()))
     let old_ts = runtime.value.as_fix(pstate_get(vm, pid, P_TIMESTAMP))
     pstate_set(mut vm, pid, P_TIMESTAMP, runtime.value.mk_fix(old_ts + 1))
+
+    // Compute exact changed ranges from `ts_tree_get_changed_ranges(old_tree, new_tree)` on incremental parses,
+    // or `((point-min . point-max))` on first/full parses (1:1 `emacs/src/treesit.c:treesit_get_affected_ranges`).
+    let ranges: u64 = if can_incremental && ctree != 0 {
+        let cr = libs.treesit.ts_tree_changed_ranges(ctree, new_tree)
+        let rm = vm.roots_stack.len()
+        vm.roots_stack.push(runtime.value.V_NIL)
+        let ri = cr.len()
+        while ri > 0 {
+            ri -= 1
+            let b_s = begv_b + cr[ri].0.to_u64()
+            let b_e = begv_b + cr[ri].1.to_u64()
+            let b_s_c = if b_s > zv_b { zv_b } else { b_s }
+            let b_e_c = if b_e > zv_b { zv_b } else { b_e }
+            let c_s = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos_cached(b_s_c)
+            let c_e = vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos_cached(b_e_c)
+            let pair = cons_ok(mut vm, runtime.value.mk_fix(c_s.to_i64()), runtime.value.mk_fix(c_e.to_i64()))
+            let prev = vm.roots_stack[rm]
+            vm.roots_stack[rm] = cons_ok(mut vm, pair, prev)
+        }
+        let out_r = vm.roots_stack[rm]
+        vm.roots_stack.truncate(rm)
+        out_r
+    } else {
+        let rng_pair = cons_ok(mut vm, runtime.value.mk_fix(begv_c.to_i64()), runtime.value.mk_fix(zv_c.to_i64()))
+        list1(mut vm, rng_pair)
+    }
 
     if ctree != 0 {
         libs.treesit.ts_tree_delete(ctree)
     }
-
-    // Build changed ranges list `((point-min . point-max))`
-    let rng_pair = cons_ok(mut vm, runtime.value.mk_fix(begv_c.to_i64()), runtime.value.mk_fix(zv_c.to_i64()))
-    let ranges = list1(mut vm, rng_pair)
+    prune_ts_edits_for_buf(mut vm, tid)
 
     // Invoke after-change notifiers safely (swallowing errors like `safe_calln`)
     let m = vm.roots_stack.len()
@@ -2554,6 +2722,15 @@ priv fn create_parser_internal(
     }
 
     let bi = buf_id.to_u64()
+    let ti = base_id.to_u64()
+    if ti < vm.host[0].buffers.bufs.len() {
+        vm.host[0].buffers.bufs[ti].ts_edits_tracked = true
+    }
+    let init_edit_seq: u64 = if ti < vm.host[0].buffers.bufs.len() {
+        vm.host[0].buffers.bufs[ti].ts_edit_seq
+    } else {
+        0u64
+    }
     let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
     let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
 
@@ -2592,6 +2769,7 @@ priv fn create_parser_internal(
     row[P_CTREE_LO] = runtime.value.mk_fix(0)
     row[P_CTREE_HI] = runtime.value.mk_fix(0)
     row[P_IN_REPARSE] = runtime.value.V_NIL
+    row[P_EDIT_SEQ] = runtime.value.mk_fix(init_edit_seq.to_i64())
     let row_v = match vm.alloc_vector(move row) {
         .Ok(v) => v,
         .Err(he) => {
@@ -2722,10 +2900,19 @@ priv fn subr_treesit_parser_delete(mut vm: runtime.gc.Vm, arg_base: u64, arg_len
     if parser_buf_id(vm, pid) is .Some(bid) {
         core.host.ensure_host(mut vm)
         let base_id = vm.host[0].buffers.text_buf_id(bid)
-        let btbl = vec_ensure_slot(mut vm, "internal--treesit-buf-parsers", base_id.to_u64())
-        let old_l = vec_get(vm, btbl, base_id.to_u64())
+        let ti = base_id.to_u64()
+        let btbl = vec_ensure_slot(mut vm, "internal--treesit-buf-parsers", ti)
+        let old_l = vec_get(vm, btbl, ti)
         let new_l = delq_copy(mut vm, pv, old_l)
-        vec_set(mut vm, btbl, base_id.to_u64(), new_l)
+        vec_set(mut vm, btbl, ti, new_l)
+        if new_l == runtime.value.V_NIL && ti < vm.host[0].buffers.bufs.len() {
+            vm.host[0].buffers.bufs[ti].ts_edits_tracked = false
+            vm.host[0].buffers.bufs[ti].ts_edits_overflow = false
+            vm.host[0].buffers.bufs[ti].ts_edits.clear()
+            vm.host[0].buffers.bufs[ti].ts_edits_base_seq = vm.host[0].buffers.bufs[ti].ts_edit_seq
+        } else {
+            prune_ts_edits_for_buf(mut vm, base_id)
+        }
     }
     pstate_set(mut vm, pid, P_DELETED, runtime.value.V_T)
     let ctree = unpack_ptr(pstate_get(vm, pid, P_CTREE_LO), pstate_get(vm, pid, P_CTREE_HI))
@@ -2957,6 +3144,7 @@ priv fn subr_treesit_parser_set_included_ranges(mut vm: runtime.gc.Vm, arg_base:
         let ms = mk_str(mut vm, "Something went wrong when setting ranges")
         return sig_named(mut vm, "treesit-range-invalid", list2(mut vm, ms, ranges))
     }
+    pstate_set(mut vm, pid, P_EDIT_SEQ, runtime.value.mk_fix(-1))
     pstate_set(mut vm, pid, P_NEED_REPARSE, runtime.value.V_T)
     .Ok(runtime.value.V_NIL)
 }

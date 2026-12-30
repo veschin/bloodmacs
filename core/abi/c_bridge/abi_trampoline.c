@@ -1392,6 +1392,8 @@ int32_t bm_abi_spawn_process(
 
     if (!use_in_pty) {
         if (pipe2(in_pipe, O_CLOEXEC) != 0) { err_rc = -errno; goto cleanup; }
+        int fl_in = fcntl(in_pipe[1], F_GETFL, 0);
+        if (fl_in >= 0) (void)fcntl(in_pipe[1], F_SETFL, fl_in | O_NONBLOCK);
     }
     if (!use_out_pty) {
         if (pipe2(out_pipe, O_CLOEXEC) != 0) { err_rc = -errno; goto cleanup; }
@@ -4051,6 +4053,13 @@ typedef struct {
     uint32_t start_byte;
     uint32_t end_byte;
 } BmTsRange;
+typedef uint32_t (*BmTsDecodeFn)(const uint8_t *string, uint32_t length, int32_t *code_point);
+typedef struct {
+    void *payload;
+    const char *(*read)(void *payload, uint32_t byte_index, BmTsPoint position, uint32_t *bytes_read);
+    uint32_t encoding;
+    BmTsDecodeFn decode;
+} BmTsInput;
 typedef struct {
     uint32_t start_byte;
     uint32_t old_end_byte;
@@ -4091,6 +4100,7 @@ static void (*p_ts_parser_delete)(void *) = NULL;
 static bool (*p_ts_parser_set_language)(void *, const void *) = NULL;
 static const void *(*p_ts_parser_language)(const void *) = NULL;
 static bool (*p_ts_parser_set_included_ranges)(void *, const BmTsRange *, uint32_t) = NULL;
+static void *(*p_ts_parser_parse)(void *, const void *, BmTsInput) = NULL;
 static void *(*p_ts_parser_parse_string)(void *, const void *, const char *, uint32_t) = NULL;
 static void (*p_ts_tree_delete)(void *) = NULL;
 static void (*p_ts_tree_edit)(void *, const BmTsInputEdit *) = NULL;
@@ -4166,6 +4176,7 @@ static int bm_ts_ensure(void) {
     TS_SYM(p_ts_parser_set_language, "ts_parser_set_language");
     TS_SYM(p_ts_parser_language, "ts_parser_language");
     TS_SYM(p_ts_parser_set_included_ranges, "ts_parser_set_included_ranges");
+    TS_SYM(p_ts_parser_parse, "ts_parser_parse");
     TS_SYM(p_ts_parser_parse_string, "ts_parser_parse_string");
     TS_SYM(p_ts_tree_delete, "ts_tree_delete");
     TS_SYM(p_ts_tree_edit, "ts_tree_edit");
@@ -4386,6 +4397,64 @@ uint64_t bm_abi_ts_parser_parse_string(uint64_t parser_ptr, uint64_t old_tree, c
         (const void *)(uintptr_t)old_tree,
         s,
         (uint32_t)text_len
+    );
+    return (uint64_t)(uintptr_t)t;
+}
+
+typedef struct {
+    const uint8_t *s1;
+    uint32_t l1;
+    const uint8_t *s2;
+    uint32_t l2;
+} BmGapInputPayload;
+
+static const char *bm_ts_gap_read(void *payload, uint32_t byte_index, BmTsPoint position, uint32_t *bytes_read) {
+    (void)position;
+    const BmGapInputPayload *p = (const BmGapInputPayload *)payload;
+    if (byte_index < p->l1) {
+        *bytes_read = p->l1 - byte_index;
+        return (const char *)(p->s1 + byte_index);
+    }
+    uint32_t off2 = byte_index - p->l1;
+    if (off2 < p->l2) {
+        *bytes_read = p->l2 - off2;
+        return (const char *)(p->s2 + off2);
+    }
+    *bytes_read = 0;
+    return "";
+}
+
+uint64_t bm_abi_ts_parser_parse_gap(
+    uint64_t parser_ptr,
+    uint64_t old_tree,
+    const uint8_t *seg1, uint64_t seg1_len,
+    const uint8_t *seg2, uint64_t seg2_len
+) {
+    if (!bm_ts_ensure() || parser_ptr == 0) return 0;
+    if (seg1_len > (uint64_t)UINT32_MAX || seg2_len > (uint64_t)UINT32_MAX ||
+        seg1_len + seg2_len > (uint64_t)UINT32_MAX) {
+        return 0;
+    }
+    if (!p_ts_parser_parse) {
+        if (seg2_len == 0) {
+            return bm_abi_ts_parser_parse_string(parser_ptr, old_tree, seg1, seg1_len);
+        }
+        return 0;
+    }
+    BmGapInputPayload pl;
+    pl.s1 = seg1 ? seg1 : (const uint8_t *)"";
+    pl.l1 = (uint32_t)seg1_len;
+    pl.s2 = seg2 ? seg2 : (const uint8_t *)"";
+    pl.l2 = (uint32_t)seg2_len;
+    BmTsInput inp;
+    inp.payload = &pl;
+    inp.read = bm_ts_gap_read;
+    inp.encoding = 0u; /* TSInputEncodingUTF8 */
+    inp.decode = NULL;
+    void *t = p_ts_parser_parse(
+        (void *)(uintptr_t)parser_ptr,
+        (const void *)(uintptr_t)old_tree,
+        inp
     );
     return (uint64_t)(uintptr_t)t;
 }
