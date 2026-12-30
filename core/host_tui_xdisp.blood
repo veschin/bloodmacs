@@ -376,6 +376,34 @@ priv fn ov_prio_beats(cur: OvPrio, cand: OvPrio) -> bool {
     cand.tid > cur.tid
 }
 
+priv fn xdisp_overlay_get_cat(vm: runtime.gc.Vm, otree: editor.overlay.OverlayTree, tid: u32, prop: u64) -> u64 {
+    let direct = editor.overlay.overlay_get(vm, otree, tid, prop)
+    if direct != runtime.value.V_NIL { return direct }
+    let cat_sym = if otree.sym_category != runtime.value.V_UNBOUND {
+        otree.sym_category
+    } else {
+        runtime.obarray.intern_soft_str(vm, "category") ?? runtime.value.V_NIL
+    }
+    if cat_sym == runtime.value.V_NIL || prop == cat_sym { return runtime.value.V_NIL }
+    let cat_v = editor.overlay.overlay_get(vm, otree, tid, cat_sym)
+    if runtime.symbol.sym_id_of(cat_v) is .Some(csid) {
+        let csi = csid.to_u64()
+        if csi < vm.syms.len() {
+            let pl = vm.syms[csi].plist
+            let steps: u32 = 0
+            while runtime.value.is_cons(pl) && steps < 512 {
+                let k = vm.car_fast(pl)
+                let rest = vm.cdr_fast(pl)
+                if !runtime.value.is_cons(rest) { break }
+                if k == prop { return vm.car_fast(rest) }
+                pl = vm.cdr_fast(rest)
+                steps += 1
+            }
+        }
+    }
+    runtime.value.V_NIL
+}
+
 /// Fast direct lookup of `(prop_val, end_pos)` for character property `prop` at 1-based `pos` in `bid`.
 /// `end_pos` is overlay end if found on an overlay, else `0` (meaning text-property or not found).
 priv fn lookup_buf_char_prop_with_ov_end(
@@ -398,7 +426,7 @@ priv fn lookup_buf_char_prop_with_ov_end(
             editor.overlay.overlays_at(otree, pos, mut tids)
             for i in 0..tids.len() {
                 let tid = tids[i]
-                let tem = editor.overlay.overlay_get(vm, otree, tid, prop)
+                let tem = xdisp_overlay_get_cat(vm, otree, tid, prop)
                 if tem == runtime.value.V_NIL { continue }
                 let k = ov_prio_of(vm, otree, tid, q_prio)
                 if best_tid == editor.overlay.NONE || ov_prio_beats(best_key, k) {
@@ -417,6 +445,137 @@ priv fn lookup_buf_char_prop_with_ov_end(
         .None => runtime.value.V_NIL,
     }
     (tp_val, 0)
+}
+
+/// Returns `(active, spec, q_invis, q_prio)` if invisibility skipping is active for buffer `bid`
+/// (`buffer-invisibility-spec != nil` and buffer has overlays or text properties).
+pub fn buf_invis_context(vm: runtime.gc.Vm, bid: u32) -> (bool, u64, u64, u64) {
+    if !buf_has_props_or_overlays(vm, bid) {
+        return (false, runtime.value.V_NIL, runtime.value.V_NIL, runtime.value.V_NIL)
+    }
+    let spec = read_invis_spec(vm, bid)
+    if spec == runtime.value.V_NIL {
+        return (false, runtime.value.V_NIL, runtime.value.V_NIL, runtime.value.V_NIL)
+    }
+    let q_invis = runtime.obarray.intern_soft_str(vm, "invisible") ?? runtime.value.V_NIL
+    if q_invis == runtime.value.V_NIL {
+        return (false, runtime.value.V_NIL, runtime.value.V_NIL, runtime.value.V_NIL)
+    }
+    let q_prio = runtime.obarray.intern_soft_str(vm, "priority") ?? runtime.value.V_NIL
+    (true, spec, q_invis, q_prio)
+}
+
+/// Advances `pos` forward past any contiguous run of invisible characters in `[pos, zv)`,
+/// honoring overlay priority & `category` (and jumping across uniform-invisible fold spans in O(log N)).
+pub fn skip_invis_fwd_pos(vm: runtime.gc.Vm, bid: u32, pos0: u64, zv: u64, spec: u64, q_invis: u64, q_prio: u64) -> u64 {
+    let pos = pos0
+    while pos < zv {
+        let prev = pos
+        let prop = lookup_buf_char_prop_with_ov_end(vm, bid, pos, q_invis, q_prio).0
+        if invisible_prop_code(vm, prop, spec) == 0 {
+            break
+        }
+        // Sound O(log N) jump when all overlays with non-nil `invisible` share the exact same
+        // value and no overlay uses `category`: no nested overlay can override visibility!
+        let jumped = false
+        if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
+            if !otree.is_empty() && otree.invis_uniform_state == 1u8
+                && otree.sym_invisible == q_invis
+                && prop == otree.invis_uniform_val
+            {
+                let max_ov_end: u64 = 0
+                let tids: Vec<u32> = Vec.with_capacity(8)
+                editor.overlay.overlays_at(otree, pos, mut tids)
+                for i in 0..tids.len() {
+                    let tid = tids[i]
+                    if editor.overlay.overlay_get(vm, otree, tid, q_invis) == prop {
+                        let oe = editor.overlay.overlay_end(otree, tid) ?? 0
+                        if oe > max_ov_end { max_ov_end = oe }
+                    }
+                }
+                if max_ov_end > pos {
+                    pos = if max_ov_end < zv { max_ov_end } else { zv }
+                    jumped = true
+                }
+            }
+        }
+        if !jumped {
+            let next_b: u64 = zv
+            if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
+                if !otree.is_empty() {
+                    let ob = editor.overlay.next_overlay_change(otree, pos.to_i64(), zv)
+                    if ob < next_b { next_b = ob }
+                }
+            }
+            if vm.host[0].buf_intervals.get_view(bid) is .Some(tree) {
+                if !tree.is_empty() {
+                    if editor.intervals.next_single_property_change(vm, tree, pos, q_invis, next_b) is .Some(tb) {
+                        if tb < next_b { next_b = tb }
+                    }
+                }
+            }
+            pos = if next_b > pos { next_b } else { pos + 1 }
+            if pos > zv { pos = zv }
+        }
+        if pos <= prev { break }
+    }
+    pos
+}
+
+/// Moves `pos` backward past any contiguous run of invisible characters ending at `pos` (`[begv, pos)`),
+/// honoring overlay priority & `category` (and jumping across uniform-invisible fold spans in O(log N)).
+pub fn skip_invis_bwd_pos(vm: runtime.gc.Vm, bid: u32, pos0: u64, begv: u64, spec: u64, q_invis: u64, q_prio: u64) -> u64 {
+    let pos = pos0
+    while pos > begv {
+        let prev = pos
+        let probe = pos - 1
+        let prop = lookup_buf_char_prop_with_ov_end(vm, bid, probe, q_invis, q_prio).0
+        if invisible_prop_code(vm, prop, spec) == 0 {
+            break
+        }
+        let jumped = false
+        if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
+            if !otree.is_empty() && otree.invis_uniform_state == 1u8
+                && otree.sym_invisible == q_invis
+                && prop == otree.invis_uniform_val
+            {
+                let min_ov_beg: u64 = std.u64.MAX
+                let tids: Vec<u32> = Vec.with_capacity(8)
+                editor.overlay.overlays_at(otree, probe, mut tids)
+                for i in 0..tids.len() {
+                    let tid = tids[i]
+                    if editor.overlay.overlay_get(vm, otree, tid, q_invis) == prop {
+                        let ob = editor.overlay.overlay_start(otree, tid) ?? std.u64.MAX
+                        if ob < min_ov_beg { min_ov_beg = ob }
+                    }
+                }
+                if min_ov_beg < pos {
+                    pos = if min_ov_beg > begv { min_ov_beg } else { begv }
+                    jumped = true
+                }
+            }
+        }
+        if !jumped {
+            let prev_b: u64 = begv
+            if vm.host[0].buf_overlays.get_view(bid) is .Some(otree) {
+                if !otree.is_empty() {
+                    let ob = editor.overlay.previous_overlay_change(otree, pos.to_i64(), begv)
+                    if ob > prev_b { prev_b = ob }
+                }
+            }
+            if vm.host[0].buf_intervals.get_view(bid) is .Some(tree) {
+                if !tree.is_empty() {
+                    if editor.intervals.previous_single_property_change(vm, tree, pos, q_invis, prev_b) is .Some(tb) {
+                        if tb > prev_b { prev_b = tb }
+                    }
+                }
+            }
+            pos = if prev_b < pos { prev_b } else { pos - 1 }
+            if pos < begv { pos = begv }
+        }
+        if pos >= prev { break }
+    }
+    pos
 }
 
 /// Exact 1:1 GNU Emacs `xdisp.c:TEXT_PROP_MEANS_INVISIBLE` + `invisible_prop`:
@@ -670,10 +829,24 @@ priv fn skip_invisible_buf(
     if next_b > end { next_b = end }
     if next_b <= pos { next_b = pos + 1 }
 
-    let prop = lookup_buf_char_prop_with_ov_end(vm, bid, pos, q_invis, q_prio).0
+    let (prop, ov_end) = lookup_buf_char_prop_with_ov_end(vm, bid, pos, q_invis, q_prio)
     let inv = invisible_prop_code(vm, prop, spec)
     let should_skip = if skip_ellipsis { inv != 0 } else { inv == 1 }
     if should_skip {
+        // Sound O(1) jump across nested overlays ONLY when `invis_uniform_state == 1`
+        // (guarantees no nested higher-priority overlay overrides `invisible` to a non-matching value).
+        if skip_ellipsis && ov_end > next_b {
+            let uniform_ok: bool = match vm.host[0].buf_overlays.get_view(bid) {
+                .Some(otree) => otree.invis_uniform_state == 1u8
+                    && otree.sym_invisible == q_invis
+                    && prop == otree.invis_uniform_val,
+                .None => false,
+            }
+            if uniform_ok {
+                let jump = if ov_end < end { ov_end } else { end }
+                return (jump, jump)
+            }
+        }
         (next_b, next_b)
     } else {
         (pos, next_b)

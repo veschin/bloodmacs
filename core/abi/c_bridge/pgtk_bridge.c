@@ -1447,7 +1447,34 @@ int32_t bm_abi_pgtk_end_frame(int32_t win_id) {
 }
 
 int32_t bm_abi_pgtk_maybe_pump(void) {
-    maybe_pump_wayland_ping();
+    if (!G.initialized || g_in_pump) return 0;
+    int64_t now = monotonic_ms();
+    if (now - g_last_pump_ms >= BM_PGTK_PING_THROTTLE_MS) {
+        (void)bm_abi_pgtk_pump_pending(16);
+    }
+    // Check if user pressed C-g while a long Elisp/C operation was running so GUI quit works promptly
+    uint32_t idx = g_ev_head;
+    while (idx != g_ev_tail) {
+        BmPgtkEvent *ev = &g_ev_queue[idx];
+        uint32_t mod_mask = (uint32_t)(GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_SUPER_MASK | GDK_HYPER_MASK | GDK_META_MASK);
+        if (ev->kind == BM_PGTK_EV_KEY
+            && (((uint32_t)ev->b) & mod_mask) == (uint32_t)GDK_CONTROL_MASK
+            && (ev->a == GDK_KEY_g || ev->a == GDK_KEY_G)) {
+            // Remove this C-g event from queue by shifting remaining items down
+            uint32_t cur = idx;
+            while (cur != g_ev_tail) {
+                uint32_t next = (cur + 1u) % BM_PGTK_EV_QUEUE_CAP;
+                if (next == g_ev_tail) {
+                    g_ev_tail = cur;
+                    break;
+                }
+                g_ev_queue[cur] = g_ev_queue[next];
+                cur = next;
+            }
+            return 1;
+        }
+        idx = (idx + 1u) % BM_PGTK_EV_QUEUE_CAP;
+    }
     return 0;
 }
 

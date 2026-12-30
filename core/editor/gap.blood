@@ -23,6 +23,8 @@ pub struct GapBuf {
     pub line_cache_valid: bool
     pub last_line_byte: u64
     pub last_line_idx: u64
+    pub mb_ck_byte: Vec<u64>
+    pub mb_ck_char: Vec<u64>
 }
 
 pub fn GapBuf.new(multibyte: bool) -> GapBuf {
@@ -42,6 +44,8 @@ pub fn GapBuf.with_capacity(cap: u64, multibyte: bool) -> GapBuf {
         line_cache_valid: false,
         last_line_byte: 0,
         last_line_idx: 0,
+        mb_ck_byte: Vec.new(),
+        mb_ck_char: Vec.new(),
     }
 }
 
@@ -60,6 +64,8 @@ pub fn GapBuf.adopt_unibyte_vec(mut g: GapBuf, move raw: Vec<u8>) {
     g.line_cache_valid = false
     g.last_line_byte = 0
     g.last_line_idx = 0
+    g.mb_ck_byte.clear()
+    g.mb_ck_char.clear()
 }
 
 /// Commits an in-place write to `g.buf[0..n]` without reallocating or freeing `g.buf`.
@@ -74,6 +80,8 @@ pub fn GapBuf.set_unibyte_prefix_len(mut g: GapBuf, n: u64) {
     g.line_cache_valid = false
     g.last_line_byte = 0
     g.last_line_idx = 0
+    g.mb_ck_byte.clear()
+    g.mb_ck_char.clear()
 }
 
 @inline(always)
@@ -190,10 +198,13 @@ priv fn mb_prev_char_len(raw: [u8], gap_start: u64, shift: u64, pos: u64) -> u64
         let bq = if q < gap_start { raw[q] } else { raw[q + shift] }
         if !is_cont(bq) {
             // `bq` is the unique non-continuation byte before this continuation run.
+            // Mirror `mb_char_len_at`'s exact overlong/range checks so forward & backward walks are 100% bijective.
+            let p1 = q + 1
+            let b1 = if p1 < gap_start { raw[p1] } else { raw[p1 + shift] }
             if conts == 1 && bq >= 192u8 && bq <= 223u8 { return 2 }
-            if conts == 2 && bq >= 224u8 && bq <= 239u8 { return 3 }
-            if conts == 3 && bq >= 240u8 && bq <= 247u8 { return 4 }
-            if conts == 4 && bq == 248u8 { return 5 }
+            if conts == 2 && bq >= 224u8 && bq <= 239u8 && !(bq == 224u8 && b1 < 160u8) { return 3 }
+            if conts == 3 && bq >= 240u8 && bq <= 247u8 && !(bq == 240u8 && b1 < 144u8) { return 4 }
+            if conts == 4 && bq == 248u8 && b1 >= 136u8 && b1 <= 143u8 { return 5 }
             return 1
         }
         conts += 1
@@ -366,6 +377,7 @@ pub fn GapBuf.insert_bytes(mut g: GapBuf, byte_pos: u64, src: [u8]) {
         g.cached_bytepos = pos + n
         g.cached_charpos = pos + n + 1
         g.line_cache_valid = false
+        invalidate_mb_ck_from(mut g, pos)
         return
     }
 
@@ -390,6 +402,7 @@ pub fn GapBuf.insert_bytes(mut g: GapBuf, byte_pos: u64, src: [u8]) {
                 g.cached_charpos += n
             }
             g.line_cache_valid = false
+            invalidate_mb_ck_from(mut g, pos)
             return
         }
     }
@@ -422,6 +435,7 @@ pub fn GapBuf.insert_bytes(mut g: GapBuf, byte_pos: u64, src: [u8]) {
         g.cached_charpos = 1
     }
     g.line_cache_valid = false
+    invalidate_mb_ck_from(mut g, win_start)
 }
 
 /// Deletes logical byte range `[b_from, b_to)`, maintaining exact `total_chars` and caches.
@@ -443,6 +457,7 @@ pub fn GapBuf.delete_range(mut g: GapBuf, b_from: u64, b_to: u64) {
         g.cached_bytepos = from
         g.cached_charpos = from + 1
         g.line_cache_valid = false
+        invalidate_mb_ck_from(mut g, from)
         return
     }
 
@@ -468,6 +483,7 @@ pub fn GapBuf.delete_range(mut g: GapBuf, b_from: u64, b_to: u64) {
         g.cached_charpos = 1
     }
     g.line_cache_valid = false
+    invalidate_mb_ck_from(mut g, win_start)
 }
 
 /// Copies logical byte range `[b_from, b_to)` into `out` via at most two contiguous `push_bytes` calls.
@@ -608,6 +624,152 @@ pub fn GapBuf.set_multibyte(mut g: GapBuf, multibyte: bool, mut poss: Vec<u64>) 
     g.cached_charpos = 1
     g.cached_bytepos = 0
     g.line_cache_valid = false
+    g.mb_ck_byte.clear()
+    g.mb_ck_char.clear()
+}
+
+// =========================================================================
+// Lazy 4 KiB Multibyte Checkpoint Index (O(log N) random bytepos <-> charpos)
+// =========================================================================
+
+priv const MB_CK_STEP: u64 = 4096
+
+/// Truncates multibyte checkpoints strictly after `safe_byte` in O(log N) on buffer edits.
+@inline(always)
+@overflow(wrap)
+priv fn invalidate_mb_ck_from(mut g: GapBuf, edit_byte: u64) {
+    let n = g.mb_ck_byte.len()
+    if n == 0 { return }
+    let safe_lim = if edit_byte > 4 { edit_byte - 4 } else { 0 }
+    if safe_lim == 0 {
+        g.mb_ck_byte.clear()
+        g.mb_ck_char.clear()
+        return
+    }
+    if g.mb_ck_byte[n - 1] <= safe_lim {
+        return
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if g.mb_ck_byte[mid] <= safe_lim {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    g.mb_ck_byte.truncate(lo)
+    g.mb_ck_char.truncate(lo)
+}
+
+pub fn GapBuf.invalidate_mb_ck_from(mut g: GapBuf, edit_byte: u64) {
+    invalidate_mb_ck_from(mut g, edit_byte)
+}
+
+/// Lazily builds exact character-boundary checkpoints every 4 KiB on large multibyte buffers
+/// so all random & sequential `bytepos_to_charpos` / `charpos_to_bytepos` calls run in O(log N).
+@overflow(wrap)
+pub fn GapBuf.ensure_mb_checkpoints(mut g: GapBuf) {
+    let len_b = g.len_bytes()
+    if !g.multibyte || g.total_chars == len_b || len_b < 8192 {
+        return
+    }
+    let cur_n = g.mb_ck_byte.len()
+    if cur_n > 0 && g.mb_ck_byte[cur_n - 1] + MB_CK_STEP >= len_b {
+        return
+    }
+    let est = (len_b / MB_CK_STEP) + 2
+    if cur_n < est {
+        g.mb_ck_byte.reserve(est - cur_n)
+        g.mb_ck_char.reserve(est - cur_n)
+    }
+    let p: u64 = 0
+    let c: u64 = 1
+    if cur_n == 0 {
+        g.mb_ck_byte.push(0)
+        g.mb_ck_char.push(1)
+    } else {
+        p = g.mb_ck_byte[cur_n - 1]
+        c = g.mb_ck_char[cur_n - 1]
+    }
+    let raw = g.buf.view_of()
+    let gs = g.gap_start
+    let shift = g.gap_end - gs
+    let next_mark = p + MB_CK_STEP
+    while p < len_b {
+        let b = if p < gs { raw[p] } else { raw[p + shift] }
+        if b < 128u8 {
+            p += 1
+            c += 1
+        } else {
+            p += mb_char_len_at(raw, gs, shift, len_b, p)
+            c += 1
+        }
+        if p >= next_mark {
+            g.mb_ck_byte.push(p)
+            g.mb_ck_char.push(c)
+            next_mark = p + MB_CK_STEP
+        }
+    }
+}
+
+/// Binary-searches `mb_ck_char` for the checkpoint closest to `charpos`.
+@inline(always)
+@overflow(wrap)
+priv fn nearest_ck_for_char(g: GapBuf, charpos: u64) -> (u64, u64, u64) {
+    let n = g.mb_ck_char.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if g.mb_ck_char[mid] <= charpos {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let best_idx = if lo > 0 { lo - 1 } else { 0 }
+    let best_c = g.mb_ck_char[best_idx]
+    let best_b = g.mb_ck_byte[best_idx]
+    let best_d = if charpos >= best_c { charpos - best_c } else { best_c - charpos }
+    if lo < n {
+        let hi_c = g.mb_ck_char[lo]
+        let hi_d = hi_c - charpos
+        if hi_d < best_d {
+            return (hi_c, g.mb_ck_byte[lo], hi_d)
+        }
+    }
+    (best_c, best_b, best_d)
+}
+
+/// Binary-searches `mb_ck_byte` for the checkpoint closest to `bytepos`.
+@inline(always)
+@overflow(wrap)
+priv fn nearest_ck_for_byte(g: GapBuf, bytepos: u64) -> (u64, u64, u64) {
+    let n = g.mb_ck_byte.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if g.mb_ck_byte[mid] <= bytepos {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let best_idx = if lo > 0 { lo - 1 } else { 0 }
+    let best_b = g.mb_ck_byte[best_idx]
+    let best_c = g.mb_ck_char[best_idx]
+    let best_d = if bytepos >= best_b { bytepos - best_b } else { best_b - bytepos }
+    if lo < n {
+        let hi_b = g.mb_ck_byte[lo]
+        let hi_d = hi_b - bytepos
+        if hi_d < best_d {
+            return (g.mb_ck_char[lo], hi_b, hi_d)
+        }
+    }
+    (best_c, best_b, best_d)
 }
 
 // =========================================================================
@@ -677,20 +839,35 @@ pub fn GapBuf.charpos_to_bytepos(g: GapBuf, charpos: u64) -> u64 {
         g.cached_charpos - charpos
     }
 
-    if d_cache <= d_start && d_cache <= d_end {
-        if charpos > g.cached_charpos {
-            return step_chars_forward(g, g.cached_bytepos, charpos - g.cached_charpos)
+    let best_c: u64 = 1
+    let best_b: u64 = 0
+    let best_d: u64 = d_start
+    if d_end < best_d {
+        best_c = end_c
+        best_b = len_b
+        best_d = d_end
+    }
+    if d_cache < best_d {
+        best_c = g.cached_charpos
+        best_b = g.cached_bytepos
+        best_d = d_cache
+    }
+    if !g.mb_ck_char.is_empty() && best_d > 64 {
+        let ck = nearest_ck_for_char(g, charpos)
+        if ck.2 < best_d {
+            best_c = ck.0
+            best_b = ck.1
+            best_d = ck.2
         }
-        return step_chars_backward(g, g.cached_bytepos, g.cached_charpos - charpos)
     }
-    if d_start <= d_end {
-        return step_chars_forward(g, 0, d_start)
+    if charpos >= best_c {
+        return step_chars_forward(g, best_b, charpos - best_c)
     }
-    step_chars_backward(g, len_b, d_end)
+    step_chars_backward(g, best_b, best_c - charpos)
 }
 
 /// Same as `charpos_to_bytepos`, additionally updating the `(cached_charpos, cached_bytepos)` anchor
-/// for O(1) sequential `goto-char` on multibyte text.
+/// and lazily building 4 KiB checkpoints on large multibyte buffers for O(log N) random access.
 @overflow(wrap)
 pub fn GapBuf.charpos_to_bytepos_cached(mut g: GapBuf, charpos: u64) -> u64 {
     let len_b = g.len_bytes()
@@ -701,6 +878,12 @@ pub fn GapBuf.charpos_to_bytepos_cached(mut g: GapBuf, charpos: u64) -> u64 {
     }
     if charpos == g.cached_charpos {
         return g.cached_bytepos
+    }
+    let d_cache = if charpos > g.cached_charpos { charpos - g.cached_charpos } else { g.cached_charpos - charpos }
+    let d_start = charpos - 1
+    let d_end = (g.total_chars + 1) - charpos
+    if len_b >= 8192 && d_cache > 8192 && d_start > 8192 && d_end > 8192 {
+        g.ensure_mb_checkpoints()
     }
     let b = g.charpos_to_bytepos(charpos)
     g.cached_charpos = charpos
@@ -730,37 +913,35 @@ priv fn bytepos_to_charpos_aligned(g: GapBuf, bytepos: u64) -> (u64, u64) {
         g.cached_bytepos - bytepos
     }
 
+    let best_c: u64 = 1
+    let best_b: u64 = 0
+    let best_d: u64 = d_start
+    if d_end < best_d {
+        best_c = g.total_chars + 1
+        best_b = len_b
+        best_d = d_end
+    }
+    if d_cache < best_d {
+        best_c = g.cached_charpos
+        best_b = g.cached_bytepos
+        best_d = d_cache
+    }
+    if !g.mb_ck_byte.is_empty() && best_d > 64 {
+        let ck = nearest_ck_for_byte(g, bytepos)
+        if ck.2 < best_d {
+            best_c = ck.0
+            best_b = ck.1
+            best_d = ck.2
+        }
+    }
+
     let raw = g.buf.view_of()
     let gs = g.gap_start
     let shift = g.gap_end - gs
 
-    // Pick closest anchor in byte distance and walk forward or backward.
-    if d_cache <= d_start && d_cache <= d_end {
-        if bytepos > g.cached_bytepos {
-            let p = g.cached_bytepos
-            let c = g.cached_charpos
-            while p < bytepos {
-                let step = mb_char_len_at(raw, gs, shift, len_b, p)
-                if p + step > bytepos {
-                    return (c, p)
-                }
-                p += step
-                c += 1
-            }
-            return (c, p)
-        }
-        let p = g.cached_bytepos
-        let c = g.cached_charpos
-        while p > bytepos {
-            p -= mb_prev_char_len(raw, gs, shift, p)
-            c -= 1
-        }
-        return (c, p)
-    }
-
-    if d_start <= d_end {
-        let p: u64 = 0
-        let c: u64 = 1
+    if bytepos >= best_b {
+        let p = best_b
+        let c = best_c
         while p < bytepos {
             let step = mb_char_len_at(raw, gs, shift, len_b, p)
             if p + step > bytepos {
@@ -772,8 +953,8 @@ priv fn bytepos_to_charpos_aligned(g: GapBuf, bytepos: u64) -> (u64, u64) {
         return (c, p)
     }
 
-    let p = len_b
-    let c = g.total_chars + 1
+    let p = best_b
+    let c = best_c
     while p > bytepos {
         p -= mb_prev_char_len(raw, gs, shift, p)
         c -= 1
@@ -816,6 +997,12 @@ pub fn GapBuf.bytepos_to_charpos_cached(mut g: GapBuf, bytepos: u64) -> u64 {
     }
     if bytepos == g.cached_bytepos {
         return g.cached_charpos
+    }
+    let d_cache = if bytepos > g.cached_bytepos { bytepos - g.cached_bytepos } else { g.cached_bytepos - bytepos }
+    let d_start = bytepos
+    let d_end = len_b - bytepos
+    if len_b >= 8192 && d_cache > 8192 && d_start > 8192 && d_end > 8192 {
+        g.ensure_mb_checkpoints()
     }
     let res = bytepos_to_charpos_aligned(g, bytepos)
     g.cached_charpos = res.0

@@ -1530,7 +1530,7 @@ priv fn collect_overlay_mod_hooks(
     start: u64,
     end: u64,
 ) -> Result<u64, runtime.control.Control> {
-    let z = vm.host[0].buffers.gap_len_chars_at(cur.to_u64()) + 1
+    let z = vm.host[0].buffers.gap_len_chars_at(vm.host[0].buffers.text_buf_id(cur).to_u64()) + 1
     let s_front = match runtime.obarray.intern_str(mut vm, "insert-in-front-hooks") {
         .Ok(v) => v,
         .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
@@ -1552,7 +1552,9 @@ priv fn collect_overlay_mod_hooks(
     let picked: Vec<u64> = Vec.with_capacity(8)
     if !editor.overlay.OverlayTree.is_empty(otree) {
         let tids: Vec<u32> = Vec.with_capacity(8)
-        editor.overlay.overlays_in_z(otree, 1, z, z, mut tids)
+        let q_beg = if start > 1 { start - 1 } else { 1 }
+        let q_end = if end < z { end + 1 } else { z }
+        editor.overlay.overlays_in_z(otree, q_beg, q_end, z, mut tids)
         for k in 0..tids.len() {
             let tid = tids[k]
             let ti = tid.to_u64()
@@ -2775,15 +2777,10 @@ priv fn subr_kill_buffer(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
                 let hvi = hv.to_u64()
                 if hvi < vm.veclikes.len() {
                     if vm.veclikes[hvi] is .Overlay(uid) {
-                        let _ = vm.host[0].overlay_bufs.remove(uid)
-                        let _ = vm.host[0].overlay_ids.remove(uid)
+                        vm.host[0].clear_overlay_loc(uid)
                     }
                 }
             }
-        }
-        if vm.host[0].overlay_bufs.is_empty() {
-            vm.host[0].overlay_bufs = Map.new()
-            vm.host[0].overlay_ids = Map.new()
         }
     }
     let _ = vm.host[0].buf_undos.remove(bid)
@@ -4035,6 +4032,10 @@ priv fn alloc_buf_substr(mut vm: runtime.gc.Vm, start_char: u64, end_char: u64, 
     let ci = cur.to_u64()
     let a = if start_char <= end_char { start_char } else { end_char }
     let b = if start_char <= end_char { end_char } else { start_char }
+    let ti_sub = vm.host[0].buffers.text_buf_id(cur).to_u64()
+    if a > 8192 || (b - a) > 8192 {
+        vm.host[0].buffers.bufs[ti_sub].gap.ensure_mb_checkpoints()
+    }
     let mb = vm.host[0].buffers.bufs[ci].gap.multibyte
     let raw = match vm.host[0].buffers.buffer_substring_vec(a, b) {
         .Ok(v) => v,
@@ -5504,6 +5505,46 @@ priv fn subr_propertize(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> r
     }
     let new_idx = runtime.value.as_idx(new_s).to_u32()
     if slen == 0 { return .Ok(new_s) }
+    if !vm.strings[src_idx].has_props {
+        // Fast path for unpropertized source string (e.g. 239k fold display strings):
+        // build the single [0, slen) run plist directly without constructing an IntervalTree.
+        let pl = runtime.value.V_NIL
+        let k: u64 = arg_len
+        while k >= 3 {
+            k -= 2
+            let prop = vm.arg_stack[arg_base + k]
+            let val = vm.arg_stack[arg_base + k + 1]
+            let updated = false
+            let cur = pl
+            while runtime.value.is_cons(cur) {
+                let cell = vm.cons_cell_fast(cur)
+                let rest = cell.cdr
+                if !runtime.value.is_cons(rest) { break }
+                if cell.car == prop {
+                    vm.cons[runtime.value.as_cons_idx(rest)].car = val
+                    updated = true
+                    break
+                }
+                cur = vm.cons_cell_fast(rest).cdr
+            }
+            if !updated {
+                let c_val = match vm.alloc_cons(val, pl) {
+                    .Ok(c) => c,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
+                pl = match vm.alloc_cons(prop, c_val) {
+                    .Ok(c) => c,
+                    .Err(he) => return runtime.control.sig_of_heap_err(he),
+                }
+            }
+        }
+        if pl != runtime.value.V_NIL {
+            let runs: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(1)
+            runs.push(runtime.pool.StrPropRun { beg: 0, end: slen, plist: pl })
+            vm.set_str_props(new_idx, move runs)
+        }
+        return .Ok(new_s)
+    }
     let tree = str_to_interval_tree(vm, src_idx.to_u32(), slen)
     // 1:1 `editfns.c:Fpropertize`: build properties in reverse and pass to `add-text-properties`
     // (which prepends new keys and updates existing keys in place), so apply pairs last-to-first.
@@ -5654,13 +5695,43 @@ priv fn take_or_init_buf_overlays(mut vm: runtime.gc.Vm, bid: u32) -> editor.ove
             if runtime.obarray.intern_str(mut vm, "evaporate") is .Ok(ev_sym) {
                 t.set_evaporate_sym(ev_sym)
             }
+            if runtime.obarray.intern_str(mut vm, "invisible") is .Ok(inv_sym) {
+                if runtime.obarray.intern_str(mut vm, "category") is .Ok(cat_sym) {
+                    t.set_invis_syms(inv_sym, cat_sym)
+                }
+            }
             t
         },
     }
 }
 
-priv fn subr_make_overlay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
+priv fn subr_make_overlay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { abi.bridge.AbiBridge } {
     if arg_len < 2 || arg_len > 5 { return core.host.wrong_arity() }
+    if !vm.host.is_empty() && (vm.host[0].next_overlay_uid & 255u32) == 0u32 {
+        if abi.bridge.AbiBridge.pgtk_maybe_pump() > 0 {
+            let inhibited = false
+            if runtime.obarray.intern_soft_str(vm, "inhibit-quit") is .Some(iqs) {
+                if runtime.symbol.sym_id_of(iqs) is .Some(iqid) {
+                    let iqi = iqid.to_u64()
+                    inhibited = iqi < vm.syms.len()
+                        && (vm.syms[iqi].flags & runtime.symbol.SYM_BOUND) != 0
+                        && vm.syms[iqi].val != runtime.value.V_NIL
+                }
+            }
+            if !inhibited {
+                return .Quit
+            }
+            if runtime.obarray.intern_soft_str(vm, "quit-flag") is .Some(qfs) {
+                if runtime.symbol.sym_id_of(qfs) is .Some(qfid) {
+                    let qfi = qfid.to_u64()
+                    if qfi < vm.syms.len() {
+                        vm.syms[qfi].val = runtime.value.V_T
+                        vm.syms[qfi].flags |= runtime.symbol.SYM_BOUND
+                    }
+                }
+            }
+        }
+    }
     let s_i = match extract_pos_i64(mut vm, vm.arg_stack[arg_base]) { .Ok(v) => v, .Err(c) => return c }
     let e_i = match extract_pos_i64(mut vm, vm.arg_stack[arg_base + 1]) { .Ok(v) => v, .Err(c) => return c }
     let bid: u32 = if arg_len >= 3 && vm.arg_stack[arg_base + 2] != runtime.value.V_NIL {
@@ -5695,8 +5766,7 @@ priv fn subr_make_overlay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
     otree.nodes[tid.to_u64()].handle_vidx = runtime.value.as_idx(ov_val).to_u32()
     vm.host[0].buf_overlays.insert(bid, move otree)
 
-    vm.host[0].overlay_bufs.insert(uid, bid)
-    vm.host[0].overlay_ids.insert(uid, tid)
+    vm.host[0].set_overlay_loc(uid, bid, tid)
     .Ok(ov_val)
 }
 
@@ -5705,29 +5775,24 @@ priv fn subr_delete_overlay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) 
     let ov = vm.arg_stack[arg_base]
     let .Some(uid) = extract_overlay_uid(vm, ov) else { return core.host.wrong_type(ov) }
     core.host.ensure_host(mut vm)
-    if vm.host[0].overlay_bufs.lookup(uid) is .Some(bid) {
-        if bid != editor.buffer.BUF_NONE {
-            if vm.host[0].overlay_ids.lookup(uid) is .Some(tid) {
-                if vm.host[0].buf_overlays.remove(bid) is .Some(otree) {
-                    editor.overlay.delete_overlay(mut otree, tid)
-                    vm.host[0].buf_overlays.insert(bid, move otree)
-                }
-            }
-            vm.host[0].overlay_bufs.remove(uid)
-            vm.host[0].overlay_ids.remove(uid)
-            if vm.host[0].overlay_bufs.is_empty() {
-                vm.host[0].overlay_bufs = Map.new()
-                vm.host[0].overlay_ids = Map.new()
+    let bid = vm.host[0].overlay_buf_of(uid)
+    if bid != editor.buffer.BUF_NONE {
+        let tid = vm.host[0].overlay_tid_of(uid)
+        if tid != editor.overlay.NONE {
+            if vm.host[0].buf_overlays.remove(bid) is .Some(otree) {
+                editor.overlay.delete_overlay(mut otree, tid)
+                vm.host[0].buf_overlays.insert(bid, move otree)
             }
         }
+        vm.host[0].clear_overlay_loc(uid)
     }
     .Ok(runtime.value.V_NIL)
 }
 
 priv fn resolve_live_overlay(vm: runtime.gc.Vm, uid: u32) -> Option<(u32, u32)> {
-    let bid = vm.host[0].overlay_bufs.lookup(uid) ?? editor.buffer.BUF_NONE
+    let bid = vm.host[0].overlay_buf_of(uid)
     if bid == editor.buffer.BUF_NONE || !vm.host[0].buffers.is_alive(bid) { return .None }
-    let tid = vm.host[0].overlay_ids.lookup(uid) ?? editor.overlay.NONE
+    let tid = vm.host[0].overlay_tid_of(uid)
     if tid == editor.overlay.NONE { return .None }
     match vm.host[0].buf_overlays.get_view(bid) {
         .Some(otree) => {
@@ -5840,12 +5905,7 @@ priv fn subr_overlay_put(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
         let still_alive = editor.overlay.overlay_alive(otree, tid)
         vm.host[0].buf_overlays.insert(bid, move otree)
         if !still_alive {
-            vm.host[0].overlay_bufs.remove(uid)
-            vm.host[0].overlay_ids.remove(uid)
-            if vm.host[0].overlay_bufs.is_empty() {
-                vm.host[0].overlay_bufs = Map.new()
-                vm.host[0].overlay_ids = Map.new()
-            }
+            vm.host[0].clear_overlay_loc(uid)
         }
         if res is .Err(he) {
             return runtime.control.sig_of_heap_err(he)
@@ -5879,12 +5939,11 @@ priv fn overlay_handle_for_tid_cold(
     bid: u32,
     tid: u32,
 ) -> Result<u64, runtime.pool.HeapError> {
-    let ukeys = vm.host[0].overlay_bufs.keys_view()
     let found_uid: Option<u32> = .None
-    for i in 0..ukeys.len() {
-        let uid = ukeys[i]
-        if vm.host[0].overlay_bufs.lookup(uid) == .Some(bid) && vm.host[0].overlay_ids.lookup(uid) == .Some(tid) {
-            found_uid = .Some(uid)
+    let n_ov = vm.host[0].overlay_bufs.len()
+    for i in 0..n_ov {
+        if vm.host[0].overlay_bufs[i] == bid && vm.host[0].overlay_ids[i] == tid {
+            found_uid = .Some(i.to_u32())
             break
         }
     }
@@ -6053,7 +6112,7 @@ priv fn subr_move_overlay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
     let e_i = match extract_pos_i64(mut vm, vm.arg_stack[arg_base + 2]) { .Ok(v) => v, .Err(c) => return c }
     core.host.ensure_host(mut vm)
 
-    let old_bid = vm.host[0].overlay_bufs.lookup(uid) ?? editor.buffer.BUF_NONE
+    let old_bid = vm.host[0].overlay_buf_of(uid)
     let new_bid: u32 = if arg_len == 4 && vm.arg_stack[arg_base + 3] != runtime.value.V_NIL {
         let bv = vm.arg_stack[arg_base + 3]
         if !core.host.is_vl_kind(vm, bv, .Buffer) { return core.host.wrong_type(bv) }
@@ -6074,19 +6133,15 @@ priv fn subr_move_overlay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
     let e_u = if e_i < 1 { 1u64 } else if e_i.to_u64() > max_c { max_c } else { e_i.to_u64() }
 
     if old_bid == new_bid {
-        if vm.host[0].overlay_ids.lookup(uid) is .Some(tid) {
+        let tid = vm.host[0].overlay_tid_of(uid)
+        if tid != editor.overlay.NONE {
             if vm.host[0].buf_overlays.remove(new_bid) is .Some(otree) {
                 if editor.overlay.overlay_alive(otree, tid) {
                     editor.overlay.move_overlay(mut otree, tid, s_u, e_u)
                     let still_alive = editor.overlay.overlay_alive(otree, tid)
                     vm.host[0].buf_overlays.insert(new_bid, move otree)
                     if !still_alive {
-                        vm.host[0].overlay_bufs.remove(uid)
-            vm.host[0].overlay_ids.remove(uid)
-            if vm.host[0].overlay_bufs.is_empty() {
-                vm.host[0].overlay_bufs = Map.new()
-                vm.host[0].overlay_ids = Map.new()
-            }
+                        vm.host[0].clear_overlay_loc(uid)
                     }
                     return .Ok(ov)
                 }
@@ -6100,7 +6155,8 @@ priv fn subr_move_overlay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
     let saved_front = false
     let saved_rear = false
     let saved_evap = false
-    if old_bid != editor.buffer.BUF_NONE && vm.host[0].overlay_ids.lookup(uid) is .Some(old_tid) {
+    let old_tid = vm.host[0].overlay_tid_of(uid)
+    if old_bid != editor.buffer.BUF_NONE && old_tid != editor.overlay.NONE {
         if vm.host[0].buf_overlays.remove(old_bid) is .Some(old_tree) {
             if editor.overlay.overlay_alive(old_tree, old_tid) {
                 let oi = old_tid.to_u64()
@@ -6114,7 +6170,7 @@ priv fn subr_move_overlay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
         }
     }
     if saved_evap && s_u == e_u {
-        vm.host[0].overlay_bufs.insert(uid, editor.buffer.BUF_NONE)
+        vm.host[0].clear_overlay_loc(uid)
         return .Ok(ov)
     }
     let new_tree = take_or_init_buf_overlays(mut vm, new_bid)
@@ -6123,9 +6179,11 @@ priv fn subr_move_overlay(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) ->
     new_tree.nodes[new_tid.to_u64()].props = saved_props
     new_tree.nodes[new_tid.to_u64()].evaporate = saved_evap
     new_tree.nodes[new_tid.to_u64()].handle_vidx = runtime.value.as_idx(ov).to_u32()
+    if saved_props != runtime.value.V_NIL {
+        new_tree.invalidate_invis_uniform()
+    }
     vm.host[0].buf_overlays.insert(new_bid, move new_tree)
-    vm.host[0].overlay_bufs.insert(uid, new_bid)
-    vm.host[0].overlay_ids.insert(uid, new_tid)
+    vm.host[0].set_overlay_loc(uid, new_bid, new_tid)
     .Ok(ov)
 }
 
@@ -9515,43 +9573,93 @@ pub fn dispatch(
             .Ok(runtime.value.mk_fix(cur_col))
         },
         759 => {
-            // (vertical-motion LINES &optional WINDOW CUR-COL)
+            // (vertical-motion LINES &optional WINDOW CUR-COL) — skips invisible spans per
+            // `buffer-invisibility-spec` (1:1 `xdisp.c:Fvertical_motion`).
             if arg_len < 1 || arg_len > 3 { return core.host.wrong_arity() }
             let lv = vm.arg_stack[arg_base]
-            let lines: i64 = if runtime.value.is_fix(lv) { runtime.value.as_fix(lv) }
-                else if runtime.value.is_cons(lv) && runtime.value.is_fix(vm.cdr_fast(lv)) { runtime.value.as_fix(vm.cdr_fast(lv)) }
-                else { 0 }
+            let target_col: i64 = -1
+            let lines: i64 = if runtime.value.is_fix(lv) {
+                runtime.value.as_fix(lv)
+            } else if runtime.value.is_cons(lv) {
+                let ca = vm.car_fast(lv)
+                let cd = vm.cdr_fast(lv)
+                if runtime.value.is_fix(ca) { target_col = runtime.value.as_fix(ca) }
+                if runtime.value.is_fix(cd) { runtime.value.as_fix(cd) } else { 0 }
+            } else {
+                0
+            }
             let cur = ensure_live_current_buf(mut vm)
             let ci = cur.to_u64()
+            let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
             sync_active_syntax_table(mut vm)
             let begv = vm.host[0].buffers.bufs[ci].begv_char
             let zv = vm.host[0].buffers.bufs[ci].zv_char
             let pt = vm.host[0].buffers.bufs[ci].pt_char
+            let (has_inv, inv_spec, q_invis, q_prio) = core.host_tui_xdisp.buf_invis_context(vm, cur)
             let moved: i64 = 0
             if lines > 0 {
                 while moved < lines && pt < zv {
-                    let bp = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(pt)
-                    let ch = decode_buf_char_at(vm, ci, bp)
+                    if has_inv {
+                        pt = core.host_tui_xdisp.skip_invis_fwd_pos(vm, cur, pt, zv, inv_spec, q_invis, q_prio)
+                        if pt >= zv { break }
+                    }
+                    let bp = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos_cached(pt)
+                    let ch = decode_buf_char_at(vm, ti, bp)
                     pt += 1
                     if ch == 10 { moved += 1 }
                 }
-            } else if lines < 0 {
+                if has_inv && pt < zv {
+                    pt = core.host_tui_xdisp.skip_invis_fwd_pos(vm, cur, pt, zv, inv_spec, q_invis, q_prio)
+                }
+            } else if lines == 0 {
+                while pt > begv {
+                    if has_inv {
+                        pt = core.host_tui_xdisp.skip_invis_bwd_pos(vm, cur, pt, begv, inv_spec, q_invis, q_prio)
+                        if pt <= begv { break }
+                    }
+                    let bp = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos_cached(pt - 1)
+                    if decode_buf_char_at(vm, ti, bp) == 10 { break }
+                    pt -= 1
+                }
+            } else {
                 let want = -lines
                 while pt > begv {
-                    let bp = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(pt - 1)
-                    if decode_buf_char_at(vm, ci, bp) == 10 { break }
+                    if has_inv {
+                        pt = core.host_tui_xdisp.skip_invis_bwd_pos(vm, cur, pt, begv, inv_spec, q_invis, q_prio)
+                        if pt <= begv { break }
+                    }
+                    let bp = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos_cached(pt - 1)
+                    if decode_buf_char_at(vm, ti, bp) == 10 { break }
                     pt -= 1
                 }
                 while moved < want && pt > begv {
                     pt -= 1
                     while pt > begv {
-                        let bp = vm.host[0].buffers.bufs[ci].gap.charpos_to_bytepos(pt - 1)
-                        if decode_buf_char_at(vm, ci, bp) == 10 { break }
+                        if has_inv {
+                            pt = core.host_tui_xdisp.skip_invis_bwd_pos(vm, cur, pt, begv, inv_spec, q_invis, q_prio)
+                            if pt <= begv { break }
+                        }
+                        let bp = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos_cached(pt - 1)
+                        if decode_buf_char_at(vm, ti, bp) == 10 { break }
                         pt -= 1
                     }
                     moved += 1
                 }
                 moved = -moved
+            }
+            if target_col > 0 {
+                let col: i64 = 0
+                while col < target_col && pt < zv {
+                    if has_inv {
+                        pt = core.host_tui_xdisp.skip_invis_fwd_pos(vm, cur, pt, zv, inv_spec, q_invis, q_prio)
+                        if pt >= zv { break }
+                    }
+                    let bp = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos_cached(pt)
+                    let ch = decode_buf_char_at(vm, ti, bp)
+                    if ch == 10 { break }
+                    pt += 1
+                    col += 1
+                }
             }
             let _ = vm.host[0].buffers.goto_char(pt)
             .Ok(runtime.value.mk_fix(moved))
@@ -9697,6 +9805,10 @@ pub fn dispatch(
                                     let log_b = b_start + bi
                                     let phys = if log_b < gs { log_b } else { log_b + gap_sz }
                                     vm.host[0].buffers.bufs[ti2].gap.buf[phys] = out[bi]
+                                }
+                                vm.host[0].buffers.bufs[ti2].gap.line_cache_valid = false
+                                if vm.host[0].buffers.bufs[ti2].gap.multibyte {
+                                    vm.host[0].buffers.bufs[ti2].gap.invalidate_mb_ck_from(b_start)
                                 }
                                 vm.host[0].buffers.bufs[ti2].note_ts_edit(b_start, b_end, b_end)
                                 vm.host[0].buffers.bufs[ti2].modiff = editor.buffer.modiff_incr(vm.host[0].buffers.bufs[ti2].modiff, ch_end - ch_start)

@@ -29,10 +29,15 @@ pub struct BtFrame {
 }
 
 pub struct Vm {
-    capacity: u64
+    pub capacity: u64
     alloc_budget: u64
     live_total: u64
     alloc_total: u64
+    pub gc_next_cons: u64
+    pub gc_next_floats: u64
+    pub gc_next_strings: u64
+    pub gc_next_veclikes: u64
+    pub gc_next_cap_alloc: u64
     pub stats: GcStats
     pub finalizer_log: Vec<u64>
 
@@ -163,6 +168,11 @@ pub fn Vm.new(capacity: u64) -> Vm {
         alloc_budget: 0,
         live_total: 0,
         alloc_total: 0,
+        gc_next_cons: GC_CONS_FLOOR,
+        gc_next_floats: GC_SLAB_FLOOR,
+        gc_next_strings: GC_SLAB_FLOOR,
+        gc_next_veclikes: GC_SLAB_FLOOR,
+        gc_next_cap_alloc: 0,
         stats: GcStats { live_cons: 0, live_floats: 0, live_strings: 0, live_veclikes: 0, freed_last: 0, finalizers_run: 0, weak_cleared: 0 },
         finalizer_log: Vec.new(),
         cons: Vec.with_capacity(init_cons),
@@ -253,6 +263,7 @@ pub fn Vm.new(capacity: u64) -> Vm {
     runtime.macro.register(mut vm)
     runtime.load.register(mut vm)
     core.host.register_core_host_subrs(mut vm)
+    vm.recompute_gc_thresholds()
     vm
 }
 
@@ -327,6 +338,79 @@ priv fn recompute_cons_bump(mut vm: Vm) {
 }
 
 pub fn Vm.capacity(vm: Vm) -> u64 { vm.capacity }
+
+const GC_CONS_FLOOR: u64 = 2000000
+const GC_CONS_MIN_STEP: u64 = 500000
+const GC_CONS_MAX_STEP: u64 = 1500000
+const GC_SLAB_FLOOR: u64 = 262144
+const GC_SLAB_MIN_STEP: u64 = 131072
+const GC_SLAB_MAX_STEP: u64 = 262144
+
+/// Recomputes adaptive post-GC slab high-water marks with bounded geometric hysteresis
+/// (`+25%`, capped at `1.5M` cons / `262k` other slabs) so a large live heap never triggers
+/// stop-the-world GC on every call while reclaiming dead temporary garbage before slabs cross
+/// huge power-of-2 doubling thresholds.
+@inline(never)
+@overflow(wrap)
+pub fn Vm.recompute_gc_thresholds(mut vm: Vm) {
+    let lc = vm.stats.live_cons
+    let lf = vm.stats.live_floats
+    let ls = vm.stats.live_strings
+    let lv = vm.stats.live_veclikes
+
+    let c_raw = lc >> 2
+    let c_step = if c_raw < GC_CONS_MIN_STEP { GC_CONS_MIN_STEP } else if c_raw > GC_CONS_MAX_STEP { GC_CONS_MAX_STEP } else { c_raw }
+    let nc = lc + c_step
+    vm.gc_next_cons = if nc > GC_CONS_FLOOR { nc } else { GC_CONS_FLOOR }
+
+    let f_raw = lf >> 2
+    let f_step = if f_raw < GC_SLAB_MIN_STEP { GC_SLAB_MIN_STEP } else if f_raw > GC_SLAB_MAX_STEP { GC_SLAB_MAX_STEP } else { f_raw }
+    let nf = lf + f_step
+    vm.gc_next_floats = if nf > GC_SLAB_FLOOR { nf } else { GC_SLAB_FLOOR }
+
+    let s_raw = ls >> 2
+    let s_step = if s_raw < GC_SLAB_MIN_STEP { GC_SLAB_MIN_STEP } else if s_raw > GC_SLAB_MAX_STEP { GC_SLAB_MAX_STEP } else { s_raw }
+    let ns = ls + s_step
+    vm.gc_next_strings = if ns > GC_SLAB_FLOOR { ns } else { GC_SLAB_FLOOR }
+
+    let v_raw = lv >> 2
+    let v_step = if v_raw < GC_SLAB_MIN_STEP { GC_SLAB_MIN_STEP } else if v_raw > GC_SLAB_MAX_STEP { GC_SLAB_MAX_STEP } else { v_raw }
+    let nv = lv + v_step
+    vm.gc_next_veclikes = if nv > GC_SLAB_FLOOR { nv } else { GC_SLAB_FLOOR }
+
+    let cap_rem = if vm.capacity > vm.live_total { vm.capacity - vm.live_total } else { 0 }
+    let cap_step = cap_rem >> 2
+    let cap_clamped: u64 = if cap_rem == 0 {
+        1024
+    } else {
+        let cap_max_safe = if cap_rem >= 2 { cap_rem >> 1 } else { 1 }
+        let lo = if cap_max_safe < 1024 { cap_max_safe } else { 1024 }
+        if cap_step < lo { lo } else if cap_step > 262144 { 262144 } else { cap_step }
+    }
+    vm.gc_next_cap_alloc = if vm.alloc_total > std.u64.MAX - cap_clamped {
+        std.u64.MAX
+    } else {
+        vm.alloc_total + cap_clamped
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Vm.should_auto_gc(vm: Vm) -> bool {
+    let cons_free_empty = vm.cons_free_count <= (vm.cons_free_rem_start - vm.cons_free_rem)
+    let near_margin = if vm.capacity > 16384 { 4096 } else { vm.capacity >> 2 }
+    (vm.cons.len() >= vm.gc_next_cons && cons_free_empty)
+        || (vm.floats.len() >= vm.gc_next_floats && vm.free_floats.is_empty())
+        || (vm.strings.len() >= vm.gc_next_strings && vm.free_strings.is_empty())
+        || (vm.veclikes.len() >= vm.gc_next_veclikes && vm.free_veclikes.is_empty())
+        || (vm.capacity > 0 && vm.live_count() >= vm.capacity - near_margin && vm.alloc_count() >= vm.gc_next_cap_alloc)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Vm.should_pressure_gc(vm: Vm) -> bool {
+    vm.capacity >= 4 && vm.live_count() >= (vm.capacity >> 2) * 3 && vm.alloc_count() >= vm.gc_next_cap_alloc
+}
 
 // =========================================================================
 // Flat COW Arena Helpers (Strings, Symbols, VecLikes)
@@ -2396,11 +2480,11 @@ priv fn Vm.equal_containers(vm: Vm, a0: u64, b0: u64) -> bool {
                 .Overlay(ua) => match vm.veclikes[ib] {
                     .Overlay(ub) => {
                         if vm.host.len() == 0 { return false }
-                        let ba = vm.host[0].overlay_bufs.lookup(ua) ?? editor.buffer.BUF_NONE
-                        let bb = vm.host[0].overlay_bufs.lookup(ub) ?? editor.buffer.BUF_NONE
+                        let ba = vm.host[0].overlay_buf_of(ua)
+                        let bb = vm.host[0].overlay_buf_of(ub)
                         if ba == editor.buffer.BUF_NONE || ba != bb { return false }
-                        let ta = vm.host[0].overlay_ids.lookup(ua) ?? editor.overlay.NONE
-                        let tb = vm.host[0].overlay_ids.lookup(ub) ?? editor.overlay.NONE
+                        let ta = vm.host[0].overlay_tid_of(ua)
+                        let tb = vm.host[0].overlay_tid_of(ub)
                         if ta == editor.overlay.NONE || tb == editor.overlay.NONE { return false }
                         match vm.host[0].buf_overlays.get_view(ba) {
                             .Some(otree) => {
@@ -2970,6 +3054,10 @@ pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
         finalizers_run: fins_run,
         weak_cleared: weak_cleared,
     }
+    if vm.capacity >= 4 && vm.live_total >= (vm.capacity >> 2) * 3 {
+        let _ = try_grow_capacity(mut vm)
+    }
+    vm.recompute_gc_thresholds()
     recompute_cons_bump(mut vm)
     vm.stats
 }
@@ -3537,5 +3625,6 @@ pub fn Vm.compact_pools_for_dump(mut vm: Vm) {
     }
 
     vm.live_total = vm.stats.live_cons + vm.stats.live_floats + vm.stats.live_strings + vm.stats.live_veclikes
+    vm.recompute_gc_thresholds()
     recompute_cons_bump(mut vm)
 }
