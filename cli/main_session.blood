@@ -1,0 +1,562 @@
+namespace cli
+
+priv fn finish_cli_session(
+    mut vm: runtime.gc.Vm,
+    opts: cli.args.CliOptions,
+    raw_args: Vec<str>,
+    cwd_dir: str,
+    loaded_from_dump: bool,
+    gui_win_id: Option<i32>,
+    gui_fell_back: bool,
+    tty_term_inited: bool,
+    init_warn_for_tty: Option<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge, std.os.Libc } fails { std.sys.IoError } {
+    // 1:1 GNU Emacs `startup.el:normal-top-level`: ensure `data-directory` & `doc-directory`
+    // are absolute paths (preferring a sibling built `etc/` containing `DOC` when present)
+    // and set `after-init-time` once startup initialization completes.
+    // Never run session post-init during `--dump-out` so `*scratch*` buffer-locals like
+    // `trusted-content = :all` are not baked as global values into `bloodmacs.bdmp`.
+    if loaded_from_dump && opts.dump_out is .None {
+        let dump_post_ready = false
+        if runtime.obarray.intern_soft_str(vm, "bloodmacs--dump-post-inited") is .Some(dp_sym) {
+            if runtime.obarray.symbol_value(vm, dp_sym) is .Ok(dp_v) {
+                if dp_v != runtime.value.V_NIL { dump_post_ready = true }
+            }
+        }
+        if dump_post_ready {
+            // Fast path: static coding-system-alist, prefer-coding-system, locale-coding-system,
+            // overlay-arrow-string, and buffer-file-coding-system are baked into `.bdmp`.
+            // Resolve runtime-dynamic paths, env overrides, HOME abbreviation, `*scratch*`
+            // buffer-local `trusted-content = :all` (keeping global default `nil`), and
+            // `after-init-time` natively in Blood with zero Elisp startup loop.
+            let bm_root = match get_bound_str_var(vm, "invocation-directory") {
+                .Some(inv_s) => parent_dir_n(inv_s, 2),
+                .None => cwd_dir.clone(),
+            }
+            let etc_with_doc = "${bm_root}artifacts/oracle/install/share/emacs/32.0.50/etc/"
+            let has_etc_doc = stat_is_file("${etc_with_doc}DOC")
+
+            let resolved_data_dir: Option<str> = match get_bound_str_var(vm, "data-directory") {
+                .Some(dd) => {
+                    if !dd.starts_with("/") {
+                        let nd = match std.sys.Env.var("EMACSDATA") {
+                            .Some(ed) => {
+                                if !ed.is_empty() && stat_is_dir(ed) {
+                                    ensure_trailing_slash(ed)
+                                } else if has_etc_doc {
+                                    etc_with_doc.clone()
+                                } else {
+                                    ensure_trailing_slash(expand_rel_against(bm_root, dd))
+                                }
+                            },
+                            .None => {
+                                if has_etc_doc {
+                                    etc_with_doc.clone()
+                                } else {
+                                    ensure_trailing_slash(expand_rel_against(bm_root, dd))
+                                }
+                            },
+                        }
+                        set_bound_str_var(mut vm, "data-directory", nd)
+                        .Some(nd)
+                    } else {
+                        .Some(dd)
+                    }
+                },
+                .None => .None,
+            }
+
+            if get_bound_str_var(vm, "doc-directory") is .Some(docd) {
+                if !docd.starts_with("/") {
+                    let ndoc = match std.sys.Env.var("EMACSDOC") {
+                        .Some(ed) => {
+                            if !ed.is_empty() && stat_is_dir(ed) {
+                                ensure_trailing_slash(ed)
+                            } else if has_etc_doc {
+                                etc_with_doc.clone()
+                            } else {
+                                match resolved_data_dir {
+                                    .Some(rd) => rd.clone(),
+                                    .None => ensure_trailing_slash(expand_rel_against(bm_root, docd)),
+                                }
+                            }
+                        },
+                        .None => {
+                            if has_etc_doc {
+                                etc_with_doc.clone()
+                            } else {
+                                match resolved_data_dir {
+                                    .Some(rd) => rd.clone(),
+                                    .None => ensure_trailing_slash(expand_rel_against(bm_root, docd)),
+                                }
+                            }
+                        },
+                    }
+                    set_bound_str_var(mut vm, "doc-directory", ndoc)
+                }
+            }
+
+            if get_bound_str_var(vm, "source-directory") is .Some(srcd) {
+                if !srcd.starts_with("/") {
+                    set_bound_str_var(mut vm, "source-directory", ensure_trailing_slash(expand_rel_against(bm_root, srcd)))
+                }
+            }
+
+            let need_lisp_dir = match get_bound_str_var(vm, "lisp-directory") {
+                .Some(ld) => !ld.starts_with("/"),
+                .None => true,
+            }
+            if need_lisp_dir {
+                let resolved_ld = if stat_is_dir("${bm_root}emacs/lisp") {
+                    "${bm_root}emacs/lisp/"
+                } else if stat_is_dir("${bm_root}artifacts/oracle/install/share/emacs/32.0.50/lisp") {
+                    "${bm_root}artifacts/oracle/install/share/emacs/32.0.50/lisp/"
+                } else {
+                    ensure_trailing_slash(expand_rel_against(bm_root, "emacs/lisp/"))
+                }
+                set_bound_str_var(mut vm, "lisp-directory", resolved_ld)
+            }
+
+            if get_bound_str_var(vm, "configure-info-directory") is .Some(infod) {
+                if !infod.starts_with("/") {
+                    set_bound_str_var(mut vm, "configure-info-directory", expand_rel_against(bm_root, infod))
+                }
+            }
+
+            if resolved_data_dir is .Some(dd_final) {
+                if runtime.obarray.intern_soft_str(vm, "charset-map-path") is .Some(cmp_sym) {
+                    if runtime.obarray.symbol_value(vm, cmp_sym) is .Ok(cmp_v) {
+                        if cmp_v == runtime.value.V_NIL {
+                            let cdir = "${ensure_trailing_slash(dd_final)}charsets"
+                            let cbs: [u8] = cdir
+                            if vm.alloc_bytes(cbs, false) is .Ok(cv) {
+                                if vm.alloc_cons(cv, runtime.value.V_NIL) is .Ok(cl) {
+                                    bind_special_var(mut vm, "charset-map-path", cl)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let home_trim: str = match std.sys.Env.var("HOME") {
+                .Some(home_s) => {
+                    if home_s.is_empty() {
+                        ""
+                    } else if home_s.ends_with("/") && home_s.len() > 1 {
+                        let hv: view str = home_s[0..(home_s.len() - 1)]
+                        hv.to_owned()
+                    } else {
+                        home_s.clone()
+                    }
+                },
+                .None => "",
+            }
+            if !home_trim.is_empty() && home_trim != "/" {
+                if get_bound_str_var(vm, "default-directory") is .Some(live_dd) {
+                    if abbreviate_home_str(live_dd, home_trim) is .Some(abbr) {
+                        if alloc_lisp_str_auto(mut vm, abbr) is .Some(ab_v) {
+                            bind_special_var(mut vm, "default-directory", ab_v)
+                            if runtime.obarray.intern_soft_str(vm, "default-directory") is .Some(dd_sym) {
+                                if runtime.symbol.sym_id_of(dd_sym) is .Some(dd_id) {
+                                    let _ = vm.host[0].buffers.set_var(dd_id, ab_v)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if vm.host[0].buffers.get_buffer("*scratch*") is .Some(scratch_id) {
+                let prev_buf = vm.host[0].buffers.current_buffer()
+                if !home_trim.is_empty() && home_trim != "/" && prev_buf != scratch_id {
+                    if runtime.obarray.intern_soft_str(vm, "default-directory") is .Some(dd_sym) {
+                        if runtime.symbol.sym_id_of(dd_sym) is .Some(dd_id) {
+                            if vm.host[0].buffers.buffer_local_value(dd_id, scratch_id) is .Some(sc_dd_v) {
+                                if runtime.value.is_str(sc_dd_v) {
+                                    let sci = runtime.value.as_idx(sc_dd_v)
+                                    if sci < vm.strings.len() && vm.strings[sci].alive {
+                                        let sc_dd_s = bytes_to_str_lossy(vm.str_bytes_view(sci))
+                                        if abbreviate_home_str(sc_dd_s, home_trim) is .Some(sc_abbr) {
+                                            if alloc_lisp_str_auto(mut vm, sc_abbr) is .Some(sc_ab_v) {
+                                                if vm.host[0].buffers.set_buffer(scratch_id) is .Ok(_) {
+                                                    let _ = vm.host[0].buffers.setq_local(dd_id, sc_ab_v)
+                                                    let _ = vm.host[0].buffers.set_buffer(prev_buf)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if runtime.obarray.intern_soft_str(vm, "trusted-content") is .Some(tc_sym) {
+                    if runtime.symbol.sym_id_of(tc_sym) is .Some(tc_id) {
+                        if !vm.host[0].buffers.local_variable_p(tc_id, scratch_id) {
+                            if runtime.obarray.intern_str(mut vm, ":all") is .Ok(all_kw) {
+                                let tci = tc_id.to_u64()
+                                if tci < vm.syms.len() {
+                                    let def_val = if (vm.syms[tci].flags & runtime.symbol.SYM_BOUND) != 0 {
+                                        vm.syms[tci].val
+                                    } else {
+                                        runtime.value.V_NIL
+                                    }
+                                    if vm.host[0].buffers.default_value(tc_id) is .None {
+                                        vm.host[0].buffers.setq_default(tc_id, def_val)
+                                    }
+                                    if vm.host[0].buffers.set_buffer(scratch_id) is .Ok(_) {
+                                        if vm.host[0].buffers.make_local_variable(tc_id, def_val) is .Ok(_)
+                                            && vm.host[0].buffers.setq_local(tc_id, all_kw) is .Ok(_)
+                                        {
+                                            vm.syms[tci].flags = vm.syms[tci].flags | runtime.symbol.SYM_LOCALIZED
+                                            if prev_buf == scratch_id {
+                                                vm.syms[tci].val = all_kw
+                                                vm.syms[tci].flags = vm.syms[tci].flags | runtime.symbol.SYM_BOUND
+                                            }
+                                        }
+                                        if prev_buf != scratch_id {
+                                            let _ = vm.host[0].buffers.set_buffer(prev_buf)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if runtime.obarray.intern_soft_str(vm, "current-time") is .Some(ct_sym2) {
+                let ct_empty2: [u64; 0] = []
+                if runtime.eval.funcall(mut vm, ct_sym2, ct_empty2) is .Ok(ct_v2) {
+                    bind_special_var(mut vm, "after-init-time", ct_v2)
+                }
+            }
+        } else {
+            let post_init_expr: [u8] = b"(progn (let* ((bm-root (if (and (boundp 'invocation-directory) (stringp invocation-directory)) (expand-file-name \"../../\" invocation-directory) default-directory)) (etc-with-doc (expand-file-name \"artifacts/oracle/install/share/emacs/32.0.50/etc/\" bm-root)) (env-data (getenv \"EMACSDATA\")) (env-doc (getenv \"EMACSDOC\"))) (when (and (boundp 'data-directory) (stringp data-directory) (not (file-name-absolute-p data-directory))) (setq data-directory (cond ((and env-data (file-directory-p env-data)) (file-name-as-directory env-data)) ((file-exists-p (expand-file-name \"DOC\" etc-with-doc)) etc-with-doc) (t (file-name-as-directory (expand-file-name data-directory bm-root)))))) (when (and (boundp 'doc-directory) (stringp doc-directory) (not (file-name-absolute-p doc-directory))) (setq doc-directory (cond ((and env-doc (file-directory-p env-doc)) (file-name-as-directory env-doc)) ((file-exists-p (expand-file-name \"DOC\" etc-with-doc)) etc-with-doc) (t data-directory)))) (when (and (boundp 'source-directory) (stringp source-directory) (not (file-name-absolute-p source-directory))) (setq source-directory (file-name-as-directory (expand-file-name source-directory bm-root)))) (when (and (boundp 'configure-info-directory) (stringp configure-info-directory) (not (file-name-absolute-p configure-info-directory))) (setq configure-info-directory (expand-file-name configure-info-directory bm-root))) (when (and (boundp 'charset-map-path) (null charset-map-path) (boundp 'data-directory) (stringp data-directory)) (setq charset-map-path (list (expand-file-name \"charsets\" data-directory))))) (when (and (boundp 'coding-system-alist) (fboundp 'coding-system-list)) (dolist (cs (coding-system-list)) (let ((nm (symbol-name cs))) (unless (assoc nm coding-system-alist) (push (list nm) coding-system-alist))))) (when (fboundp 'prefer-coding-system) (prefer-coding-system 'utf-8)) (unless (and (boundp 'locale-coding-system) locale-coding-system) (setq locale-coding-system 'utf-8)) (unless (and (boundp 'overlay-arrow-string) overlay-arrow-string) (setq overlay-arrow-string \"=>\")) (setq-default buffer-file-coding-system 'utf-8-unix) (when (and (boundp 'default-directory) (stringp default-directory) (fboundp 'abbreviate-file-name)) (setq default-directory (abbreviate-file-name default-directory))) (let ((sb (get-buffer \"*scratch*\"))) (when sb (with-current-buffer sb (when (fboundp 'abbreviate-file-name) (setq default-directory (abbreviate-file-name default-directory))) (unless (local-variable-p 'trusted-content) (setq-local trusted-content :all))))) (setq after-init-time (current-time)))"
+            let _ = eval_one_expr(mut vm, post_init_expr)?
+        }
+        // 1:1 GNU Emacs `startup.el:1718`: `after-init-hook` runs in ALL non-batch sessions
+        // (including `-Q`), enabling `global-font-lock-mode` and delayed standard minor modes!
+        if !opts.batch {
+            if eval_one_expr(mut vm, b"(run-hooks 'after-init-hook 'delayed-warnings-hook)")? is .Some(code) {
+                return code
+            }
+            flush_stdio(mut vm)?
+        }
+    }
+
+    if opts.dump_out is .None {
+        bind_special_var(mut vm, "dump-mode", runtime.value.V_NIL)
+        let need_term_frame = true
+        if runtime.obarray.intern_soft_str(vm, "terminal-frame") is .Some(tf_sym) {
+            if runtime.obarray.symbol_value(vm, tf_sym) is .Ok(tf_v) {
+                if tf_v != runtime.value.V_NIL { need_term_frame = false }
+            }
+        }
+        if need_term_frame {
+            if runtime.obarray.intern_soft_str(vm, "selected-frame") is .Some(sf_sym) {
+                let sf_empty: [u64; 0] = []
+                if runtime.eval.funcall(mut vm, sf_sym, sf_empty) is .Ok(sf_v) {
+                    bind_special_var(mut vm, "terminal-frame", sf_v)
+                }
+            }
+        }
+    }
+
+    let args_left_val = match make_lisp_str_list(mut vm, opts.args_left) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(format_heap_err(e))
+            return 255
+        },
+    }
+    bind_special_var(mut vm, "command-line-args-left", args_left_val)
+    bind_special_var(mut vm, "argv", args_left_val)
+
+    let splice_cell: u64 = runtime.value.V_NIL
+
+    for action in opts.actions {
+        match action {
+            .AddLoadPath { dir, rest_start } => {
+                let _ = set_args_left_slice(mut vm, raw_args, rest_start)
+                match add_load_path(mut vm, dir, mut splice_cell) {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        flush_stdio(mut vm)?
+                        std.sys.Stdio.eprintln(format_heap_err(e))
+                        return 255
+                    },
+                }
+            },
+            .EvalExpr { expr, rest_start } => {
+                if set_args_left_slice(mut vm, raw_args, rest_start) is .Err(e) {
+                    flush_stdio(mut vm)?
+                    std.sys.Stdio.eprintln(format_heap_err(e))
+                    return 255
+                }
+                let bs: [u8] = expr
+                if eval_one_expr(mut vm, bs)? is .Some(code) {
+                    return code
+                }
+                flush_stdio(mut vm)?
+            },
+            .LoadFile { file, rest_start } => {
+                if set_args_left_slice(mut vm, raw_args, rest_start) is .Err(e) {
+                    flush_stdio(mut vm)?
+                    std.sys.Stdio.eprintln(format_heap_err(e))
+                    return 255
+                }
+                // 1:1 GNU Emacs 32: search `load-path` FIRST (so `-L dir -l sub/mod.el` works!)
+                let lctrl = dispatch_load(mut vm, file)
+                let used_path = file
+                // Fallback to direct CWD-relative path `./file` only if not found on `load-path` and local file exists
+                let need_rel = match lctrl {
+                    .Signal { sym, .. } => sym == runtime.symbol.SYM_FILE_MISSING
+                        && !file.starts_with("/")
+                        && !file.starts_with("./")
+                        && !file.starts_with("../"),
+                    _ => false,
+                }
+                if need_rel {
+                    let rel = "./${file}"
+                    if stat_is_file(rel) || (!file.ends_with(".el") && stat_is_file("${rel}.el")) {
+                        used_path = rel
+                        lctrl = dispatch_load(mut vm, used_path)
+                    }
+                }
+                if handle_control(mut vm, lctrl)? is .Some(code) {
+                    return code
+                }
+                flush_stdio(mut vm)?
+            },
+            .Funcall { name, rest_start } => {
+                if set_args_left_slice(mut vm, raw_args, rest_start) is .Err(e) {
+                    flush_stdio(mut vm)?
+                    std.sys.Stdio.eprintln(format_heap_err(e))
+                    return 255
+                }
+                let use_native_batch_bc = false
+                if name == "batch-byte-compile" {
+                    let bc_loaded = false
+                    if runtime.obarray.intern_soft_str(vm, "bytecomp") is .Some(bc_sym) {
+                        if runtime.obarray.intern_soft_str(vm, "features") is .Some(feat_sym) {
+                            if runtime.obarray.symbol_value(vm, feat_sym) is .Ok(flist) {
+                                let fc = flist
+                                let fsteps: u64 = 0
+                                while runtime.value.is_cons(fc) && fsteps < 4096 {
+                                    if vm.car_fast(fc) == bc_sym {
+                                        bc_loaded = true
+                                        break
+                                    }
+                                    fc = vm.cdr_fast(fc)
+                                    fsteps += 1
+                                }
+                            }
+                        }
+                    }
+                    let custom_dest = false
+                    if runtime.obarray.intern_soft_str(vm, "byte-compile-dest-file-function") is .Some(df_sym) {
+                        if runtime.obarray.symbol_value(vm, df_sym) is .Ok(dfv) {
+                            if dfv != runtime.value.V_NIL { custom_dest = true }
+                        }
+                    }
+                    use_native_batch_bc = !bc_loaded && !custom_dest
+                }
+                if use_native_batch_bc {
+                    // 1:1 GNU Emacs 32 `bytecomp.el:5753`: require `--batch` (`noninteractive` non-nil).
+                    let is_noninteractive = match runtime.obarray.intern_soft_str(vm, "noninteractive") {
+                        .Some(ns) => match runtime.obarray.symbol_value(vm, ns) {
+                            .Ok(nv) => nv != runtime.value.V_NIL,
+                            .Err(_) => opts.batch,
+                        },
+                        .None => opts.batch,
+                    }
+                    if !is_noninteractive {
+                        flush_stdio(mut vm)?
+                        std.sys.Stdio.eprintln("`batch-byte-compile' is to be used only with -batch")
+                        return 255
+                    }
+                    // 1:1 GNU Emacs 32 `batch-byte-compile`: consume `command-line-args-left`,
+                    // strip only the first `--` option separator, compile files/dirs, and exit 0/1.
+                    let paths: Vec<str> = Vec.with_capacity(raw_args.len())
+                    let saw_dashdash = false
+                    if runtime.obarray.intern_soft_str(vm, "command-line-args-left") is .Some(al_sym) {
+                        if runtime.obarray.symbol_value(vm, al_sym) is .Ok(cur_val) {
+                            let cur = cur_val
+                            let steps: u64 = 0
+                            while runtime.value.is_cons(cur) && steps < 65536 {
+                                let car_v = vm.car_fast(cur)
+                                if runtime.value.is_str(car_v) {
+                                    let si = runtime.value.as_idx(car_v)
+                                    if si < vm.strings.len() && vm.strings[si].alive {
+                                        let s = bytes_to_str_lossy(vm.str_bytes_view(si))
+                                        if !saw_dashdash && s == "--" {
+                                            saw_dashdash = true
+                                        } else {
+                                            paths.push(s)
+                                        }
+                                    }
+                                }
+                                cur = vm.cdr_fast(cur)
+                                steps += 1
+                            }
+                        }
+                    }
+                    bind_special_var(mut vm, "command-line-args-left", runtime.value.V_NIL)
+                    vm.ensure_sym_names_materialized()
+                    let bres = compiler.diag.batch_byte_compile(mut vm, paths.view_of(), true)
+                    flush_stdio(mut vm)?
+                    return bres.exit_code
+                }
+                let sym = match runtime.obarray.intern_str(mut vm, name) {
+                    .Ok(s) => s,
+                    .Err(e) => {
+                        flush_stdio(mut vm)?
+                        std.sys.Stdio.eprintln(format_heap_err(e))
+                        return 255
+                    },
+                }
+                let empty_args: Vec<u64> = []
+                let ctrl = runtime.eval.funcall(mut vm, sym, empty_args)
+                if handle_control(mut vm, ctrl)? is .Some(code) {
+                    return code
+                }
+                flush_stdio(mut vm)?
+            },
+        }
+    }
+
+    flush_stdio(mut vm)?
+
+    // Daemon server mode (`--daemon[=NAME]`, `--bg-daemon[=NAME]`, `--fg-daemon[=NAME]`)
+    if opts.daemon_mode is .Some(dname) {
+        return cli.daemon.run_daemon(mut vm, dname, opts.daemon_fg)?
+    }
+
+    // Live interactive native Linux PGTK GUI (`bloodmacs [file]`, without `-nw` and without `--batch`)
+    // Frame was already initialized before `init.el`; now finish `startup.el` (`command-line-1`,
+    // `emacs-startup-hook`, `frame-notice-user-settings`, `window-setup-hook`) and run the loop!
+    if gui_win_id is .Some(gwid) {
+        if loaded_from_dump {
+            if !opts.no_init {
+                if run_command_line_1_nw(mut vm)? is .Some(code) { return code }
+                flush_stdio(mut vm)?
+            }
+            let inhibit_sh_gui = match runtime.obarray.intern_soft_str(vm, "inhibit-startup-hooks") {
+                .Some(ish_s) => match runtime.obarray.symbol_value(vm, ish_s) {
+                    .Ok(v) => v != runtime.value.V_NIL,
+                    .Err(_) => false,
+                },
+                .None => false,
+            }
+            if !inhibit_sh_gui {
+                if runtime.obarray.intern_soft_str(vm, "run-hooks") is .Some(rh_sym) {
+                    if runtime.obarray.intern_str(mut vm, "emacs-startup-hook") is .Ok(esh_sym) {
+                        let hargs1: [u64; 1] = [esh_sym]
+                        let hctrl1 = runtime.eval.funcall(mut vm, rh_sym, hargs1)
+                        if handle_control(mut vm, hctrl1)? is .Some(code) { return code }
+                        flush_stdio(mut vm)?
+                    }
+                    let _ = eval_one_expr(mut vm, b"(when (fboundp 'frame-notice-user-settings) (ignore-errors (frame-notice-user-settings)))")?
+                    if runtime.obarray.intern_str(mut vm, "window-setup-hook") is .Ok(wsh_sym) {
+                        let hargs2: [u64; 1] = [wsh_sym]
+                        let hctrl2 = runtime.eval.funcall(mut vm, rh_sym, hargs2)
+                        if handle_control(mut vm, hctrl2)? is .Some(code) { return code }
+                        flush_stdio(mut vm)?
+                    }
+                }
+            }
+        }
+        return cli.gui_loop.run_gui_loop(mut vm, opts, raw_args, gwid, init_warn_for_tty)
+    }
+
+    // Live interactive TTY command-loop driven by `Vm` (`bloodmacs -nw [file]`, or headless fallback)
+    // Sizes the initial frame and runs `tty-run-terminal-initialization` BEFORE firing
+    // `emacs-startup-hook` + `window-setup-hook` (1:1 GNU Emacs `startup.el:command-line`).
+    if (opts.no_window_system || gui_fell_back) && !opts.batch && opts.dump_out is .None {
+        core.host.ensure_host(mut vm)
+        bind_special_var(mut vm, "noninteractive", runtime.value.V_NIL)
+        bind_special_var(mut vm, "inhibit-interaction", runtime.value.V_NIL)
+        bind_special_var(mut vm, "window-system", runtime.value.V_NIL)
+        let (nw_cols, nw_rows) = cli.nw_loop.query_tty_size()
+        vm.host[0].frame.resize(nw_cols, nw_rows)
+        if loaded_from_dump {
+            if !tty_term_inited {
+                init_tty_input_and_terminal(mut vm)?
+            }
+            if !opts.no_init {
+                if run_command_line_1_nw(mut vm)? is .Some(code) { return code }
+                flush_stdio(mut vm)?
+            }
+            let inhibit_sh = match runtime.obarray.intern_soft_str(vm, "inhibit-startup-hooks") {
+                .Some(ish_s) => match runtime.obarray.symbol_value(vm, ish_s) {
+                    .Ok(v) => v != runtime.value.V_NIL,
+                    .Err(_) => false,
+                },
+                .None => false,
+            }
+            if !inhibit_sh {
+                if runtime.obarray.intern_soft_str(vm, "run-hooks") is .Some(rh_sym) {
+                    if runtime.obarray.intern_str(mut vm, "emacs-startup-hook") is .Ok(esh_sym) {
+                        let hargs1: [u64; 1] = [esh_sym]
+                        let hctrl1 = runtime.eval.funcall(mut vm, rh_sym, hargs1)
+                        if handle_control(mut vm, hctrl1)? is .Some(code) { return code }
+                        flush_stdio(mut vm)?
+                    }
+                    let _ = eval_one_expr(mut vm, b"(when (fboundp 'frame-notice-user-settings) (ignore-errors (frame-notice-user-settings)))")?
+                    if run_window_setup_hook_nw(mut vm, rh_sym)? is .Some(code) { return code }
+                    flush_stdio(mut vm)?
+                }
+            }
+        }
+        return cli.nw_loop.run_nw(mut vm, opts, raw_args, init_warn_for_tty)
+    }
+
+    if opts.dump_out is .Some(outp) {
+        // Bake static coding-system / utf-8 post-init into full `loadup.el` dumps
+        // WITHOUT touching `*scratch*` `trusted-content` (global default stays `nil`),
+        // `default-directory`, or `after-init-time`.
+        let bake_expr: [u8] = b"(when (and (boundp 'coding-system-alist) (fboundp 'coding-system-list) (not (and (boundp 'bloodmacs--dump-post-inited) bloodmacs--dump-post-inited))) (dolist (cs (coding-system-list)) (let ((nm (symbol-name cs))) (unless (assoc nm coding-system-alist) (push (list nm) coding-system-alist)))) (when (fboundp 'prefer-coding-system) (prefer-coding-system 'utf-8)) (unless (and (boundp 'locale-coding-system) locale-coding-system) (setq locale-coding-system 'utf-8)) (unless (and (boundp 'overlay-arrow-string) overlay-arrow-string) (setq overlay-arrow-string \"=>\")) (setq-default buffer-file-coding-system 'utf-8-unix) (setq bloodmacs--dump-post-inited t))"
+        let _ = eval_one_expr(mut vm, bake_expr)?
+        if !write_vm_dump_with_aot(mut vm, outp) {
+            return 1
+        }
+        return 0
+    } else if !vm.host.is_empty() && !vm.host[0].pending_dump_path.is_empty() {
+        let outp = vm.host[0].pending_dump_path.clone()
+        vm.host[0].pending_dump_path = ""
+        if !write_vm_dump_with_aot(mut vm, outp) {
+            return 1
+        }
+        return 0
+    }
+    // 1:1 GNU Emacs `startup.el:command-line` + `emacs.c:Fkill_emacs`: when exiting normally
+    // from batch mode with a non-nil `kill-emacs-hook`, run `(kill-emacs 0)` before `_exit(0)`
+    // so batch packages (`straight`, `savehist`, etc.) persist state identically to GNU Emacs 32.
+    if opts.batch {
+        if runtime.obarray.intern_soft_str(vm, "kill-emacs-hook") is .Some(keh_sym) {
+            if runtime.obarray.symbol_value(vm, keh_sym) is .Ok(keh_v) {
+                if keh_v != runtime.value.V_NIL {
+                    if runtime.obarray.intern_soft_str(vm, "kill-emacs") is .Some(ke_sym) {
+                        let ke_args: [u64; 1] = [runtime.value.mk_fix(0)]
+                        let ke_ctrl = runtime.eval.funcall(mut vm, ke_sym, ke_args)
+                        flush_stdio(mut vm)?
+                        if ke_ctrl is .Exit(code) {
+                            if std.sys.Env.var("LLVM_PROFILE_FILE") is .None {
+                                std.os.exit(code)
+                            }
+                            return code
+                        }
+                    }
+                }
+            }
+        }
+    }
+    runtime.bytecode.aot_flush_session_cache(vm)
+    // 1:1 GNU Emacs `emacs.c:Fkill_emacs`: exit directly via `_exit(0)` (skips pointless
+    // 100k-object `Vm` teardown right before OS address-space reclamation), EXCEPT when
+    // `LLVM_PROFILE_FILE` is set during PGO training so LLVM's `atexit` flushes `.profraw`!
+    if std.sys.Env.var("LLVM_PROFILE_FILE") is .None {
+        std.os.exit(0u8)
+    }
+    0
+}

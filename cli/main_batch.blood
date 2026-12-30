@@ -1,0 +1,490 @@
+namespace cli
+
+priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge, std.os.Libc } fails { std.sys.IoError } {
+    let raw_args = std.os.args()
+    if is_invoked_as_emacsclient() {
+        let rc = cli.daemon.run_emacsclient(raw_args)
+        return if rc == 0 { 0u8 } else { 1u8 }
+    }
+    if !raw_args.is_empty() && raw_args[0] == "--emacsclient" {
+        let sub: Vec<str> = Vec.with_capacity(raw_args.len() - 1)
+        for j in 1..raw_args.len() {
+            sub.push(raw_args[j].clone())
+        }
+        let rc = cli.daemon.run_emacsclient(sub.view_of())
+        return if rc == 0 { 0u8 } else { 1u8 }
+    }
+    let opts = match cli.args.parse_args(raw_args) {
+        .Ok(o) => o,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 255
+        },
+    }
+
+    if opts.show_version {
+        std.sys.Stdio.write_out(VERSION_TEXT)?
+        return 0
+    }
+    if opts.show_help {
+        std.sys.Stdio.write_out(HELP_TEXT)?
+        return 0
+    }
+
+    // Apply natural OS resource ceilings (RLIMIT_AS & batch RLIMIT_CPU) so runaway
+    // Elisp or allocation bugs can never exhaust host RAM or spin CPU indefinitely.
+    // Overridable via `BLOODMACS_MAX_MEM_MIB` (default 2048 MiB, 0 = off) and
+    // `BLOODMACS_MAX_CPU_SEC` (default 300s in `--batch`, 0 = off in interactive mode).
+    let max_mem_mib: i64 = match std.sys.Env.var("BLOODMACS_MAX_MEM_MIB") {
+        .Some(v) => parse_nonneg_env_i64(v, 2048),
+        .None => 2048,
+    }
+    let default_cpu: i64 = if opts.batch { 300 } else { 0 }
+    let max_cpu_sec: i64 = match std.sys.Env.var("BLOODMACS_MAX_CPU_SEC") {
+        .Some(v) => parse_nonneg_env_i64(v, default_cpu),
+        .None => default_cpu,
+    }
+    let _ = abi.bridge.AbiBridge.apply_resource_limits(max_mem_mib, max_cpu_sec)
+
+    // Load verified `.bdmp` image: explicit `--dump-file` (exit 1 on error),
+    // or auto-discovered `<exe>.bdmp` (skipped when `--dump-out` or `BLOODMACS_NO_DUMP=1`;
+    // if `<exe>.bdmp` exists on disk and is corrupt/truncated, fail cleanly with exit 1!).
+    let loaded_from_dump = false
+    let loaded_dump_path: str = ""
+    let dump_load_secs: f64 = 0.0
+    let (vm, dump_aot_bytes) = match opts.dump_file {
+        .Some(dp) => {
+            let t0 = std.perf.now_ns()
+            match bootstrap.dump.read_dump_file_with_aot(dp) {
+                .Ok(pair) => {
+                    dump_load_secs = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
+                    loaded_from_dump = true
+                    loaded_dump_path = dp.clone()
+                    pair
+                },
+                .Err(err_msg) => {
+                    std.sys.Stdio.eprintln("bloodmacs: could not load dump file \"${dp}\": ${err_msg}")
+                    return 1
+                },
+            }
+        },
+        .None => {
+            let skip_auto = (opts.dump_out is .Some(_))
+                || match std.sys.Env.var("BLOODMACS_NO_DUMP") {
+                    .Some(v) => !v.is_empty() && v != "0",
+                    .None => false,
+                }
+            let auto_path: str = ""
+            let auto_loaded: Option<(runtime.gc.Vm, Vec<u8>)> = if !skip_auto {
+                let exe_path = match try std.sys.Fs.read_link("/proc/self/exe") {
+                    .Ok(p) => p,
+                    .Err(_) => "",
+                }
+                let bdmp_path = if !exe_path.is_empty() { "${exe_path}.bdmp" } else { "" }
+                if !bdmp_path.is_empty() && stat_is_file(bdmp_path) {
+                    auto_path = bdmp_path.clone()
+                    let t0 = std.perf.now_ns()
+                    match bootstrap.dump.read_dump_file_with_aot(bdmp_path) {
+                        .Ok(pair) => {
+                            dump_load_secs = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
+                            .Some(pair)
+                        },
+                        .Err(err_msg) => {
+                            std.sys.Stdio.eprintln("bloodmacs: could not load dump file \"${bdmp_path}\": ${err_msg}")
+                            return 1
+                        },
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            match move auto_loaded {
+                .Some(pair) => {
+                    loaded_from_dump = true
+                    loaded_dump_path = auto_path.clone()
+                    pair
+                },
+                .None => {
+                    let empty_aot: Vec<u8> = Vec.new()
+                    (runtime.gc.Vm.new(16777216), empty_aot)
+                },
+            }
+        },
+    }
+
+    // Initialize runtime stdio, core string vars, `noninteractive`, `default-directory`,
+    // `temporary-file-directory`, `user-emacs-directory`, and `command-line-args`!
+    vm.capture_stdio = true
+    if std.sys.Env.var("BLOODMACS_SAVE_AOT_CACHE") is .Some(sv) && sv == "1" {
+        vm.aot_save_state = 1i8
+    }
+    if loaded_from_dump {
+        core.host.sync_host_after_dump_load(mut vm, loaded_dump_path, dump_load_secs)
+        core.host_os.run_after_pdump_load_hook(mut vm)
+        if !dump_aot_bytes.is_empty() {
+            vm.pending_aot_bytes = move dump_aot_bytes
+        }
+    } else {
+        core.host.init_session_vars(mut vm)
+    }
+    core.host_ui_treesit_dbus.init_session_vars(mut vm)
+    if opts.module_assertions {
+        core.host.enable_module_assertions(mut vm)
+    }
+    if opts.no_comp_spawn {
+        bind_special_var(mut vm, "comp-no-spawn", runtime.value.V_T)
+    }
+    bind_special_var(mut vm, "init-file-debug", if opts.debug_init { runtime.value.V_T } else { runtime.value.V_NIL })
+    bind_special_var(mut vm, "noninteractive", if opts.batch { runtime.value.V_T } else { runtime.value.V_NIL })
+    // 1:1 GNU Emacs 32: `default-directory` is initialized to CWD with trailing `/`
+    let cwd_raw = try { std.sys.Fs.read_link("/proc/self/cwd")? } catch { std.sys.IoError { .. } => "." }
+    let cwd_dir = if cwd_raw.ends_with("/") { cwd_raw } else { "${cwd_raw}/" }
+    let cwd_bs: [u8] = cwd_dir
+    let cwd_mb = false
+    for ci in 0..cwd_bs.len() {
+        if cwd_bs[ci] >= 128 { cwd_mb = true; break }
+    }
+    if vm.alloc_bytes(cwd_bs, cwd_mb) is .Ok(cwd_v) {
+        bind_special_var(mut vm, "default-directory", cwd_v)
+    }
+    init_per_buffer_c_vars(mut vm)
+    let tmp_raw = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tmp_dir = if tmp_raw.ends_with("/") { tmp_raw } else { "${tmp_raw}/" }
+    let tmp_bs: [u8] = tmp_dir
+    if vm.alloc_bytes(tmp_bs, true) is .Ok(tmp_v) {
+        bind_special_var(mut vm, "temporary-file-directory", tmp_v)
+    }
+    let ued = resolve_user_emacs_dir(opts.init_directory)
+    let ued_bs: [u8] = ued
+    if vm.alloc_bytes(ued_bs, true) is .Ok(ued_v) {
+        bind_special_var(mut vm, "user-emacs-directory", ued_v)
+    }
+    // Persistent `.eln` cache in `$XDG_CACHE_HOME/bloodmacs/eln/` (or `$HOME/.cache/bloodmacs/eln/`)
+    // instead of ephemeral `/tmp/bloodmacs-eln-cache/` so compiled `.eln` files persist across reboots!
+    let eln_dir_opt: Option<str> = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(xdg) => if !xdg.is_empty() { .Some("${ensure_trailing_slash(xdg)}bloodmacs/eln/") } else { .None },
+        .None => match std.sys.Env.var("HOME") {
+            .Some(hm) => if !hm.is_empty() { .Some("${ensure_trailing_slash(hm)}.cache/bloodmacs/eln/") } else { .None },
+            .None => .None,
+        },
+    }
+    if eln_dir_opt is .Some(eln_dir) {
+        let ed_bs: [u8] = eln_dir
+        if vm.alloc_bytes(ed_bs, true) is .Ok(ed_v) {
+            if vm.alloc_cons(ed_v, runtime.value.V_NIL) is .Ok(ed_lp) {
+                bind_special_var(mut vm, "native-comp-eln-load-path", ed_lp)
+            }
+        }
+    }
+    if make_command_line_args(mut vm, raw_args) is .Ok(cla_v) {
+        bind_special_var(mut vm, "command-line-args", cla_v)
+    }
+    // Ensure live global `obarray` record `#s(obarray t)` and `" *Minibuf-0*"` attached to
+    // `(minibuffer-window)` (1:1 GNU Emacs 32.0.50, even when restoring from a `.bdmp` dump).
+    if runtime.obarray.intern_soft_str(vm, "obarray") is .Some(ob_s) {
+        let cur_ob = match runtime.obarray.symbol_value(vm, ob_s) {
+            .Ok(v) => v,
+            .Err(_) => runtime.value.V_NIL,
+        }
+        if cur_ob == runtime.value.V_NIL {
+            let gob = core.host.make_global_obarray_val(mut vm)
+            bind_special_var(mut vm, "obarray", gob)
+        }
+    }
+    core.host.ensure_host(mut vm)
+    let mb_win_id = vm.host[0].frame.windows.minibuf_id
+    let mb0_id = vm.host[0].buffers.get_buffer_create(" *Minibuf-0*")
+    vm.host[0].frame.windows.set_window_buffer(mb_win_id, mb0_id)
+    // Hydrate `invocation-name`, `invocation-directory`, `user-login-name`, `user-real-login-name`,
+    // `user-full-name`, and `system-name` from host OS at runtime (1:1 GNU Emacs `emacs.c` / `editfns.c`).
+    match try std.sys.Fs.read_link("/proc/self/exe") {
+        .Ok(exe_full) => {
+            let ebs: [u8] = exe_full
+            let last_sl: u64 = 0
+            let has_sl = false
+            for ei in 0..ebs.len() {
+                if ebs[ei] == '/' {
+                    last_sl = ei
+                    has_sl = true
+                }
+            }
+            if has_sl {
+                let inv_dir_v: view str = exe_full[0..last_sl + 1]
+                let inv_nm_v: view str = exe_full[last_sl + 1..ebs.len()]
+                let inv_dir_bs: [u8] = inv_dir_v
+                let inv_nm_bs: [u8] = inv_nm_v
+                if vm.alloc_bytes(inv_dir_bs, false) is .Ok(idv) {
+                    bind_special_var(mut vm, "invocation-directory", idv)
+                }
+                if !inv_nm_v.is_empty() {
+                    if vm.alloc_bytes(inv_nm_bs, false) is .Ok(inv) {
+                        bind_special_var(mut vm, "invocation-name", inv)
+                    }
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    let login_nm = std.sys.Env.var("LOGNAME") ?? (std.sys.Env.var("USER") ?? "user")
+    let full_nm: str = ""
+    let pw_opt: Option<str> = try std.sys.Fs.read_text("/etc/passwd")
+    if pw_opt is .Some(pw_txt) {
+        let pbs: [u8] = pw_txt
+        let pn = pbs.len()
+        let lbs_nm: [u8] = login_nm
+        let ln = lbs_nm.len()
+        let ls: u64 = 0
+        while ls < pn {
+            let le = std.bytes.find_byte(pbs, ls, pn, '\n')
+            if le - ls > ln && pbs[ls + ln] == ':' {
+                let matched = true
+                for mi in 0..ln {
+                    if pbs[ls + mi] != lbs_nm[mi] { matched = false; break }
+                }
+                if matched {
+                    let ccnt: u32 = 0
+                    let g_start: u64 = 0
+                    let g_end: u64 = 0
+                    for bi in ls..le {
+                        if pbs[bi] == ':' {
+                            ccnt += 1
+                            if ccnt == 4 { g_start = bi + 1 }
+                            if ccnt == 5 { g_end = bi; break }
+                        }
+                    }
+                    if g_start > 0 && g_end >= g_start {
+                        let comma = std.bytes.find_byte(pbs, g_start, g_end, ',')
+                        let cut = if comma < g_end { comma } else { g_end }
+                        let gv: view str = pw_txt[g_start..cut]
+                        full_nm = gv.to_owned()
+                    }
+                    break
+                }
+            }
+            ls = if le < pn { le + 1 } else { pn }
+        }
+    }
+    core.host.ensure_host(mut vm)
+    vm.host[0].user_name = login_nm.clone()
+    let lnm_bs: [u8] = login_nm
+    if vm.alloc_bytes(lnm_bs, false) is .Ok(ulv) {
+        bind_special_var(mut vm, "user-login-name", ulv)
+        bind_special_var(mut vm, "user-real-login-name", ulv)
+    }
+    let fnm_bs: [u8] = full_nm
+    let fnm_mb = false
+    for fi in 0..fnm_bs.len() {
+        if fnm_bs[fi] >= 128 { fnm_mb = true; break }
+    }
+    if vm.alloc_bytes(fnm_bs, fnm_mb) is .Ok(ufv) {
+        bind_special_var(mut vm, "user-full-name", ufv)
+    }
+    let hr_opt: Option<str> = try std.sys.Fs.read_text("/proc/sys/kernel/hostname")
+    if hr_opt is .Some(hraw) {
+        let htrim = hraw.trim()
+        if !htrim.is_empty() {
+            vm.host[0].host_name = htrim.clone()
+            let hbs: [u8] = htrim
+            if vm.alloc_bytes(hbs, false) is .Ok(hsv) {
+                bind_special_var(mut vm, "system-name", hsv)
+            }
+        }
+    }
+    // Hydrate `process-environment` and `initial-environment` from host OS env (1:1 GNU Emacs 32)
+    let env_pairs = std.sys.Env.vars()
+    let env_strs: Vec<str> = Vec.with_capacity(env_pairs.len())
+    for ep in move env_pairs {
+        env_strs.push("${ep.0}=${ep.1}")
+    }
+    if make_lisp_str_list(mut vm, env_strs.view_of()) is .Ok(pe_v) {
+        bind_special_var(mut vm, "process-environment", pe_v)
+        bind_special_var(mut vm, "initial-environment", pe_v)
+    }
+    // Hydrate `exec-path` from `$PATH` + `exec-directory` (1:1 GNU Emacs `callproc.c:init_callproc`)
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        let parts = path_env.split(":")
+        let ep_dirs: Vec<str> = Vec.with_capacity(parts.len() + 1)
+        for pi in 0..parts.len() {
+            let seg = parts[pi]
+            if seg.is_empty() {
+                ep_dirs.push(".")
+            } else {
+                ep_dirs.push(seg.clone())
+            }
+        }
+        if make_lisp_str_list(mut vm, ep_dirs.view_of()) is .Ok(ep_v) {
+            bind_special_var(mut vm, "exec-path", ep_v)
+        }
+    }
+    // 1:1 GNU Emacs `startup.el:command-line`: initialize `custom-delayed-init-variables`
+    // (`global-font-lock-mode`, `auto-save-file-name-transforms`, `temporary-file-directory`,
+    // `user-emacs-directory`, etc.) ONLY in live sessions (NEVER during `--dump-out`, or
+    // `global-font-lock-mode = nil` would get permanently baked into `bloodmacs.bdmp`!).
+    if loaded_from_dump && opts.dump_out is .None {
+        let need_delayed = false
+        if runtime.obarray.intern_soft_str(vm, "custom-delayed-init-variables") is .Some(cdv_sym) {
+            if runtime.obarray.symbol_value(vm, cdv_sym) is .Ok(cdv_val) {
+                if runtime.value.is_cons(cdv_val) { need_delayed = true }
+            }
+        }
+        if need_delayed {
+            let delayed_expr: [u8] = b"(let ((user-emacs-directory-warning nil)) (when (fboundp 'custom-reevaluate-setting) (mapc #'custom-reevaluate-setting (reverse custom-delayed-init-variables))) (setq custom-delayed-init-variables t))"
+            let _ = eval_one_expr(mut vm, delayed_expr)?
+            // Re-apply explicit CLI `--init-directory` / `TMPDIR` overrides after delayed re-evaluation.
+            if std.sys.Env.var("TMPDIR") is .Some(_) {
+                if vm.alloc_bytes(tmp_bs, true) is .Ok(tmp_v2) {
+                    bind_special_var(mut vm, "temporary-file-directory", tmp_v2)
+                }
+            }
+            if opts.init_directory is .Some(_) {
+                if vm.alloc_bytes(ued_bs, true) is .Ok(ued_v2) {
+                    bind_special_var(mut vm, "user-emacs-directory", ued_v2)
+                }
+            }
+        } else {
+            bind_special_var(mut vm, "custom-delayed-init-variables", runtime.value.V_T)
+        }
+    }
+
+    // 1:1 GNU Emacs `startup.el:command-line`: record `before-init-time`, load `early-init.el`,
+    // initialize initial GUI frame (`frame-initialize`) OR TTY terminal, run `before-init-hook`,
+    // load `init.el`, set `after-init-time`, run `after-init-hook`.
+    if loaded_from_dump {
+        if runtime.obarray.intern_soft_str(vm, "current-time") is .Some(ct_sym) {
+            let ct_empty: [u64; 0] = []
+            if runtime.eval.funcall(mut vm, ct_sym, ct_empty) is .Ok(ct_v) {
+                bind_special_var(mut vm, "before-init-time", ct_v)
+            }
+        }
+    }
+    let init_warn_for_tty: Option<str> = .None
+    let tty_term_inited = false
+    let gui_win_id: Option<i32> = .None
+    let gui_fell_back = false
+    let early_raw_tty = false
+    defer {
+        if early_raw_tty {
+            abi.bridge.AbiBridge.tty_restore()
+        }
+    }
+    defer {
+        if gui_win_id is .Some(_) {
+            cli.gui_loop.shutdown_gui_session(mut vm)
+        }
+    }
+
+    // Load `early-init.el` BEFORE frame creation (1:1 GNU Emacs `startup.el:1572`)
+    if !opts.no_init && !opts.batch {
+        let early_p = "${ued}early-init.el"
+        if stat_is_file(early_p) {
+            let ep_bs: [u8] = early_p
+            if vm.alloc_bytes(ep_bs, true) is .Ok(ep_v) {
+                bind_special_var(mut vm, "early-init-file", ep_v)
+            }
+            let early_res = bootstrap.loadup.load_init_file_safe(mut vm, early_p, opts.debug_init)
+            flush_stdio(mut vm)?
+            for w in early_res.warnings {
+                if init_warn_for_tty is .None { init_warn_for_tty = .Some(w.clone()) }
+            }
+        }
+    }
+
+    // Initialize initial GUI frame (`window-system = 'pgtk`) BEFORE `before-init-hook` & `init.el`
+    // so Doom/init.el font setup, theme setup, and `(display-graphic-p)` see the real PGTK frame!
+    if !opts.no_window_system && !opts.batch && opts.dump_out is .None && opts.daemon_mode is .None {
+        if cli.gui_loop.init_gui_session(mut vm) is .Some(gwid) {
+            gui_win_id = .Some(gwid)
+        } else {
+            gui_fell_back = true
+        }
+    }
+
+    // For `-nw` (or headless fallback), enter raw termios BEFORE `init.el` so user keystrokes
+    // during startup never echo into the terminal emulator, and seed `input-decode-map` before `init.el`.
+    if (opts.no_window_system || gui_fell_back) && !opts.batch && opts.dump_out is .None && opts.daemon_mode is .None {
+        if abi.bridge.AbiBridge.tty_enter_raw(0i32) == 0 {
+            early_raw_tty = true
+        }
+        if loaded_from_dump {
+            core.host.ensure_host(mut vm)
+            bind_special_var(mut vm, "noninteractive", runtime.value.V_NIL)
+            bind_special_var(mut vm, "inhibit-interaction", runtime.value.V_NIL)
+            bind_special_var(mut vm, "window-system", runtime.value.V_NIL)
+            let (nw_cols0, nw_rows0) = cli.nw_loop.query_tty_size()
+            vm.host[0].frame.resize(nw_cols0, nw_rows0)
+            init_tty_input_and_terminal(mut vm)?
+            tty_term_inited = true
+        }
+    }
+
+    if !opts.no_init && !opts.batch {
+        if loaded_from_dump {
+            if eval_one_expr(mut vm, b"(run-hooks 'before-init-hook)")? is .Some(code) {
+                return code
+            }
+            flush_stdio(mut vm)?
+        }
+        // 1:1 GNU Emacs `startup.el:command-line`: invoke `startup--load-user-init-file`
+        // so both standard `init.el` and frameworks that advise `startup--load-user-init-file`
+        // (e.g. `:override` / `:around` advices installed during `early-init.el`) run natively!
+        let init_target_path: str = match opts.init_file {
+            .Some(ip) => ip.clone(),
+            .None => "${ued}init.el",
+        }
+        if loaded_from_dump {
+            let itp_bs: [u8] = init_target_path
+            if vm.alloc_bytes(itp_bs, true) is .Ok(itp_v) {
+                bind_special_var(mut vm, "bloodmacs--startup-init-file", itp_v)
+            }
+            let empty_u_bs: [u8] = b""
+            if vm.alloc_bytes(empty_u_bs, true) is .Ok(eu_v) {
+                bind_special_var(mut vm, "init-file-user", eu_v)
+            }
+            let call_init_expr: [u8] = b"(if (fboundp 'startup--load-user-init-file) (startup--load-user-init-file (lambda () bloodmacs--startup-init-file) nil nil) (when (file-exists-p bloodmacs--startup-init-file) (load bloodmacs--startup-init-file t t)))"
+            if eval_one_expr(mut vm, call_init_expr)? is .Some(code) {
+                return code
+            }
+            flush_stdio(mut vm)?
+        } else if stat_is_file(init_target_path) {
+            let ip_bs: [u8] = init_target_path
+            if vm.alloc_bytes(ip_bs, true) is .Ok(ip_v) {
+                bind_special_var(mut vm, "user-init-file", ip_v)
+            }
+            let init_res = bootstrap.loadup.load_init_file_safe(mut vm, init_target_path, opts.debug_init)
+            flush_stdio(mut vm)?
+            for w in init_res.warnings {
+                if init_warn_for_tty is .None {
+                    init_warn_for_tty = .Some(w.clone())
+                }
+            }
+        }
+    } else if !opts.no_init && opts.batch {
+        if opts.init_file is .Some(ip) {
+            if stat_is_file(ip) {
+                let ip_bs: [u8] = ip
+                if vm.alloc_bytes(ip_bs, true) is .Ok(ip_v) {
+                    bind_special_var(mut vm, "user-init-file", ip_v)
+                }
+                let init_res = bootstrap.loadup.load_init_file_safe(mut vm, ip, opts.debug_init)
+                flush_stdio(mut vm)?
+                for w in init_res.warnings {
+                    std.sys.Stdio.eprintln(w)
+                }
+            }
+        }
+    }
+
+    finish_cli_session(
+        mut vm,
+        opts,
+        raw_args,
+        cwd_dir,
+        loaded_from_dump,
+        gui_win_id,
+        gui_fell_back,
+        tty_term_inited,
+        init_warn_for_tty,
+    )?
+}
