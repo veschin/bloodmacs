@@ -228,14 +228,19 @@ priv fn extract_lisp_str(vm: runtime.gc.Vm, v: u64) -> Option<str> {
     if !runtime.value.is_str(v) { return .None }
     let i = runtime.value.as_idx(v)
     if i >= vm.strings.len() || !vm.strings[i].alive { return .None }
-    .Some(std.text.from_utf8_lossy(vm.strings[i].bytes.view_of()))
+    let bs = vm.str_bytes_view(i)
+    .Some(try {
+        std.text.from_utf8_slice(bs)?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(bs),
+    })
 }
 
 priv fn str_has_null_byte(vm: runtime.gc.Vm, v: u64) -> bool {
     if !runtime.value.is_str(v) { return false }
     let i = runtime.value.as_idx(v)
     if i >= vm.strings.len() || !vm.strings[i].alive { return false }
-    let bs = vm.strings[i].bytes.view_of()
+    let bs = vm.str_bytes_view(i)
     std.bytes.find_byte(bs, 0, bs.len(), 0u8) < bs.len()
 }
 
@@ -1196,12 +1201,30 @@ priv fn collect_load_suffixes(vm: runtime.gc.Vm, file_str: str, nosuffix: bool, 
     out
 }
 
+priv fn is_default_empty_rep_suffixes(vm: runtime.gc.Vm) -> bool {
+    let lfrs = get_var_val(vm, "load-file-rep-suffixes")
+    if lfrs == runtime.value.V_NIL { return true }
+    if !runtime.value.is_cons(lfrs) || vm.cdr_fast(lfrs) != runtime.value.V_NIL {
+        return false
+    }
+    let first = vm.car_fast(lfrs)
+    if !runtime.value.is_str(first) { return false }
+    let fi = runtime.value.as_idx(first)
+    fi < vm.strings.len() && vm.strings[fi].alive && vm.str_byte_len(fi) == 0
+}
+
 priv fn find_candidate_in_base(base: str, suffixes: [str], prefer_newer: bool) -> Option<str> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if !prefer_newer {
         for suf in suffixes {
-            let cand = if suf.is_empty() { base.clone() } else { "${base}${suf}" }
-            if is_loadable_file(cand) {
-                return .Some(cand)
+            if suf.is_empty() {
+                if is_loadable_file(base) {
+                    return .Some(base.clone())
+                }
+            } else {
+                let cand = "${base}${suf}"
+                if is_loadable_file(cand) {
+                    return .Some(cand)
+                }
             }
         }
         return .None
@@ -1228,11 +1251,19 @@ priv fn resolve_load_file(
     must_suffix: bool,
     direct_only: bool
 ) -> Result<Option<str>, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    let suffixes = collect_load_suffixes(vm, file_str, nosuffix, must_suffix)
-    let prefer_newer = get_var_val(vm, "load-prefer-newer") != runtime.value.V_NIL
     let is_abs = direct_only
         || file_str.starts_with("/")
         || file_str.starts_with("~")
+    let prefer_newer = get_var_val(vm, "load-prefer-newer") != runtime.value.V_NIL
+    // Zero-Vec fast path for direct absolute loads with `nosuffix` (e.g. `(load "/abs/foo.el" nil t t)`)!
+    if is_abs && nosuffix && !prefer_newer && is_default_empty_rep_suffixes(vm) {
+        let exp_direct = expand_file_path(vm, file_str, .None)
+        if is_loadable_file(exp_direct) {
+            return .Ok(.Some(exp_direct))
+        }
+        return .Ok(.None)
+    }
+    let suffixes = collect_load_suffixes(vm, file_str, nosuffix, must_suffix)
     if is_abs {
         let exp_direct = expand_file_path(vm, file_str, .None)
         return .Ok(find_candidate_in_base(exp_direct, suffixes.view_of(), prefer_newer))
@@ -1328,17 +1359,34 @@ priv fn attach_current_load_list(mut vm: runtime.gc.Vm, item: u64) -> Result<(),
     .Ok(())
 }
 
-pub fn record_top_level_def(mut vm: runtime.gc.Vm, form: u64) -> Result<(), runtime.pool.HeapError> {
+pub fn lookup_cll_sid(vm: runtime.gc.Vm) -> u32 {
+    get_sym_id(vm, "current-load-list") ?? 0u32
+}
+
+pub fn record_top_level_def_sid(mut vm: runtime.gc.Vm, form: u64, cll_sid: u32) -> Result<(), runtime.pool.HeapError> {
     if !runtime.value.is_cons(form) { return .Ok(()) }
     let head = vm.car_fast(form)
+    let is_fn_def = head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFUN)
+        || head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFMACRO)
+    let is_var_def = !is_fn_def && (head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFVAR)
+        || head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFCONST))
+    if !is_fn_def && !is_var_def { return .Ok(()) }
     let rest = vm.cdr_fast(form)
     if !runtime.value.is_cons(rest) { return .Ok(()) }
     let name = vm.car_fast(rest)
     if runtime.symbol.sym_id_of(name) is .None { return .Ok(()) }
-    let cur = get_var_val(vm, "current-load-list")
-    if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFUN)
-        || head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFMACRO)
-    {
+    let eff_sid: u32 = if cll_sid != 0u32 { cll_sid } else { lookup_cll_sid(vm) }
+    let cur = if eff_sid != 0u32 {
+        let ci = eff_sid.to_u64()
+        if ci < vm.syms.len() && (vm.syms[ci].flags & runtime.symbol.SYM_BOUND) != 0 {
+            vm.syms[ci].val
+        } else {
+            runtime.value.V_NIL
+        }
+    } else {
+        runtime.value.V_NIL
+    }
+    if is_fn_def {
         // `defun`/`defmacro` expands to `defalias` which already calls `record_defun_in_load_list`;
         // avoid pushing a duplicate `(defun . name)` entry that breaks `unload-feature`!
         if runtime.value.is_cons(cur) {
@@ -1353,15 +1401,23 @@ pub fn record_top_level_def(mut vm: runtime.gc.Vm, form: u64) -> Result<(), runt
         runtime.subr_data.record_defun_in_load_list(mut vm, name)
         return .Ok(())
     }
-    if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFVAR)
-        || head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFCONST)
-    {
-        if runtime.value.is_cons(cur) && vm.car_fast(cur) == name {
+    if runtime.value.is_cons(cur) && vm.car_fast(cur) == name {
+        return .Ok(())
+    }
+    if eff_sid != 0u32 {
+        let ci = eff_sid.to_u64()
+        if ci < vm.syms.len() {
+            let next = vm.alloc_cons(name, cur)?
+            vm.syms[ci].val = next
+            vm.syms[ci].flags = vm.syms[ci].flags | runtime.symbol.SYM_BOUND
             return .Ok(())
         }
-        return attach_current_load_list(mut vm, name)
     }
-    .Ok(())
+    attach_current_load_list(mut vm, name)
+}
+
+pub fn record_top_level_def(mut vm: runtime.gc.Vm, form: u64) -> Result<(), runtime.pool.HeapError> {
+    record_top_level_def_sid(mut vm, form, 0u32)
 }
 
 priv fn force_resolve_lazy_docs_in_form(mut vm: runtime.gc.Vm, form: u64, src: [u8]) {
@@ -1400,7 +1456,32 @@ priv fn force_resolve_lazy_docs_in_form(mut vm: runtime.gc.Vm, form: u64, src: [
                         }
                     }
                 },
+                .ClosureArena { off: _va_off, len: _va_len } => {
+                    let elems = vm.dump_vl_arena.view_of()[_va_off.to_u64().._va_off.to_u64() + _va_len.to_u64()]
+                    children.reserve(elems.len())
+                    for ei in 0..elems.len() {
+                        children.push(elems[ei])
+                    }
+                    if elems.len() >= 5 {
+                        let d = elems[4]
+                        if runtime.value.is_cons(d)
+                            && runtime.value.is_str(vm.car_fast(d))
+                            && runtime.value.is_fix(vm.cdr_fast(d))
+                        {
+                            let off_i = runtime.value.as_fix(vm.cdr_fast(d))
+                            let off = if off_i < 0 { (-off_i).to_u64() } else { off_i.to_u64() }
+                            doc_fix_opt = .Some(off)
+                        }
+                    }
+                },
                 .Vector(elems) => {
+                    children.reserve(elems.len())
+                    for ei in 0..elems.len() {
+                        children.push(elems[ei])
+                    }
+                },
+                .VectorArena { off: _va_off, len: _va_len } => {
+                    let elems = vm.dump_vl_arena.view_of()[_va_off.to_u64().._va_off.to_u64() + _va_len.to_u64()]
                     children.reserve(elems.len())
                     for ei in 0..elems.len() {
                         children.push(elems[ei])
@@ -1417,6 +1498,7 @@ priv fn force_resolve_lazy_docs_in_form(mut vm: runtime.gc.Vm, form: u64, src: [
             if doc_fix_opt is .Some(off) {
                 if runtime.elc_loader.resolve_lazy_doc_bytes(src, off) is .Ok(doc_bs) {
                     if vm.alloc_bytes(doc_bs.view_of(), true) is .Ok(doc_sv) {
+                        vm.vl_ensure_owned(vi)
                         let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
                         match move old {
                             .Closure(elems) => {
@@ -1519,6 +1601,52 @@ priv fn scan_unescaped_char_literals(src: [u8]) -> Vec<u8> {
     out
 }
 
+/// 1:1 GNU Emacs `lread.c:945,1339-1340` (`load_warn_unescaped_character_literals`):
+/// Emits warning ONLY when `reader.blood` actually recorded deprecated unescaped character
+/// literals into `lread--unescaped-character-literals` during reading (ZERO full-file rescan!).
+priv fn warn_unescaped_from_var(
+    mut vm: runtime.gc.Vm,
+    path_v: u64
+) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if get_var_val(vm, "lread--unescaped-character-literals") == runtime.value.V_NIL {
+        return
+    }
+    let .Some(warn_fn) = runtime.obarray.intern_soft_str(vm, "byte-run--unescaped-character-literals-warning") else {
+        return
+    }
+    let .Some(wsid) = runtime.symbol.sym_id_of(warn_fn) else { return }
+    let wsi = wsid.to_u64()
+    if wsi >= vm.syms.len() || (vm.syms[wsi].flags & runtime.symbol.SYM_FBOUND) == 0 {
+        return
+    }
+    let no_args: Vec<u64> = []
+    let wres = runtime.eval.funcall(mut vm, warn_fn, no_args.view_of())
+    if wres is .Ok(wstr) {
+        if runtime.value.is_str(wstr) {
+            if runtime.obarray.intern_soft_str(vm, "message") is .Some(msg_fn) {
+                if alloc_lisp_str(mut vm, "Loading `%s': %s") is .Ok(fmt_v) {
+                    let margs: [u64; 3] = [fmt_v, path_v, wstr]
+                    let _ = runtime.eval.funcall(mut vm, msg_fn, margs)
+                }
+            }
+        }
+    }
+}
+
+priv fn read_file_header_8(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open(path, std.sys.OpenHow.Read) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(8)
+    match try std.sys.Fs.read_some_max(fd, mut buf, 8) {
+        .Ok(_) => (),
+        .Err(_) => return .None,
+    }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
 priv fn warn_unescaped_char_literals_if_any(
     mut vm: runtime.gc.Vm,
     src: [u8],
@@ -1581,25 +1709,792 @@ pub fn get_eager_macroexpand_fn(vm: runtime.gc.Vm) -> Option<u64> {
     .Some(runtime.symbol.sym_val_of(si.to_u32()))
 }
 
+/// Returns true ONLY when `fn_sym` is the exact dumped (`ClosureArena`) symbol `expected_name`
+/// (guarantees not advised, not `fset`, not `cl-letf`'d, not redefined at runtime!).
+priv fn is_unmodified_dumped_fn_sym(vm: runtime.gc.Vm, fn_sym: u64, expected_name: str) -> bool {
+    let .Some(sid) = runtime.symbol.sym_id_of(fn_sym) else { return false }
+    let si = sid.to_u64()
+    if si >= vm.syms.len() || !vm.sym_name_eq(si, expected_name) { return false }
+    let fl = vm.syms[si].flags
+    if (fl & (runtime.symbol.SYM_FBOUND | runtime.symbol.SYM_MACRO)) != runtime.symbol.SYM_FBOUND {
+        return false
+    }
+    let f = vm.syms[si].func
+    if !runtime.value.is_veclike(f) { return false }
+    let vi = runtime.value.as_idx(f)
+    if vi >= vm.veclikes.len() { return false }
+    match vm.veclikes[vi] {
+        .ClosureArena { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_sym_named_load(vm: runtime.gc.Vm, v: u64, expected: str) -> bool {
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        return si < vm.syms.len() && vm.sym_name_eq(si, expected)
+    }
+    false
+}
+
+priv fn is_str_eq_bytes_load(vm: runtime.gc.Vm, v: u64, expected: [u8]) -> bool {
+    if !runtime.value.is_str(v) { return false }
+    let si = runtime.value.as_idx(v)
+    if si >= vm.strings.len() || !vm.strings[si].alive { return false }
+    vm.str_bytes_view(si).eq(expected)
+}
+
+/// Returns true when `entry` is a standard `jka-compr` `(REGEXP . (no-conversion . no-conversion))`
+/// compression entry whose pattern is anchored `\. ... \'` with literal/group chars and no `e`/`E`
+/// (mathematically guaranteed never to match `.el` or any extensionless basename).
+priv fn is_jka_compr_non_el_entry(vm: runtime.gc.Vm, entry: u64) -> bool {
+    if !runtime.value.is_cons(entry) { return false }
+    let pat = vm.car_fast(entry)
+    let val = vm.cdr_fast(entry)
+    if !runtime.value.is_cons(val) { return false }
+    if !is_sym_named_load(vm, vm.car_fast(val), "no-conversion")
+        || !is_sym_named_load(vm, vm.cdr_fast(val), "no-conversion")
+    {
+        return false
+    }
+    if !runtime.value.is_str(pat) { return false }
+    let si = runtime.value.as_idx(pat)
+    if si >= vm.strings.len() || !vm.strings[si].alive { return false }
+    let bs = vm.str_bytes_view(si)
+    let n = bs.len()
+    if n < 5 { return false }
+    if bs[0] != '\\' || bs[1] != '.' || bs[n - 2] != '\\' || bs[n - 1] != '\'' {
+        return false
+    }
+    let i: u64 = 2
+    let end = n - 2
+    while i < end {
+        let b = bs[i]
+        if b == 'e' || b == 'E' { return false }
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '?' || b == '\\' || b == '(' || b == ')' || b == ':' || b == '|'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn norm_path_safe_past_jka_compr(norm_path: str) -> bool {
+    if norm_path.ends_with(".el") { return true }
+    let bs: [u8] = norm_path
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        let b = bs[i]
+        if b == '/' { return true }
+        if b == '.' { return false }
+    }
+    true
+}
+
+/// O(1) check that `file-coding-system-alist`, `auto-coding-alist`, and `auto-coding-regexp-alist`
+/// still have their standard GNU Emacs 32 heads (walking past the 12 default `jka-compr` archive
+/// `(no-conversion . no-conversion)` entries; any custom test binding or prepended rule falls back!).
+priv fn is_default_coding_alists(vm: runtime.gc.Vm, norm_path: str) -> bool {
+    let fcsa = get_var_val(vm, "file-coding-system-alist")
+    if !runtime.value.is_cons(fcsa) { return false }
+    let skipped: u32 = 0
+    while runtime.value.is_cons(fcsa) && skipped < 16 {
+        let head = vm.car_fast(fcsa)
+        if !is_jka_compr_non_el_entry(vm, head) {
+            break
+        }
+        if skipped == 0 && !norm_path_safe_past_jka_compr(norm_path) {
+            return false
+        }
+        fcsa = vm.cdr_fast(fcsa)
+        skipped += 1
+    }
+    if !runtime.value.is_cons(fcsa) { return false }
+    let e0 = vm.car_fast(fcsa)
+    let r1 = vm.cdr_fast(fcsa)
+    if !runtime.value.is_cons(e0) || !runtime.value.is_cons(r1) { return false }
+    if !is_str_eq_bytes_load(vm, vm.car_fast(e0), b"\\.elc\\'")
+        || !is_sym_named_load(vm, vm.cdr_fast(e0), "utf-8-emacs")
+    {
+        return false
+    }
+    let e1 = vm.car_fast(r1)
+    if !runtime.value.is_cons(e1)
+        || !is_str_eq_bytes_load(vm, vm.car_fast(e1), b"\\.el\\'")
+        || !is_sym_named_load(vm, vm.cdr_fast(e1), "prefer-utf-8")
+    {
+        return false
+    }
+    let aca = get_var_val(vm, "auto-coding-alist")
+    if aca != runtime.value.V_NIL {
+        if !runtime.value.is_cons(aca) { return false }
+        let a0 = vm.car_fast(aca)
+        if !runtime.value.is_cons(a0)
+            || !is_sym_named_load(vm, vm.cdr_fast(a0), "no-conversion-multibyte")
+        {
+            return false
+        }
+    }
+    let acra = get_var_val(vm, "auto-coding-regexp-alist")
+    if acra != runtime.value.V_NIL {
+        if !runtime.value.is_cons(acra) { return false }
+        let r0 = vm.car_fast(acra)
+        if !runtime.value.is_cons(r0)
+            || !is_sym_named_load(vm, vm.cdr_fast(r0), "no-conversion")
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks O(1) global invariants required to bypass Elisp `load-with-code-conversion`
+/// temp-buffer roundtrip for plain UTF-8/ASCII `.el` files with 100% 1:1 parity.
+priv fn can_try_direct_lwcc_env(vm: runtime.gc.Vm, lsff: u64, norm_path: str) -> bool {
+    if !is_unmodified_dumped_fn_sym(vm, lsff, "load-with-code-conversion") { return false }
+    if norm_path.ends_with("/loaddefs.el") || norm_path == "loaddefs.el" { return false }
+    if get_var_val(vm, "purify-flag") != runtime.value.V_NIL { return false }
+    if get_var_val(vm, "dump-mode") != runtime.value.V_NIL { return false }
+    if get_var_val(vm, "coding-system-for-read") != runtime.value.V_NIL { return false }
+    if get_var_val(vm, "after-insert-file-functions") != runtime.value.V_NIL { return false }
+    if get_var_val(vm, "enable-multibyte-characters") == runtime.value.V_NIL { return false }
+    let lrf = get_var_val(vm, "load-read-function")
+    if lrf != runtime.value.V_NIL && !is_sym_named_load(vm, lrf, "read") { return false }
+    let sacf = get_var_val(vm, "set-auto-coding-function")
+    if sacf != runtime.value.V_NIL && !is_sym_named_load(vm, sacf, "set-auto-coding") { return false }
+    let hrsh = get_var_val(vm, "hack-read-symbol-shorthands-function")
+    if hrsh != runtime.value.V_NIL
+        && !is_sym_named_load(vm, hrsh, "ignore")
+        && !is_sym_named_load(vm, hrsh, "hack-read-symbol-shorthands")
+    {
+        return false
+    }
+    is_default_coding_alists(vm, norm_path)
+}
+
+@inline(always)
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn find_ascii_ci_substr(bs: [u8], from: u64, end_in: u64, lower_pat: [u8]) -> Option<u64> {
+    let end = if end_in <= bs.len() { end_in } else { bs.len() }
+    let plen = lower_pat.len()
+    if plen == 0 || from + plen > end { return .None }
+    let p0 = lower_pat[0]
+    let p0u = if p0 >= 'a' && p0 <= 'z' { p0 - 32u8 } else { p0 }
+    let lim = end - plen + 1
+    let i = from
+    while i < lim {
+        let b = bs[i]
+        if b == p0 || b == p0u {
+            let ok = true
+            let j: u64 = 1
+            while j < plen {
+                if ascii_lower_byte(bs[i + j]) != lower_pat[j] {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_ascii_ci_substr(bs: [u8], from: u64, end_in: u64, lower_pat: [u8]) -> bool {
+    find_ascii_ci_substr(bs, from, end_in, lower_pat) is .Some(_)
+}
+
+priv fn match_ascii_ci_at(bs: [u8], at: u64, end: u64, lower_pat: [u8]) -> bool {
+    let plen = lower_pat.len()
+    if at + plen > end { return false }
+    let j: u64 = 0
+    while j < plen {
+        if ascii_lower_byte(bs[at + j]) != lower_pat[j] { return false }
+        j += 1
+    }
+    true
+}
+
+priv fn is_coding_cookie_delim(bs: [u8], at: u64, end: u64) -> bool {
+    if at >= end { return true }
+    let b = bs[at]
+    if b == ';' || b == ' ' || b == '\t' || b == '\n' { return true }
+    at + 2 < end && b == '-' && bs[at + 1] == '*' && bs[at + 2] == '-'
+}
+
+/// Single-pass verification that `src` is a plain Unix UTF-8/ASCII `.el` source file with:
+/// - no BOM, no `BABYL OPTIONS:`, no `\r`, no `0x1B` (ISO-2022), no NUL
+/// - valid UTF-8 (for `.el` or explicit `coding: utf-8`/`utf-8-unix`) or pure ASCII (for non-`.el`)
+/// - no `coding:` cookie in lines 1..2 EXCEPT plain `coding: utf-8` / `coding: utf-8-unix` inside `-*- ... -*-`
+/// - no `Local Variables:` footer in last 4096 bytes (rules out footer `coding:` & `read-symbol-shorthands:`)
+/// Returns `(is_plain_safe, is_all_ascii, has_explicit_utf8_cookie)`.
+priv fn is_plain_utf8_el_source(src: [u8], is_el_ext: bool) -> (bool, bool, bool) {
+    let n = src.len()
+    if n >= 3 && src[0] == 0xEFu8 && src[1] == 0xBBu8 && src[2] == 0xBFu8 {
+        return (false, false, false)
+    }
+    if n >= 2 && ((src[0] == 0xFEu8 && src[1] == 0xFFu8) || (src[0] == 0xFFu8 && src[1] == 0xFEu8)) {
+        return (false, false, false)
+    }
+    if n >= 14 && slice_eq_bytes(src, 0, 14, b"BABYL OPTIONS:") {
+        return (false, false, false)
+    }
+    // SIMD memchr guards for CR, ESC (ISO-2022), and NUL
+    if std.bytes.find_byte(src, 0, n, 13u8) < n { return (false, false, false) }
+    if std.bytes.find_byte(src, 0, n, 27u8) < n { return (false, false, false) }
+    if std.bytes.find_byte(src, 0, n, 0u8) < n { return (false, false, false) }
+    // Check lines 1-2 (capped at 2048 bytes) for any `coding:` cookie
+    let l1_end = std.bytes.find_byte(src, 0, n, '\n')
+    let hdr_end = if l1_end + 1 < n {
+        std.bytes.find_byte(src, l1_end + 1, n, '\n')
+    } else {
+        l1_end
+    }
+    if hdr_end > 2048 { hdr_end = 2048 }
+    let explicit_utf8 = false
+    if find_ascii_ci_substr(src, 0, hdr_end, b"coding:") is .Some(cpos) {
+        if find_ascii_ci_substr(src, cpos + 7, hdr_end, b"coding:") is .Some(_) {
+            return (false, false, false)
+        }
+        if cpos > l1_end && !(n >= 2 && src[0] == '#' && src[1] == '!') {
+            return (false, false, false)
+        }
+        let line_start: u64 = if cpos > l1_end { l1_end + 1 } else { 0u64 }
+        let line_end: u64 = if cpos > l1_end { hdr_end } else { if l1_end < hdr_end { l1_end } else { hdr_end } }
+        if !has_ascii_ci_substr(src, line_start, cpos, b"-*-") {
+            return (false, false, false)
+        }
+        let p = cpos + 7
+        while p < line_end && (src[p] == ' ' || src[p] == '\t') {
+            p += 1
+        }
+        let tok_end: u64 = 0
+        if match_ascii_ci_at(src, p, line_end, b"utf-8-unix") && is_coding_cookie_delim(src, p + 10, line_end) {
+            tok_end = p + 10
+        } else if match_ascii_ci_at(src, p, line_end, b"utf-8") && is_coding_cookie_delim(src, p + 5, line_end) {
+            tok_end = p + 5
+        } else {
+            return (false, false, false)
+        }
+        if !has_ascii_ci_substr(src, tok_end, line_end, b"-*-") {
+            return (false, false, false)
+        }
+        explicit_utf8 = true
+    }
+    let all_ascii = text.unicode_props.is_all_ascii(src)
+    if !all_ascii {
+        if (!is_el_ext && !explicit_utf8) || !os_layer.coding_core.is_valid_utf8(src) {
+            return (false, false, false)
+        }
+    }
+    // Check last 4096 bytes for `Local Variables:` footer (coding, read-symbol-shorthands, etc.)
+    let tail_from = if n > 4096 { n - 4096 } else { 0u64 }
+    if has_ascii_ci_substr(src, tail_from, n, b"local variables:") {
+        return (false, false, false)
+    }
+    (true, all_ascii, explicit_utf8)
+}
+
+priv fn emit_load_message(
+    mut vm: runtime.gc.Vm,
+    fmt: str,
+    file_str: str
+) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    // Fast skip when `inhibit-message` is non-nil AND `*Messages*` logging (`message-log-max`) is disabled
+    if get_var_val(vm, "inhibit-message") != runtime.value.V_NIL
+        && get_var_val(vm, "message-log-max") == runtime.value.V_NIL
+    {
+        return
+    }
+    let .Some(msg_fn) = runtime.obarray.intern_soft_str(vm, "message") else { return }
+    let rmark = vm.roots_stack.len()
+    let fmt_v = match alloc_lisp_str(mut vm, fmt) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    vm.roots_stack.push(fmt_v)
+    let f_v = match alloc_lisp_str(mut vm, file_str) {
+        .Ok(v) => v,
+        .Err(_) => {
+            vm.roots_stack.truncate(rmark)
+            return
+        },
+    }
+    vm.roots_stack.push(f_v)
+    let margs: [u64; 2] = [vm.roots_stack[rmark], vm.roots_stack[rmark + 1]]
+    let _ = runtime.eval.funcall(mut vm, msg_fn, margs)
+    vm.roots_stack.truncate(rmark)
+}
+
+// =========================================================================
+// Sound Zero-Alloc Eager-Macroexpand Structural Guard
+// =========================================================================
+
+@derive(Copy)
+pub struct EagerExpandCtx {
+    pub imfl: u64
+    pub imfl_sid: u32
+    pub imfl_is_dumped: bool
+    pub env_sid: u32
+    pub pend_sid: u32
+    pub cm_sym: u64
+    pub dynvars_sid: u32
+    pub cll_sid: u32
+}
+
+/// Resolves all symbol IDs needed by `eager_expand_eval_ctx` ONCE per file/buffer load
+/// (eliminates 5 obarray string hash lookups per top-level form and per `progn` child!).
+pub fn make_eager_expand_ctx(vm: runtime.gc.Vm, imfl: u64) -> EagerExpandCtx {
+    let imfl_sid = runtime.symbol.sym_id_of(imfl) ?? 0u32
+    let imfl_is_dumped = is_unmodified_dumped_fn_sym(vm, imfl, "internal-macroexpand-for-load")
+    let env_sid = get_sym_id(vm, "macroexpand-all-environment") ?? 0u32
+    let pend_sid = get_sym_id(vm, "macroexp--pending-eager-loads") ?? 0u32
+    let cm_sym = runtime.obarray.intern_soft_str(vm, "compiler-macro") ?? runtime.value.V_NIL
+    let dynvars_sid = get_sym_id(vm, "macroexp--dynvars") ?? 0u32
+    let cll_sid = get_sym_id(vm, "current-load-list") ?? 0u32
+    EagerExpandCtx {
+        imfl: imfl,
+        imfl_sid: imfl_sid,
+        imfl_is_dumped: imfl_is_dumped,
+        env_sid: env_sid,
+        pend_sid: pend_sid,
+        cm_sym: cm_sym,
+        dynvars_sid: dynvars_sid,
+        cll_sid: cll_sid,
+    }
+}
+
+@inline(always)
+priv fn fast_imfl_guard_ok(vm: runtime.gc.Vm, ctx: EagerExpandCtx) -> bool {
+    if !ctx.imfl_is_dumped { return false }
+    let isi = ctx.imfl_sid.to_u64()
+    if isi >= vm.syms.len() { return false }
+    let fl = vm.syms[isi].flags
+    if (fl & (runtime.symbol.SYM_FBOUND | runtime.symbol.SYM_MACRO)) != runtime.symbol.SYM_FBOUND {
+        return false
+    }
+    let f = vm.syms[isi].func
+    if !runtime.value.is_veclike(f) { return false }
+    let vi = runtime.value.as_idx(f)
+    if vi >= vm.veclikes.len() { return false }
+    let still_dumped = match vm.veclikes[vi] {
+        .ClosureArena { .. } => true,
+        _ => false,
+    }
+    if !still_dumped { return false }
+    if ctx.env_sid != 0u32 {
+        let esi = ctx.env_sid.to_u64()
+        if esi < vm.syms.len() && (vm.syms[esi].flags & runtime.symbol.SYM_BOUND) != 0 && vm.syms[esi].val != runtime.value.V_NIL {
+            return false
+        }
+    }
+    if ctx.pend_sid != 0u32 {
+        let psi = ctx.pend_sid.to_u64()
+        if psi < vm.syms.len() && (vm.syms[psi].flags & runtime.symbol.SYM_BOUND) != 0 && vm.syms[psi].val != runtime.value.V_NIL {
+            return false
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn is_cond_unconditional_default(vm: runtime.gc.Vm, c: u64) -> bool {
+    if runtime.value.is_cons(c) {
+        let hd = vm.car_fast(c)
+        if hd == runtime.symbol.sym_val_of(runtime.symbol.SYM_QUOTE)
+            || hd == runtime.symbol.sym_val_of(runtime.symbol.SYM_FUNCTION)
+        {
+            let rest = vm.cdr_fast(c)
+            return runtime.value.is_cons(rest) && vm.car_fast(rest) != runtime.value.V_NIL
+        }
+        return false
+    }
+    if c == runtime.value.V_NIL { return false }
+    if c == runtime.value.V_T { return true }
+    if runtime.value.is_sym(c) {
+        let si = runtime.value.as_idx(c)
+        return si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_KEYWORD) != 0
+    }
+    // Non-nil non-symbol non-cons atom (number, string, vector, etc.) is unconditionally truthy
+    true
+}
+
+@inline(always)
+priv fn is_special_form_for_macroexp(sid: u32, subr_id_opt: Option<u16>) -> bool {
+    if (sid >= runtime.symbol.SYM_QUOTE && sid <= runtime.symbol.SYM_DEFMACRO)
+        || sid == runtime.symbol.SYM_BACKQUOTE
+        || sid == runtime.symbol.SYM_DEFVAR
+        || sid == runtime.symbol.SYM_DEFCONST
+        || (sid >= runtime.symbol.SYM_SAVE_EXCURSION && sid <= runtime.symbol.SYM_PROGV)
+        || sid == runtime.symbol.SYM_FUNCALL
+    {
+        return true
+    }
+    if subr_id_opt is .Some(id) {
+        if (id >= 560 && id <= 576) || (id >= 1329 && id <= 1331) {
+            return true
+        }
+    }
+    false
+}
+
+@inline(always)
+priv fn has_no_compiler_macro(vm: runtime.gc.Vm, si: u64, cm_sym: u64) -> bool {
+    let pl = vm.syms[si].plist
+    if pl == runtime.value.V_NIL { return true }
+    if cm_sym == runtime.value.V_NIL { return true }
+    plist_get_eq(vm, pl, cm_sym) == runtime.value.V_NIL
+}
+
+/// Returns true ONLY when `head` is provably NOT a macro (no alias, no autoload, no `SYM_MACRO`),
+/// assuming `macroexpand-all-environment == nil`.
+@inline(always)
+priv fn is_head_provably_non_macro(vm: runtime.gc.Vm, head: u64) -> bool {
+    let .Some(hsid) = runtime.symbol.sym_id_of(head) else { return false }
+    let hsi = hsid.to_u64()
+    if hsi >= vm.syms.len() { return false }
+    let fl = vm.syms[hsi].flags
+    if (fl & (runtime.symbol.SYM_FBOUND | runtime.symbol.SYM_MACRO)) != runtime.symbol.SYM_FBOUND {
+        return false
+    }
+    let f = vm.syms[hsi].func
+    if runtime.value.is_subr(f) { return true }
+    if runtime.value.is_veclike(f) {
+        let vi = runtime.value.as_idx(f)
+        if vi < vm.veclikes.len() {
+            return runtime.pool.veclike_kind(vm.veclikes[vi]) == .Closure
+        }
+    }
+    false
+}
+
+/// Sound zero-alloc check: returns `true` ONLY when `macroexpand--all-toplevel` is mathematically
+/// guaranteed to return `form` unchanged with zero compile warnings (except pushing top-level
+/// `defvar`/`defconst` symbol onto `macroexp--dynvars`, which caller handles!).
+priv fn form_is_macro_free(vm: runtime.gc.Vm, form: u64, depth: u32, cm_sym: u64) -> bool {
+    if depth > 16 { return false }
+    if !runtime.value.is_cons(form) {
+        if vm.has_sympos && runtime.value.is_veclike(form) {
+            let vi = runtime.value.as_idx(form)
+            if vi < vm.veclikes.len() && runtime.pool.veclike_kind(vm.veclikes[vi]) == .SymWithPos {
+                return false
+            }
+        }
+        return true
+    }
+    let head = vm.car_fast(form)
+    let args = vm.cdr_fast(form)
+    let .Some(hsid) = runtime.symbol.sym_id_of(head) else { return false }
+    let hsi = hsid.to_u64()
+    if hsi >= vm.syms.len() { return false }
+
+    // `(quote ...)` never macroexpands its argument
+    if hsid == runtime.symbol.SYM_QUOTE {
+        return true
+    }
+    // `(function sym)` returns unchanged; `(function (lambda ARGS BODY...))` is unchanged iff BODY is macro-free
+    if hsid == runtime.symbol.SYM_FUNCTION {
+        if !runtime.value.is_cons(args) || vm.cdr_fast(args) != runtime.value.V_NIL {
+            return false
+        }
+        let target = vm.car_fast(args)
+        if runtime.symbol.sym_id_of(target) is .Some(_) {
+            return true
+        }
+        if runtime.value.is_cons(target) && vm.car_fast(target) == runtime.symbol.sym_val_of(runtime.symbol.SYM_LAMBDA) {
+            let lrest = vm.cdr_fast(target)
+            if !runtime.value.is_cons(lrest) { return false }
+            let cur = vm.cdr_fast(lrest)
+            let cnt: u32 = 0
+            while runtime.value.is_cons(cur) && cnt < 64 {
+                if !form_is_macro_free(vm, vm.car_fast(cur), depth + 1, cm_sym) { return false }
+                cur = vm.cdr_fast(cur)
+                cnt += 1
+            }
+            return cur == runtime.value.V_NIL
+        }
+        return false
+    }
+    // `(setq var1 expr1 ...)` with even arg count >= 2, non-constant/non-keyword symbol vars, macro-free exprs
+    if hsid == runtime.symbol.SYM_SETQ {
+        if !runtime.value.is_cons(args) { return false }
+        let cur = args
+        let pairs: u32 = 0
+        while runtime.value.is_cons(cur) && pairs < 32 {
+            let var_v = vm.car_fast(cur)
+            let rest = vm.cdr_fast(cur)
+            if !runtime.value.is_cons(rest) { return false }
+            let .Some(vsid) = runtime.symbol.sym_id_of(var_v) else { return false }
+            let vsi = vsid.to_u64()
+            if vsi >= vm.syms.len() { return false }
+            if (vm.syms[vsi].flags & (runtime.symbol.SYM_CONSTANT | runtime.symbol.SYM_KEYWORD)) != 0 {
+                return false
+            }
+            let expr_v = vm.car_fast(rest)
+            if !form_is_macro_free(vm, expr_v, depth + 1, cm_sym) { return false }
+            cur = vm.cdr_fast(rest)
+            pairs += 1
+        }
+        return cur == runtime.value.V_NIL && pairs > 0
+    }
+    // Top-level `(defvar sym [init [doc]])` / `(defconst sym init [doc])`
+    if hsid == runtime.symbol.SYM_DEFVAR || hsid == runtime.symbol.SYM_DEFCONST {
+        if depth != 0 || !runtime.value.is_cons(args) { return false }
+        let var_v = vm.car_fast(args)
+        let .Some(vsid) = runtime.symbol.sym_id_of(var_v) else { return false }
+        let vsi = vsid.to_u64()
+        if vsi >= vm.syms.len() { return false }
+        if (vm.syms[vsi].flags & (runtime.symbol.SYM_CONSTANT | runtime.symbol.SYM_KEYWORD)) != 0 {
+            return false
+        }
+        let cur = vm.cdr_fast(args)
+        let extra: u32 = 0
+        while runtime.value.is_cons(cur) && extra < 3 {
+            if !form_is_macro_free(vm, vm.car_fast(cur), depth + 1, cm_sym) { return false }
+            cur = vm.cdr_fast(cur)
+            extra += 1
+        }
+        return cur == runtime.value.V_NIL && extra <= 2
+    }
+    // `(let BINDINGS BODY...)` / `(let* BINDINGS BODY...)` with non-empty BODY (1:1 `macroexp.el:492-506`)
+    if hsid == runtime.symbol.SYM_LET || hsid == runtime.symbol.SYM_LET_STAR {
+        if !runtime.value.is_cons(args) { return false }
+        let binds = vm.car_fast(args)
+        let body = vm.cdr_fast(args)
+        if !runtime.value.is_cons(body) { return false }
+        let bcur = binds
+        let bcnt: u32 = 0
+        while runtime.value.is_cons(bcur) && bcnt < 64 {
+            let b = vm.car_fast(bcur)
+            if runtime.value.is_cons(b) {
+                let bsym = vm.car_fast(b)
+                if runtime.symbol.sym_id_of(bsym) is .None { return false }
+                let brest = vm.cdr_fast(b)
+                if brest != runtime.value.V_NIL {
+                    if !runtime.value.is_cons(brest) || vm.cdr_fast(brest) != runtime.value.V_NIL {
+                        return false
+                    }
+                    if !form_is_macro_free(vm, vm.car_fast(brest), depth + 1, cm_sym) { return false }
+                }
+            } else if runtime.symbol.sym_id_of(b) is .None {
+                return false
+            }
+            bcur = vm.cdr_fast(bcur)
+            bcnt += 1
+        }
+        if bcur != runtime.value.V_NIL { return false }
+        let cur = body
+        let cnt: u32 = 0
+        while runtime.value.is_cons(cur) && cnt < 64 {
+            if !form_is_macro_free(vm, vm.car_fast(cur), depth + 1, cm_sym) { return false }
+            cur = vm.cdr_fast(cur)
+            cnt += 1
+        }
+        return cur == runtime.value.V_NIL
+    }
+    // `(cond CLAUSE...)` with no clause following an unconditional default (1:1 `macroexp.el:435-464`)
+    if hsid == runtime.symbol.SYM_COND {
+        let rcur = args
+        let ccnt: u32 = 0
+        while runtime.value.is_cons(rcur) && ccnt < 64 {
+            let clause = vm.car_fast(rcur)
+            let next_rcur = vm.cdr_fast(rcur)
+            if !runtime.value.is_cons(clause) { return false }
+            if next_rcur != runtime.value.V_NIL && is_cond_unconditional_default(vm, vm.car_fast(clause)) {
+                return false
+            }
+            let ecur = clause
+            let ecnt: u32 = 0
+            while runtime.value.is_cons(ecur) && ecnt < 64 {
+                if !form_is_macro_free(vm, vm.car_fast(ecur), depth + 1, cm_sym) { return false }
+                ecur = vm.cdr_fast(ecur)
+                ecnt += 1
+            }
+            if ecur != runtime.value.V_NIL { return false }
+            rcur = next_rcur
+            ccnt += 1
+        }
+        return rcur == runtime.value.V_NIL
+    }
+    // `(while COND BODY...)` with non-empty args (1:1 `macroexp.el:507-513`)
+    if hsid == runtime.symbol.SYM_WHILE {
+        if !runtime.value.is_cons(args) { return false }
+        let cur = args
+        let cnt: u32 = 0
+        while runtime.value.is_cons(cur) && cnt < 64 {
+            if !form_is_macro_free(vm, vm.car_fast(cur), depth + 1, cm_sym) { return false }
+            cur = vm.cdr_fast(cur)
+            cnt += 1
+        }
+        return cur == runtime.value.V_NIL
+    }
+    // `(unwind-protect BODY UNWINDS...)` with non-empty unwind forms (1:1 `macroexp.el:514-520`)
+    if hsid == runtime.symbol.SYM_UNWIND_PROTECT {
+        if !runtime.value.is_cons(args) || !runtime.value.is_cons(vm.cdr_fast(args)) { return false }
+        let cur = args
+        let cnt: u32 = 0
+        while runtime.value.is_cons(cur) && cnt < 64 {
+            if !form_is_macro_free(vm, vm.car_fast(cur), depth + 1, cm_sym) { return false }
+            cur = vm.cdr_fast(cur)
+            cnt += 1
+        }
+        return cur == runtime.value.V_NIL
+    }
+    // `(condition-case VAR BODY HANDLERS...)` with non-empty handlers (1:1 `macroexp.el:465-475`)
+    if hsid == runtime.symbol.SYM_CONDITION_CASE {
+        if !runtime.value.is_cons(args) { return false }
+        let rest1 = vm.cdr_fast(args)
+        if !runtime.value.is_cons(rest1) { return false }
+        let body_f = vm.car_fast(rest1)
+        let handlers = vm.cdr_fast(rest1)
+        if !runtime.value.is_cons(handlers) { return false }
+        if !form_is_macro_free(vm, body_f, depth + 1, cm_sym) { return false }
+        let hcur = handlers
+        let hcnt: u32 = 0
+        while runtime.value.is_cons(hcur) && hcnt < 32 {
+            let h = vm.car_fast(hcur)
+            if !runtime.value.is_cons(h) { return false }
+            let hb = vm.cdr_fast(h)
+            let ecnt: u32 = 0
+            while runtime.value.is_cons(hb) && ecnt < 64 {
+                if !form_is_macro_free(vm, vm.car_fast(hb), depth + 1, cm_sym) { return false }
+                hb = vm.cdr_fast(hb)
+                ecnt += 1
+            }
+            if hb != runtime.value.V_NIL { return false }
+            hcur = vm.cdr_fast(hcur)
+            hcnt += 1
+        }
+        return hcur == runtime.value.V_NIL
+    }
+    // Core control forms with no special `macroexp--expand-all` rewrites (top-level `progn` handled by caller!)
+    if hsid == runtime.symbol.SYM_IF
+        || hsid == runtime.symbol.SYM_AND
+        || hsid == runtime.symbol.SYM_OR
+        || hsid == runtime.symbol.SYM_PROG1
+        || hsid == runtime.symbol.SYM_CATCH
+        || hsid == runtime.symbol.SYM_SAVE_EXCURSION
+        || hsid == runtime.symbol.SYM_SAVE_RESTRICTION
+        || hsid == runtime.symbol.SYM_SAVE_CURRENT_BUFFER
+        || (hsid == runtime.symbol.SYM_PROGN && depth > 0)
+    {
+        if !has_no_compiler_macro(vm, hsi, cm_sym) { return false }
+        let cur = args
+        let cnt: u32 = 0
+        while runtime.value.is_cons(cur) && cnt < 64 {
+            if !form_is_macro_free(vm, vm.car_fast(cur), depth + 1, cm_sym) { return false }
+            cur = vm.cdr_fast(cur)
+            cnt += 1
+        }
+        return cur == runtime.value.V_NIL
+    }
+    // Ordinary non-macro C `Subr` or bytecode/interpreted `.Closure`/`.ClosureArena` function call
+    let fl = vm.syms[hsi].flags
+    if (fl & (runtime.symbol.SYM_FBOUND | runtime.symbol.SYM_MACRO)) != runtime.symbol.SYM_FBOUND {
+        return false
+    }
+    let f = vm.syms[hsi].func
+    let subr_opt: Option<u16> = if runtime.value.is_subr(f) {
+        .Some(runtime.value.as_subr_id(f))
+    } else if runtime.value.is_veclike(f) {
+        let vi = runtime.value.as_idx(f)
+        if vi >= vm.veclikes.len() || runtime.pool.veclike_kind(vm.veclikes[vi]) != .Closure {
+            return false
+        }
+        .None
+    } else {
+        return false
+    }
+    if is_special_form_for_macroexp(hsid, subr_opt) { return false }
+    if !has_no_compiler_macro(vm, hsi, cm_sym) { return false }
+    let cur = args
+    let cnt: u32 = 0
+    while runtime.value.is_cons(cur) && cnt < 64 {
+        if !form_is_macro_free(vm, vm.car_fast(cur), depth + 1, cm_sym) { return false }
+        cur = vm.cdr_fast(cur)
+        cnt += 1
+    }
+    cur == runtime.value.V_NIL
+}
+
+priv fn push_macroexp_dynvar_sid(mut vm: runtime.gc.Vm, dynvars_sid: u32, var_sym: u64) {
+    let dsid = if dynvars_sid != 0u32 { dynvars_sid } else { get_sym_id(vm, "macroexp--dynvars") ?? 0u32 }
+    if dsid != 0u32 {
+        let di = dsid.to_u64()
+        if di < vm.syms.len() && (vm.syms[di].flags & runtime.symbol.SYM_BOUND) != 0 {
+            let cur = vm.syms[di].val
+            if vm.alloc_cons(var_sym, cur) is .Ok(c) {
+                vm.syms[di].val = c
+            }
+        }
+    }
+}
+
 /// 1:1 GNU Emacs `lread.c:readevalloop_eager_expand_eval`:
 /// Non-recursively macroexpands top-level form; if it yields `(progn ...)`,
 /// recursively eager-expands and evaluates each subform sequentially so macros
 /// defined earlier in the `progn` take effect for later subforms; otherwise
 /// runs full `(internal-macroexpand-for-load val t)` and evaluates.
-pub fn eager_expand_eval(
+/// Fast path: uses hoisted `EagerExpandCtx` (zero per-form string hashing!), skips
+/// Elisp `internal-macroexpand-for-load` on provably macro-free forms (both before AND
+/// after step-1 macroexpansion!), and skips redundant step-1 `macroexpand` on non-macro heads.
+pub fn eager_expand_eval_ctx(
     mut vm: runtime.gc.Vm,
     form: u64,
-    imfl: u64,
+    ctx: EagerExpandCtx,
     depth: u32
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    if depth > 256 {
+    if !runtime.value.is_cons(form) || depth > 256 {
         return runtime.eval.eval(mut vm, form)
     }
-    let args1: [u64; 2] = [form, runtime.value.V_NIL]
-    let exp1 = match runtime.eval.funcall(mut vm, imfl, args1) {
-        .Ok(v) => v,
-        other => return other,
+
+    let fast_imfl_ok = fast_imfl_guard_ok(vm, ctx)
+    let exp1: u64 = form
+    let skipped_step1 = false
+    if fast_imfl_ok {
+        let head = vm.car_fast(form)
+        if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_PROGN) {
+            // `progn` is a special form (never a macro): skip step-1 `imfl(form, nil)` and iterate children!
+            exp1 = form
+            skipped_step1 = true
+        } else if is_head_provably_non_macro(vm, head) {
+            if form_is_macro_free(vm, form, 0, ctx.cm_sym) {
+                if head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFVAR)
+                    || head == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFCONST)
+                {
+                    let drest = vm.cdr_fast(form)
+                    if runtime.value.is_cons(drest) {
+                        push_macroexp_dynvar_sid(mut vm, ctx.dynvars_sid, vm.car_fast(drest))
+                    }
+                }
+                return runtime.eval.eval(mut vm, form)
+            }
+            // Head is provably non-macro (e.g. `let`/`if`/`setq`/`defalias` with inner macro):
+            // skip step-1 `macroexpand` and run full step-2 `(imfl form t)` directly!
+            exp1 = form
+            skipped_step1 = true
+        } else {
+            let args1: [u64; 2] = [form, runtime.value.V_NIL]
+            exp1 = match runtime.eval.funcall(mut vm, ctx.imfl, args1) {
+                .Ok(v) => v,
+                other => return other,
+            }
+        }
+    } else {
+        let args1: [u64; 2] = [form, runtime.value.V_NIL]
+        exp1 = match runtime.eval.funcall(mut vm, ctx.imfl, args1) {
+            .Ok(v) => v,
+            other => return other,
+        }
     }
+
     if runtime.value.is_cons(exp1)
         && vm.car_fast(exp1) == runtime.symbol.sym_val_of(runtime.symbol.SYM_PROGN)
     {
@@ -1610,11 +2505,11 @@ pub fn eager_expand_eval(
         let last_val = runtime.value.V_NIL
         while runtime.value.is_cons(sub) {
             let elem = vm.car_fast(sub)
-            match eager_expand_eval(mut vm, elem, imfl, depth + 1) {
+            match eager_expand_eval_ctx(mut vm, elem, ctx, depth + 1) {
                 .Ok(v) => {
                     last_val = v
                     vm.root_push(.Stack, last_val)
-                    let rec_r = record_top_level_def(mut vm, elem)
+                    let rec_r = record_top_level_def_sid(mut vm, elem, ctx.cll_sid)
                     last_val = vm.root_pop(.Stack)
                     if rec_r is .Err(he) {
                         let _ = vm.root_pop(.Stack)
@@ -1636,9 +2531,28 @@ pub fn eager_expand_eval(
         let _ = vm.root_pop(.Stack)
         return .Ok(last_val)
     }
+    // Post-step-1 fast path: if step-1 macroexpansion (e.g. `defun`, `when`, `unless`, `setq-default`)
+    // produced a provably macro-free form (like `(defalias 'f (function (lambda ...)))`), skip step-2 Elisp walk!
+    if !skipped_step1 && fast_imfl_ok && fast_imfl_guard_ok(vm, ctx) && form_is_macro_free(vm, exp1, 0, ctx.cm_sym) {
+        vm.root_push(.Stack, exp1)
+        if runtime.value.is_cons(exp1) {
+            let ehd = vm.car_fast(exp1)
+            if ehd == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFVAR)
+                || ehd == runtime.symbol.sym_val_of(runtime.symbol.SYM_DEFCONST)
+            {
+                let erest = vm.cdr_fast(exp1)
+                if runtime.value.is_cons(erest) {
+                    push_macroexp_dynvar_sid(mut vm, ctx.dynvars_sid, vm.car_fast(erest))
+                }
+            }
+        }
+        let ev_fast_res = runtime.eval.eval(mut vm, exp1)
+        let _ = vm.root_pop(.Stack)
+        return ev_fast_res
+    }
     vm.root_push(.Stack, exp1)
     let args2: [u64; 2] = [exp1, runtime.value.V_T]
-    let exp2_res = runtime.eval.funcall(mut vm, imfl, args2)
+    let exp2_res = runtime.eval.funcall(mut vm, ctx.imfl, args2)
     let _ = vm.root_pop(.Stack)
     let exp2 = match exp2_res {
         .Ok(v) => v,
@@ -1648,6 +2562,16 @@ pub fn eager_expand_eval(
     let ev_res = runtime.eval.eval(mut vm, exp2)
     let _ = vm.root_pop(.Stack)
     ev_res
+}
+
+pub fn eager_expand_eval(
+    mut vm: runtime.gc.Vm,
+    form: u64,
+    imfl: u64,
+    depth: u32
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let ctx = make_eager_expand_ctx(vm, imfl)
+    eager_expand_eval_ctx(mut vm, form, ctx, depth)
 }
 
 priv fn load_internal(
@@ -1682,6 +2606,128 @@ priv fn load_internal(
         }
     }
 
+    // 1:1 GNU Emacs `lread.c:1342-1418`: when `load-source-file-function` is set and this is a
+    // plain source `.el` file, either:
+    // (A) Fast path when `load-source-file-function` is unmodified `load-with-code-conversion`,
+    //     all coding/hook/handler globals are default, and file is plain Unix UTF-8/ASCII:
+    //     read ONCE and evaluate directly (skipping temp buffer + `insert-file-contents` + coding regexes!).
+    // (B) Otherwise delegate immediately via 8-byte header sniff (never double-reading the file).
+    let force_msg = get_var_val(vm, "force-load-messages") != runtime.value.V_NIL
+    let eff_nomessage = nomessage && !force_msg
+    let path_is_bin_ext = norm_path.ends_with(".so")
+        || norm_path.ends_with(".eln")
+        || norm_path.ends_with(".elc")
+        || norm_path.ends_with(".gz")
+    let try_direct_lwcc = false
+    let bypassed_lwcc = false
+    if !path_is_bin_ext {
+        let lsff = get_var_val(vm, "load-source-file-function")
+        if lsff != runtime.value.V_NIL
+            && get_var_val(vm, VAR_IN_LSFF) == runtime.value.V_NIL
+            && is_callable_cb(vm, lsff)
+        {
+            if can_try_direct_lwcc_env(vm, lsff, norm_path) {
+                try_direct_lwcc = true
+                let fnha = get_var_val(vm, "file-name-handler-alist")
+                if runtime.value.is_cons(fnha) {
+                    let chk_rmark = vm.roots_stack.len()
+                    vm.roots_stack.push(active_files)
+                    vm.roots_stack.push(lsff)
+                    match alloc_lisp_str(mut vm, norm_path) {
+                        .Ok(chk_pv) => {
+                            vm.roots_stack.push(chk_pv)
+                            match core.host_os.fast_find_file_name_handler(mut vm, vm.roots_stack[chk_rmark + 2], runtime.value.V_NIL) {
+                                .Ok(hv) => {
+                                    if hv != runtime.value.V_NIL {
+                                        try_direct_lwcc = false
+                                    }
+                                },
+                                _ => {
+                                    try_direct_lwcc = false
+                                },
+                            }
+                        },
+                        .Err(_) => {
+                            try_direct_lwcc = false
+                        },
+                    }
+                    active_files = vm.roots_stack[chk_rmark]
+                    lsff = vm.roots_stack[chk_rmark + 1]
+                    vm.roots_stack.truncate(chk_rmark)
+                }
+            }
+            if !try_direct_lwcc {
+                let .Some(hdr) = read_file_header_8(resolved_path) else {
+                    if noerror { return .Ok(runtime.value.V_NIL) }
+                    return sig_file_missing(mut vm, "Cannot open load file", file_str)
+                }
+                let hs = hdr.view_of()
+                let hn = hs.len()
+                let hdr_is_bin = (hn >= 2 && hs[0] == 0x1Fu8 && hs[1] == 0x8Bu8)
+                    || (hn >= 4 && hs[0] == 127u8 && hs[1] == 'E' && hs[2] == 'L' && hs[3] == 'F')
+                    || (hn >= 8 && hs[0] == 'B' && hs[1] == 'M' && hs[2] == 'E' && hs[3] == 'L'
+                        && hs[4] == 'N' && hs[5] == '0' && hs[6] == '0' && (hs[7] == '1' || hs[7] == '2'))
+                    || (hn >= 4 && hs[0] == ';' && hs[1] == 'E' && hs[2] == 'L' && hs[3] == 'C')
+                if !hdr_is_bin {
+                    let lsff_rmark = vm.roots_stack.len()
+                    vm.roots_stack.push(lsff)
+                    vm.roots_stack.push(active_files)
+                    let path_v = match alloc_lisp_str(mut vm, norm_path) {
+                        .Ok(v) => v,
+                        .Err(he) => {
+                            vm.roots_stack.truncate(lsff_rmark)
+                            return runtime.control.sig_of_heap_err(he)
+                        },
+                    }
+                    vm.roots_stack.push(path_v)
+                    let orig_file_v = match alloc_lisp_str(mut vm, file_str) {
+                        .Ok(v) => v,
+                        .Err(he) => {
+                            vm.roots_stack.truncate(lsff_rmark)
+                            return runtime.control.sig_of_heap_err(he)
+                        },
+                    }
+                    vm.roots_stack.push(orig_file_v)
+                    let new_active = match vm.alloc_cons(vm.roots_stack[lsff_rmark + 2], vm.roots_stack[lsff_rmark + 1]) {
+                        .Ok(c) => c,
+                        .Err(he) => {
+                            vm.roots_stack.truncate(lsff_rmark)
+                            return runtime.control.sig_of_heap_err(he)
+                        },
+                    }
+                    vm.roots_stack.push(new_active)
+                    let init_cll = match vm.alloc_cons(vm.roots_stack[lsff_rmark + 2], runtime.value.V_NIL) {
+                        .Ok(c) => c,
+                        .Err(he) => {
+                            vm.roots_stack.truncate(lsff_rmark)
+                            return runtime.control.sig_of_heap_err(he)
+                        },
+                    }
+                    let spec_mark = vm.specpdl.len().to_u32()
+                    specbind_named(mut vm, "load-file-name", vm.roots_stack[lsff_rmark + 2])
+                    specbind_named(mut vm, "load-in-progress", runtime.value.V_T)
+                    specbind_named(mut vm, "current-load-list", init_cll)
+                    specbind_named(mut vm, VAR_LOADING_FILES, vm.roots_stack[lsff_rmark + 4])
+                    specbind_named(mut vm, "lread--unescaped-character-literals", runtime.value.V_NIL)
+                    runtime.eval.spec_bind_dyn(mut vm, runtime.symbol.SYM_LEXICAL_BINDING, runtime.value.V_NIL)
+                    specbind_named(mut vm, VAR_IN_LSFF, runtime.value.V_T)
+                    let live_lsff = vm.roots_stack[lsff_rmark]
+                    let live_path = vm.roots_stack[lsff_rmark + 2]
+                    let live_file = vm.roots_stack[lsff_rmark + 3]
+                    let largs: [u64; 4] = [live_path, live_file, bool_val(noerror), bool_val(eff_nomessage)]
+                    let lsff_res = runtime.eval.funcall(mut vm, live_lsff, largs)
+                    if lsff_res is .Ok(_) {
+                        let live_path_after = vm.roots_stack[lsff_rmark + 2]
+                        warn_unescaped_from_var(mut vm, live_path_after)
+                    }
+                    vm.roots_stack.truncate(lsff_rmark)
+                    runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                    return lsff_res
+                }
+            }
+        }
+    }
+
     // Single `std.sys.Fs.read` -> zero-copy `[u8]` slice into reader; transparently gunzip `.el.gz`/`.elc.gz`
     // (1:1 with GNU Emacs `jka-compr-handler` load support).
     let raw_bytes_disk: Vec<u8> = try {
@@ -1713,9 +2759,10 @@ priv fn load_internal(
         .Err(he) => return runtime.control.sig_of_heap_err(he),
     }
 
-    // Detect file-local `-*- lexical-binding: t/nil -*-` cookie (1:1 `lread.c:Fload`:
+    // Detect file-local `-*- lexical-binding: t/nil -*-` cookie ONCE (1:1 `lread.c:Fload`:
     // files without a cookie ALWAYS default to `nil` / dynamic binding, never inheriting caller!)
-    let file_lex_v = match detect_lexical_cookie(raw_bytes.view_of()) {
+    let lex_cookie = detect_lexical_cookie(raw_bytes.view_of())
+    let file_lex_v = match lex_cookie {
         .Some(true) => runtime.value.V_T,
         .Some(false) => runtime.value.V_NIL,
         .None => runtime.value.V_NIL,
@@ -1741,6 +2788,7 @@ priv fn load_internal(
     specbind_named(mut vm, "load-in-progress", runtime.value.V_T)
     specbind_named(mut vm, "current-load-list", init_cll)
     specbind_named(mut vm, VAR_LOADING_FILES, new_active)
+    specbind_named(mut vm, "lread--unescaped-character-literals", runtime.value.V_NIL)
     runtime.eval.spec_bind_dyn(mut vm, runtime.symbol.SYM_LEXICAL_BINDING, file_lex_v)
 
     let src = raw_bytes.view_of()
@@ -1752,54 +2800,76 @@ priv fn load_internal(
         || (n >= 4 && src[0] == 127u8 && src[1] == 'E' && src[2] == 'L' && src[3] == 'F')
     let is_eln = norm_path.ends_with(".eln")
         || (n >= 8 && src[0] == 'B' && src[1] == 'M' && src[2] == 'E' && src[3] == 'L'
-            && src[4] == 'N' && src[5] == '0' && src[6] == '0' && src[7] == '1')
+            && src[4] == 'N' && src[5] == '0' && src[6] == '0' && (src[7] == '1' || src[7] == '2'))
     let is_elc = !is_so && !is_eln && n >= 4 && src[0] == ';' && src[1] == 'E' && src[2] == 'L' && src[3] == 'C'
 
-    // 1:1 GNU Emacs `lread.c:1401-1418`: delegate source (.el) loading to `load-source-file-function`
-    // when non-nil and callable, with reentrancy guard to prevent infinite recursion.
-    // Zero-overhead fast path when nil.
+    // Check plain UTF-8/ASCII fast-path bypass for `load-with-code-conversion` (or fallback to `lsff`)
     if !is_so && !is_eln && !is_elc {
-        let lsff = get_var_val(vm, "load-source-file-function")
-        if lsff != runtime.value.V_NIL
-            && get_var_val(vm, VAR_IN_LSFF) == runtime.value.V_NIL
-            && is_callable_cb(vm, lsff)
-        {
-            let lsff_rmark = vm.roots_stack.len()
-            vm.roots_stack.push(lsff)
-            vm.roots_stack.push(path_v)
-            let orig_file_v = match alloc_lisp_str(mut vm, file_str) {
-                .Ok(v) => v,
-                .Err(he) => {
-                    vm.roots_stack.truncate(lsff_rmark)
-                    runtime.eval.spec_unwind_to(mut vm, spec_mark)
-                    let _ = vm.root_pop(.Stack)
-                    let _ = vm.root_pop(.Stack)
-                    return runtime.control.sig_of_heap_err(he)
-                },
+        let is_el_ext = norm_path.ends_with(".el")
+        if try_direct_lwcc {
+            let plain_chk = is_plain_utf8_el_source(src, is_el_ext)
+            if plain_chk.0 {
+                bypassed_lwcc = true
+                specbind_named(mut vm, "load-true-file-name", path_v)
+                let cs_name = if plain_chk.2 {
+                    "utf-8-unix"
+                } else if is_el_ext {
+                    if plain_chk.1 { "prefer-utf-8-unix" } else { "utf-8-unix" }
+                } else {
+                    "undecided-unix"
+                }
+                if runtime.obarray.intern_str(mut vm, cs_name) is .Ok(cs_sym) {
+                    set_var_val(mut vm, "last-coding-system-used", cs_sym)
+                }
+                if !eff_nomessage && (get_var_val(vm, "noninteractive") == runtime.value.V_NIL || force_msg) {
+                    let msg_fmt = if is_el_ext { "Loading %s (source)..." } else { "Loading %s..." }
+                    emit_load_message(mut vm, msg_fmt, file_str)
+                }
             }
-            vm.roots_stack.push(orig_file_v)
-            specbind_named(mut vm, VAR_IN_LSFF, runtime.value.V_T)
-            let live_lsff = vm.roots_stack[lsff_rmark]
-            let live_path = vm.roots_stack[lsff_rmark + 1]
-            let live_file = vm.roots_stack[lsff_rmark + 2]
-            let largs: [u64; 4] = [live_path, live_file, bool_val(noerror), bool_val(nomessage)]
-            let lsff_res = runtime.eval.funcall(mut vm, live_lsff, largs)
-            if lsff_res is .Ok(_) {
-                let live_path_after = vm.roots_stack[lsff_rmark + 1]
-                warn_unescaped_char_literals_if_any(mut vm, src, live_path_after)
+        }
+        if !bypassed_lwcc {
+            let lsff = get_var_val(vm, "load-source-file-function")
+            if lsff != runtime.value.V_NIL
+                && get_var_val(vm, VAR_IN_LSFF) == runtime.value.V_NIL
+                && is_callable_cb(vm, lsff)
+            {
+                let lsff_rmark = vm.roots_stack.len()
+                vm.roots_stack.push(lsff)
+                vm.roots_stack.push(path_v)
+                let orig_file_v = match alloc_lisp_str(mut vm, file_str) {
+                    .Ok(v) => v,
+                    .Err(he) => {
+                        vm.roots_stack.truncate(lsff_rmark)
+                        runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                        let _ = vm.root_pop(.Stack)
+                        let _ = vm.root_pop(.Stack)
+                        return runtime.control.sig_of_heap_err(he)
+                    },
+                }
+                vm.roots_stack.push(orig_file_v)
+                specbind_named(mut vm, VAR_IN_LSFF, runtime.value.V_T)
+                let live_lsff = vm.roots_stack[lsff_rmark]
+                let live_path = vm.roots_stack[lsff_rmark + 1]
+                let live_file = vm.roots_stack[lsff_rmark + 2]
+                let largs: [u64; 4] = [live_path, live_file, bool_val(noerror), bool_val(eff_nomessage)]
+                let lsff_res = runtime.eval.funcall(mut vm, live_lsff, largs)
+                if lsff_res is .Ok(_) {
+                    let live_path_after = vm.roots_stack[lsff_rmark + 1]
+                    warn_unescaped_from_var(mut vm, live_path_after)
+                }
+                vm.roots_stack.truncate(lsff_rmark)
+                runtime.eval.spec_unwind_to(mut vm, spec_mark)
+                let _ = vm.root_pop(.Stack)
+                let _ = vm.root_pop(.Stack)
+                return lsff_res
             }
-            vm.roots_stack.truncate(lsff_rmark)
-            runtime.eval.spec_unwind_to(mut vm, spec_mark)
-            let _ = vm.root_pop(.Stack)
-            let _ = vm.root_pop(.Stack)
-            return lsff_res
         }
     }
 
     // 1:1 GNU Emacs `lread.c:1054-1066,1521`: when loading a source file directly (not via
     // `load-source-file-function`) and there is no explicit lexical-binding cookie, query
     // `internal--get-default-lexical-binding-function` with the filename. Zero overhead when nil.
-    if !is_so && !is_eln && !is_elc && detect_lexical_cookie(src) is .None {
+    if !is_so && !is_eln && !is_elc && lex_cookie is .None {
         let dlbf = get_var_val(vm, "internal--get-default-lexical-binding-function")
         if dlbf != runtime.value.V_NIL && is_callable_cb(vm, dlbf) {
             let lrmark = vm.roots_stack.len()
@@ -1823,7 +2893,7 @@ priv fn load_internal(
             vm.roots_stack.truncate(lrmark)
         }
     }
-    let file_shorthands = if !is_so && !is_eln && !is_elc {
+    let file_shorthands = if !is_so && !is_eln && !is_elc && !bypassed_lwcc {
         detect_local_shorthands(mut vm, src)
     } else {
         runtime.value.V_NIL
@@ -1837,14 +2907,18 @@ priv fn load_internal(
             other => { fail_ctrl = .Some(other) },
         }
     } else if is_eln {
+        vm.ensure_sym_names_materialized()
         match core.host_ui_comp.load_eln_file(mut vm, norm_path, false) {
             .Ok(_) => (),
             other => { fail_ctrl = .Some(other) },
         }
     } else if is_elc {
         let force_docs = get_var_val(vm, "load-force-doc-strings") != runtime.value.V_NIL
+        let aot_loaded = runtime.bytecode.aot_try_load_for_elc_bytes(mut vm, norm_path, src)
+        let elc_vi_start = vm.veclikes.len()
         match runtime.elc_loader.parse_elc_file(mut vm, src, norm_path) {
             .Ok(parsed) => {
+                let elc_syms = runtime.elc_loader.resolve_elc_syms(vm)
                 // Root ALL remaining top-level forms across GC for the entire file load (NEW-M1)
                 let root_mark = vm.roots_stack.len()
                 for fi in 0..parsed.forms.len() {
@@ -1855,7 +2929,7 @@ priv fn load_internal(
                     if force_docs {
                         force_resolve_lazy_docs_in_form(mut vm, form, src)
                     }
-                    match runtime.elc_loader.eval_elc_form_ctrl(mut vm, form) {
+                    match runtime.elc_loader.eval_elc_form_ctrl_fast(mut vm, form, elc_syms, false) {
                         .Ok(.Ok(_)) => {
                             if record_top_level_def(mut vm, form) is .Err(he) {
                                 fail_ctrl = .Some(runtime.control.sig_of_heap_err(he))
@@ -1882,6 +2956,10 @@ priv fn load_internal(
                     }
                 }
                 vm.roots_stack.truncate(root_mark)
+                if aot_loaded == 0 && fail_ctrl is .None {
+                    let elc_vi_end = vm.veclikes.len()
+                    runtime.bytecode.aot_record_elc_miss(mut vm, norm_path, src, elc_vi_start, elc_vi_end)
+                }
             },
             .Err(.Heap { err }) => {
                 fail_ctrl = .Some(runtime.control.sig_of_heap_err(err))
@@ -1891,12 +2969,22 @@ priv fn load_internal(
             },
         }
     } else {
-        // 1:1 GNU Emacs `lread.c:2181-2222`: resolve `internal-macroexpand-for-load` ONCE
+        // 1:1 GNU Emacs `lread.c:2181-2222`: resolve `internal-macroexpand-for-load` & helper sym IDs ONCE
         // before the read-eval loop and specbind `macroexp--dynvars` to its current value.
         let eager_expand_fn = get_eager_macroexpand_fn(vm)
-        if eager_expand_fn is .Some(_) {
-            specbind_named(mut vm, "macroexp--dynvars", get_var_val(vm, "macroexp--dynvars"))
+        let eager_ctx: Option<EagerExpandCtx> = match eager_expand_fn {
+            .Some(imfl_fn) => {
+                specbind_named(mut vm, "macroexp--dynvars", get_var_val(vm, "macroexp--dynvars"))
+                .Some(make_eager_expand_ctx(vm, imfl_fn))
+            },
+            .None => .None,
         }
+        let cll_sid = match eager_ctx {
+            .Some(ctx) => ctx.cll_sid,
+            .None => lookup_cll_sid(vm),
+        }
+        // Hoist ONE `ReadScratch` across the entire `.el` file (zero per-form frame/str_buf allocs!)
+        let read_sc = runtime.reader.ReadScratch.new()
         while pos < n {
             let next_pos = match skip_ws_and_comments_eof(src, pos) {
                 .Ok(p) => p,
@@ -1907,12 +2995,12 @@ priv fn load_internal(
             }
             if next_pos >= n { break }
 
-            let read_raw = runtime.reader.read_from_bytes(mut vm, src, next_pos)
+            let read_raw = runtime.reader.read_from_bytes_scratch(mut vm, src, next_pos, mut read_sc)
             if read_raw is .Err(.InvalidReadSyntax { detail }) {
                 if detail == "need-ucs-names" {
                     if runtime.obarray.intern_soft_str(vm, "ucs-names") is .Some(un_fn) {
                         let _ = runtime.eval.funcall(mut vm, un_fn, [])
-                        read_raw = runtime.reader.read_from_bytes(mut vm, src, next_pos)
+                        read_raw = runtime.reader.read_from_bytes_scratch(mut vm, src, next_pos, mut read_sc)
                     }
                 }
             }
@@ -1927,15 +3015,15 @@ priv fn load_internal(
             pos = read_pair.1
 
             vm.root_push(.Stack, form)
-            let ev_res = match eager_expand_fn {
-                .Some(imfl) => eager_expand_eval(mut vm, form, imfl, 0),
+            let ev_res = match eager_ctx {
+                .Some(ctx) => eager_expand_eval_ctx(mut vm, form, ctx, 0),
                 .None => runtime.eval.eval(mut vm, form),
             }
             let _ = vm.root_pop(.Stack)
 
             match ev_res {
                 .Ok(_) => {
-                    if record_top_level_def(mut vm, form) is .Err(he) {
+                    if record_top_level_def_sid(mut vm, form, cll_sid) is .Err(he) {
                         fail_ctrl = .Some(runtime.control.sig_of_heap_err(he))
                         break
                     }
@@ -2001,7 +3089,7 @@ priv fn load_internal(
     vm.roots_stack.push(entry)
 
     if !is_elc && !is_so && !is_eln {
-        warn_unescaped_char_literals_if_any(mut vm, src, path_v)
+        warn_unescaped_from_var(mut vm, path_v)
     }
 
     runtime.eval.spec_unwind_to(mut vm, spec_mark)
@@ -2018,7 +3106,6 @@ priv fn load_internal(
     if runtime.value.is_str(fname_lh) {
         let fsi = runtime.value.as_idx(fname_lh)
         if fsi < vm.strings.len() && vm.strings[fsi].alive {
-            let fbs = vm.strings[fsi].bytes.clone()
             let prev_c = runtime.value.V_NIL
             let scan = lh
             let g: u32 = 0
@@ -2030,7 +3117,7 @@ priv fn load_internal(
                     if runtime.value.is_str(k) {
                         let ksi = runtime.value.as_idx(k)
                         ksi < vm.strings.len() && vm.strings[ksi].alive
-                            && vm.strings[ksi].bytes.view_of() == fbs.view_of()
+                            && vm.str_bytes_view(ksi) == vm.str_bytes_view(fsi)
                     } else { false }
                 } else { false }
                 if same {
@@ -2112,6 +3199,10 @@ priv fn load_internal(
         }
     }
     vm.roots_stack.truncate(alf_rmark)
+    if bypassed_lwcc && !eff_nomessage && get_var_val(vm, "noninteractive") == runtime.value.V_NIL {
+        let done_fmt = if norm_path.ends_with(".el") { "Loading %s (source)...done" } else { "Loading %s...done" }
+        emit_load_message(mut vm, done_fmt, file_str)
+    }
     .Ok(runtime.value.V_T)
 }
 
@@ -2125,13 +3216,13 @@ priv fn is_autoload_obj(vm: runtime.gc.Vm, v: u64) -> bool {
     if runtime.symbol.sym_id_of(head) is .Some(sid) {
         let i = sid.to_u64()
         if i < vm.syms.len() {
-            if vm.sym_names[i] == "autoload" { return true }
-            if vm.sym_names[i] == "macro" {
+            if vm.sym_name_eq(i, "autoload") { return true }
+            if vm.sym_name_eq(i, "macro") {
                 let inner = vm.cdr_fast(v)
                 if runtime.value.is_cons(inner) {
                     if runtime.symbol.sym_id_of(vm.car_fast(inner)) is .Some(isid) {
                         let ii = isid.to_u64()
-                        return ii < vm.syms.len() && vm.sym_names[ii] == "autoload"
+                        return ii < vm.syms.len() && vm.sym_name_eq(ii, "autoload")
                     }
                 }
             }
@@ -2156,7 +3247,7 @@ pub fn do_autoload(mut vm: runtime.gc.Vm, sym_v: u64, autoload_def: u64) -> runt
     }
     if runtime.symbol.sym_id_of(vm.car_fast(def_cell)) is .Some(hsid) {
         let hi = hsid.to_u64()
-        if hi < vm.syms.len() && vm.sym_names[hi] == "macro" {
+        if hi < vm.syms.len() && vm.sym_name_eq(hi, "macro") {
             def_cell = vm.cdr_fast(def_cell)
             if !runtime.value.is_cons(def_cell) {
                 return sig_error_msg(mut vm, "Invalid autoload definition")
@@ -2175,7 +3266,7 @@ pub fn do_autoload(mut vm: runtime.gc.Vm, sym_v: u64, autoload_def: u64) -> runt
     let orig_flags = vm.syms[si].flags
     vm.root_push(.Stack, autoload_def)
 
-    let load_res = load_internal(mut vm, file_str, false, false, false, false, false)
+    let load_res = load_internal(mut vm, file_str, false, true, false, false, false)
     match load_res {
         .Ok(_) => (),
         other => {
@@ -2194,7 +3285,7 @@ pub fn do_autoload(mut vm: runtime.gc.Vm, sym_v: u64, autoload_def: u64) -> runt
         vm.syms[si].flags = orig_flags
         vm.fset_epoch += 1
         let _ = vm.root_pop(.Stack)
-        let fn_name = vm.sym_names[si].clone()
+        let fn_name = vm.sym_name_str(si)
         return sig_error_msg(mut vm, "Autoloading file ${file_str} failed to define function ${fn_name}")
     }
 
@@ -2263,7 +3354,7 @@ priv fn subr_require(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
         let .Some(fs) = extract_lisp_str(vm, filename_v) else { return sig_wrong_type_pred(mut vm, "stringp", filename_v) }
         file_str = fs
     } else {
-        file_str = vm.sym_names[feat_sid.to_u64()].clone()
+        file_str = vm.sym_name_str(feat_sid.to_u64())
         must_suffix = true
     }
 
@@ -2274,7 +3365,7 @@ priv fn subr_require(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
     let spec_mark = vm.specpdl.len().to_u32()
     specbind_named(mut vm, VAR_REQUIRING_FEATURES, new_reqs)
 
-    let load_res = load_internal(mut vm, file_str, noerror, false, false, must_suffix, false)
+    let load_res = load_internal(mut vm, file_str, noerror, true, false, must_suffix, false)
     runtime.eval.spec_unwind_to(mut vm, spec_mark)
 
     match load_res {
@@ -2287,7 +3378,7 @@ priv fn subr_require(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runt
     }
 
     if !memq_has(vm, feature, get_var_val(vm, "features")) {
-        let fname = vm.sym_names[feat_sid.to_u64()].clone()
+        let fname = vm.sym_name_str(feat_sid.to_u64())
         // 1:1 GNU Emacs `fns.c:3865-3876`: loading a file that fails to provide FEATURE
         // ALWAYS signals an error (even when NOERROR is non-nil).
         let lh = get_var_val(vm, "load-history")
@@ -2422,7 +3513,7 @@ priv fn subr_autoload(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> run
         true
     } else if runtime.symbol.sym_id_of(type_v) is .Some(tsid) {
         let ti = tsid.to_u64()
-        ti < vm.syms.len() && vm.sym_names[ti] == "macro"
+        ti < vm.syms.len() && vm.sym_name_eq(ti, "macro")
     } else {
         false
     }
@@ -2556,7 +3647,7 @@ priv fn subr_locate_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     if runtime.symbol.sym_id_of(pred_v) is .Some(psid) {
         let psi = psid.to_u64()
         if psi < vm.syms.len() {
-            let pn = vm.sym_names[psi]
+            let pn = vm.sym_name_str(psi)
             if pn == "dir-ok" || pn == "exists" || pn == "readable" {
                 is_simple_pred = true
             }
@@ -2593,12 +3684,62 @@ priv fn subr_locate_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
     .Ok(runtime.value.V_NIL)
 }
 
+priv fn is_clean_direct_abs_fs_bytes(bs: [u8]) -> bool {
+    let n = bs.len()
+    if n == 0 || bs[0] != '/' { return false }
+    if n >= 2 && bs[1] == ':' { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b == 0u8 || b == '~' { return false }
+        if b == '/' && i + 1 < n {
+            let nb = bs[i + 1]
+            if nb == '/' || nb == '.' { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Fast path for filesystem predicates (`file-directory-p`, `file-regular-p`, `file-exists-p`,
+/// `file-readable-p`): skips `default-directory` lookup, `expand_file_path`, and `unquote_fs_path`
+/// when `v` is already a clean canonical absolute path without `/:`, `~`, `//`, `/.`, or NUL!
+priv fn extract_expanded_fs_path_fast(
+    mut vm: runtime.gc.Vm,
+    v: u64,
+    unquote: bool
+) -> Result<str, runtime.control.Control> needs { std.sys.Fs } {
+    if runtime.value.is_str(v) {
+        let si = runtime.value.as_idx(v)
+        if si < vm.strings.len() && vm.strings[si].alive {
+            let bs = vm.str_bytes_view(si)
+            if is_clean_direct_abs_fs_bytes(bs) {
+                let s = try {
+                    std.text.from_utf8_slice(bs)?
+                } catch {
+                    std.Malformed { .. } => std.text.from_utf8_lossy(bs),
+                }
+                return .Ok(s)
+            }
+        }
+    }
+    let path = match extract_filename_checked(mut vm, v) {
+        .Ok(s) => s,
+        .Err(c) => return .Err(c),
+    }
+    let exp = expand_file_path(vm, path, .None)
+    if unquote {
+        .Ok(unquote_fs_path(exp))
+    } else {
+        .Ok(exp)
+    }
+}
+
 // 528: (file-exists-p FILENAME)
 priv fn subr_file_exists_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
     if arg_len != 1 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let path = match extract_filename_checked(mut vm, v) { .Ok(s) => s, .Err(c) => return c }
-    let expanded = expand_file_path(vm, path, .None)
+    let expanded = match extract_expanded_fs_path_fast(mut vm, v, false) { .Ok(s) => s, .Err(c) => return c }
     .Ok(bool_val(os_layer.fileio.file_exists(expanded)))
 }
 
@@ -2606,8 +3747,7 @@ priv fn subr_file_exists_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
 priv fn subr_file_readable_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
     if arg_len != 1 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let path = match extract_filename_checked(mut vm, v) { .Ok(s) => s, .Err(c) => return c }
-    let expanded = expand_file_path(vm, path, .None)
+    let expanded = match extract_expanded_fs_path_fast(mut vm, v, false) { .Ok(s) => s, .Err(c) => return c }
     .Ok(bool_val(os_layer.fileio.file_exists(expanded)))
 }
 
@@ -2624,8 +3764,7 @@ priv fn unquote_fs_path(p: str) -> str {
 priv fn subr_file_directory_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let path = match extract_filename_checked(mut vm, v) { .Ok(s) => s, .Err(c) => return c }
-    let expanded = unquote_fs_path(expand_file_path(vm, path, .None))
+    let expanded = match extract_expanded_fs_path_fast(mut vm, v, true) { .Ok(s) => s, .Err(c) => return c }
     .Ok(bool_val(is_dir_path(expanded)))
 }
 
@@ -2633,8 +3772,7 @@ priv fn subr_file_directory_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
 priv fn subr_file_regular_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let path = match extract_filename_checked(mut vm, v) { .Ok(s) => s, .Err(c) => return c }
-    let expanded = unquote_fs_path(expand_file_path(vm, path, .None))
+    let expanded = match extract_expanded_fs_path_fast(mut vm, v, true) { .Ok(s) => s, .Err(c) => return c }
     .Ok(bool_val(is_regular_path(expanded)))
 }
 
@@ -2643,76 +3781,85 @@ priv fn subr_file_newer_than_file_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_le
     if arg_len != 2 { return sig_arity() }
     let v1 = vm.arg_stack[arg_base]
     let v2 = vm.arg_stack[arg_base + 1]
-    let f1 = match extract_filename_checked(mut vm, v1) { .Ok(s) => s, .Err(c) => return c }
-    let f2 = match extract_filename_checked(mut vm, v2) { .Ok(s) => s, .Err(c) => return c }
-    .Ok(bool_val(is_file_newer(unquote_fs_path(expand_file_path(vm, f1, .None)), unquote_fs_path(expand_file_path(vm, f2, .None)))))
+    let e1 = match extract_expanded_fs_path_fast(mut vm, v1, true) { .Ok(s) => s, .Err(c) => return c }
+    let e2 = match extract_expanded_fs_path_fast(mut vm, v2, true) { .Ok(s) => s, .Err(c) => return c }
+    .Ok(bool_val(is_file_newer(e1, e2)))
 }
 
-priv fn lookup_file_handler(mut vm: runtime.gc.Vm, fname_v: u64, op_sym: u64) -> u64 needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+@inline(always)
+priv fn lookup_file_handler(mut vm: runtime.gc.Vm, fname_v: u64, op_sym: u64) -> u64 {
     if !runtime.value.is_str(fname_v) { return runtime.value.V_NIL }
-    let ab = vm.arg_stack.len()
-    vm.arg_stack.push(fname_v)
-    vm.arg_stack.push(op_sym)
-    let ctrl = core.host_os.dispatch(mut vm, 815, ab, 2)
-    vm.arg_stack.truncate(ab)
-    match ctrl {
+    match core.host_os.fast_find_file_name_handler(mut vm, fname_v, op_sym) {
         .Ok(h) => h,
         _ => runtime.value.V_NIL,
     }
 }
 
-// 533: (expand-file-name NAME &optional DEFAULT-DIRECTORY)
-pub fn fast_expand_file_name(mut vm: runtime.gc.Vm, name_v: u64, raw_dir_v: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    core.host.ensure_sym_cache(mut vm)
-    let alist = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.file_name_handler_alist)
-    let has_handlers = runtime.value.is_cons(alist)
-    // Ultra-fast canonical absolute path check when no file-name handlers are installed (`0` `str` clones!)
-    if !has_handlers && runtime.value.is_str(name_v) {
-        let ni = runtime.value.as_idx(name_v)
-        if ni < vm.strings.len() && vm.strings[ni].alive {
-            let nbs = vm.strings[ni].bytes.view_of()
-            if std.bytes.find_byte(nbs, 0, nbs.len(), 0u8) >= nbs.len() {
-                let dir_valid = if raw_dir_v == runtime.value.V_NIL {
-                    true
-                } else if runtime.value.is_str(raw_dir_v) {
-                    let di = runtime.value.as_idx(raw_dir_v)
-                    di < vm.strings.len() && vm.strings[di].alive
-                        && std.bytes.find_byte(vm.strings[di].bytes.view_of(), 0, vm.strings[di].bytes.len(), 0u8) >= vm.strings[di].bytes.len()
-                } else {
-                    false
-                }
-                if dir_valid && os_layer.fileio.is_already_canonical_abs(nbs) {
-                    let ncopy = vm.strings[ni].bytes.clone()
-                    let nmb = vm.strings[ni].multibyte
-                    return match vm.alloc_vec_bytes(move ncopy, nmb) {
-                        .Ok(v) => .Ok(v),
-                        .Err(he) => runtime.control.sig_of_heap_err(he),
-                    }
+priv fn is_simple_rel_path(bs: [u8]) -> bool {
+    let n = bs.len()
+    if n == 0 || bs[0] == '/' || bs[0] == '~' { return false }
+    if bs[0] == '.' && (n == 1 || bs[1] == '/' || (bs[1] == '.' && (n == 2 || bs[2] == '/'))) {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == '/' {
+            if i + 1 < n {
+                if bs[i + 1] == '/' { return false }
+                if bs[i + 1] == '.' {
+                    if i + 2 == n || bs[i + 2] == '/' { return false }
+                    if bs[i + 2] == '.' && (i + 3 == n || bs[i + 3] == '/') { return false }
                 }
             }
         }
+        i += 1
     }
-    let name = match extract_filename_checked(mut vm, name_v) { .Ok(s) => s, .Err(c) => return c }
+    true
+}
+
+priv fn validate_filename_str_idx(mut vm: runtime.gc.Vm, v: u64) -> Result<u64, runtime.control.Control> {
+    if !runtime.value.is_str(v) {
+        return .Err(sig_wrong_filename(mut vm, v))
+    }
+    let idx = runtime.value.as_idx(v)
+    if idx >= vm.strings.len() || !vm.strings[idx].alive {
+        return .Err(sig_wrong_filename(mut vm, v))
+    }
+    let has_nul = {
+        let bs = vm.str_bytes_view(idx)
+        std.bytes.find_byte(bs, 0, bs.len(), 0u8) < bs.len()
+    }
+    if has_nul {
+        return .Err(sig_wrong_filename(mut vm, v))
+    }
+    .Ok(idx)
+}
+
+// 533: (expand-file-name NAME &optional DEFAULT-DIRECTORY)
+pub fn fast_expand_file_name(mut vm: runtime.gc.Vm, name_v: u64, raw_dir_v: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let ni = match validate_filename_str_idx(mut vm, name_v) {
+        .Ok(idx) => idx,
+        .Err(c) => return c,
+    }
+    core.host.ensure_sym_cache(mut vm)
     let eff_dir_v = if raw_dir_v != runtime.value.V_NIL {
+        if validate_filename_str_idx(mut vm, raw_dir_v) is .Err(c) {
+            return c
+        }
         raw_dir_v
     } else {
-        core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.default_directory)
-    }
-    let dir_opt: Option<str> = if raw_dir_v != runtime.value.V_NIL {
-        let ds = match extract_filename_checked(mut vm, raw_dir_v) { .Ok(s) => s, .Err(c) => return c }
-        .Some(ds)
-    } else if eff_dir_v != runtime.value.V_NIL {
-        if runtime.value.is_str(eff_dir_v) {
-            let ds = match extract_filename_checked(mut vm, eff_dir_v) { .Ok(s) => s, .Err(c) => return c }
-            .Some(ds)
-        } else {
-            .None
+        let dv = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.default_directory)
+        if dv != runtime.value.V_NIL && runtime.value.is_str(dv) {
+            if validate_filename_str_idx(mut vm, dv) is .Err(c) {
+                return c
+            }
         }
-    } else {
-        .None
+        dv
     }
-    if has_handlers {
-        if runtime.obarray.intern_str(mut vm, "expand-file-name") is .Ok(op_sym) {
+    let alist = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.file_name_handler_alist)
+    if runtime.value.is_cons(alist) {
+        let op_sym_opt = runtime.obarray.intern_soft_str(vm, "expand-file-name")
+        if op_sym_opt is .Some(op_sym) {
             let h1 = lookup_file_handler(mut vm, name_v, op_sym)
             if h1 != runtime.value.V_NIL {
                 let hargs: [u64; 3] = [op_sym, name_v, raw_dir_v]
@@ -2726,6 +3873,56 @@ pub fn fast_expand_file_name(mut vm: runtime.gc.Vm, name_v: u64, raw_dir_v: u64)
                 }
             }
         }
+    }
+    // Zero-`str`-copy fast path #1: `name_v` is already canonical absolute (even when handlers exist but didn't match!)
+    let is_canon_abs = os_layer.fileio.is_already_canonical_abs(vm.str_bytes_view(ni))
+    if is_canon_abs {
+        let ncopy = vm.str_bytes_clone(ni)
+        let nmb = vm.strings[ni].multibyte
+        return match vm.alloc_vec_bytes(move ncopy, nmb) {
+            .Ok(v) => .Ok(v),
+            .Err(he) => runtime.control.sig_of_heap_err(he),
+        }
+    }
+    // Zero-`str`-copy fast path #2: simple relative `name_v` + canonical absolute `eff_dir_v` (common path joins)
+    if runtime.value.is_str(eff_dir_v) {
+        let di = runtime.value.as_idx(eff_dir_v)
+        if di < vm.strings.len() && vm.strings[di].alive {
+            let can_fast_join = {
+                let nbs = vm.str_bytes_view(ni)
+                let dbs = vm.str_bytes_view(di)
+                is_simple_rel_path(nbs)
+                    && os_layer.fileio.is_already_canonical_abs(dbs)
+                    && !(dbs.len() >= 2 && dbs[0] == '/' && dbs[1] == ':')
+            }
+            if can_fast_join {
+                let joined: Vec<u8> = {
+                    let nbs = vm.str_bytes_view(ni)
+                    let dbs = vm.str_bytes_view(di)
+                    let need_slash = dbs.len() > 0 && dbs[dbs.len() - 1] != '/'
+                    let cap = dbs.len() + nbs.len() + (if need_slash { 1 } else { 0 })
+                    let out = std.bytes.Bytes.with_capacity(cap)
+                    out.push_bytes(dbs)
+                    if need_slash { out.push_byte('/') }
+                    out.push_bytes(nbs)
+                    std.bytes.Bytes.into_vec(move out)
+                }
+                return match vm.alloc_vec_bytes(move joined, true) {
+                    .Ok(v) => .Ok(v),
+                    .Err(he) => runtime.control.sig_of_heap_err(he),
+                }
+            }
+        }
+    }
+    let name = match extract_filename_checked(mut vm, name_v) { .Ok(s) => s, .Err(c) => return c }
+    let dir_opt: Option<str> = if raw_dir_v != runtime.value.V_NIL {
+        let ds = match extract_filename_checked(mut vm, raw_dir_v) { .Ok(s) => s, .Err(c) => return c }
+        .Some(ds)
+    } else if eff_dir_v != runtime.value.V_NIL && runtime.value.is_str(eff_dir_v) {
+        let ds = match extract_filename_checked(mut vm, eff_dir_v) { .Ok(s) => s, .Err(c) => return c }
+        .Some(ds)
+    } else {
+        .None
     }
     let res = expand_file_path(vm, name, dir_opt)
     match alloc_lisp_str(mut vm, res) {
@@ -2745,7 +3942,9 @@ priv fn subr_expand_file_name(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64
 priv fn subr_file_name_directory(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(path) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
+    if !runtime.value.is_str(v) { return sig_wrong_type_pred(mut vm, "stringp", v) }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.strings.len() || !vm.strings[vi].alive { return sig_wrong_type_pred(mut vm, "stringp", v) }
     core.host.ensure_sym_cache(mut vm)
     if runtime.value.is_cons(core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.file_name_handler_alist)) {
         if runtime.obarray.intern_str(mut vm, "file-name-directory") is .Ok(op_sym) {
@@ -2756,9 +3955,26 @@ priv fn subr_file_name_directory(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
             }
         }
     }
-    match path_dir(path) {
+    let slice_opt: Option<Vec<u8>> = {
+        let bs = vm.str_bytes_view(vi)
+        let i = bs.len()
+        let found: Option<u64> = .None
+        while i > 0 {
+            i -= 1
+            if bs[i] == '/' {
+                found = .Some(i)
+                break
+            }
+        }
+        match found {
+            .Some(idx) => .Some(bs[0..idx + 1].to_vec()),
+            .None => .None,
+        }
+    }
+    let vmb = vm.strings[vi].multibyte
+    match slice_opt {
         .None => .Ok(runtime.value.V_NIL),
-        .Some(d) => match alloc_lisp_str(mut vm, d) {
+        .Some(dv) => match vm.alloc_vec_bytes(move dv, vmb) {
             .Ok(sv) => .Ok(sv),
             .Err(he) => runtime.control.sig_of_heap_err(he),
         },
@@ -2769,7 +3985,9 @@ priv fn subr_file_name_directory(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
 priv fn subr_file_name_nondirectory(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(path) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
+    if !runtime.value.is_str(v) { return sig_wrong_type_pred(mut vm, "stringp", v) }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.strings.len() || !vm.strings[vi].alive { return sig_wrong_type_pred(mut vm, "stringp", v) }
     core.host.ensure_sym_cache(mut vm)
     if runtime.value.is_cons(core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.file_name_handler_alist)) {
         if runtime.obarray.intern_str(mut vm, "file-name-nondirectory") is .Ok(op_sym) {
@@ -2780,8 +3998,22 @@ priv fn subr_file_name_nondirectory(mut vm: runtime.gc.Vm, arg_base: u64, arg_le
             }
         }
     }
-    let nd = path_nondir(path)
-    match alloc_lisp_str(mut vm, nd) {
+    let nd_vec: Vec<u8> = {
+        let bs = vm.str_bytes_view(vi)
+        let n = bs.len()
+        let i = n
+        let start_idx: u64 = 0
+        while i > 0 {
+            i -= 1
+            if bs[i] == '/' {
+                start_idx = i + 1
+                break
+            }
+        }
+        bs[start_idx..n].to_vec()
+    }
+    let vmb = vm.strings[vi].multibyte
+    match vm.alloc_vec_bytes(move nd_vec, vmb) {
         .Ok(sv) => .Ok(sv),
         .Err(he) => runtime.control.sig_of_heap_err(he),
     }

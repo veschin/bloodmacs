@@ -1,0 +1,990 @@
+namespace compiler.aot_cache
+
+// Persistent relocatable x86-64 AOT binary cache format (`"BMAOT001"`).
+//
+// Serves both:
+// 1. Standalone `.beln` disk cache files (atomic CreateNew + fsync + rename, mmap-ro load),
+// 2. Embedded `.bdmp` Segment 8 native AOT payload (zero-warmup preloaded core).
+//
+// Binary Layout (Little-Endian, 8-Byte Header Alignment):
+//   [0..8]    magic: u64           ("BMAOT001" = 0x313030544F414D42u64)
+//   [8..12]   format_version: u32  (AOT_FORMAT_VERSION = 1)
+//   [12..16]  header_flags: u32    (reserved, must be 0)
+//   [16..24]  total_len: u64       (exact image byte length)
+//   [24..32]  abi_fingerprint: u64 (computed from JitLayout + BmJitCtx + ISA)
+//   [32..40]  source_hash: u64     (source/unit hash)
+//   [40..48]  checksum: u64        (FNV-1a 64-bit over [0..40) || [48..total_len))
+//   [48..52]  sym_count: u32
+//   [52..56]  func_count: u32
+//   [56..60]  reloc_count: u32
+//   [60..64]  pc_off_count: u32
+//   [64..72]  code_len: u64
+//   [72..]    Sections in fixed order:
+//             1. sym_names:  sym_count * ([u32 byte_len][utf8 bytes])
+//             2. funcs:      func_count * 44B AotFuncEntry records
+//             3. relocs:     reloc_count * 16B AotReloc records
+//             4. pc_offsets: pc_off_count * 4B u32 entries
+//             5. code_bytes: code_len raw x86-64 machine code bytes
+
+pub const AOT_MAGIC: [u8; 8] = b"BMAOT001"
+pub const AOT_MAGIC_U64: u64 = 0x313030544F414D42u64
+pub const AOT_FORMAT_VERSION: u32 = 1u32
+pub const AOT_HEADER_SIZE: u64 = 72u64
+pub const AOT_CTX_SIZE: u32 = 256u32
+pub const AOT_ISA_X86_64: u32 = 0x58363401u32
+
+// Baseline compile-time ABI fingerprint seed mixed with runtime-probed `JitLayout`.
+pub const AOT_ABI_FINGERPRINT: u64 = 0x424DA07101000100u64
+
+// Relocation kinds applied to RW code bytes prior to `jit_commit_rx`.
+pub const RELOC_IMM64_SYM_ID: u8 = 1u8
+pub const RELOC_IMM64_HELPER_PTR: u8 = 2u8
+pub const RELOC_IMM64_CALLEE_PTR: u8 = 3u8
+pub const RELOC_IMM32_META_IDX: u8 = 4u8
+pub const RELOC_IMM32_CONST_BASE: u8 = 5u8
+
+priv const AOT_CHECKSUM_OFFSET: u64 = 40u64
+priv const AOT_FUNC_ENTRY_BYTES: u64 = 44u64
+priv const AOT_RELOC_BYTES: u64 = 16u64
+priv const AOT_MAX_CODE_LEN: u64 = 0x7FFFFFFFu64
+
+priv const FNV_OFFSET_BASIS: u64 = 0xCBF29CE484222325u64
+priv const FNV_PRIME: u64 = 0x00000100000001B3u64
+
+/// 16-byte `@derive(Copy)` relocation record patched into RW machine code before RX commit.
+@derive(Copy, Eq)
+pub struct AotReloc {
+    pub patch_off: u32
+    pub kind: u8
+    pub pad0: u8
+    pub pad1: u16
+    pub target_idx: u32
+    pub addend: i32
+}
+
+pub fn AotReloc.new(patch_off: u32, kind: u8, target_idx: u32, addend: i32) -> AotReloc {
+    AotReloc {
+        patch_off: patch_off,
+        kind: kind,
+        pad0: 0u8,
+        pad1: 0u16,
+        target_idx: target_idx,
+        addend: addend,
+    }
+}
+
+/// Per-function directory entry inside an `AotUnit` (48B aligned, `@derive(Copy)`).
+@derive(Copy, Eq)
+pub struct AotFuncEntry {
+    pub bytecode_hash: u64
+    pub code_off: u32
+    pub code_len: u32
+    pub body_start: u32
+    pub insn_len: u32
+    pub flags: u16
+    pub reloc_start: u32
+    pub reloc_len: u32
+    pub pc_off_start: u32
+    pub pc_off_len: u32
+}
+
+/// Relocatable AOT compilation unit for `.beln` disk cache files and `.bdmp` Segment 8.
+pub struct AotUnit {
+    pub abi_fingerprint: u64
+    pub source_hash: u64
+    pub sym_names: Vec<str>
+    pub funcs: Vec<AotFuncEntry>
+    pub relocs: Vec<AotReloc>
+    pub pc_offsets: Vec<u32>
+    pub code_bytes: Vec<u8>
+}
+
+pub fn AotUnit.empty(abi_fingerprint: u64, source_hash: u64) -> AotUnit {
+    AotUnit {
+        abi_fingerprint: abi_fingerprint,
+        source_hash: source_hash,
+        sym_names: Vec.new(),
+        funcs: Vec.new(),
+        relocs: Vec.new(),
+        pc_offsets: Vec.new(),
+        code_bytes: Vec.new(),
+    }
+}
+
+// =========================================================================
+// Deterministic Hashing & ABI Fingerprinting (FNV-1a 64-bit)
+// =========================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * FNV_PRIME
+}
+
+@overflow(wrap)
+priv fn fnv1a_u32_le(h_in: u64, v: u32) -> u64 {
+    let h = fnv1a_byte(h_in, (v & 0xFFu32).to_u8())
+    h = fnv1a_byte(h, ((v >> 8) & 0xFFu32).to_u8())
+    h = fnv1a_byte(h, ((v >> 16) & 0xFFu32).to_u8())
+    fnv1a_byte(h, ((v >> 24) & 0xFFu32).to_u8())
+}
+
+@overflow(wrap)
+priv fn fnv1a_u64_le(h_in: u64, v: u64) -> u64 {
+    let h = h_in
+    h = fnv1a_byte(h, (v & 0xFFu64).to_u8())
+    h = fnv1a_byte(h, ((v >> 8) & 0xFFu64).to_u8())
+    h = fnv1a_byte(h, ((v >> 16) & 0xFFu64).to_u8())
+    h = fnv1a_byte(h, ((v >> 24) & 0xFFu64).to_u8())
+    h = fnv1a_byte(h, ((v >> 32) & 0xFFu64).to_u8())
+    h = fnv1a_byte(h, ((v >> 40) & 0xFFu64).to_u8())
+    h = fnv1a_byte(h, ((v >> 48) & 0xFFu64).to_u8())
+    fnv1a_byte(h, ((v >> 56) & 0xFFu64).to_u8())
+}
+
+@overflow(wrap)
+priv fn fnv1a_slice(h_in: u64, data: [u8], start: u64, end: u64) -> u64 {
+    let h = h_in
+    let i = start
+    while i < end {
+        h = (h ^ data[i].to_u64()) * FNV_PRIME
+        i += 1
+    }
+    h
+}
+
+/// Computes the deterministic FNV-1a 64-bit hash of `data`.
+@overflow(wrap)
+pub fn fnv1a_u64(data: [u8]) -> u64 {
+    fnv1a_slice(FNV_OFFSET_BASIS, data, 0, data.len())
+}
+
+/// Computes the deterministic ABI fingerprint from the live probed `JitLayout`,
+/// `BmJitCtx` size (256B), and x86-64 ISA tag. Any ABI/layout change invalidates
+/// stale `.beln` files cleanly before any machine code is copied to RX memory.
+@overflow(wrap)
+pub fn compute_abi_fingerprint(layout: compiler.jit_x64.JitLayout) -> u64 {
+    let h = FNV_OFFSET_BASIS
+    h = fnv1a_u64_le(h, AOT_ABI_FINGERPRINT)
+    h = fnv1a_u64_le(h, AOT_MAGIC_U64)
+    h = fnv1a_u32_le(h, AOT_FORMAT_VERSION)
+    h = fnv1a_u32_le(h, AOT_CTX_SIZE)
+    h = fnv1a_u32_le(h, AOT_ISA_X86_64)
+    h = fnv1a_u32_le(h, compiler.jit_x64.BAIL_BIT)
+    h = fnv1a_u32_le(h, compiler.jit_x64.OFF_MASK)
+    h = fnv1a_u32_le(h, if layout.ready { 1u32 } else { 0u32 })
+    h = fnv1a_u32_le(h, layout.sym_stride)
+    h = fnv1a_u32_le(h, layout.off_val)
+    h = fnv1a_u32_le(h, layout.off_func)
+    h = fnv1a_u32_le(h, layout.off_plist)
+    h = fnv1a_u32_le(h, layout.off_flags)
+    h = fnv1a_u32_le(h, layout.cons_stride)
+    h = fnv1a_u32_le(h, layout.off_car)
+    h = fnv1a_u32_le(h, layout.off_cdr)
+    h = fnv1a_u32_le(h, layout.spec_stride.to_u32())
+    h = fnv1a_u32_le(h, layout.spec_off_old_val.to_u32())
+    h = fnv1a_u32_le(h, layout.spec_off_sym_id.to_u32())
+    h = fnv1a_u32_le(h, layout.spec_off_old_flags.to_u32())
+    h = fnv1a_u32_le(h, layout.spec_off_bound_buf.to_u32())
+    h = fnv1a_u32_le(h, layout.spec_off_kind.to_u32())
+    h
+}
+
+/// Computes the deterministic FNV-1a 64-bit lookup key for a bytecode closure
+/// from its `(raw_bc, const_len, arity_bits)` tuple.
+@overflow(wrap)
+pub fn hash_bytecode_key(raw_bc: [u8], arity_bits: u64, const_len: u64) -> u64 {
+    let h = FNV_OFFSET_BASIS
+    h = fnv1a_u64_le(h, raw_bc.len())
+    h = fnv1a_slice(h, raw_bc, 0, raw_bc.len())
+    h = fnv1a_u64_le(h, const_len)
+    h = fnv1a_u64_le(h, arity_bits)
+    h
+}
+
+/// Packs closure arity metadata into a deterministic 64-bit `arity_bits` word for `hash_bytecode_key`.
+@inline(always)
+pub fn hash_arity_bits(mandatory: u16, nonrest: u16, has_rest: bool, is_dynamic: bool) -> u64 {
+    mandatory.to_u64()
+        | (nonrest.to_u64() << 16)
+        | (if has_rest { 1u64 << 32 } else { 0u64 })
+        | (if is_dynamic { 1u64 << 33 } else { 0u64 })
+}
+
+// =========================================================================
+// Little-Endian Binary Encoding & Checked Decoding Helpers
+// =========================================================================
+
+@overflow(wrap)
+priv fn put_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+@overflow(wrap)
+priv fn put_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+@overflow(wrap)
+priv fn put_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xFFu64).to_u8())
+    out.push(((v >> 8) & 0xFFu64).to_u8())
+    out.push(((v >> 16) & 0xFFu64).to_u8())
+    out.push(((v >> 24) & 0xFFu64).to_u8())
+    out.push(((v >> 32) & 0xFFu64).to_u8())
+    out.push(((v >> 40) & 0xFFu64).to_u8())
+    out.push(((v >> 48) & 0xFFu64).to_u8())
+    out.push(((v >> 56) & 0xFFu64).to_u8())
+}
+
+priv fn put_slice(mut out: Vec<u8>, src: [u8]) {
+    let n = src.len()
+    out.reserve(n)
+    for i in 0..n {
+        out.push(src[i])
+    }
+}
+
+@overflow(wrap)
+priv fn patch_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn patch_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    buf[off] = (v & 0xFFu64).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFFu64).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFFu64).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFFu64).to_u8()
+    buf[off + 4] = ((v >> 32) & 0xFFu64).to_u8()
+    buf[off + 5] = ((v >> 40) & 0xFFu64).to_u8()
+    buf[off + 6] = ((v >> 48) & 0xFFu64).to_u8()
+    buf[off + 7] = ((v >> 56) & 0xFFu64).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn get_u16_le(raw: [u8], p: u64) -> u16 {
+    raw[p].to_u16() | (raw[p + 1].to_u16() << 8)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn get_u32_le(raw: [u8], p: u64) -> u32 {
+    raw[p].to_u32()
+        | (raw[p + 1].to_u32() << 8)
+        | (raw[p + 2].to_u32() << 16)
+        | (raw[p + 3].to_u32() << 24)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn get_u64_le(raw: [u8], p: u64) -> u64 {
+    raw[p].to_u64()
+        | (raw[p + 1].to_u64() << 8)
+        | (raw[p + 2].to_u64() << 16)
+        | (raw[p + 3].to_u64() << 24)
+        | (raw[p + 4].to_u64() << 32)
+        | (raw[p + 5].to_u64() << 40)
+        | (raw[p + 6].to_u64() << 48)
+        | (raw[p + 7].to_u64() << 56)
+}
+
+@overflow(wrap)
+priv fn compute_unit_checksum(raw: [u8]) -> u64 {
+    let h = fnv1a_slice(FNV_OFFSET_BASIS, raw, 0, AOT_CHECKSUM_OFFSET)
+    fnv1a_slice(h, raw, AOT_CHECKSUM_OFFSET + 8, raw.len())
+}
+
+// =========================================================================
+// Serializer & Zero-Trust Validating Deserializer
+// =========================================================================
+
+/// Serializes `unit` into a deterministic little-endian `"BMAOT001"` binary image
+/// protected by a 64-bit FNV-1a integrity checksum covering header and payload.
+pub fn serialize_aot_unit(unit: AotUnit) -> Vec<u8> {
+    let sym_count = unit.sym_names.len()
+    let func_count = unit.funcs.len()
+    let reloc_count = unit.relocs.len()
+    let pc_off_count = unit.pc_offsets.len()
+    let code_len = unit.code_bytes.len()
+
+    let sym_bytes_total: u64 = 0
+    for i in 0..sym_count {
+        let nb: [u8] = unit.sym_names[i]
+        sym_bytes_total += 4 + nb.len()
+    }
+
+    let total_len: u64 = AOT_HEADER_SIZE
+        + sym_bytes_total
+        + (func_count * AOT_FUNC_ENTRY_BYTES)
+        + (reloc_count * AOT_RELOC_BYTES)
+        + (pc_off_count * 4)
+        + code_len
+
+    let out: Vec<u8> = Vec.with_capacity(total_len)
+
+    // 72-byte header
+    put_u64_le(mut out, AOT_MAGIC_U64)
+    put_u32_le(mut out, AOT_FORMAT_VERSION)
+    put_u32_le(mut out, 0u32)
+    put_u64_le(mut out, total_len)
+    put_u64_le(mut out, unit.abi_fingerprint)
+    put_u64_le(mut out, unit.source_hash)
+    put_u64_le(mut out, 0u64) // checksum placeholder at offset 40
+    put_u32_le(mut out, sym_count.to_u32())
+    put_u32_le(mut out, func_count.to_u32())
+    put_u32_le(mut out, reloc_count.to_u32())
+    put_u32_le(mut out, pc_off_count.to_u32())
+    put_u64_le(mut out, code_len)
+
+    // Section 1: Symbol name table
+    for i in 0..sym_count {
+        let nb: [u8] = unit.sym_names[i]
+        put_u32_le(mut out, nb.len().to_u32())
+        put_slice(mut out, nb)
+    }
+
+    // Section 2: Function directory (44B per entry)
+    for i in 0..func_count {
+        let f = unit.funcs[i]
+        put_u64_le(mut out, f.bytecode_hash)
+        put_u32_le(mut out, f.code_off)
+        put_u32_le(mut out, f.code_len)
+        put_u32_le(mut out, f.body_start)
+        put_u32_le(mut out, f.insn_len)
+        put_u16_le(mut out, f.flags)
+        put_u16_le(mut out, 0u16)
+        put_u32_le(mut out, f.reloc_start)
+        put_u32_le(mut out, f.reloc_len)
+        put_u32_le(mut out, f.pc_off_start)
+        put_u32_le(mut out, f.pc_off_len)
+    }
+
+    // Section 3: Relocation table (16B per entry)
+    for i in 0..reloc_count {
+        let r = unit.relocs[i]
+        put_u32_le(mut out, r.patch_off)
+        out.push(r.kind)
+        out.push(r.pad0)
+        put_u16_le(mut out, r.pad1)
+        put_u32_le(mut out, r.target_idx)
+        put_u32_le(mut out, r.addend.to_u32())
+    }
+
+    // Section 4: Per-instruction PC offset table
+    for i in 0..pc_off_count {
+        put_u32_le(mut out, unit.pc_offsets[i])
+    }
+
+    // Section 5: Raw x86-64 machine code blob
+    put_slice(mut out, unit.code_bytes.view_of())
+
+    // Patch final 64-bit FNV-1a checksum into header [40..48)
+    let csum = compute_unit_checksum(out.view_of())
+    patch_u64_le(mut out, AOT_CHECKSUM_OFFSET, csum)
+    out
+}
+
+priv fn reloc_width(kind: u8) -> u64 {
+    match kind {
+        1u8 => 8u64,
+        2u8 => 8u64,
+        3u8 => 8u64,
+        4u8 => 4u64,
+        5u8 => 4u64,
+        _ => 0u64,
+    }
+}
+
+/// Strictly validates and deserializes a `"BMAOT001"` binary image.
+/// Returns `.None` on any magic/version/ABI/checksum/UTF-8/bounds failure (never panics).
+pub fn deserialize_aot_unit(raw: [u8], expected_abi: u64) -> Option<AotUnit> {
+    let raw_len = raw.len()
+    if raw_len < AOT_HEADER_SIZE {
+        return .None
+    }
+
+    let magic = get_u64_le(raw, 0)
+    if magic != AOT_MAGIC_U64 {
+        return .None
+    }
+    let version = get_u32_le(raw, 8)
+    if version != AOT_FORMAT_VERSION {
+        return .None
+    }
+    let header_flags = get_u32_le(raw, 12)
+    if header_flags != 0u32 {
+        return .None
+    }
+    let total_len = get_u64_le(raw, 16)
+    if total_len != raw_len {
+        return .None
+    }
+    let abi_fingerprint = get_u64_le(raw, 24)
+    if abi_fingerprint != expected_abi {
+        return .None
+    }
+    let source_hash = get_u64_le(raw, 32)
+    let stored_checksum = get_u64_le(raw, AOT_CHECKSUM_OFFSET)
+    if compute_unit_checksum(raw) != stored_checksum {
+        return .None
+    }
+
+    let sym_count = get_u32_le(raw, 48).to_u64()
+    let func_count = get_u32_le(raw, 52).to_u64()
+    let reloc_count = get_u32_le(raw, 56).to_u64()
+    let pc_off_count = get_u32_le(raw, 60).to_u64()
+    let code_len = get_u64_le(raw, 64)
+
+    if code_len > AOT_MAX_CODE_LEN {
+        return .None
+    }
+
+    let payload_len = raw_len - AOT_HEADER_SIZE
+    // Overflow-safe pre-allocation bounds checks against remaining payload length
+    if sym_count > payload_len / 4 {
+        return .None
+    }
+    if func_count > payload_len / AOT_FUNC_ENTRY_BYTES {
+        return .None
+    }
+    if reloc_count > payload_len / AOT_RELOC_BYTES {
+        return .None
+    }
+    if pc_off_count > payload_len / 4 {
+        return .None
+    }
+    if code_len > payload_len {
+        return .None
+    }
+
+    let funcs_bytes = func_count * AOT_FUNC_ENTRY_BYTES
+    let relocs_bytes = reloc_count * AOT_RELOC_BYTES
+    let pc_bytes = pc_off_count * 4
+    let fixed_tail_bytes = funcs_bytes + relocs_bytes + pc_bytes + code_len
+    if fixed_tail_bytes > payload_len {
+        return .None
+    }
+    let sym_section_end = raw_len - fixed_tail_bytes
+
+    // Section 1: Symbol name table
+    let pos: u64 = AOT_HEADER_SIZE
+    let sym_names: Vec<str> = Vec.with_capacity(sym_count)
+    for _ in 0..sym_count {
+        if pos + 4 > sym_section_end {
+            return .None
+        }
+        let nlen = get_u32_le(raw, pos).to_u64()
+        pos += 4
+        if nlen > sym_section_end - pos {
+            return .None
+        }
+        let name_slice = raw[pos..pos + nlen]
+        pos += nlen
+        let name = match try std.text.from_utf8_slice(name_slice) {
+            .Ok(s) => s,
+            .Err(_) => return .None,
+        }
+        sym_names.push(name)
+    }
+    if pos != sym_section_end {
+        return .None
+    }
+
+    // Section 2: Function directory
+    let funcs: Vec<AotFuncEntry> = Vec.with_capacity(func_count)
+    for _ in 0..func_count {
+        let bytecode_hash = get_u64_le(raw, pos)
+        let f_code_off = get_u32_le(raw, pos + 8)
+        let f_code_len = get_u32_le(raw, pos + 12)
+        let f_body_start = get_u32_le(raw, pos + 16)
+        let f_insn_len = get_u32_le(raw, pos + 20)
+        let f_flags = get_u16_le(raw, pos + 24)
+        let f_pad0 = get_u16_le(raw, pos + 26)
+        let f_reloc_start = get_u32_le(raw, pos + 28)
+        let f_reloc_len = get_u32_le(raw, pos + 32)
+        let f_pc_off_start = get_u32_le(raw, pos + 36)
+        let f_pc_off_len = get_u32_le(raw, pos + 40)
+        pos += AOT_FUNC_ENTRY_BYTES
+
+        if f_pad0 != 0u16 {
+            return .None
+        }
+        if f_code_off.to_u64() + f_code_len.to_u64() > code_len {
+            return .None
+        }
+        if f_body_start > f_code_len {
+            return .None
+        }
+        if f_reloc_start.to_u64() + f_reloc_len.to_u64() > reloc_count {
+            return .None
+        }
+        if f_pc_off_start.to_u64() + f_pc_off_len.to_u64() > pc_off_count {
+            return .None
+        }
+
+        funcs.push(AotFuncEntry {
+            bytecode_hash: bytecode_hash,
+            code_off: f_code_off,
+            code_len: f_code_len,
+            body_start: f_body_start,
+            insn_len: f_insn_len,
+            flags: f_flags,
+            reloc_start: f_reloc_start,
+            reloc_len: f_reloc_len,
+            pc_off_start: f_pc_off_start,
+            pc_off_len: f_pc_off_len,
+        })
+    }
+
+    // Section 3: Relocation table
+    let relocs: Vec<AotReloc> = Vec.with_capacity(reloc_count)
+    for _ in 0..reloc_count {
+        let patch_off = get_u32_le(raw, pos)
+        let kind = raw[pos + 4]
+        let pad0 = raw[pos + 5]
+        let pad1 = get_u16_le(raw, pos + 6)
+        let target_idx = get_u32_le(raw, pos + 8)
+        let addend = get_u32_le(raw, pos + 12).to_i32()
+        pos += AOT_RELOC_BYTES
+
+        let width = reloc_width(kind)
+        if width == 0 {
+            return .None
+        }
+        if patch_off.to_u64() + width > code_len {
+            return .None
+        }
+        if kind == RELOC_IMM64_SYM_ID && target_idx.to_u64() >= sym_count {
+            return .None
+        }
+
+        relocs.push(AotReloc {
+            patch_off: patch_off,
+            kind: kind,
+            pad0: pad0,
+            pad1: pad1,
+            target_idx: target_idx,
+            addend: addend,
+        })
+    }
+
+    // Section 4: PC offsets
+    let pc_offsets: Vec<u32> = Vec.with_capacity(pc_off_count)
+    for _ in 0..pc_off_count {
+        pc_offsets.push(get_u32_le(raw, pos))
+        pos += 4
+    }
+
+    // Section 5: Machine code bytes
+    if pos + code_len != raw_len {
+        return .None
+    }
+    let code_bytes: Vec<u8> = if code_len == 0 {
+        Vec.new()
+    } else {
+        raw[pos..pos + code_len].to_vec()
+    }
+
+    .Some(AotUnit {
+        abi_fingerprint: abi_fingerprint,
+        source_hash: source_hash,
+        sym_names: sym_names,
+        funcs: funcs,
+        relocs: relocs,
+        pc_offsets: pc_offsets,
+        code_bytes: code_bytes,
+    })
+}
+
+// =========================================================================
+// In-Place RW Code Relocation Patching (Prior to RX Commit)
+// =========================================================================
+
+@overflow(wrap)
+priv fn add_signed32_to_u64(base: u64, addend: i32) -> u64 {
+    let delta: u64 = addend.to_i64().to_u64()
+    base + delta
+}
+
+@overflow(wrap)
+priv fn add_signed32_to_u32(base: u32, addend: i32) -> u32 {
+    base + addend.to_u32()
+}
+
+/// Validates and applies all `relocs` in place to RW machine-code buffer `code`
+/// before committing it to RX memory. Returns `false` (leaving `code` unmodified)
+/// if any relocation has an unknown kind, out-of-bounds patch offset, out-of-range
+/// table index, or null helper/callee code pointer.
+pub fn apply_relocs_in_place(
+    mut code: Vec<u8>,
+    relocs: [AotReloc],
+    sym_vals: [u64],
+    helper_ptrs: [u64],
+    callee_ptrs: [u64],
+    meta_map: [u32],
+    cbase_map: [u32]
+) -> bool {
+    let code_len = code.len()
+    let n_relocs = relocs.len()
+
+    // Pass 1: Validate every relocation before mutating any byte in `code`.
+    for i in 0..n_relocs {
+        let r = relocs[i]
+        let off = r.patch_off.to_u64()
+        let tidx = r.target_idx.to_u64()
+        match r.kind {
+            1u8 => {
+                if off + 8 > code_len || tidx >= sym_vals.len() {
+                    return false
+                }
+            },
+            2u8 => {
+                if off + 8 > code_len || tidx >= helper_ptrs.len() || helper_ptrs[tidx] == 0 {
+                    return false
+                }
+            },
+            3u8 => {
+                if off + 8 > code_len || tidx >= callee_ptrs.len() || callee_ptrs[tidx] == 0 {
+                    return false
+                }
+            },
+            4u8 => {
+                if off + 4 > code_len || tidx >= meta_map.len() {
+                    return false
+                }
+            },
+            5u8 => {
+                if off + 4 > code_len || tidx >= cbase_map.len() {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+    }
+
+    // Pass 2: Apply all validated relocations in place.
+    for i in 0..n_relocs {
+        let r = relocs[i]
+        let off = r.patch_off.to_u64()
+        let tidx = r.target_idx.to_u64()
+        match r.kind {
+            1u8 => {
+                let v = add_signed32_to_u64(sym_vals[tidx], r.addend)
+                patch_u64_le(mut code, off, v)
+            },
+            2u8 => {
+                let v = add_signed32_to_u64(helper_ptrs[tidx], r.addend)
+                patch_u64_le(mut code, off, v)
+            },
+            3u8 => {
+                let v = add_signed32_to_u64(callee_ptrs[tidx], r.addend)
+                patch_u64_le(mut code, off, v)
+            },
+            4u8 => {
+                let v32 = add_signed32_to_u32(meta_map[tidx], r.addend)
+                patch_u32_le(mut code, off, v32)
+            },
+            5u8 => {
+                let v32 = add_signed32_to_u32(cbase_map[tidx], r.addend)
+                patch_u32_le(mut code, off, v32)
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Validates and patches per-function `RELOC_IMM32_META_IDX` and `RELOC_IMM32_CONST_BASE`
+/// offsets in RW machine code `code` right before committing to RX memory.
+pub fn apply_func_meta_relocs(
+    mut code: Vec<u8>,
+    meta_offs: [u32],
+    meta_idx: u32,
+    cbase_offs: [u32],
+    const_base: u32
+) -> bool {
+    let code_len = code.len()
+    for i in 0..meta_offs.len() {
+        if meta_offs[i].to_u64() + 4 > code_len {
+            return false
+        }
+    }
+    for i in 0..cbase_offs.len() {
+        if cbase_offs[i].to_u64() + 4 > code_len {
+            return false
+        }
+    }
+    for i in 0..meta_offs.len() {
+        patch_u32_le(mut code, meta_offs[i].to_u64(), meta_idx)
+    }
+    for i in 0..cbase_offs.len() {
+        patch_u32_le(mut code, cbase_offs[i].to_u64(), const_base)
+    }
+    true
+}
+
+// =========================================================================
+// Disk Cache Path Construction & Atomic Save / Load (`std.sys.Fs`)
+// =========================================================================
+
+priv fn hex_digit(nibble: u8) -> u8 {
+    if nibble < 10u8 { 48u8 + nibble } else { 87u8 + nibble }
+}
+
+@overflow(wrap)
+priv fn format_hex_u32(v: u32) -> str {
+    let out: Vec<u8> = Vec.with_capacity(8)
+    let shift: u32 = 28u32
+    for _ in 0..8u64 {
+        let nib = ((v >> shift) & 0xFu32).to_u8()
+        out.push(hex_digit(nib))
+        if shift >= 4u32 {
+            shift -= 4u32
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@overflow(wrap)
+priv fn format_hex_u64(v: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity(16)
+    let shift: u64 = 60u64
+    for _ in 0..16u64 {
+        let nib = ((v >> shift) & 0xFu64).to_u8()
+        out.push(hex_digit(nib))
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_safe_stem_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 95u8
+}
+
+/// Computes the deterministic `.beln` cache file path under `cache_dir` for `elc_path`
+/// and content hash `elc_bytes_hash`. Sanitizes the stem so path traversal is impossible.
+pub fn beln_cache_path(cache_dir: str, elc_path: str, elc_bytes_hash: u64) -> str {
+    let ebs: [u8] = elc_path
+    let elen = ebs.len()
+    let path_hash32 = (fnv1a_u64(ebs) & 0xFFFFFFFFu64).to_u32()
+
+    // Extract basename after the last '/'
+    let base_start: u64 = 0
+    let bi = elen
+    while bi > 0 {
+        bi -= 1
+        if ebs[bi] == 47u8 {
+            base_start = bi + 1
+            break
+        }
+    }
+
+    // Strip trailing ".elc" or ".el" extension if present
+    let base_end = elen
+    let base_len = base_end - base_start
+    if base_len > 4
+        && ebs[base_end - 4] == 46u8
+        && ebs[base_end - 3] == 101u8
+        && ebs[base_end - 2] == 108u8
+        && ebs[base_end - 1] == 99u8
+    {
+        base_end -= 4
+    } else if base_len > 3
+        && ebs[base_end - 3] == 46u8
+        && ebs[base_end - 2] == 101u8
+        && ebs[base_end - 1] == 108u8
+    {
+        base_end -= 3
+    }
+
+    let raw_stem_len = base_end - base_start
+    let capped_len = if raw_stem_len > 64 { 64 } else { raw_stem_len }
+    let stem_str: str = if capped_len == 0 {
+        "unit"
+    } else {
+        let stem_bytes: Vec<u8> = Vec.with_capacity(capped_len)
+        for i in 0..capped_len {
+            let b = ebs[base_start + i]
+            stem_bytes.push(if is_safe_stem_byte(b) { b } else { 95u8 })
+        }
+        std.text.from_utf8_lossy(stem_bytes.view_of())
+    }
+
+    let ph_hex = format_hex_u32(path_hash32)
+    let ch_hex = format_hex_u64(elc_bytes_hash)
+    let fname = "${stem_str}-${ph_hex}-${ch_hex}.beln"
+
+    let dbs: [u8] = cache_dir
+    let dlen = dbs.len()
+    if dlen == 0 {
+        return fname
+    }
+    while dlen > 1 && dbs[dlen - 1] == 47u8 {
+        dlen -= 1
+    }
+    if dlen == 1 && dbs[0] == 47u8 {
+        return "/${fname}"
+    }
+    let dir_clean: view str = cache_dir[..dlen]
+    "${dir_clean}/${fname}"
+}
+
+priv fn temp_aot_path_nonce(path: str, nonce: u64) -> str {
+    let raw: [u8] = path
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        if raw[i] == 47u8 {
+            let dir: view str = path[..i + 1]
+            let base: view str = path[i + 1..]
+            return "${dir}.${base}.${nonce}.beln.tmp"
+        }
+    }
+    ".${path}.${nonce}.beln.tmp"
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+priv fn ensure_parent_dir_quiet(path: str) needs { std.sys.Fs } {
+    let raw: [u8] = path
+    let n = raw.len()
+    let last_slash: u64 = 0
+    let has_slash = false
+    let i = n
+    while i > 0 {
+        i -= 1
+        if raw[i] == 47u8 {
+            last_slash = i
+            has_slash = true
+            break
+        }
+    }
+    if !has_slash || last_slash == 0 {
+        return
+    }
+    let p: u64 = 1
+    while p <= last_slash {
+        if p == last_slash || raw[p] == 47u8 {
+            let prefix: view str = path[..p]
+            let dir_s = "${prefix}"
+            match try std.sys.Fs.create_dir(dir_s) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+        p += 1
+    }
+}
+
+priv fn write_sync_and_close(move fd: std.os.Fd, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+@overflow(wrap)
+priv fn create_synced_aot_temp(target: str, data: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tseed = std.sys.Fs.temp_seed(target)
+    let seed = tseed.1 ^ std.perf.now_ns() ^ (std.perf.thread_id() * 0x9E3779B97F4A7C15u64) ^ (tseed.0.to_u64() << 32)
+    for attempt in 0..64u64 {
+        let tmp = temp_aot_path_nonce(target, seed ^ (attempt * 2654435761u64))
+        match try std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew) {
+            .Ok(fd) => {
+                errdefer remove_quiet(tmp)
+                write_sync_and_close(move fd, data)?
+                return tmp
+            },
+            .Err(e) => {
+                if e.kind is .Exists {
+                    continue
+                }
+                fail e
+            },
+        }
+    }
+    let fallback = temp_aot_path_nonce(target, seed + 999999u64)
+    let fd = std.sys.Fs.open(fallback, std.sys.OpenHow.CreateNew)?
+    errdefer remove_quiet(fallback)
+    write_sync_and_close(move fd, data)?
+    fallback
+}
+
+priv fn save_aot_atomic_inner(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = create_synced_aot_temp(path, data)?
+    errdefer remove_quiet(tmp)
+    std.sys.Fs.rename(tmp, path)?
+}
+
+/// Atomically persists `unit` to `path` via unique `OpenHow.CreateNew` sibling `.tmp`
+/// file + `SyncMode.Stable` + atomic `rename`. Returns `false` cleanly on read-only
+/// directories or any I/O failure without leaving partial `.beln` files behind.
+pub fn save_aot_unit_atomic(path: str, unit: AotUnit) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || unit.code_bytes.len() > AOT_MAX_CODE_LEN {
+        return false
+    }
+    let img = serialize_aot_unit(unit)
+    ensure_parent_dir_quiet(path)
+    match try save_aot_atomic_inner(path, img.view_of()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn close_map_quiet(move m: std.ReadMap) {
+    match try std.ReadMap.close(move m) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+priv fn load_from_read_map(move m: std.ReadMap, expected_abi: u64) -> Option<AotUnit> {
+    defer close_map_quiet(move m)
+    deserialize_aot_unit(m.view_of(), expected_abi)
+}
+
+priv fn read_aot_from_fd(move fd: std.os.Fd, path: str, expected_abi: u64) -> Option<AotUnit> needs { std.sys.Fs } {
+    defer std.sys.Fs.close_quiet(move fd)
+    match try std.sys.Fs.mmap_ro_fd(fd) {
+        .Ok(map) => load_from_read_map(move map, expected_abi),
+        .Err(_) => {
+            let raw = match try std.sys.Fs.read(path) {
+                .Ok(bs) => bs,
+                .Err(_) => return .None,
+            }
+            deserialize_aot_unit(raw.view_of(), expected_abi)
+        },
+    }
+}
+
+/// Loads and strictly validates a `"BMAOT001"` `.beln` file from `path` (using
+/// `mmap_ro_fd` fast path with `Fs.read` fallback). Returns `.None` if missing,
+/// unreadable, stale ABI, truncated, or corrupted.
+pub fn load_aot_unit_file(path: str, expected_abi: u64) -> Option<AotUnit> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .None
+    }
+    match try std.sys.Fs.open(path, std.sys.OpenHow.Read) {
+        .Ok(fd) => read_aot_from_fd(move fd, path, expected_abi),
+        .Err(_) => .None,
+    }
+}

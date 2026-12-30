@@ -173,6 +173,7 @@ pub fn set_slot(mut vm: runtime.gc.Vm, v: u64, k: u64, x: u64) {
     let i = runtime.value.as_idx(v)
     if i >= vm.veclikes.len() { return }
     // Take the record out, mutate the slot, put it back (`gc.blood:aset` idiom).
+    vm.vl_ensure_owned(i)
     let old = std.Vec.replace(mut vm.veclikes, i, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
     match move old {
         .Record(elems) => {
@@ -191,7 +192,7 @@ pub fn is_kind(vm: runtime.gc.Vm, v: u64, name: str) -> bool {
     if !runtime.value.is_sym(t) { return false }
     let .Some(sid) = runtime.symbol.sym_id_of(t) else { return false }
     let si = sid.to_u64()
-    si < vm.syms.len() && vm.sym_names[si] == name
+    si < vm.syms.len() && vm.sym_name_eq(si, name)
 }
 
 pub fn is_thread(vm: runtime.gc.Vm, v: u64) -> bool { is_kind(vm, v, "thread") }
@@ -204,6 +205,10 @@ priv fn vec_len(vm: runtime.gc.Vm, vec_v: u64) -> u64 {
     if vi >= vm.veclikes.len() { return 0 }
     match vm.veclikes[vi] {
         .Vector(e) => e.len(),
+        .VectorArena { off: _va_off, len: _va_len } => {
+            let e = vm.dump_vl_arena.view_of()[_va_off.to_u64().._va_off.to_u64() + _va_len.to_u64()]
+            e.len()
+        },
         _ => 0,
     }
 }
@@ -214,6 +219,10 @@ priv fn vec_get(vm: runtime.gc.Vm, vec_v: u64, k: u64) -> u64 {
     if vi >= vm.veclikes.len() { return runtime.value.V_NIL }
     match vm.veclikes[vi] {
         .Vector(e) => if k < e.len() { e[k] } else { runtime.value.V_NIL },
+        .VectorArena { off: _va_off, len: _va_len } => {
+            let e = vm.dump_vl_arena.view_of()[_va_off.to_u64().._va_off.to_u64() + _va_len.to_u64()]
+            if k < e.len() { e[k] } else { runtime.value.V_NIL }
+        },
         _ => runtime.value.V_NIL,
     }
 }
@@ -222,6 +231,7 @@ priv fn vec_set(mut vm: runtime.gc.Vm, vec_v: u64, k: u64, x: u64) {
     if !runtime.value.is_veclike(vec_v) { return }
     let vi = runtime.value.as_idx(vec_v)
     if vi >= vm.veclikes.len() { return }
+    vm.vl_ensure_owned(vi)
     let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
     match move old {
         .Vector(elems) => {
@@ -1898,8 +1908,8 @@ priv fn ret_type_of(vm: runtime.gc.Vm, v: u64) -> libs.sqlite_bridge.SqliteRetur
     if runtime.symbol.sym_id_of(v) is .Some(rsid) {
         let ri = rsid.to_u64()
         if ri < vm.syms.len() {
-            if vm.sym_names[ri] == "set" { return .Set }
-            if vm.sym_names[ri] == "full" { return .Full }
+            if vm.sym_name_eq(ri, "set") { return .Set }
+            if vm.sym_name_eq(ri, "full") { return .Full }
         }
     }
     .Rows
@@ -1970,7 +1980,11 @@ priv fn subr_sqlite_select(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
         .Err(c) => return c,
     }
     let q_v = vm.arg_stack[arg_base + 1]
-    let .Some(sql) = core.host.extract_str(vm, q_v) else {
+    if !runtime.value.is_str(q_v) {
+        return core.host.wrong_type(q_v)
+    }
+    let qi = runtime.value.as_idx(q_v)
+    if qi >= vm.strings.len() || !vm.strings[qi].alive {
         return core.host.wrong_type(q_v)
     }
     let params: Option<u64> = if arg_len >= 3 { .Some(vm.arg_stack[arg_base + 2]) } else { .None }
@@ -1979,9 +1993,25 @@ priv fn subr_sqlite_select(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     } else {
         .Rows
     }
+    if ret_type != .Set {
+        let .Some(db_ptr) = vm.host[0].sqlite_native.db_ptr_of(h) else {
+            return sqlite_err_ctrl(mut vm, .Error { detail: "Database closed" })
+        }
+        vm.str_ensure_owned(qi)
+        let sql_raw = std.mem.take(mut vm.strings[qi].bytes)
+        let res = libs.sqlite_native.select_values_raw(mut vm, db_ptr, sql_raw.view_of(), params, ret_type == .Full)
+        vm.strings[qi].bytes = move sql_raw
+        return match res {
+            .Ok(v) => .Ok(v),
+            .Err(e) => sqlite_err_ctrl(mut vm, e),
+        }
+    }
+    vm.str_ensure_owned(qi)
+    let sql_raw = std.mem.take(mut vm.strings[qi].bytes)
     let pool = take_pool(mut vm)
-    let res = pool.select(mut vm, h, sql, params, ret_type)
+    let res = pool.select_bytes(mut vm, h, sql_raw.view_of(), params, ret_type)
     put_pool(mut vm, move pool)
+    vm.strings[qi].bytes = move sql_raw
     match res {
         .Ok(.Value(v)) => .Ok(v),
         .Err(e) => sqlite_err_ctrl(mut vm, e),
@@ -2440,7 +2470,7 @@ priv fn string_bytes(vm: runtime.gc.Vm, v: u64) -> Option<Vec<u8>> {
     if !runtime.value.is_str(v) { return .None }
     let si = runtime.value.as_idx(v)
     if si >= vm.strings.len() || !vm.strings[si].alive { return .None }
-    let bs = vm.strings[si].bytes.view_of()
+    let bs = vm.str_bytes_view(si)
     let n = bs.len()
     let out: Vec<u8> = Vec.with_capacity(n)
     for i in 0..n {
@@ -2462,7 +2492,7 @@ priv fn sym_name(vm: runtime.gc.Vm, v: u64) -> str {
     let .Some(sid) = runtime.symbol.sym_id_of(v) else { return "" }
     let si = sid.to_u64()
     if si >= vm.syms.len() { return "" }
-    vm.sym_names[si].clone()
+    vm.sym_name_str(si)
 }
 
 /// `Fget (SYM, PROP)`: the value of property `key` on the symbol plist of `sym`.
@@ -2657,6 +2687,8 @@ priv fn wipe_string(mut vm: runtime.gc.Vm, v: u64) {
     let si = runtime.value.as_idx(v)
     if si >= vm.strings.len() || !vm.strings[si].alive { return }
     vm.strings[si].bytes.clear()
+    vm.strings[si].arena_off = runtime.pool.ARENA_NONE
+    vm.strings[si].arena_len = 0u32
     vm.strings[si].multibyte = false
     vm.note_str_mut(si)
 }

@@ -50,13 +50,13 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: see task file (`TZ.md` FR-02, NFR-01, NFR-03, NFR-04, NFR-09, NFR-10).
 - [x] 110 Wire live re-entrant (redisplay), sit-for, and force-mode-line-update frame flush in -nw (GUI unified in Task 92) -- `tasks/110-impl-live-reentrant-redisplay-and-sit-for.toml` -- G108, G90 -> G110 -- inline fail_cases
   Bad paths: Pressing SPC in live Doom -nw triggers which-key idle timer -> (redisplay) inside read-key-sequence (`TZ.md` FR-06, FR-09, NFR-01).
-- [ ] 111 Fix remaining live Doom -nw module failures (magit, org-fold, treesit-rust, dashboard RET, window splits -> 19/19 PASS) -- `tasks/111-impl-doom-nw-modules-magit-org-treesit-ret-splits.toml` -- G109, G110, G92 -> G111 -- inline fail_cases
+- [!] 111 Fix remaining live Doom -nw module failures (magit, org-fold, treesit-rust, dashboard RET, window splits -> 19/19 PASS) -- `tasks/111-impl-doom-nw-modules-magit-org-treesit-ret-splits.toml` -- G109, G110, G92 -> G111 -- inline fail_cases
   Bad paths: Full 19-scenario live Doom -nw interactive run including magit-status, org-mode TAB fold, rust-ts-mode, SPC leader, dashboard RET, and C-x 2 splits (`TZ.md` FR-03, FR-06, FR-08, FR-09, NFR-01).
 - [ ] 112 RETRO-P6: verify Vanilla 9/9 + Doom -nw 19/19 PASS, live (redisplay), and xdisp_props >= 50% -- `tasks/112-gate-retro-p6-doom-nw-19-of-19.toml` -- G111, G93 -> G112 -- inline fail_cases
   Bad paths: Verify --planted-bad still exits 2 on both vanilla and doom modes and zero performance regressions on tty_frame_200x60. (`TZ.md` FR-06, FR-09, NFR-01, NFR-09, NFR-10).
-- [ ] 113 Full-coverage x86-64 codegen: direct C-subr call table, native QOP_SWITCH, specpdl varbind/unbind, and bump-slab jit_alloc -- `tasks/113-impl-full-x64-codegen-subrs-switch-specpdl-slab.toml` -- G107, G96 -> G113 -- inline fail_cases
+- [x] 113 Full-coverage x86-64 codegen: direct C-subr call table, native QOP_SWITCH, specpdl varbind/unbind, and bump-slab jit_alloc -- `tasks/113-impl-full-x64-codegen-subrs-switch-specpdl-slab.toml` -- G107, G96 -> G113 -- inline fail_cases
   Bad paths: Native x86-64 function with QOP_SWITCH, dynamic let-binding (specpdl), and C-subr call that signals an error mid-execution (`TZ.md` FR-02, NFR-01, NFR-03, NFR-05).
-- [ ] 114 Persistent relocatable x86-64 AOT disk cache (.beln/.eln) and baked native core in bloodmacs.bdmp -- `tasks/114-impl-persistent-x64-aot-cache-and-bdmp-baked-native.toml` -- G119 -> G114 -- inline fail_cases
+- [!] 114 Persistent relocatable x86-64 AOT disk cache (.beln/.eln) and baked native core in bloodmacs.bdmp -- `tasks/114-impl-persistent-x64-aot-cache-and-bdmp-baked-native.toml` -- G119 -> G114 -- inline fail_cases
   Bad paths: Corrupted or stale-fingerprint native cache image and read-only cache directory (`TZ.md` FR-02, FR-07, NFR-01, NFR-03).
 - [ ] 115 Replace fake LIMPLE interpreter in native_comp.blood with real x86-64 AOT backend (NATIVE_COMP 20/20, comp-tests 100%, unblock Task 50) -- `tasks/115-impl-real-native-comp-backend-unblock-50.toml` -- G114 -> G115 -- inline fail_cases
   Bad paths: native-compile of Elisp function + subr-native-elisp-p + invalid form signaling native-compiler-error (`TZ.md` FR-02, FR-10, NFR-01, NFR-03).
@@ -66,7 +66,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Headless/Wayland GUI launch opening buffer with styled faces, mouse-1 click, and clear-face-cache/font queries (`TZ.md` FR-06, FR-12, NFR-01, NFR-10).
 - [ ] 118 RETRO-GUI: verify composite parity >=90%, Doom -nw 19/19, PGTK GUI smoke, real AOT native-comp, and bench_gate 66/66 -- `tasks/118-gate-retro-gui-and-full-readiness.toml` -- G117, G116, G112 -> G118 -- inline fail_cases
   Bad paths: Confirm zero remaining fake LIMPLE or silent UI stubs on the critical daily-driver path. (`TZ.md` FR-02, FR-06, FR-09, FR-10, FR-12, NFR-01, NFR-03, NFR-09, NFR-10).
-- [ ] 119 RETRO-AOT1: verify full x86-64 codegen (C-subrs, QOP_SWITCH, specpdl, bump slab) before disk AOT cache -- `tasks/119-gate-retro-aot1-codegen.toml` -- G113 -> G119 -- inline fail_cases
+- [x] 119 RETRO-AOT1: verify full x86-64 codegen (C-subrs, QOP_SWITCH, specpdl, bump slab) before disk AOT cache -- `tasks/119-gate-retro-aot1-codegen.toml` -- G113 -> G119 -- inline fail_cases
   Bad paths: Confirm zero GC/specpdl unwind regressions under condition-case error stress before adding disk persistence. (`TZ.md` FR-02, NFR-01, NFR-03, NFR-05, NFR-09).
 - [x] 12 Bidirectional `.elc` Gate (`Blood <-> Emacs 32`) and MVP-2 exit -- `tasks/12-compiler-cross-elc-mvp2-gate.md` -- G11 -> G12 -- `scenarios/12-compiler-cross-elc-mvp2-gate.feature`
   Bad paths: see task file (`TZ.md` FR-02, NFR-01, NFR-03, NFR-06, NFR-10).
@@ -194,7 +194,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Passing non-list :all to member/add-to-list or non-string to load (`TZ.md` FR-01, FR-09, NFR-01).
 - [x] 75 RETRO-W1B: profile all bdoom CLI workflows, verify kill-emacs-hook persistence, and 3-axis audit Helium 73-74 -- `tasks/75-gate-retro-w1b-cli-perf-and-review.toml` -- G73, G74, G77 -> G75 -- inline fail_cases
   Bad paths: Inspect Helium diffs on subr_data.blood, subr_fns.blood, and load.blood for Blood 0.0.22 idioms, zero non-Copy clones, and zero regressions. (`TZ.md` FR-01, FR-02, FR-08, FR-09, FR-10, NFR-01, NFR-03, NFR-09, NFR-10).
-- [ ] 76 WAVE-EXIT 1: bench_gate --strict-all 66/66 < 1.0x, cold-eval < 10 ms (<= 0.65x), and all bdoom CLI workflows faster than Emacs 32 -- `tasks/76-gate-wave-exit-1-perf-and-cli.toml` -- G98 -> G76 -- inline fail_cases
+- [x] 76 WAVE-EXIT 1: bench_gate --strict-all 66/66 < 1.0x, cold-eval < 10 ms (<= 0.65x), and all bdoom CLI workflows faster than Emacs 32 -- `tasks/76-gate-wave-exit-1-perf-and-cli.toml` -- G98 -> G76 -- inline fail_cases
   Bad paths: Wave 2 leaf tasks are sliced ONLY after WAVE-EXIT 1 passes all release profiling, bench_gate --strict-all, and todo.py validate gates. (`TZ.md` FR-01, FR-02, FR-07, FR-08, FR-09, FR-10, NFR-01, NFR-03, NFR-07, NFR-10).
 - [x] 77 Lazy atom ReadFrame + leading-paren reserve, lazy Set in Vm.equal_containers, and fast equal_including_props_impl -- `tasks/77-impl-reader-equal-bench-gate-polish.toml` -- G71 -> G77 -- inline fail_cases
   Bad paths: Deep 10,000 nested parens, cyclic cons lists, and strings with differing text properties (`TZ.md` FR-01, NFR-01, NFR-03, NFR-05).
@@ -234,11 +234,11 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Mutating a closure's constant vector via aset between two calls to the same bytecode closure (`TZ.md` FR-02, NFR-01, NFR-03, NFR-05).
 - [x] 95 Add inline x86-64 QOP_CONS and QOP_LIST1..4 bitmap freelist allocation to jit_x64.blood -- `tasks/95-impl-jit-x64-inline-cons-and-list-alloc.toml` -- G94 -> G95 -- inline fail_cases
   Bad paths: Tight byte-compiled loop allocating 500,000 cons cells triggering multiple GC cycles mid-loop (`TZ.md` FR-01, FR-02, NFR-01, NFR-03, NFR-05).
-- [-] 96 Add direct QOP_CALL monomorphic IC in jit_x64.blood and split 3,675-line exec_bytecode_loop_inner into L1-resident hot core -- `tasks/96-impl-jit-x64-direct-call-ic-and-l1-bytecode-core.toml` -- G102 -> G96 -- inline fail_cases
+- [x] 96 Add direct QOP_CALL monomorphic IC in jit_x64.blood and split 3,675-line exec_bytecode_loop_inner into L1-resident hot core -- `tasks/96-impl-jit-x64-direct-call-ic-and-l1-bytecode-core.toml` -- G102 -> G96 -- inline fail_cases
   Bad paths: Redefining a hot JIT-called function via fset mid-loop and hitting max-lisp-eval-depth in mutual recursion (`TZ.md` FR-02, NFR-01, NFR-03, NFR-05).
-- [ ] 97 Fast single-pass .el->QuickCode for cold .el load and flat mmap .bdmp v2 string/veclike arena (cold-eval < 3.5 ms) -- `tasks/97-impl-fast-el-load-and-flat-mmap-bdmp-v2.toml` -- G96 -> G97 -- inline fail_cases
+- [!] 97 Fast single-pass .el->QuickCode for cold .el load and flat mmap .bdmp v2 string/veclike arena (cold-eval < 3.5 ms) -- `tasks/97-impl-fast-el-load-and-flat-mmap-bdmp-v2.toml` -- G96 -> G97 -- inline fail_cases
   Bad paths: Mutating a string loaded from bloodmacs.bdmp via aset and verifying corrupted .bdmp checksum rejection (`TZ.md` FR-01, FR-02, FR-07, NFR-01, NFR-03).
-- [ ] 98 Close remaining bench_gate tails to 66/66 < 1.0x and eliminate warm bdoom nw startup straight rebuilds (< 1000 ms) -- `tasks/98-impl-bench-gate-66-of-66-and-fast-doom-boot.toml` -- G96, G86 -> G98 -- inline fail_cases
+- [x] 98 Close remaining bench_gate tails to 66/66 < 1.0x and eliminate warm bdoom nw startup straight rebuilds (< 1000 ms) -- `tasks/98-impl-bench-gate-66-of-66-and-fast-doom-boot.toml` -- G96, G86 -> G98 -- inline fail_cases
   Bad paths: Planted slowdown in bench_gate --planted-slow and warm bdoom nw boot latency (`TZ.md` FR-03, FR-05, FR-08, FR-09, NFR-03).
 - [ ] 99 RETRO-P4: full release profile (cold-eval, macroexpand, bytecomp, early-init, doom-version) and bench_gate 66/66 audit -- `tasks/99-gate-retro-p4-jit2-mmap-and-66-of-66.toml` -- G97, G98 -> G99 -- inline fail_cases
   Bad paths: Record paired ABBA PMU & alloc measurements against Oracle Emacs 32 on quiet CPU load. (`TZ.md` FR-01, FR-02, FR-07, NFR-01, NFR-03, NFR-09, NFR-10).

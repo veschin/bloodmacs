@@ -3217,32 +3217,62 @@ void bm_abi_free_raw(uint64_t ptr) {
 }
 
 /* =========================================================================
- * W^X x86-64 Baseline JIT Memory & Layout-Probe Bridge
+ * W^X x86-64 Baseline JIT Memory, Dual-Mapped Bump-Slab, Layout-Probe
+ * & Re-entrant Fiber Host-Call Trampoline Bridge (Task 113)
  * ========================================================================= */
 typedef struct {
-    uint64_t *stack;
-    uint64_t sp;
-    uint64_t *consts;
-    uint8_t *cons;
-    uint64_t cons_len;
-    uint8_t *syms;
-    uint64_t syms_len;
-    uint64_t exit_pc;
-    uint64_t ret_val;
-    uint64_t override_plist_id;
-    uint64_t flags;
+    uint64_t *stack;                  /*   0 */
+    uint64_t sp;                      /*   8 */
+    uint64_t *consts;                 /*  16 */
+    uint8_t *cons;                    /*  24 */
+    uint64_t cons_len;                /*  32 */
+    uint8_t *syms;                    /*  40 */
+    uint64_t syms_len;                /*  48 */
+    uint64_t exit_pc;                 /*  56 */
+    uint64_t ret_val;                 /*  64 */
+    uint64_t override_plist_id;       /*  72 */
+    uint64_t flags;                   /*  80 */
     /* Task 95: Inline x86-64 cons allocator state (offsets 88..144) */
-    uint64_t cons_bump_idx;
-    uint64_t cons_bump_rem;
-    uint64_t cons_free_word;
-    uint64_t cons_free_base;
-    uint64_t cons_free_rem;
-    const uint64_t *cons_free_bits;
-    uint64_t cons_free_bits_len;
-    uint64_t cons_free_scan;
+    uint64_t cons_bump_idx;           /*  88 */
+    uint64_t cons_bump_rem;           /*  96 */
+    uint64_t cons_free_word;          /* 104 */
+    uint64_t cons_free_base;          /* 112 */
+    uint64_t cons_free_rem;           /* 120 */
+    const uint64_t *cons_free_bits;   /* 128 */
+    uint64_t cons_free_bits_len;      /* 136 */
+    uint64_t cons_free_scan;          /* 144 */
+    /* Task 113: Host trampoline, native specpdl & re-entrant fiber state (152..248) */
+    uint64_t host_trampoline;         /* 152 */
+    uint8_t *specpdl_ptr;             /* 160 */
+    uint64_t specpdl_len;             /* 168 */
+    uint64_t specpdl_cap;             /* 176 */
+    uint64_t specpdl_barrier;         /* 184 */
+    uint32_t host_op;                 /* 192 */
+    uint32_t host_arg0;               /* 196 */
+    uint64_t host_arg1;               /* 200 */
+    uint64_t host_rel_pc;             /* 208 */
+    uint64_t consts_base_ptr;         /* 216 */
+    void *jit_sp;                     /* 224 */
+    void *blood_sp;                   /* 232 */
+    uint64_t host_nonlocal;           /* 240 */
+    uint64_t fiber_slot;              /* 248 */
 } BmJitCtx;
 
-_Static_assert(sizeof(BmJitCtx) == 152, "BmJitCtx size mismatch");
+_Static_assert(sizeof(BmJitCtx) == 256, "BmJitCtx size mismatch");
+_Static_assert(offsetof(BmJitCtx, host_trampoline) == 152, "BmJitCtx.host_trampoline offset mismatch");
+_Static_assert(offsetof(BmJitCtx, specpdl_ptr) == 160, "BmJitCtx.specpdl_ptr offset mismatch");
+_Static_assert(offsetof(BmJitCtx, specpdl_len) == 168, "BmJitCtx.specpdl_len offset mismatch");
+_Static_assert(offsetof(BmJitCtx, specpdl_cap) == 176, "BmJitCtx.specpdl_cap offset mismatch");
+_Static_assert(offsetof(BmJitCtx, specpdl_barrier) == 184, "BmJitCtx.specpdl_barrier offset mismatch");
+_Static_assert(offsetof(BmJitCtx, host_op) == 192, "BmJitCtx.host_op offset mismatch");
+_Static_assert(offsetof(BmJitCtx, host_arg0) == 196, "BmJitCtx.host_arg0 offset mismatch");
+_Static_assert(offsetof(BmJitCtx, host_arg1) == 200, "BmJitCtx.host_arg1 offset mismatch");
+_Static_assert(offsetof(BmJitCtx, host_rel_pc) == 208, "BmJitCtx.host_rel_pc offset mismatch");
+_Static_assert(offsetof(BmJitCtx, consts_base_ptr) == 216, "BmJitCtx.consts_base_ptr offset mismatch");
+_Static_assert(offsetof(BmJitCtx, jit_sp) == 224, "BmJitCtx.jit_sp offset mismatch");
+_Static_assert(offsetof(BmJitCtx, blood_sp) == 232, "BmJitCtx.blood_sp offset mismatch");
+_Static_assert(offsetof(BmJitCtx, host_nonlocal) == 240, "BmJitCtx.host_nonlocal offset mismatch");
+_Static_assert(offsetof(BmJitCtx, fiber_slot) == 248, "BmJitCtx.fiber_slot offset mismatch");
 
 int32_t bm_abi_jit_probe_layouts(
     const uint8_t *cons_pair,
@@ -3323,8 +3353,162 @@ int32_t bm_abi_jit_probe_syms(
 #endif
 }
 
+int32_t bm_abi_jit_probe_spec_entry(
+    const uint8_t *spec_arr,
+    uint64_t spec_len,
+    uint64_t *out_info,
+    uint64_t out_len
+) {
+#if !defined(__x86_64__)
+    (void)spec_arr; (void)spec_len; (void)out_info; (void)out_len;
+    return 0;
+#else
+    if (!spec_arr || spec_len < 3 || !out_info || out_len < 6) return 0;
+    const uint64_t M_OLD_VAL   = 0x1122334455667788ULL;
+    const uint32_t M_SYM_ID    = 0x2468ACE0u;
+    const uint32_t M_OLD_FLAGS = 0x13579BDFu;
+    const uint32_t M_BOUND_BUF = 0xDEADBEEFu;
+    const uint8_t  M_KIND_A    = 0xA5u;
+    const uint8_t  M_KIND_B    = 0x5Au;
+
+    int pos1 = -1, pos2 = -1;
+    for (int off = 0; off <= 120; off += 4) {
+        uint64_t v = 0;
+        memcpy(&v, spec_arr + off, 8);
+        if (v == M_OLD_VAL) {
+            if (pos1 < 0) pos1 = off;
+            else { pos2 = off; break; }
+        }
+    }
+    if (pos1 < 0 || pos2 <= pos1) return 0;
+    int stride = pos2 - pos1;
+    if (stride < 24 || stride > 64) return 0;
+
+    uint64_t v2 = 0;
+    memcpy(&v2, spec_arr + 2 * stride + pos1, 8);
+    if (v2 != M_OLD_VAL) return 0;
+
+    int off_old_val = pos1;
+    int off_sym_id = -1, off_old_flags = -1, off_bound_buf = -1, off_kind = -1;
+    for (int off = 0; off + 4 <= stride; off += 4) {
+        uint32_t w0 = 0, w1 = 0, w2 = 0;
+        memcpy(&w0, spec_arr + off, 4);
+        memcpy(&w1, spec_arr + stride + off, 4);
+        memcpy(&w2, spec_arr + 2 * stride + off, 4);
+        if (w0 == M_SYM_ID && w1 == M_SYM_ID && w2 == M_SYM_ID) off_sym_id = off;
+        if (w0 == M_OLD_FLAGS && w1 == M_OLD_FLAGS && w2 == M_OLD_FLAGS) off_old_flags = off;
+        if (w0 == M_BOUND_BUF && w1 == M_BOUND_BUF && w2 == M_BOUND_BUF) off_bound_buf = off;
+    }
+    for (int off = 0; off < stride; off++) {
+        if (spec_arr[off] == M_KIND_A
+            && spec_arr[stride + off] == M_KIND_A
+            && spec_arr[2 * stride + off] == M_KIND_B)
+        {
+            off_kind = off;
+            break;
+        }
+    }
+    if (off_sym_id < 0 || off_old_flags < 0 || off_bound_buf < 0 || off_kind < 0) return 0;
+
+    out_info[0] = (uint64_t)stride;
+    out_info[1] = (uint64_t)off_old_val;
+    out_info[2] = (uint64_t)off_sym_id;
+    out_info[3] = (uint64_t)off_old_flags;
+    out_info[4] = (uint64_t)off_bound_buf;
+    out_info[5] = (uint64_t)off_kind;
+    return 1;
+#endif
+}
+
+/* =========================================================================
+ * Strict W^X Dual-Mapped 256 KiB Bump-Slab Code Allocator
+ * ========================================================================= */
+#define BM_JIT_SLAB_SIZE (256ULL * 1024ULL)
+
+typedef struct BmJitSlab {
+    uint8_t *rw_base;
+    uint8_t *rx_base;
+    size_t   size;
+    size_t   used;
+    struct BmJitSlab *next;
+} BmJitSlab;
+
+static BmJitSlab *bm_jit_cur_slab = NULL;
+static BmJitSlab *bm_jit_all_slabs = NULL;
+static int bm_jit_memfd_disabled = 0;
+
+static BmJitSlab *bm_jit_new_dual_slab(size_t slab_sz) {
+#if defined(__linux__) && defined(MFD_CLOEXEC)
+    if (bm_jit_memfd_disabled) return NULL;
+    int fd = memfd_create("bloodmacs_jit", MFD_CLOEXEC);
+    if (fd < 0) {
+        if (errno == EPERM || errno == ENOSYS || errno == EACCES) {
+            bm_jit_memfd_disabled = 1;
+        }
+        return NULL;
+    }
+    if (ftruncate(fd, (off_t)slab_sz) != 0) {
+        close(fd);
+        return NULL;
+    }
+    void *rw = mmap(NULL, slab_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (rw == MAP_FAILED) {
+        close(fd);
+        return NULL;
+    }
+    void *rx = mmap(NULL, slab_sz, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+    close(fd);
+    if (rx == MAP_FAILED) {
+        munmap(rw, slab_sz);
+        return NULL;
+    }
+    BmJitSlab *s = (BmJitSlab *)malloc(sizeof(BmJitSlab));
+    if (!s) {
+        munmap(rw, slab_sz);
+        munmap(rx, slab_sz);
+        return NULL;
+    }
+    s->rw_base = (uint8_t *)rw;
+    s->rx_base = (uint8_t *)rx;
+    s->size = slab_sz;
+    s->used = 0;
+    s->next = bm_jit_all_slabs;
+    bm_jit_all_slabs = s;
+    return s;
+#else
+    (void)slab_sz;
+    return NULL;
+#endif
+}
+
 uint64_t bm_abi_jit_alloc(const uint8_t *code, uint64_t len) {
     if (!code || len == 0 || len > (16ULL << 20)) return 0;
+    size_t aligned = (size_t)((len + 15ULL) & ~15ULL);
+
+    if (aligned <= BM_JIT_SLAB_SIZE) {
+        if (!bm_jit_cur_slab || bm_jit_cur_slab->used + aligned > bm_jit_cur_slab->size) {
+            BmJitSlab *fresh = bm_jit_new_dual_slab((size_t)BM_JIT_SLAB_SIZE);
+            if (fresh) {
+                bm_jit_cur_slab = fresh;
+            }
+        }
+        if (bm_jit_cur_slab && bm_jit_cur_slab->used + aligned <= bm_jit_cur_slab->size) {
+            size_t off = bm_jit_cur_slab->used;
+            memcpy(bm_jit_cur_slab->rw_base + off, code, (size_t)len);
+            bm_jit_cur_slab->used = off + aligned;
+            return (uint64_t)(uintptr_t)(bm_jit_cur_slab->rx_base + off);
+        }
+    } else {
+        size_t big_sz = (size_t)((aligned + 4095ULL) & ~4095ULL);
+        BmJitSlab *big = bm_jit_new_dual_slab(big_sz);
+        if (big) {
+            memcpy(big->rw_base, code, (size_t)len);
+            big->used = aligned;
+            return (uint64_t)(uintptr_t)big->rx_base;
+        }
+    }
+
+    /* Seccomp / non-Linux fallback: strict W^X anonymous mmap + mprotect */
     size_t sz = (size_t)((len + 4095ULL) & ~4095ULL);
     void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return 0;
@@ -3338,8 +3522,249 @@ uint64_t bm_abi_jit_alloc(const uint8_t *code, uint64_t len) {
 
 void bm_abi_jit_free(uint64_t ptr, uint64_t len) {
     if (ptr == 0 || len == 0) return;
+    uintptr_t p = (uintptr_t)ptr;
+    for (BmJitSlab *s = bm_jit_all_slabs; s != NULL; s = s->next) {
+        uintptr_t base = (uintptr_t)s->rx_base;
+        if (p >= base && p < base + s->size) {
+            /* Safe no-op for slab-owned pointers: prevents UAF during active JIT fibers */
+            return;
+        }
+    }
     size_t sz = (size_t)((len + 4095ULL) & ~4095ULL);
-    munmap((void *)(uintptr_t)ptr, sz);
+    munmap((void *)p, sz);
+}
+
+/* =========================================================================
+ * 16-Slot Re-entrant 256 KiB BmJitFiber + Host Call Trampoline (Task 113)
+ * ========================================================================= */
+#define BM_JIT_MAX_FIBERS   16
+#define BM_JIT_FIBER_STACK  (256 * 1024)
+
+typedef struct {
+    BmJitCtx *active_ctx;  /* offset 0: read by bm_jit_enter_fiber_asm on normal JIT return */
+    uint8_t  *stack_mem;
+    int       in_use;
+} BmJitFiberSlot;
+
+static _Thread_local BmJitFiberSlot bm_jit_fibers[BM_JIT_MAX_FIBERS];
+
+#if defined(__x86_64__) && !defined(_WIN32)
+extern uint64_t bm_jit_enter_fiber_asm(uint64_t entry_ptr, BmJitCtx *ctx, void *fiber_top, BmJitFiberSlot *slot);
+extern uint64_t bm_jit_resume_fiber_asm(BmJitCtx *ctx);
+extern void bm_jit_host_trampoline(void);
+
+__asm__(
+    ".pushsection .text\n"
+    ".p2align 4\n"
+    ".type bm_jit_enter_fiber_asm, @function\n"
+    "bm_jit_enter_fiber_asm:\n"
+    "  pushq %rbx\n"
+    "  pushq %rbp\n"
+    "  pushq %r12\n"
+    "  pushq %r13\n"
+    "  pushq %r14\n"
+    "  pushq %r15\n"
+    "  movq %rsp, 232(%rsi)\n"
+    "  movq %rdx, %rsp\n"
+    "  movq %rcx, %r12\n"
+    "  movq %rdi, %rax\n"
+    "  movq %rsi, %rdi\n"
+    "  call *%rax\n"
+    "  movq (%r12), %rdx\n"
+    "  movq 232(%rdx), %rsp\n"
+    "  popq %r15\n"
+    "  popq %r14\n"
+    "  popq %r13\n"
+    "  popq %r12\n"
+    "  popq %rbp\n"
+    "  popq %rbx\n"
+    "  ret\n"
+    ".size bm_jit_enter_fiber_asm, .-bm_jit_enter_fiber_asm\n"
+
+    ".p2align 4\n"
+    ".type bm_jit_host_trampoline, @function\n"
+    "bm_jit_host_trampoline:\n"
+    "  movq %r14, %rax\n"
+    "  subq 216(%r12), %rax\n"
+    "  pushq %rax\n"
+    "  movq %rax, 16(%r12)\n"
+    "  movq %rsp, 224(%r12)\n"
+    "  movq 232(%r12), %rsp\n"
+    "  movl $4, %eax\n"
+    "  popq %r15\n"
+    "  popq %r14\n"
+    "  popq %r13\n"
+    "  popq %r12\n"
+    "  popq %rbp\n"
+    "  popq %rbx\n"
+    "  ret\n"
+    ".size bm_jit_host_trampoline, .-bm_jit_host_trampoline\n"
+
+    ".p2align 4\n"
+    ".type bm_jit_resume_fiber_asm, @function\n"
+    "bm_jit_resume_fiber_asm:\n"
+    "  pushq %rbx\n"
+    "  pushq %rbp\n"
+    "  pushq %r12\n"
+    "  pushq %r13\n"
+    "  pushq %r14\n"
+    "  pushq %r15\n"
+    "  movq %rsp, 232(%rdi)\n"
+    "  movq %rdi, %r12\n"
+    "  cmpq $2, 240(%r12)\n"
+    "  je .Lbm_jit_resume_handler\n"
+    "  movq 224(%r12), %rsp\n"
+    "  popq %r14\n"
+    "  addq 216(%r12), %r14\n"
+    "  movq 0(%r12), %rbp\n"
+    "  movq 8(%r12), %rbx\n"
+    "  shlq $3, %rbx\n"
+    "  addq %rbp, %rbx\n"
+    "  movq 24(%r12), %r13\n"
+    "  movq 40(%r12), %r15\n"
+    "  movq 64(%r12), %rax\n"
+    "  cmpq $0, 240(%r12)\n"
+    "  jne .Lbm_jit_resume_nl\n"
+    "  clc\n"
+    "  ret\n"
+    ".Lbm_jit_resume_nl:\n"
+    "  stc\n"
+    "  ret\n"
+    ".Lbm_jit_resume_handler:\n"
+    "  movq 224(%r12), %rsp\n"
+    "  movq 216(%r12), %r14\n"
+    "  addq 208(%r12), %r14\n"
+    "  movq 0(%r12), %rbp\n"
+    "  movq 8(%r12), %rbx\n"
+    "  shlq $3, %rbx\n"
+    "  addq %rbp, %rbx\n"
+    "  movq 24(%r12), %r13\n"
+    "  movq 40(%r12), %r15\n"
+    "  movq 200(%r12), %rax\n"
+    "  jmp *%rax\n"
+    ".size bm_jit_resume_fiber_asm, .-bm_jit_resume_fiber_asm\n"
+    ".popsection\n"
+);
+#endif
+
+uint64_t bm_abi_jit_enter_fiber(
+    uint64_t entry_ptr,
+    BmJitCtx *ctx,
+    uint64_t *stack,
+    uint64_t *consts,
+    uint64_t const_base,
+    uint8_t *cons,
+    uint64_t cons_len,
+    uint8_t *syms,
+    uint64_t syms_len,
+    const uint64_t *cons_free_bits,
+    uint64_t cons_free_bits_len,
+    uint8_t *specpdl,
+    uint64_t specpdl_cap
+) {
+#if defined(__x86_64__) && !defined(_WIN32)
+    int slot = -1;
+    for (int i = 0; i < BM_JIT_MAX_FIBERS; i++) {
+        if (!bm_jit_fibers[i].in_use) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        ctx->fiber_slot = UINT64_MAX;
+        return 5ULL; /* JIT_RC_NO_FIBER */
+    }
+    if (!bm_jit_fibers[slot].stack_mem) {
+        void *sm = mmap(NULL, BM_JIT_FIBER_STACK, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (sm == MAP_FAILED) {
+            ctx->fiber_slot = UINT64_MAX;
+            return 5ULL;
+        }
+        bm_jit_fibers[slot].stack_mem = (uint8_t *)sm;
+    }
+    bm_jit_fibers[slot].in_use = 1;
+    bm_jit_fibers[slot].active_ctx = ctx;
+
+    ctx->stack = stack;
+    ctx->consts = consts + const_base;
+    ctx->consts_base_ptr = (uint64_t)(uintptr_t)consts;
+    ctx->cons = cons;
+    ctx->cons_len = cons_len;
+    ctx->syms = syms;
+    ctx->syms_len = syms_len;
+    ctx->cons_free_bits = (cons_free_bits_len > 0) ? cons_free_bits : NULL;
+    ctx->cons_free_bits_len = cons_free_bits_len;
+    ctx->host_trampoline = (uint64_t)(uintptr_t)&bm_jit_host_trampoline;
+    ctx->specpdl_ptr = specpdl;
+    ctx->specpdl_cap = specpdl_cap;
+    ctx->host_nonlocal = 0;
+    ctx->fiber_slot = (uint64_t)slot;
+
+    void *fiber_top = (void *)(bm_jit_fibers[slot].stack_mem + BM_JIT_FIBER_STACK);
+    uint64_t rc = bm_jit_enter_fiber_asm(entry_ptr, ctx, fiber_top, &bm_jit_fibers[slot]);
+    if (rc != 4ULL) {
+        bm_jit_fibers[slot].in_use = 0;
+        bm_jit_fibers[slot].active_ctx = NULL;
+    }
+    return rc;
+#else
+    (void)entry_ptr; (void)ctx; (void)stack; (void)consts; (void)const_base;
+    (void)cons; (void)cons_len; (void)syms; (void)syms_len;
+    (void)cons_free_bits; (void)cons_free_bits_len; (void)specpdl; (void)specpdl_cap;
+    return 5ULL;
+#endif
+}
+
+uint64_t bm_abi_jit_resume_fiber(
+    BmJitCtx *ctx,
+    uint64_t *stack,
+    uint64_t *consts,
+    uint8_t *cons,
+    uint64_t cons_len,
+    uint8_t *syms,
+    uint64_t syms_len,
+    const uint64_t *cons_free_bits,
+    uint64_t cons_free_bits_len,
+    uint8_t *specpdl,
+    uint64_t specpdl_cap
+) {
+#if defined(__x86_64__) && !defined(_WIN32)
+    uint64_t slot = ctx->fiber_slot;
+    if (slot >= (uint64_t)BM_JIT_MAX_FIBERS || !bm_jit_fibers[slot].in_use) return 0ULL;
+    bm_jit_fibers[slot].active_ctx = ctx;
+
+    ctx->stack = stack;
+    ctx->consts_base_ptr = (uint64_t)(uintptr_t)consts;
+    ctx->cons = cons;
+    ctx->cons_len = cons_len;
+    ctx->syms = syms;
+    ctx->syms_len = syms_len;
+    ctx->cons_free_bits = (cons_free_bits_len > 0) ? cons_free_bits : NULL;
+    ctx->cons_free_bits_len = cons_free_bits_len;
+    ctx->host_trampoline = (uint64_t)(uintptr_t)&bm_jit_host_trampoline;
+    ctx->specpdl_ptr = specpdl;
+    ctx->specpdl_cap = specpdl_cap;
+
+    uint64_t rc = bm_jit_resume_fiber_asm(ctx);
+    if (rc != 4ULL) {
+        bm_jit_fibers[slot].in_use = 0;
+        bm_jit_fibers[slot].active_ctx = NULL;
+    }
+    return rc;
+#else
+    (void)ctx; (void)stack; (void)consts; (void)cons; (void)cons_len;
+    (void)syms; (void)syms_len; (void)cons_free_bits; (void)cons_free_bits_len;
+    (void)specpdl; (void)specpdl_cap;
+    return 0ULL;
+#endif
+}
+
+void bm_abi_jit_abort_fiber(uint64_t slot) {
+    if (slot < (uint64_t)BM_JIT_MAX_FIBERS) {
+        bm_jit_fibers[slot].in_use = 0;
+        bm_jit_fibers[slot].active_ctx = NULL;
+    }
 }
 
 uint64_t bm_abi_jit_exec(
@@ -3355,6 +3780,7 @@ uint64_t bm_abi_jit_exec(
 ) {
     ctx->stack = stack;
     ctx->consts = consts + const_base;
+    ctx->consts_base_ptr = (uint64_t)(uintptr_t)consts;
     ctx->cons = cons;
     ctx->cons_len = cons_len;
     ctx->syms = syms;
@@ -3374,6 +3800,7 @@ uint64_t bm_abi_jit_exec_fast(
 ) {
     ctx->stack = stack;
     ctx->consts = consts + ctx->cons_len;
+    ctx->consts_base_ptr = (uint64_t)(uintptr_t)consts;
     ctx->cons = cons;
     ctx->syms = syms;
     typedef uint64_t (*jit_fn_t)(BmJitCtx *);
@@ -3395,12 +3822,43 @@ uint64_t bm_abi_jit_exec_cons(
 ) {
     ctx->stack = stack;
     ctx->consts = consts + const_base;
+    ctx->consts_base_ptr = (uint64_t)(uintptr_t)consts;
     ctx->cons = cons;
     ctx->cons_len = cons_len;
     ctx->syms = syms;
     ctx->syms_len = syms_len;
     ctx->cons_free_bits = (cons_free_bits_len > 0) ? cons_free_bits : NULL;
     ctx->cons_free_bits_len = cons_free_bits_len;
+    typedef uint64_t (*jit_fn_t)(BmJitCtx *);
+    return ((jit_fn_t)(uintptr_t)entry_ptr)(ctx);
+}
+
+uint64_t bm_abi_jit_exec_specpdl(
+    uint64_t entry_ptr,
+    BmJitCtx *ctx,
+    uint64_t *stack,
+    uint64_t *consts,
+    uint64_t const_base,
+    uint8_t *cons,
+    uint64_t cons_len,
+    uint8_t *syms,
+    uint64_t syms_len,
+    const uint64_t *cons_free_bits,
+    uint64_t cons_free_bits_len,
+    uint8_t *specpdl,
+    uint64_t specpdl_cap
+) {
+    ctx->stack = stack;
+    ctx->consts = consts + const_base;
+    ctx->consts_base_ptr = (uint64_t)(uintptr_t)consts;
+    ctx->cons = cons;
+    ctx->cons_len = cons_len;
+    ctx->syms = syms;
+    ctx->syms_len = syms_len;
+    ctx->cons_free_bits = (cons_free_bits_len > 0) ? cons_free_bits : NULL;
+    ctx->cons_free_bits_len = cons_free_bits_len;
+    ctx->specpdl_ptr = specpdl;
+    ctx->specpdl_cap = specpdl_cap;
     typedef uint64_t (*jit_fn_t)(BmJitCtx *);
     return ((jit_fn_t)(uintptr_t)entry_ptr)(ctx);
 }
@@ -3417,12 +3875,53 @@ uint64_t bm_abi_jit_exec_fast_cons(
 ) {
     ctx->stack = stack;
     ctx->consts = consts + ctx->cons_len;
+    ctx->consts_base_ptr = (uint64_t)(uintptr_t)consts;
     ctx->cons = cons;
     ctx->syms = syms;
     ctx->cons_free_bits = (cons_free_bits_len > 0) ? cons_free_bits : NULL;
     ctx->cons_free_bits_len = cons_free_bits_len;
     typedef uint64_t (*jit_fn_t)(BmJitCtx *);
     return ((jit_fn_t)(uintptr_t)entry_ptr)(ctx);
+}
+
+int32_t bm_abi_inotify_init(void) {
+#ifdef __linux__
+    return inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+#else
+    return -1;
+#endif
+}
+
+void bm_abi_inotify_close(int32_t ifd) {
+#ifdef __linux__
+    if (ifd >= 0) close(ifd);
+#else
+    (void)ifd;
+#endif
+}
+
+int32_t bm_abi_inotify_poll(int32_t ifd, int32_t wait_ms) {
+#ifdef __linux__
+    if (ifd < 0) return -1;
+    struct pollfd pfd;
+    pfd.fd = ifd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    return poll(&pfd, 1, wait_ms);
+#else
+    (void)ifd; (void)wait_ms;
+    return -1;
+#endif
+}
+
+int32_t bm_abi_inotify_rm_watch(int32_t ifd, int32_t wd) {
+#ifdef __linux__
+    if (ifd < 0 || wd < 0) return -1;
+    return inotify_rm_watch(ifd, wd);
+#else
+    (void)ifd; (void)wd;
+    return -1;
+#endif
 }
 
 int32_t bm_abi_inotify_add_watch(int32_t ifd, const uint8_t *path, uint64_t path_len, uint32_t mask) {
@@ -4756,4 +5255,58 @@ int32_t bm_abi_dbus_pop_message(
     }
     p_dbus_message_unref(msg);
     return 1;
+}
+
+/* =========================================================================
+ * Fast `.bdmp v2` Integrity Hash & Native-Endian Bulk Copy Helpers
+ * ========================================================================= */
+
+void bm_abi_fast_hash256(const uint8_t *data, uint64_t len, uint64_t *h_io) {
+    if (!h_io || !data || len == 0) return;
+    uint64_t h0 = h_io[0];
+    uint64_t h1 = h_io[1];
+    uint64_t h2 = h_io[2];
+    uint64_t h3 = h_io[3];
+    uint64_t p = 0;
+    while (p + 32 <= len) {
+        uint64_t v0, v1, v2, v3;
+        memcpy(&v0, data + p, 8);
+        memcpy(&v1, data + p + 8, 8);
+        memcpy(&v2, data + p + 16, 8);
+        memcpy(&v3, data + p + 24, 8);
+        h0 = (h0 ^ (v0 * UINT64_C(0x9E3779B185EBCA87))) * UINT64_C(0xC2B2AE3D27D4EB4F);
+        h0 = (h0 << 31) | (h0 >> 33);
+        h1 = (h1 ^ (v1 * UINT64_C(0xC2B2AE3D27D4EB4F))) * UINT64_C(0x165667B19E3779F9);
+        h1 = (h1 << 27) | (h1 >> 37);
+        h2 = (h2 ^ (v2 * UINT64_C(0x165667B19E3779F9))) * UINT64_C(0x85EBCA77C2B2AE63);
+        h2 = (h2 << 31) | (h2 >> 33);
+        h3 = (h3 ^ (v3 * UINT64_C(0x85EBCA77C2B2AE63))) * UINT64_C(0x9E3779B185EBCA87);
+        h3 = (h3 << 27) | (h3 >> 37);
+        p += 32;
+    }
+    while (p < len) {
+        uint64_t b = (uint64_t)data[p];
+        h0 = (h0 ^ b) * UINT64_C(0x9E3779B185EBCA87);
+        h1 = (h1 ^ (b << 8)) * UINT64_C(0xC2B2AE3D27D4EB4F);
+        p += 1;
+    }
+    h_io[0] = h0;
+    h_io[1] = h1;
+    h_io[2] = h2;
+    h_io[3] = h3;
+}
+
+void bm_abi_copy_bytes_to_u64(uint64_t *dst, const uint8_t *src, uint64_t count) {
+    if (!dst || !src || count == 0) return;
+    memcpy(dst, src, (size_t)(count * 8));
+}
+
+void bm_abi_copy_bytes_to_u32(uint32_t *dst, const uint8_t *src, uint64_t count) {
+    if (!dst || !src || count == 0) return;
+    memcpy(dst, src, (size_t)(count * 4));
+}
+
+void bm_abi_copy_bytes_to_cons(uint8_t *dst_cons, const uint8_t *src, uint64_t count) {
+    if (!dst_cons || !src || count == 0) return;
+    memcpy(dst_cons, src, (size_t)(count * 16));
 }

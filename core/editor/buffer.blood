@@ -2,6 +2,20 @@ namespace editor.buffer
 
 /// Sentinel buffer ID when no buffer is selected.
 pub const BUF_NONE: u32 = 4294967295
+/// Sentinel `buf_id` for a `LazyExcursion` slot that was already restored out-of-order
+/// (distinguished from `BUF_NONE`, which marks a live excursion whose saved buffer was killed).
+priv const EXCURSION_FREE: u32 = 4294967294
+/// Tag bit in `SaveExcursionState.marker_id` identifying stack-backed lazy excursions.
+pub const LAZY_EXCURSION_TAG: u32 = 2147483648u32
+
+/// Compact 24-byte `@derive(Copy)` record for `save-excursion` stored on `BufferTable.excursion_stack`
+/// (zero `MarkerPool` alloc/free and zero doubly-linked list traffic).
+@derive(Copy, Eq, Show)
+pub struct LazyExcursion {
+    pub buf_id: u32
+    pub pt_char: u64
+    pub pt_byte: u64
+}
 
 @derive(Eq, Show)
 pub enum BufferError {
@@ -110,6 +124,8 @@ pub struct BufferTable {
     pub labeled_stamp: u64
     /// Single-slot reusable large gap storage (>= 1 MiB) recycled across temp buffers (freed on GC).
     pub spare_gap_buf: Vec<u8>
+    /// Stack of live `save-excursion` points (zero MarkerPool alloc/free on the common path).
+    pub excursion_stack: Vec<LazyExcursion>
 }
 
 /// Creates a `BufferTable` initialized with the default `"*scratch*"` buffer (matching GNU Emacs).
@@ -129,6 +145,7 @@ pub fn BufferTable.new() -> BufferTable {
         labeled: Vec.new(),
         labeled_stamp: 0,
         spare_gap_buf: Vec.new(),
+        excursion_stack: Vec.new(),
     }
     let id = t.get_buffer_create("*scratch*")
     t.current_buf = id
@@ -152,6 +169,7 @@ pub fn BufferTable.empty() -> BufferTable {
         labeled: Vec.new(),
         labeled_stamp: 0,
         spare_gap_buf: Vec.new(),
+        excursion_stack: Vec.new(),
     }
 }
 
@@ -561,6 +579,14 @@ pub fn BufferTable.kill_buffer(mut table: BufferTable, id: u32) -> bool {
     let bname = table.bufs[idx].name.clone()
     let _ = table.name_to_id.remove(bname)
     table.markers.on_kill_buffer(id)
+    if !table.excursion_stack.is_empty() {
+        let ne = table.excursion_stack.len()
+        for ei in 0..ne {
+            if table.excursion_stack[ei].buf_id == id {
+                table.excursion_stack[ei].buf_id = BUF_NONE
+            }
+        }
+    }
     table.labeled_remove_all(id)
     let mid = table.bufs[idx].mark_id
     if mid != editor.marker.MARKER_NONE {
@@ -796,6 +822,9 @@ priv fn insert_impl(mut table: BufferTable, src: [u8], before_markers: bool) -> 
         } else {
             table.markers.on_insert(cur, old_pt_byte, delta_bytes, delta_chars)
         }
+        if !table.excursion_stack.is_empty() {
+            table.adjust_excursions_insert(cur, old_pt_byte, delta_bytes, delta_chars, before_markers)
+        }
         if cur != text_id || table.has_indirect_buffers(text_id) {
             sync_siblings_on_insert(mut table, text_id, cur, old_pt_byte, delta_bytes, delta_chars)
             for si in 0..table.bufs.len() {
@@ -806,6 +835,9 @@ priv fn insert_impl(mut table: BufferTable, src: [u8], before_markers: bool) -> 
                         table.markers.on_insert_before_markers(sbid, old_pt_byte, delta_bytes, delta_chars)
                     } else {
                         table.markers.on_insert(sbid, old_pt_byte, delta_bytes, delta_chars)
+                    }
+                    if !table.excursion_stack.is_empty() {
+                        table.adjust_excursions_insert(sbid, old_pt_byte, delta_bytes, delta_chars, before_markers)
                     }
                 }
             }
@@ -830,6 +862,10 @@ priv fn insert_impl(mut table: BufferTable, src: [u8], before_markers: bool) -> 
             table.markers.on_insert(cur, old_pt_byte, delta_bytes, 0)
         }
         resync_buffer_markers(mut table, cur)
+        if !table.excursion_stack.is_empty() {
+            table.adjust_excursions_insert(cur, old_pt_byte, delta_bytes, 0, before_markers)
+            table.resync_excursions(cur)
+        }
     }
 
     table.bufs[ti].modiff = modiff_incr(table.bufs[ti].modiff, new_chars - old_chars)
@@ -926,6 +962,9 @@ pub fn BufferTable.delete_region(mut table: BufferTable, start_char: u64, end_ch
         table.bufs[ci].zv_byte -= del_bytes
         table.bufs[ci].zv_char -= expected_del_chars
         table.markers.on_delete(cur, b_from, b_to, a, b)
+        if !table.excursion_stack.is_empty() {
+            table.adjust_excursions_delete(cur, b_from, b_to, a, b)
+        }
         if cur != text_id || table.has_indirect_buffers(text_id) {
             sync_siblings_on_delete(mut table, text_id, cur, b_from, b_to, a, b)
             for si in 0..table.bufs.len() {
@@ -933,6 +972,9 @@ pub fn BufferTable.delete_region(mut table: BufferTable, start_char: u64, end_ch
                 if sbid == cur || !table.bufs[si].alive { continue }
                 if sbid == text_id || table.bufs[si].base_buf == text_id {
                     table.markers.on_delete(sbid, b_from, b_to, a, b)
+                    if !table.excursion_stack.is_empty() {
+                        table.adjust_excursions_delete(sbid, b_from, b_to, a, b)
+                    }
                 }
             }
         }
@@ -957,6 +999,10 @@ pub fn BufferTable.delete_region(mut table: BufferTable, start_char: u64, end_ch
         table.bufs[ci].zv_byte = zv_al.1
         table.markers.on_delete(cur, b_from, b_to, a, b)
         resync_buffer_markers(mut table, cur)
+        if !table.excursion_stack.is_empty() {
+            table.adjust_excursions_delete(cur, b_from, b_to, a, b)
+            table.resync_excursions(cur)
+        }
     }
 
     let del_chars = if b > a { b - a } else { 0 }
@@ -1016,11 +1062,76 @@ pub fn BufferTable.buffer_substring_vec(table: BufferTable, start_char: u64, end
 }
 
 // =========================================================================
-// save-excursion (marker-backed, signal/throw & kill-buffer safe!)
+// save-excursion (stack-backed LazyExcursion, signal/throw & kill-buffer safe!)
 // =========================================================================
 
-/// Saves current buffer and point as a marker (1:1 with GNU Emacs `save_excursion_save`).
-/// Must be paired with `save_excursion_restore` (e.g. via `defer` or unwind handler).
+/// Adjusts active `excursion_stack` entries for `buf_id` after inserting `(n_bytes, n_chars)` at
+/// `byte_pos` (1:1 marker-before-insertion semantics: `insertion_type == false`).
+@overflow(wrap)
+pub fn BufferTable.adjust_excursions_insert(
+    mut table: BufferTable,
+    buf_id: u32,
+    byte_pos: u64,
+    n_bytes: u64,
+    n_chars: u64,
+    before_markers: bool,
+) {
+    let n = table.excursion_stack.len()
+    for i in 0..n {
+        if table.excursion_stack[i].buf_id == buf_id {
+            let pb = table.excursion_stack[i].pt_byte
+            if pb > byte_pos || (before_markers && pb == byte_pos) {
+                table.excursion_stack[i].pt_byte = pb + n_bytes
+                table.excursion_stack[i].pt_char += n_chars
+            }
+        }
+    }
+}
+
+/// Adjusts active `excursion_stack` entries for `buf_id` after deleting `[b_from, b_to)` / `[c_from, c_to)`.
+@overflow(wrap)
+pub fn BufferTable.adjust_excursions_delete(
+    mut table: BufferTable,
+    buf_id: u32,
+    b_from: u64,
+    b_to: u64,
+    c_from: u64,
+    c_to: u64,
+) {
+    let del_bytes = b_to - b_from
+    let del_chars = c_to - c_from
+    let n = table.excursion_stack.len()
+    for i in 0..n {
+        if table.excursion_stack[i].buf_id == buf_id {
+            let pb = table.excursion_stack[i].pt_byte
+            if pb > b_to {
+                table.excursion_stack[i].pt_byte = pb - del_bytes
+                table.excursion_stack[i].pt_char -= del_chars
+            } else if pb > b_from {
+                table.excursion_stack[i].pt_byte = b_from
+                table.excursion_stack[i].pt_char = c_from
+            }
+        }
+    }
+}
+
+/// Re-aligns `excursion_stack` entries for `buf_id` to character boundaries after raw-byte merges.
+pub fn BufferTable.resync_excursions(mut table: BufferTable, buf_id: u32) {
+    let text_id = table.text_buf_id(buf_id)
+    let ti = text_id.to_u64()
+    let n = table.excursion_stack.len()
+    for i in 0..n {
+        if table.excursion_stack[i].buf_id == buf_id {
+            let pb = table.excursion_stack[i].pt_byte
+            let al = table.bufs[ti].gap.advance_to_char_boundary(pb)
+            table.excursion_stack[i].pt_char = al.0
+            table.excursion_stack[i].pt_byte = al.1
+        }
+    }
+}
+
+/// Saves current buffer and point onto `excursion_stack` (1:1 with GNU Emacs `save_excursion_save`,
+/// zero `MarkerPool` alloc/free). Must be paired with `save_excursion_restore`.
 pub fn BufferTable.save_excursion_save(mut table: BufferTable) -> SaveExcursionState {
     if !has_live_current(table) {
         return SaveExcursionState {
@@ -1032,17 +1143,65 @@ pub fn BufferTable.save_excursion_save(mut table: BufferTable) -> SaveExcursionS
     let ci = cur.to_u64()
     let pt_c = table.bufs[ci].pt_char
     let pt_b = table.bufs[ci].pt_byte
-    let mid = table.markers.alloc(cur, pt_c, pt_b, false)
+    let idx = table.excursion_stack.len().to_u32()
+    table.excursion_stack.push(LazyExcursion {
+        buf_id: cur,
+        pt_char: pt_c,
+        pt_byte: pt_b,
+    })
     SaveExcursionState {
-        marker_id: mid,
+        marker_id: LAZY_EXCURSION_TAG | idx,
         saved_buf: cur,
     }
 }
 
-/// Restores saved current buffer and point (clamped to current `[begv, zv]`), and frees the
-/// excursion marker. Safely does nothing if the saved buffer was killed (1:1 with GNU Emacs).
+/// Restores saved current buffer and point (clamped to current `[begv, zv]`), and pops the
+/// excursion slot. Safely does nothing if the saved buffer was killed (1:1 with GNU Emacs).
 pub fn BufferTable.save_excursion_restore(mut table: BufferTable, state: SaveExcursionState) {
     if state.marker_id == editor.marker.MARKER_NONE {
+        return
+    }
+    if (state.marker_id & LAZY_EXCURSION_TAG) != 0 {
+        let idx = (state.marker_id & 0x7FFFFFFFu32).to_u64()
+        let slen = table.excursion_stack.len()
+        if idx >= slen {
+            return
+        }
+        let e = table.excursion_stack[idx]
+        if idx + 1 == slen {
+            let new_len = idx
+            while new_len > 0 && table.excursion_stack[new_len - 1].buf_id == EXCURSION_FREE {
+                new_len -= 1
+            }
+            table.excursion_stack.truncate(new_len)
+        } else {
+            table.excursion_stack[idx].buf_id = EXCURSION_FREE
+        }
+        if e.buf_id == BUF_NONE || e.buf_id == EXCURSION_FREE {
+            return
+        }
+        let bi = e.buf_id.to_u64()
+        if bi >= table.bufs.len() || !table.bufs[bi].alive {
+            return
+        }
+        table.current_buf = e.buf_id
+        let begv_c = table.bufs[bi].begv_char
+        let zv_c = table.bufs[bi].zv_char
+        if e.pt_char <= begv_c {
+            table.bufs[bi].pt_char = begv_c
+            table.bufs[bi].pt_byte = table.bufs[bi].begv_byte
+        } else if e.pt_char >= zv_c {
+            table.bufs[bi].pt_char = zv_c
+            table.bufs[bi].pt_byte = table.bufs[bi].zv_byte
+        } else {
+            table.bufs[bi].pt_char = e.pt_char
+            let ti = table.text_buf_id(e.buf_id).to_u64()
+            if e.pt_byte <= table.bufs[ti].gap.len_bytes() {
+                table.bufs[bi].pt_byte = e.pt_byte
+            } else {
+                table.bufs[bi].pt_byte = table.bufs[ti].gap.charpos_to_bytepos_cached(e.pt_char)
+            }
+        }
         return
     }
     let m = table.markers.get(state.marker_id)
@@ -1132,6 +1291,7 @@ pub fn BufferTable.set_buffer_multibyte(mut table: BufferTable, multibyte: bool)
     let poss: Vec<u64> = Vec.with_capacity(8)
     let bufs: Vec<u32> = Vec.with_capacity(4)
     let marker_ids: Vec<u32> = Vec.with_capacity(8)
+    let exc_idxs: Vec<u64> = Vec.new()
     let n = table.bufs.len()
     for i in 0..n {
         if !table.bufs[i].alive { continue }
@@ -1146,6 +1306,14 @@ pub fn BufferTable.set_buffer_multibyte(mut table: BufferTable, multibyte: bool)
             marker_ids.push(m)
             poss.push(table.markers.bytepos(m))
             m = table.markers.next_marker(m)
+        }
+        if !table.excursion_stack.is_empty() {
+            for ei in 0..table.excursion_stack.len() {
+                if table.excursion_stack[ei].buf_id == bid {
+                    exc_idxs.push(ei)
+                    poss.push(table.excursion_stack[ei].pt_byte)
+                }
+            }
         }
     }
     table.bufs[ti].gap.set_multibyte(multibyte, mut poss)
@@ -1162,10 +1330,18 @@ pub fn BufferTable.set_buffer_multibyte(mut table: BufferTable, multibyte: bool)
         table.bufs[bi].zv_char = zv_al.0
         table.bufs[bi].zv_byte = zv_al.1
     }
+    let m_base = bufs.len() * 3
     for k in 0..marker_ids.len() {
         let mid = marker_ids[k]
-        let al = table.bufs[ti].gap.advance_to_char_boundary(poss[bufs.len() * 3 + k])
+        let al = table.bufs[ti].gap.advance_to_char_boundary(poss[m_base + k])
         table.markers.set_char_and_byte(mid, al.0, al.1)
+    }
+    let e_base = m_base + marker_ids.len()
+    for k in 0..exc_idxs.len() {
+        let ei = exc_idxs[k]
+        let al = table.bufs[ti].gap.advance_to_char_boundary(poss[e_base + k])
+        table.excursion_stack[ei].pt_char = al.0
+        table.excursion_stack[ei].pt_byte = al.1
     }
 }
 
@@ -1300,6 +1476,17 @@ pub fn BufferTable.swap_text(mut table: BufferTable, other_id: u32) -> Result<()
     table.bufs[oi].mark_id = tmp_mark
 
     table.markers.swap_buffers(cur, other_id)
+    if !table.excursion_stack.is_empty() {
+        let ne = table.excursion_stack.len()
+        for ei in 0..ne {
+            let eb = table.excursion_stack[ei].buf_id
+            if eb == cur {
+                table.excursion_stack[ei].buf_id = other_id
+            } else if eb == other_id {
+                table.excursion_stack[ei].buf_id = cur
+            }
+        }
+    }
     .Ok(())
 }
 
@@ -1625,6 +1812,9 @@ pub fn BufferTable.insert_owned_raw(mut table: BufferTable, move raw: Vec<u8>) -
         table.bufs[ci].chars_modiff = table.bufs[ci].modiff
         table.bufs[ci].modified = true
         table.markers.on_insert(cur, 0, n, n)
+        if !table.excursion_stack.is_empty() {
+            table.adjust_excursions_insert(cur, 0, n, n, false)
+        }
         return .Ok(())
     }
     table.insert(raw.view_of())
@@ -1649,4 +1839,8 @@ pub fn BufferTable.commit_whole_unibyte_replace(mut table: BufferTable, old_pt: 
     table.bufs[ci].modified = true
     table.markers.on_delete(cur, 0, old_n, 1, old_n + 1)
     table.markers.on_insert(cur, 0, new_len, new_len)
+    if !table.excursion_stack.is_empty() {
+        table.adjust_excursions_delete(cur, 0, old_n, 1, old_n + 1)
+        table.adjust_excursions_insert(cur, 0, new_len, new_len, false)
+    }
 }

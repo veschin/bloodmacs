@@ -40,6 +40,7 @@ typedef int (*fn_prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, cons
 typedef int (*fn_step)(sqlite3_stmt *);
 typedef int (*fn_finalize)(sqlite3_stmt *);
 typedef int (*fn_reset)(sqlite3_stmt *);
+typedef int (*fn_clear_bindings)(sqlite3_stmt *);
 typedef int (*fn_column_count)(sqlite3_stmt *);
 typedef const char *(*fn_column_name)(sqlite3_stmt *, int);
 typedef int (*fn_column_type)(sqlite3_stmt *, int);
@@ -75,6 +76,7 @@ static struct {
     fn_step step;
     fn_finalize finalize;
     fn_reset reset;
+    fn_clear_bindings clear_bindings;
     fn_column_count column_count;
     fn_column_name column_name;
     fn_column_type column_type;
@@ -115,6 +117,7 @@ static int ensure_sqlite(void) {
     LOAD_SYM(step, "sqlite3_step");
     LOAD_SYM(finalize, "sqlite3_finalize");
     LOAD_SYM(reset, "sqlite3_reset");
+    LOAD_SYM(clear_bindings, "sqlite3_clear_bindings");
     LOAD_SYM(column_count, "sqlite3_column_count");
     LOAD_SYM(column_name, "sqlite3_column_name");
     LOAD_SYM(column_type, "sqlite3_column_type");
@@ -153,6 +156,94 @@ static void copy_cstr(const char *src, uint8_t *buf, uint64_t cap, uint64_t *out
         uint64_t cp = n < cap ? n : cap;
         memcpy(buf, src, (size_t)cp);
     }
+}
+
+/* 16-slot prepared-statement cache (eliminates redundant sqlite3_prepare_v2 SQL re-parsing). */
+#define BM_STMT_CACHE_SIZE 16
+#define BM_STMT_CACHE_MAX_SQL 256
+
+typedef struct {
+    sqlite3 *db;
+    uint64_t sql_hash;
+    size_t sql_len;
+    char sql[BM_STMT_CACHE_MAX_SQL];
+    sqlite3_stmt *stmt;
+    int in_use;
+    uint64_t lru_tick;
+} bm_stmt_cache_slot;
+
+static bm_stmt_cache_slot bm_stmt_cache[BM_STMT_CACHE_SIZE];
+static uint64_t bm_stmt_cache_clock = 0;
+
+static uint64_t bm_fnv1a64(const uint8_t *p, uint64_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (uint64_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void bm_stmt_cache_invalidate_db(sqlite3 *db) {
+    for (int i = 0; i < BM_STMT_CACHE_SIZE; i++) {
+        if (bm_stmt_cache[i].db == db && bm_stmt_cache[i].stmt) {
+            if (!bm_stmt_cache[i].in_use) {
+                S.finalize(bm_stmt_cache[i].stmt);
+            }
+            /* If in_use, detaching ensures bm_abi_sqlite_finalize finalizes it. */
+            bm_stmt_cache[i].db = NULL;
+            bm_stmt_cache[i].stmt = NULL;
+            bm_stmt_cache[i].in_use = 0;
+            bm_stmt_cache[i].sql_len = 0;
+            bm_stmt_cache[i].sql_hash = 0;
+        }
+    }
+}
+
+static void bm_stmt_cache_detach_stmt(sqlite3_stmt *stmt) {
+    for (int i = 0; i < BM_STMT_CACHE_SIZE; i++) {
+        if (bm_stmt_cache[i].stmt == stmt) {
+            bm_stmt_cache[i].db = NULL;
+            bm_stmt_cache[i].stmt = NULL;
+            bm_stmt_cache[i].in_use = 0;
+            bm_stmt_cache[i].sql_len = 0;
+            bm_stmt_cache[i].sql_hash = 0;
+            return;
+        }
+    }
+}
+
+/* Returns 1 if query is a simple cacheable DML/query statement (SELECT/WITH/INSERT/UPDATE/DELETE),
+ * 0 if it is a transaction/other statement, -1 if it may alter schema/DB config (must invalidate cache). */
+static int bm_classify_sql(const uint8_t *p, uint64_t n) {
+    uint64_t i = 0;
+    while (i < n && (p[i] == ' ' || p[i] == '\t' || p[i] == '\n' || p[i] == '\r')) i++;
+    if (i >= n) return 0;
+    uint8_t c0 = p[i];
+    if (c0 >= 'a' && c0 <= 'z') c0 = (uint8_t)(c0 - 32);
+    if (c0 == 'S') {
+        if (i + 1 < n && (p[i + 1] == 'E' || p[i + 1] == 'e')) return 1; /* SELECT */
+        return 0; /* SAVEPOINT */
+    }
+    if (c0 == 'I' || c0 == 'U' || c0 == 'W') return 1; /* INSERT / UPDATE / WITH */
+    if (c0 == 'D') {
+        if (i + 2 < n && (p[i + 1] == 'E' || p[i + 1] == 'e') && (p[i + 2] == 'L' || p[i + 2] == 'l')) {
+            return 1; /* DELETE */
+        }
+        return -1; /* DROP / DETACH */
+    }
+    if (c0 == 'C') {
+        if (i + 1 < n && (p[i + 1] == 'O' || p[i + 1] == 'o')) return 0; /* COMMIT */
+        return -1; /* CREATE */
+    }
+    if (c0 == 'A' || c0 == 'P' || c0 == 'V') return -1; /* ALTER / ATTACH / ANALYZE / PRAGMA / VACUUM */
+    if (c0 == 'R') {
+        if (i + 2 < n && (p[i + 1] == 'E' || p[i + 1] == 'e') && (p[i + 2] == 'I' || p[i + 2] == 'i')) {
+            return -1; /* REINDEX */
+        }
+        return 0; /* ROLLBACK / RELEASE / REPLACE */
+    }
+    return 0;
 }
 
 int32_t bm_abi_sqlite_available(void) {
@@ -204,6 +295,7 @@ int64_t bm_abi_sqlite_open(const uint8_t *path_ptr, uint64_t path_len, int32_t r
 int32_t bm_abi_sqlite_close(int64_t db_h) {
     if (!ensure_sqlite() || db_h == 0) return 1;
     sqlite3 *db = (sqlite3 *)(uintptr_t)db_h;
+    bm_stmt_cache_invalidate_db(db);
     if (S.close_v2) S.close_v2(db); else S.close_fn(db);
     return 1;
 }
@@ -211,6 +303,7 @@ int32_t bm_abi_sqlite_close(int64_t db_h) {
 int32_t bm_abi_sqlite_exec(int64_t db_h, const uint8_t *sql_ptr, uint64_t sql_len) {
     if (!ensure_sqlite() || db_h == 0) return 0;
     sqlite3 *db = (sqlite3 *)(uintptr_t)db_h;
+    bm_stmt_cache_invalidate_db(db);
     char *sql = (char *)malloc((size_t)sql_len + 1);
     if (!sql) return 0;
     if (sql_len > 0 && sql_ptr) memcpy(sql, sql_ptr, (size_t)sql_len);
@@ -235,6 +328,33 @@ int64_t bm_abi_sqlite_prepare(
     if (out_err_len) *out_err_len = 0;
     if (!ensure_sqlite() || db_h == 0) return 0;
     sqlite3 *db = (sqlite3 *)(uintptr_t)db_h;
+
+    int can_cache = (S.reset && S.clear_bindings && sql_ptr && sql_len > 0 && sql_len <= BM_STMT_CACHE_MAX_SQL);
+    int cls = (sql_ptr && sql_len > 0) ? bm_classify_sql(sql_ptr, sql_len) : 0;
+    if (cls < 0) {
+        bm_stmt_cache_invalidate_db(db);
+        can_cache = 0;
+    } else if (cls == 0) {
+        can_cache = 0;
+    }
+
+    uint64_t h = 0;
+    if (can_cache) {
+        h = bm_fnv1a64(sql_ptr, sql_len);
+        for (int i = 0; i < BM_STMT_CACHE_SIZE; i++) {
+            bm_stmt_cache_slot *slot = &bm_stmt_cache[i];
+            if (slot->db == db && !slot->in_use && slot->stmt &&
+                slot->sql_hash == h && slot->sql_len == (size_t)sql_len &&
+                memcmp(slot->sql, sql_ptr, (size_t)sql_len) == 0) {
+                slot->in_use = 1;
+                slot->lru_tick = ++bm_stmt_cache_clock;
+                S.reset(slot->stmt);
+                S.clear_bindings(slot->stmt);
+                return (int64_t)(uintptr_t)slot->stmt;
+            }
+        }
+    }
+
     sqlite3_stmt *stmt = NULL;
     const char *sql = (sql_ptr && sql_len > 0) ? (const char *)sql_ptr : "";
     int rc = S.prepare_v2(db, sql, (int)sql_len, &stmt, NULL);
@@ -244,6 +364,33 @@ int64_t bm_abi_sqlite_prepare(
         if (out_ext && S.extended_errcode) *out_ext = S.extended_errcode(db);
         copy_cstr(S.errmsg(db), err_buf, err_cap, out_err_len);
         return 0;
+    }
+
+    if (can_cache && stmt) {
+        int victim = -1;
+        uint64_t best_tick = UINT64_MAX;
+        for (int i = 0; i < BM_STMT_CACHE_SIZE; i++) {
+            if (!bm_stmt_cache[i].stmt) {
+                victim = i;
+                break;
+            }
+            if (!bm_stmt_cache[i].in_use && bm_stmt_cache[i].lru_tick < best_tick) {
+                best_tick = bm_stmt_cache[i].lru_tick;
+                victim = i;
+            }
+        }
+        if (victim >= 0) {
+            if (bm_stmt_cache[victim].stmt) {
+                S.finalize(bm_stmt_cache[victim].stmt);
+            }
+            bm_stmt_cache[victim].db = db;
+            bm_stmt_cache[victim].sql_hash = h;
+            bm_stmt_cache[victim].sql_len = (size_t)sql_len;
+            memcpy(bm_stmt_cache[victim].sql, sql_ptr, (size_t)sql_len);
+            bm_stmt_cache[victim].stmt = stmt;
+            bm_stmt_cache[victim].in_use = 1;
+            bm_stmt_cache[victim].lru_tick = ++bm_stmt_cache_clock;
+        }
     }
     return (int64_t)(uintptr_t)stmt;
 }
@@ -282,9 +429,13 @@ int32_t bm_abi_sqlite_step(
 ) {
     if (out_err_len) *out_err_len = 0;
     if (!ensure_sqlite() || stmt_h == 0) return -1;
-    int rc = S.step((sqlite3_stmt *)(uintptr_t)stmt_h);
-    if (rc != BM_SQLITE_ROW && rc != BM_SQLITE_DONE && rc != BM_SQLITE_OK && db_h != 0) {
-        copy_cstr(S.errmsg((sqlite3 *)(uintptr_t)db_h), err_buf, err_cap, out_err_len);
+    sqlite3_stmt *stmt = (sqlite3_stmt *)(uintptr_t)stmt_h;
+    int rc = S.step(stmt);
+    if (rc != BM_SQLITE_ROW && rc != BM_SQLITE_DONE && rc != BM_SQLITE_OK) {
+        bm_stmt_cache_detach_stmt(stmt);
+        if (db_h != 0) {
+            copy_cstr(S.errmsg((sqlite3 *)(uintptr_t)db_h), err_buf, err_cap, out_err_len);
+        }
     }
     return rc;
 }
@@ -341,7 +492,18 @@ int32_t bm_abi_sqlite_col_bytes_copy(int64_t stmt_h, int32_t col, int32_t is_blo
 
 int32_t bm_abi_sqlite_finalize(int64_t stmt_h) {
     if (!ensure_sqlite() || stmt_h == 0) return 0;
-    return S.finalize((sqlite3_stmt *)(uintptr_t)stmt_h);
+    sqlite3_stmt *stmt = (sqlite3_stmt *)(uintptr_t)stmt_h;
+    if (S.reset && S.clear_bindings) {
+        for (int i = 0; i < BM_STMT_CACHE_SIZE; i++) {
+            if (bm_stmt_cache[i].stmt == stmt) {
+                S.reset(stmt);
+                S.clear_bindings(stmt);
+                bm_stmt_cache[i].in_use = 0;
+                return BM_SQLITE_OK;
+            }
+        }
+    }
+    return S.finalize(stmt);
 }
 
 int32_t bm_abi_sqlite_errmsg(int64_t db_h, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {

@@ -38,7 +38,7 @@ pub struct HashTableData {
     pub count: u64
     pub tombstones: u64
     pub mask: u64
-    pub print_max_num: i64
+    pub max_entries: u64
 }
 
 priv fn next_pow2_ht(n: u64) -> u64 {
@@ -163,7 +163,7 @@ priv fn sxhash_equal_rec(vm: runtime.gc.Vm, v: u64, depth: u32) -> u64 {
     if runtime.value.is_str(v) {
         let i = runtime.value.as_idx(v)
         if i < vm.strings.len() && vm.strings[i].alive {
-            let bs = vm.strings[i].bytes.view_of()
+            let bs = vm.str_bytes_view(i)
             let h = runtime.obarray.hash_bytes(bs)
             if vm.strings[i].multibyte && !all_ascii_bytes(bs) {
                 return hash_combine(h, 4294967291)
@@ -203,6 +203,17 @@ priv fn sxhash_equal_rec(vm: runtime.gc.Vm, v: u64, depth: u32) -> u64 {
                     }
                     return hash_u64(h)
                 },
+                .VectorArena { off, len } => {
+                    let o = off.to_u64()
+                    let l = len.to_u64()
+                    let elems = vm.dump_vl_arena.view_of()[o..o + l]
+                    let h = hash_u64(l ^ 918273645)
+                    let lim = if l < 16 { l } else { 16 }
+                    for j in 0..lim {
+                        h = hash_combine(h, sxhash_equal_rec(vm, elems[j], depth - 1))
+                    }
+                    return hash_u64(h)
+                },
                 .Record(elems) => {
                     let h = hash_u64(elems.len() ^ 0x243f6a8885a308d3u64)
                     let lim = if elems.len() < 16 { elems.len() } else { 16 }
@@ -214,6 +225,17 @@ priv fn sxhash_equal_rec(vm: runtime.gc.Vm, v: u64, depth: u32) -> u64 {
                 .Closure(elems) => {
                     let h = hash_u64(elems.len() ^ 0x13198a2e03707344u64)
                     let lim = if elems.len() < 16 { elems.len() } else { 16 }
+                    for j in 0..lim {
+                        h = hash_combine(h, sxhash_equal_rec(vm, elems[j], depth - 1))
+                    }
+                    return hash_u64(h)
+                },
+                .ClosureArena { off, len } => {
+                    let o = off.to_u64()
+                    let l = len.to_u64()
+                    let elems = vm.dump_vl_arena.view_of()[o..o + l]
+                    let h = hash_u64(l ^ 0x13198a2e03707344u64)
+                    let lim = if l < 16 { l } else { 16 }
                     for j in 0..lim {
                         h = hash_combine(h, sxhash_equal_rec(vm, elems[j], depth - 1))
                     }
@@ -246,6 +268,11 @@ priv fn sxhash_equal_rec(vm: runtime.gc.Vm, v: u64, depth: u32) -> u64 {
                     }
                 },
                 .BoolVector { len, bytes } => return hash_bool_vector(len, bytes.view_of()),
+                .BoolVectorArena { len, off, nb } => {
+                    let o = off.to_u64()
+                    let n = nb.to_u64()
+                    return hash_bool_vector(len, vm.dump_bv_arena.view_of()[o..o + n])
+                },
                 .SymWithPos { sym, pos } => {
                     let s = vm.strip_sym_pos_if_enabled(v)
                     if s != v {
@@ -312,8 +339,14 @@ priv fn ht_slab_id(vm: runtime.gc.Vm, ht_val: u64) -> Result<u64, runtime.pool.H
 }
 
 pub fn make_hash_table(mut vm: runtime.gc.Vm, test_kind: HashTest, weakness: TableWeakness, init_cap: u64) -> Result<u64, runtime.pool.HeapError> {
-    let cap = next_pow2_ht(if init_cap < 64 { 64 } else { init_cap })
-    let hashes: Vec<u64> = if test_kind == .Eq { Vec.new() } else { Vec.filled(cap, 0u64) }
+    // Default Emacs `:size` is 65; start at 16 (matching Emacs 32 lazy/compact tables) while honoring explicit sizes.
+    let eff_init: u64 = if init_cap == 65 { 16 } else if init_cap < 16 { 16 } else { init_cap }
+    let cap = next_pow2_ht(eff_init)
+    let is_eq = test_kind == .Eq
+    let hashes: Vec<u64> = if is_eq { Vec.new() } else { Vec.filled(cap, 0u64) }
+    // `Eq` tables track insertion order lazily (0 bytes for `seq` while slots stay ascending, materializing on first out-of-order insert).
+    let seq: Vec<u32> = if is_eq { Vec.new() } else { Vec.filled(cap, 0u32) }
+    let init_next_seq: u32 = if is_eq { 0u32 } else { 1u32 }
     let ht = HashTableData {
         test_kind: test_kind,
         weakness: weakness,
@@ -322,14 +355,35 @@ pub fn make_hash_table(mut vm: runtime.gc.Vm, test_kind: HashTest, weakness: Tab
         keys: Vec.filled(cap, runtime.value.V_NIL),
         vals: Vec.filled(cap, runtime.value.V_NIL),
         hashes: hashes,
-        seq: Vec.filled(cap, 0u32),
-        next_seq: 1u32,
+        seq: seq,
+        next_seq: init_next_seq,
         count: 0,
         tombstones: 0,
         mask: cap - 1,
-        print_max_num: 0,
+        max_entries: (cap * 4) / 5,
     }
     vm.alloc_hash_table_slab(move ht)
+}
+
+/// Cold lazy materialization of `ht.seq` when an `Eq` table first inserts at `new_slot < ht.next_seq`.
+/// Prior live slots were strictly ascending, so scanning `0..cap` recovers exact insertion order `1..k`.
+@inline(never)
+@overflow(wrap)
+priv fn ht_materialize_seq_on_insert(mut ht: HashTableData, new_slot: u64) {
+    let cap = ht.ctrl.len()
+    let nseq: Vec<u32> = Vec.filled(cap, 0u32)
+    let ctrl = ht.ctrl.view_of()
+    let s_mut = nseq.view_of_mut()
+    let sq: u32 = 1
+    for j in 0..cap {
+        if j != new_slot && ctrl[j] >= 2 {
+            s_mut[j] = sq
+            sq += 1
+        }
+    }
+    s_mut[new_slot] = sq
+    ht.seq = nseq
+    ht.next_seq = sq + 1
 }
 
 @inline(never)
@@ -340,7 +394,6 @@ priv fn ht_rehash(mut ht: HashTableData, new_cap: u64) {
     let nctrl: Vec<u8> = Vec.filled(cap, HT_EMPTY)
     let nkeys: Vec<u64> = Vec.filled(cap, runtime.value.V_NIL)
     let nvals: Vec<u64> = Vec.filled(cap, runtime.value.V_NIL)
-    let nseq: Vec<u32> = Vec.filled(cap, 0u32)
     let nhashes: Vec<u64> = if is_eq { Vec.new() } else { Vec.filled(cap, 0u64) }
     let nmask = cap - 1
     let octrl = ht.ctrl.view_of()
@@ -351,8 +404,14 @@ priv fn ht_rehash(mut ht: HashTableData, new_cap: u64) {
     let c_mut = nctrl.view_of_mut()
     let k_mut = nkeys.view_of_mut()
     let v_mut = nvals.view_of_mut()
-    let s_mut = nseq.view_of_mut()
-    if is_eq {
+    let nseq: Vec<u32> = Vec.new()
+    let updated_next_seq: bool = false
+    let new_next_seq: u32 = 0
+    if is_eq && !has_seq {
+        // Lazy-seq `Eq` rehash: old slots are already in exact insertion order!
+        // Keep `nseq` empty (0 bytes) as long as new slots stay strictly ascending.
+        let last_next: u64 = 0
+        let need_seq = false
         for i in 0..octrl.len() {
             let c = octrl[i]
             if c >= 2 {
@@ -365,10 +424,53 @@ priv fn ht_rehash(mut ht: HashTableData, new_cap: u64) {
                 c_mut[slot] = c
                 k_mut[slot] = k
                 v_mut[slot] = ovals[i]
-                s_mut[slot] = if has_seq { oseq[i] } else { (i + 1).to_u32() }
+                if !need_seq {
+                    if slot >= last_next {
+                        last_next = slot + 1
+                    } else {
+                        need_seq = true
+                        nseq = Vec.filled(cap, 0u32)
+                        let sq: u32 = 1
+                        for j in 0..cap {
+                            if j != slot && c_mut[j] >= 2 {
+                                nseq[j] = sq
+                                sq += 1
+                            }
+                        }
+                        nseq[slot] = sq
+                        new_next_seq = sq + 1
+                    }
+                } else {
+                    nseq[slot] = new_next_seq
+                    new_next_seq += 1
+                }
+            }
+        }
+        updated_next_seq = true
+        if !need_seq {
+            new_next_seq = last_next.to_u32()
+        }
+    } else if is_eq {
+        nseq = Vec.filled(cap, 0u32)
+        let s_mut = nseq.view_of_mut()
+        for i in 0..octrl.len() {
+            let c = octrl[i]
+            if c >= 2 {
+                let k = okeys[i]
+                let h = hash_eq_u64(k)
+                let slot = h & nmask
+                while c_mut[slot] != HT_EMPTY {
+                    slot = (slot + 1) & nmask
+                }
+                c_mut[slot] = c
+                k_mut[slot] = k
+                v_mut[slot] = ovals[i]
+                s_mut[slot] = oseq[i]
             }
         }
     } else {
+        nseq = Vec.filled(cap, 0u32)
+        let s_mut = nseq.view_of_mut()
         let ohashes = ht.hashes.view_of()
         let h_mut = nhashes.view_of_mut()
         for i in 0..octrl.len() {
@@ -392,8 +494,12 @@ priv fn ht_rehash(mut ht: HashTableData, new_cap: u64) {
     ht.vals = nvals
     ht.hashes = nhashes
     ht.seq = nseq
+    if updated_next_seq {
+        ht.next_seq = new_next_seq
+    }
     ht.tombstones = 0
     ht.mask = nmask
+    ht.max_entries = (cap * 4) / 5
 }
 
 /// Zero-copy read-only probe directly over `vm.hash_tables[hi]` (NO clones, NO Box indirection!).
@@ -478,17 +584,14 @@ pub fn gethash_fast(vm: runtime.gc.Vm, ht_val: u64, key: u64, default_val: u64) 
     if vm.hash_tables[hi].test_kind == .Equal && runtime.value.is_str(key) {
         let ki = runtime.value.as_idx(key)
         if ki < vm.strings.len() && vm.strings[ki].alive {
-            let kbs = vm.strings[ki].bytes.view_of()
+            let kbs = vm.str_bytes_view(ki)
             let klen = kbs.len()
             // Single-pass 4B-chunk hash + ASCII check (0 second pass over `kbs`!)
             let h0: u64 = 14695981039346656037u64 ^ klen
             let hi_or: u64 = 0
             let hi_i: u64 = 0
             while hi_i + 4 <= klen {
-                let w = kbs[hi_i].to_u64()
-                    | (kbs[hi_i + 1].to_u64() << 8)
-                    | (kbs[hi_i + 2].to_u64() << 16)
-                    | (kbs[hi_i + 3].to_u64() << 24)
+                let w = std.bytes.load_u32_le(kbs, hi_i).to_u64()
                 hi_or = hi_or | w
                 h0 = (h0 ^ w) * 11400714819323198485u64
                 hi_i += 4
@@ -518,16 +621,19 @@ pub fn gethash_fast(vm: runtime.gc.Vm, ht_val: u64, key: u64, default_val: u64) 
                     if sk == key { return vals[slot] }
                     if runtime.value.is_str(sk) {
                         let ski = runtime.value.as_idx(sk)
-                        if ski < vm.strings.len() && vm.strings[ski].alive && vm.strings[ski].bytes.len() == klen {
-                            let sbs = vm.strings[ski].bytes.view_of()
+                        if ski < vm.strings.len() && vm.strings[ski].alive && vm.str_byte_len(ski) == klen {
+                            let sbs = vm.str_bytes_view(ski)
                             let eq = klen == 0 || (sbs[0] == kbs[0] && sbs[klen - 1] == kbs[klen - 1])
                             let j: u64 = 0
+                            while eq && j + 8 <= klen {
+                                if std.bytes.load_u64_le(sbs, j) != std.bytes.load_u64_le(kbs, j) {
+                                    eq = false
+                                    break
+                                }
+                                j += 8
+                            }
                             while eq && j + 4 <= klen {
-                                let d = (sbs[j] ^ kbs[j])
-                                    | (sbs[j + 1] ^ kbs[j + 1])
-                                    | (sbs[j + 2] ^ kbs[j + 2])
-                                    | (sbs[j + 3] ^ kbs[j + 3])
-                                if d != 0 {
+                                if std.bytes.load_u32_le(sbs, j) != std.bytes.load_u32_le(kbs, j) {
                                     eq = false
                                     break
                                 }
@@ -554,6 +660,120 @@ pub fn gethash_fast(vm: runtime.gc.Vm, ht_val: u64, key: u64, default_val: u64) 
     vm.hash_tables[hi].vals[probe.1]
 }
 
+/// Cold rehash-and-insert helper for `puthash_fast` (keeps hot probe loop register-lean).
+@inline(never)
+@overflow(wrap)
+priv fn ht_rehash_and_insert_eq(mut ht: HashTableData, key: u64, val: u64, h: u64, tag: u8) {
+    let cap = ht.mask + 1
+    let next_cap = if ht.count * 2 >= cap {
+        if cap <= 16384 { cap << 2 } else { cap << 1 }
+    } else { cap }
+    ht_rehash(mut ht, next_cap)
+    let nmask = ht.mask
+    let ns = h & nmask
+    while ht.ctrl[ns] != HT_EMPTY {
+        ns = (ns + 1) & nmask
+    }
+    ht.ctrl[ns] = tag
+    ht.keys[ns] = key
+    ht.vals[ns] = val
+    if ht.seq.is_empty() {
+        if ht.count == 0 || ns >= ht.next_seq.to_u64() {
+            ht.next_seq = (ns + 1).to_u32()
+        } else {
+            ht_materialize_seq_on_insert(mut ht, ns)
+        }
+    } else {
+        let sq = ht.next_seq
+        ht.next_seq = sq + 1
+        ht.seq[ns] = sq
+    }
+    ht.count += 1
+}
+
+/// Single-pointer `Eq` insert/update helper: checks `is_custom` and `test_kind` once on the
+/// borrowed `HashTableData`, straight-line probe-0 fast path, and lazy 0-byte `seq` when ascending.
+@inline(always)
+@overflow(wrap)
+priv fn puthash_eq_table_if_plain(mut ht: HashTableData, key: u64, val: u64, allow_eq: bool) -> u64 {
+    if ht.is_custom || ht.test_kind != .Eq || !allow_eq {
+        return runtime.value.V_UNBOUND
+    }
+    let h = hash_eq_u64(key)
+    let mask = ht.mask
+    let slot = h & mask
+    let c0 = ht.ctrl[slot]
+    if c0 == HT_EMPTY {
+        let tag = ht_h2(h)
+        if ht.count + ht.tombstones >= ht.max_entries {
+            ht_rehash_and_insert_eq(mut ht, key, val, h, tag)
+            return val
+        }
+        ht.ctrl[slot] = tag
+        ht.keys[slot] = key
+        ht.vals[slot] = val
+        if ht.seq.is_empty() {
+            if ht.count == 0 || slot >= ht.next_seq.to_u64() {
+                ht.next_seq = (slot + 1).to_u32()
+            } else {
+                ht_materialize_seq_on_insert(mut ht, slot)
+            }
+        } else {
+            let sq = ht.next_seq
+            ht.next_seq = sq + 1
+            ht.seq[slot] = sq
+        }
+        ht.count += 1
+        return val
+    }
+    let tag = ht_h2(h)
+    if c0 == tag && ht.keys[slot] == key {
+        ht.vals[slot] = val
+        return val
+    }
+    let first_tomb: u64 = if c0 == HT_DELETED { slot } else { std.u64.MAX }
+    slot = (slot + 1) & mask
+    while true {
+        let c = ht.ctrl[slot]
+        if c == HT_EMPTY {
+            if ht.count + ht.tombstones >= ht.max_entries {
+                ht_rehash_and_insert_eq(mut ht, key, val, h, tag)
+                return val
+            }
+            let target = if first_tomb != std.u64.MAX {
+                ht.tombstones -= 1
+                first_tomb
+            } else {
+                slot
+            }
+            ht.ctrl[target] = tag
+            ht.keys[target] = key
+            ht.vals[target] = val
+            if ht.seq.is_empty() {
+                if ht.count == 0 || target >= ht.next_seq.to_u64() {
+                    ht.next_seq = (target + 1).to_u32()
+                } else {
+                    ht_materialize_seq_on_insert(mut ht, target)
+                }
+            } else {
+                let sq = ht.next_seq
+                ht.next_seq = sq + 1
+                ht.seq[target] = sq
+            }
+            ht.count += 1
+            return val
+        }
+        if c == HT_DELETED {
+            if first_tomb == std.u64.MAX { first_tomb = slot }
+        } else if c == tag && ht.keys[slot] == key {
+            ht.vals[slot] = val
+            return val
+        }
+        slot = (slot + 1) & mask
+    }
+    val
+}
+
 /// Zero-`sret` fast path for `puthash` in bytecode VM: returns `V_UNBOUND` on error/slow path.
 @inline(never)
 @overflow(wrap)
@@ -565,95 +785,18 @@ pub fn puthash_fast(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> u
         .HashTable(hid) => hid.to_u64(),
         _ => return runtime.value.V_UNBOUND,
     }
-    if vm.hash_tables[hi].is_custom { return runtime.value.V_UNBOUND }
-    if !((key & 3) == 2 && (val & 3) == 2) {
+    let key_fix = (key & 3) == 2
+    if !(key_fix && (val & 3) == 2) {
         if !vm.is_live_val(key) || !vm.is_live_val(val) {
             return runtime.value.V_UNBOUND
         }
     }
-    if vm.hash_tables[hi].test_kind == .Eq && !vm.sympos_active() {
-        let h = hash_eq_u64(key)
-        let tag = ht_h2(h)
-        let mask = vm.hash_tables[hi].mask
-        let ctrl = vm.hash_tables[hi].ctrl.view_of()
-        let keys = vm.hash_tables[hi].keys.view_of()
-        let slot = h & mask
-        let first_tomb: u64 = std.u64.MAX
-        while true {
-            let c = ctrl[slot]
-            if c == HT_EMPTY {
-                let target = if first_tomb != std.u64.MAX { first_tomb } else { slot }
-                let cap = mask + 1
-                if (vm.hash_tables[hi].count + vm.hash_tables[hi].tombstones + 1) * 5 >= cap * 4 {
-                    let next_cap = if vm.hash_tables[hi].count * 2 >= cap {
-                        if cap <= 65536 { cap << 2 } else { cap << 1 }
-                    } else { cap }
-                    ht_rehash(mut vm.hash_tables[hi], next_cap)
-                    let nmask = vm.hash_tables[hi].mask
-                    let ns = h & nmask
-                    while vm.hash_tables[hi].ctrl[ns] != HT_EMPTY {
-                        ns = (ns + 1) & nmask
-                    }
-                    let sq = vm.hash_tables[hi].next_seq
-                    vm.hash_tables[hi].next_seq = sq + 1
-                    vm.hash_tables[hi].ctrl[ns] = tag
-                    vm.hash_tables[hi].keys[ns] = key
-                    vm.hash_tables[hi].vals[ns] = val
-                    vm.hash_tables[hi].seq[ns] = sq
-                    vm.hash_tables[hi].count += 1
-                    if vm.hash_tables[hi].print_max_num >= 0 && runtime.value.is_fix(val) {
-                        let fv = runtime.value.as_fix(val)
-                        let av = if fv < 0 { -fv } else { fv }
-                        if av > vm.hash_tables[hi].print_max_num { vm.hash_tables[hi].print_max_num = av }
-                    }
-                    return val
-                }
-                if first_tomb != std.u64.MAX {
-                    vm.hash_tables[hi].tombstones -= 1
-                }
-                let sq = vm.hash_tables[hi].next_seq
-                vm.hash_tables[hi].next_seq = sq + 1
-                vm.hash_tables[hi].ctrl[target] = tag
-                vm.hash_tables[hi].keys[target] = key
-                vm.hash_tables[hi].vals[target] = val
-                vm.hash_tables[hi].seq[target] = sq
-                vm.hash_tables[hi].count += 1
-                if vm.hash_tables[hi].print_max_num >= 0 && runtime.value.is_fix(val) {
-                    let fv = runtime.value.as_fix(val)
-                    let av = if fv < 0 { -fv } else { fv }
-                    if av > vm.hash_tables[hi].print_max_num { vm.hash_tables[hi].print_max_num = av }
-                }
-                return val
-            }
-            if c == HT_DELETED {
-                if first_tomb == std.u64.MAX { first_tomb = slot }
-            } else if c == tag && keys[slot] == key {
-                let old_v = vm.hash_tables[hi].vals[slot]
-                vm.hash_tables[hi].vals[slot] = val
-                if vm.hash_tables[hi].print_max_num >= 0 {
-                    if runtime.value.is_fix(val) {
-                        let fv = runtime.value.as_fix(val)
-                        let av = if fv < 0 { -fv } else { fv }
-                        if runtime.value.is_fix(old_v) {
-                            let ofv = runtime.value.as_fix(old_v)
-                            let oav = if ofv < 0 { -ofv } else { ofv }
-                            if av < oav && oav == vm.hash_tables[hi].print_max_num {
-                                vm.hash_tables[hi].print_max_num = -1
-                            } else if av > vm.hash_tables[hi].print_max_num {
-                                vm.hash_tables[hi].print_max_num = av
-                            }
-                        } else if av > vm.hash_tables[hi].print_max_num {
-                            vm.hash_tables[hi].print_max_num = av
-                        }
-                    } else if runtime.value.is_fix(old_v) {
-                        vm.hash_tables[hi].print_max_num = -1
-                    }
-                }
-                return val
-            }
-            slot = (slot + 1) & mask
-        }
+    let allow_eq = key_fix || !vm.sympos_active()
+    let eq_res = puthash_eq_table_if_plain(mut vm.hash_tables[hi], key, val, allow_eq)
+    if eq_res != runtime.value.V_UNBOUND {
+        return eq_res
     }
+    if vm.hash_tables[hi].is_custom { return runtime.value.V_UNBOUND }
     match puthash(mut vm, ht_val, key, val) {
         .Ok(v) => v,
         .Err(_) => runtime.value.V_UNBOUND,
@@ -685,34 +828,14 @@ pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result
     let tag = ht_h2(h)
 
     if found {
-        let old_v = vm.hash_tables[hi].vals[target]
         vm.hash_tables[hi].vals[target] = val
-        if vm.hash_tables[hi].print_max_num >= 0 {
-            if runtime.value.is_fix(val) {
-                let fv = runtime.value.as_fix(val)
-                let av = if fv < 0 { -fv } else { fv }
-                if runtime.value.is_fix(old_v) {
-                    let ofv = runtime.value.as_fix(old_v)
-                    let oav = if ofv < 0 { -ofv } else { ofv }
-                    if av < oav && oav == vm.hash_tables[hi].print_max_num {
-                        vm.hash_tables[hi].print_max_num = -1
-                    } else if av > vm.hash_tables[hi].print_max_num {
-                        vm.hash_tables[hi].print_max_num = av
-                    }
-                } else if av > vm.hash_tables[hi].print_max_num {
-                    vm.hash_tables[hi].print_max_num = av
-                }
-            } else if runtime.value.is_fix(old_v) {
-                vm.hash_tables[hi].print_max_num = -1
-            }
-        }
         return .Ok(val)
     }
     let is_eq = vm.hash_tables[hi].test_kind == .Eq
-    let cap = vm.hash_tables[hi].ctrl.len()
-    if (vm.hash_tables[hi].count + vm.hash_tables[hi].tombstones + 1) * 5 >= cap * 4 {
+    if vm.hash_tables[hi].count + vm.hash_tables[hi].tombstones >= vm.hash_tables[hi].max_entries {
+        let cap = vm.hash_tables[hi].ctrl.len()
         let next_cap = if vm.hash_tables[hi].count * 2 >= cap {
-            if cap <= 65536 { cap << 2 } else { cap << 1 }
+            if cap <= 16384 { cap << 2 } else { cap << 1 }
         } else { cap }
         ht_rehash(mut vm.hash_tables[hi], next_cap)
         let nmask = vm.hash_tables[hi].mask
@@ -720,37 +843,43 @@ pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result
         while vm.hash_tables[hi].ctrl[slot] != HT_EMPTY {
             slot = (slot + 1) & nmask
         }
-        let sq = vm.hash_tables[hi].next_seq
-        vm.hash_tables[hi].next_seq = sq + 1
         vm.hash_tables[hi].ctrl[slot] = tag
         vm.hash_tables[hi].keys[slot] = key
         vm.hash_tables[hi].vals[slot] = val
-        if slot < vm.hash_tables[hi].seq.len() { vm.hash_tables[hi].seq[slot] = sq }
         if !is_eq { vm.hash_tables[hi].hashes[slot] = h }
-        vm.hash_tables[hi].count += 1
-        if vm.hash_tables[hi].print_max_num >= 0 && runtime.value.is_fix(val) {
-            let fv = runtime.value.as_fix(val)
-            let av = if fv < 0 { -fv } else { fv }
-            if av > vm.hash_tables[hi].print_max_num { vm.hash_tables[hi].print_max_num = av }
+        if vm.hash_tables[hi].seq.is_empty() {
+            if vm.hash_tables[hi].count == 0 || slot >= vm.hash_tables[hi].next_seq.to_u64() {
+                vm.hash_tables[hi].next_seq = (slot + 1).to_u32()
+            } else {
+                ht_materialize_seq_on_insert(mut vm.hash_tables[hi], slot)
+            }
+        } else {
+            let sq = vm.hash_tables[hi].next_seq
+            vm.hash_tables[hi].next_seq = sq + 1
+            if slot < vm.hash_tables[hi].seq.len() { vm.hash_tables[hi].seq[slot] = sq }
         }
+        vm.hash_tables[hi].count += 1
         return .Ok(val)
     }
     if vm.hash_tables[hi].ctrl[target] == HT_DELETED {
         vm.hash_tables[hi].tombstones -= 1
     }
-    let sq = vm.hash_tables[hi].next_seq
-    vm.hash_tables[hi].next_seq = sq + 1
     vm.hash_tables[hi].ctrl[target] = tag
     vm.hash_tables[hi].keys[target] = key
     vm.hash_tables[hi].vals[target] = val
-    if target < vm.hash_tables[hi].seq.len() { vm.hash_tables[hi].seq[target] = sq }
     if !is_eq { vm.hash_tables[hi].hashes[target] = h }
-    vm.hash_tables[hi].count += 1
-    if vm.hash_tables[hi].print_max_num >= 0 && runtime.value.is_fix(val) {
-        let fv = runtime.value.as_fix(val)
-        let av = if fv < 0 { -fv } else { fv }
-        if av > vm.hash_tables[hi].print_max_num { vm.hash_tables[hi].print_max_num = av }
+    if vm.hash_tables[hi].seq.is_empty() {
+        if vm.hash_tables[hi].count == 0 || target >= vm.hash_tables[hi].next_seq.to_u64() {
+            vm.hash_tables[hi].next_seq = (target + 1).to_u32()
+        } else {
+            ht_materialize_seq_on_insert(mut vm.hash_tables[hi], target)
+        }
+    } else {
+        let sq = vm.hash_tables[hi].next_seq
+        vm.hash_tables[hi].next_seq = sq + 1
+        if target < vm.hash_tables[hi].seq.len() { vm.hash_tables[hi].seq[target] = sq }
     }
+    vm.hash_tables[hi].count += 1
     .Ok(val)
 }
 
@@ -760,9 +889,6 @@ pub fn remhash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64) -> Result<bool, run
     let probe = ht_probe_ro(vm, hi, key)
     if !probe.0 { return .Ok(false) }
     let target = probe.1
-    if runtime.value.is_fix(vm.hash_tables[hi].vals[target]) {
-        vm.hash_tables[hi].print_max_num = -1
-    }
     vm.hash_tables[hi].ctrl[target] = HT_DELETED
     vm.hash_tables[hi].keys[target] = runtime.value.V_NIL
     vm.hash_tables[hi].vals[target] = runtime.value.V_NIL
@@ -857,25 +983,15 @@ pub fn clrhash(mut vm: runtime.gc.Vm, ht_val: u64) -> Result<(), runtime.pool.He
         vm.hash_tables[hi].vals[i] = runtime.value.V_NIL
         if has_seq { vm.hash_tables[hi].seq[i] = 0u32 }
     }
-    vm.hash_tables[hi].next_seq = 1u32
+    vm.hash_tables[hi].next_seq = if has_seq { 1u32 } else { 0u32 }
     vm.hash_tables[hi].count = 0
     vm.hash_tables[hi].tombstones = 0
-    vm.hash_tables[hi].print_max_num = 0
     .Ok(())
 }
 
 // =========================================================================
-// 3-Tier Lazy Uniform-Block CharTable (dedicated Vm slab, ZERO clones!)
+// 3-Tier Lazy Uniform-Block CharTable (flat slabs, ZERO per-block allocs!)
 // =========================================================================
-
-pub struct CharBlock {
-    pub vals: Vec<u64>
-    pub sub: Vec<u32>
-}
-
-pub struct CharLeaf {
-    pub vals: Vec<u64>
-}
 
 pub struct CharTableData {
     pub purpose: u64
@@ -887,8 +1003,9 @@ pub struct CharTableData {
     pub ascii: Vec<u64>
     pub super_vals: Vec<u64>
     pub super_sub: Vec<u32>
-    pub blocks: Vec<CharBlock>
-    pub leaves: Vec<CharLeaf>
+    pub block_vals: Vec<u64>
+    pub block_sub: Vec<u32>
+    pub leaf_vals: Vec<u64>
 }
 
 @inline(always)
@@ -920,8 +1037,9 @@ pub fn make_char_table(mut vm: runtime.gc.Vm, purpose: u64, init_val: u64, extra
         ascii: Vec.filled(128, init_val),
         super_vals: Vec.filled(64, init_val),
         super_sub: Vec.filled(64, SUB_NONE),
-        blocks: Vec.new(),
-        leaves: Vec.new(),
+        block_vals: Vec.new(),
+        block_sub: Vec.new(),
+        leaf_vals: Vec.new(),
     }
     vm.alloc_char_table_slab(move ct)
 }
@@ -950,7 +1068,13 @@ pub fn set_char_table_parent(mut vm: runtime.gc.Vm, ct_val: u64, parent: u64) ->
     vm.char_tables[ci].parent = parent
     vm.char_tables[ci].parent_cid = pcid
     if !vm.host.is_empty() {
-        vm.host[0].syntax_chartab_epoch += 1
+        let p_v = vm.char_tables[ci].purpose
+        if runtime.symbol.sym_id_of(p_v) is .Some(psid) {
+            let pi = psid.to_u64()
+            if pi < vm.syms.len() && vm.sym_name_eq(pi, "syntax-table") {
+                vm.host[0].syntax_chartab_epoch += 1
+            }
+        }
     }
     .Ok(())
 }
@@ -962,10 +1086,32 @@ priv fn ct_raw_lookup_slab(vm: runtime.gc.Vm, ci: u64, ch: u64) -> u64 {
     let s = ch >> 16
     let sb = vm.char_tables[ci].super_sub[s]
     if sb == SUB_NONE { return vm.char_tables[ci].super_vals[s] }
-    let b_idx = (ch >> 8) & 255
-    let lf = vm.char_tables[ci].blocks[sb.to_u64()].sub[b_idx]
-    if lf == SUB_NONE { return vm.char_tables[ci].blocks[sb.to_u64()].vals[b_idx] }
-    vm.char_tables[ci].leaves[lf.to_u64()].vals[ch & 255]
+    let bpos = (sb.to_u64() << 8) + ((ch >> 8) & 255)
+    let lf = vm.char_tables[ci].block_sub[bpos]
+    if lf == SUB_NONE { return vm.char_tables[ci].block_vals[bpos] }
+    vm.char_tables[ci].leaf_vals[(lf.to_u64() << 8) + (ch & 255)]
+}
+
+@overflow(wrap)
+priv fn ct_push_block(mut ct: CharTableData, fill_val: u64) -> u32 {
+    let new_sb = (ct.block_vals.len() >> 8).to_u32()
+    ct.block_vals.reserve(256)
+    ct.block_sub.reserve(256)
+    for _ in 0..256 {
+        ct.block_vals.push(fill_val)
+        ct.block_sub.push(SUB_NONE)
+    }
+    new_sb
+}
+
+@overflow(wrap)
+priv fn ct_push_leaf(mut ct: CharTableData, fill_val: u64) -> u32 {
+    let new_lf = (ct.leaf_vals.len() >> 8).to_u32()
+    ct.leaf_vals.reserve(256)
+    for _ in 0..256 {
+        ct.leaf_vals.push(fill_val)
+    }
+    new_lf
 }
 
 @overflow(wrap)
@@ -977,23 +1123,22 @@ priv fn ct_set_single(mut ct: CharTableData, ch: u64, val: u64) {
     let s = ch >> 16
     let sb = ct.super_sub[s]
     if sb == SUB_NONE {
-        if ct.super_vals[s] == val { return }
-        let new_sb = ct.blocks.len().to_u32()
-        ct.blocks.push(CharBlock { vals: Vec.filled(256, ct.super_vals[s]), sub: Vec.filled(256, SUB_NONE) })
+        let sv = ct.super_vals[s]
+        if sv == val { return }
+        let new_sb = ct_push_block(mut ct, sv)
         ct.super_sub[s] = new_sb
         sb = new_sb
     }
-    let b_idx = (ch >> 8) & 255
-    let lf = ct.blocks[sb.to_u64()].sub[b_idx]
+    let bpos = (sb.to_u64() << 8) + ((ch >> 8) & 255)
+    let lf = ct.block_sub[bpos]
     if lf == SUB_NONE {
-        let cur_bval = ct.blocks[sb.to_u64()].vals[b_idx]
+        let cur_bval = ct.block_vals[bpos]
         if cur_bval == val { return }
-        let new_lf = ct.leaves.len().to_u32()
-        ct.leaves.push(CharLeaf { vals: Vec.filled(256, cur_bval) })
-        ct.blocks[sb.to_u64()].sub[b_idx] = new_lf
+        let new_lf = ct_push_leaf(mut ct, cur_bval)
+        ct.block_sub[bpos] = new_lf
         lf = new_lf
     }
-    ct.leaves[lf.to_u64()].vals[ch & 255] = val
+    ct.leaf_vals[(lf.to_u64() << 8) + (ch & 255)] = val
 }
 
 @overflow(wrap)
@@ -1018,18 +1163,18 @@ priv fn ct_set_range_span(mut ct: CharTableData, from: u64, to: u64, val: u64) {
             let s = cur >> 16
             let sb = ct.super_sub[s]
             if sb == SUB_NONE {
-                if ct.super_vals[s] == val {
+                let sv = ct.super_vals[s]
+                if sv == val {
                     cur += 256
                     continue
                 }
-                let new_sb = ct.blocks.len().to_u32()
-                ct.blocks.push(CharBlock { vals: Vec.filled(256, ct.super_vals[s]), sub: Vec.filled(256, SUB_NONE) })
+                let new_sb = ct_push_block(mut ct, sv)
                 ct.super_sub[s] = new_sb
                 sb = new_sb
             }
-            let b_idx = (cur >> 8) & 255
-            ct.blocks[sb.to_u64()].vals[b_idx] = val
-            ct.blocks[sb.to_u64()].sub[b_idx] = SUB_NONE
+            let bpos = (sb.to_u64() << 8) + ((cur >> 8) & 255)
+            ct.block_vals[bpos] = val
+            ct.block_sub[bpos] = SUB_NONE
             cur += 256
             continue
         }
@@ -1041,7 +1186,13 @@ priv fn ct_set_range_span(mut ct: CharTableData, from: u64, to: u64, val: u64) {
 pub fn set_char_table_range(mut vm: runtime.gc.Vm, ct_val: u64, range_spec: u64, val: u64) -> Result<(), runtime.pool.HeapError> {
     let ci = ct_slab_id(vm, ct_val)?
     if !vm.host.is_empty() {
-        vm.host[0].syntax_chartab_epoch += 1
+        let p_v = vm.char_tables[ci].purpose
+        if runtime.symbol.sym_id_of(p_v) is .Some(psid) {
+            let pi = psid.to_u64()
+            if pi < vm.syms.len() && vm.sym_name_eq(pi, "syntax-table") {
+                vm.host[0].syntax_chartab_epoch += 1
+            }
+        }
     }
     if range_spec == runtime.value.V_NIL {
         vm.char_tables[ci].defalt = val
@@ -1054,8 +1205,9 @@ pub fn set_char_table_range(mut vm: runtime.gc.Vm, ct_val: u64, range_spec: u64,
             vm.char_tables[ci].super_vals[i] = val
             vm.char_tables[ci].super_sub[i] = SUB_NONE
         }
-        vm.char_tables[ci].blocks.clear()
-        vm.char_tables[ci].leaves.clear()
+        vm.char_tables[ci].block_vals.clear()
+        vm.char_tables[ci].block_sub.clear()
+        vm.char_tables[ci].leaf_vals.clear()
         return .Ok(())
     }
     if runtime.value.is_fix(range_spec) {
@@ -1083,7 +1235,65 @@ pub fn set_char_table_range(mut vm: runtime.gc.Vm, ct_val: u64, range_spec: u64,
     .Err(.InvalidArgument { what: "invalid-char-table-range" })
 }
 
-/// Fast direct char lookup starting from an already-decoded slab index `ci0` (uses cached `parent_cid`, ZERO `veclikes` indirection!).
+@inline(always)
+@overflow(wrap)
+priv fn ct_raw_non_ascii(ct: CharTableData, ch: u64) -> u64 {
+    let s = ch >> 16
+    let sb = ct.super_sub[s]
+    if sb == SUB_NONE { return ct.super_vals[s] }
+    let bpos = (sb.to_u64() << 8) + ((ch >> 8) & 255)
+    let lf = ct.block_sub[bpos]
+    if lf == SUB_NONE { return ct.block_vals[bpos] }
+    ct.leaf_vals[(lf.to_u64() << 8) + (ch & 255)]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ct_ref_one_non_ascii_or_parent(ct: CharTableData, ch: u64) -> (u64, u32) {
+    if ch <= ct.max_explicit_ch {
+        let v = ct_raw_non_ascii(ct, ch)
+        if v != runtime.value.V_NIL { return (v, SUB_NONE) }
+    }
+    let d = ct.defalt
+    if d != runtime.value.V_NIL { return (d, SUB_NONE) }
+    (runtime.value.V_NIL, ct.parent_cid)
+}
+
+@inline(always)
+priv fn ct_ref_one_ascii_or_parent(ct: CharTableData, ch: u64) -> (u64, u32) {
+    let v = ct.ascii[ch]
+    if v != runtime.value.V_NIL { return (v, SUB_NONE) }
+    let d = ct.defalt
+    if d != runtime.value.V_NIL { return (d, SUB_NONE) }
+    (runtime.value.V_NIL, ct.parent_cid)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn char_table_ref_cid_ascii_deep(cts: [CharTableData], ci_start: u64, ch: u64) -> u64 {
+    let ci = ci_start
+    while true {
+        let r = ct_ref_one_ascii_or_parent(cts[ci], ch)
+        if r.1 == SUB_NONE { return r.0 }
+        ci = r.1.to_u64()
+    }
+    runtime.value.V_NIL
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn char_table_ref_cid_deep(cts: [CharTableData], ci_start: u64, ch: u64) -> u64 {
+    let ci = ci_start
+    while true {
+        let r = ct_ref_one_non_ascii_or_parent(cts[ci], ch)
+        if r.1 == SUB_NONE { return r.0 }
+        ci = r.1.to_u64()
+    }
+    runtime.value.V_NIL
+}
+
+/// Fast direct char lookup starting from an already-decoded slab index `ci0` (uses cached `parent_cid`,
+/// direct zero-tuple `CharTableData` borrows, and skips empty `super_sub`/`block_sub` tiers!).
 @inline(always)
 @overflow(wrap)
 pub fn char_table_ref_cid(vm: runtime.gc.Vm, ci0: u64, ch: u64) -> u64 {
@@ -1095,110 +1305,63 @@ pub fn char_table_ref_cid(vm: runtime.gc.Vm, ci0: u64, ch: u64) -> u64 {
         if d0 != runtime.value.V_NIL { return d0 }
         let p0 = cts[ci0].parent_cid
         if p0 == SUB_NONE { return runtime.value.V_NIL }
-        let ci = p0.to_u64()
-        let v1 = cts[ci].ascii[ch]
+        let ci1 = p0.to_u64()
+        let v1 = cts[ci1].ascii[ch]
         if v1 != runtime.value.V_NIL { return v1 }
-        let d1 = cts[ci].defalt
+        let d1 = cts[ci1].defalt
         if d1 != runtime.value.V_NIL { return d1 }
-        let p1 = cts[ci].parent_cid
+        let p1 = cts[ci1].parent_cid
         if p1 == SUB_NONE { return runtime.value.V_NIL }
-        ci = p1.to_u64()
-        while true {
-            let v = cts[ci].ascii[ch]
-            if v != runtime.value.V_NIL { return v }
-            let d = cts[ci].defalt
-            if d != runtime.value.V_NIL { return d }
-            let p = cts[ci].parent_cid
-            if p == SUB_NONE { return runtime.value.V_NIL }
-            ci = p.to_u64()
-        }
+        return char_table_ref_cid_ascii_deep(cts, p1.to_u64(), ch)
     }
-    let s = ch >> 16
-    let b_idx = (ch >> 8) & 255
-    let l_idx = ch & 255
     if ch <= cts[ci0].max_explicit_ch {
-        let sb0 = cts[ci0].super_sub[s]
-        let v0 = if sb0 == SUB_NONE {
-            cts[ci0].super_vals[s]
-        } else {
-            let sbu0 = sb0.to_u64()
-            let lf0 = cts[ci0].blocks[sbu0].sub[b_idx]
-            if lf0 == SUB_NONE {
-                cts[ci0].blocks[sbu0].vals[b_idx]
-            } else {
-                cts[ci0].leaves[lf0.to_u64()].vals[l_idx]
-            }
-        }
+        let v0 = ct_raw_non_ascii(cts[ci0], ch)
         if v0 != runtime.value.V_NIL { return v0 }
     }
     let d0 = cts[ci0].defalt
     if d0 != runtime.value.V_NIL { return d0 }
     let p0 = cts[ci0].parent_cid
     if p0 == SUB_NONE { return runtime.value.V_NIL }
-    let ci = p0.to_u64()
-    if ch <= cts[ci].max_explicit_ch {
-        let sb1 = cts[ci].super_sub[s]
-        let v1 = if sb1 == SUB_NONE {
-            cts[ci].super_vals[s]
-        } else {
-            let sbu1 = sb1.to_u64()
-            let lf1 = cts[ci].blocks[sbu1].sub[b_idx]
-            if lf1 == SUB_NONE {
-                cts[ci].blocks[sbu1].vals[b_idx]
-            } else {
-                cts[ci].leaves[lf1.to_u64()].vals[l_idx]
-            }
-        }
+    let ci1 = p0.to_u64()
+    if ch <= cts[ci1].max_explicit_ch {
+        let v1 = ct_raw_non_ascii(cts[ci1], ch)
         if v1 != runtime.value.V_NIL { return v1 }
     }
-    let d1 = cts[ci].defalt
+    let d1 = cts[ci1].defalt
     if d1 != runtime.value.V_NIL { return d1 }
-    let p1 = cts[ci].parent_cid
+    let p1 = cts[ci1].parent_cid
     if p1 == SUB_NONE { return runtime.value.V_NIL }
-    ci = p1.to_u64()
-    while true {
-        let sb = cts[ci].super_sub[s]
-        let v = if sb == SUB_NONE {
-            cts[ci].super_vals[s]
-        } else {
-            let sbu = sb.to_u64()
-            let lf = cts[ci].blocks[sbu].sub[b_idx]
-            if lf == SUB_NONE {
-                cts[ci].blocks[sbu].vals[b_idx]
-            } else {
-                cts[ci].leaves[lf.to_u64()].vals[l_idx]
-            }
-        }
-        if v != runtime.value.V_NIL { return v }
-        let d = cts[ci].defalt
-        if d != runtime.value.V_NIL { return d }
-        let p = cts[ci].parent_cid
-        if p == SUB_NONE { return runtime.value.V_NIL }
-        ci = p.to_u64()
-    }
-    runtime.value.V_NIL
+    char_table_ref_cid_deep(cts, p1.to_u64(), ch)
 }
 
 /// Fast direct char lookup matching GNU Emacs 32 `char_table_ref` (ZERO clones, L1 ASCII array!):
 @inline(always)
 @overflow(wrap)
 pub fn char_table_ref_fast(vm: runtime.gc.Vm, ct_val: u64, ch: u64) -> u64 {
-    let cur = ct_val
-    while cur != runtime.value.V_NIL {
-        let idx = runtime.value.as_idx(cur)
-        match vm.veclikes[idx] {
-            .CharTable(cid) => {
-                let ci = cid.to_u64()
-                let v = ct_raw_lookup_slab(vm, ci, ch)
-                if v != runtime.value.V_NIL { return v }
-                let d = vm.char_tables[ci].defalt
-                if d != runtime.value.V_NIL { return d }
-                cur = vm.char_tables[ci].parent
-            },
-            _ => return runtime.value.V_NIL,
+    let idx = runtime.value.as_idx(ct_val)
+    match vm.veclikes[idx] {
+        .CharTable(cid) => char_table_ref_cid(vm, cid.to_u64(), ch),
+        _ => runtime.value.V_NIL,
+    }
+}
+
+/// Zero-`sret` checked fast path for 2-arg `(char-table-range CT CH)` in bytecode VM:
+/// kept `@inline(never)` so `exec_bytecode_loop_inner` stays L1 I-cache resident while
+/// this leaf helper keeps `cts` and `ch` in dedicated registers with zero tuple packing!
+@inline(never)
+@overflow(wrap)
+pub fn char_table_range_2_fast(vm: runtime.gc.Vm, ct_v: u64, ch_v: u64) -> u64 {
+    if (ct_v & 7) == 5 && (ch_v & 3) == 2 {
+        let ch_u = (ch_v.to_i64() >> 2).to_u64()
+        let cvi = ct_v >> 3
+        if ch_u <= MAX_CHAR.to_u64() && cvi < vm.veclikes.len() {
+            match vm.veclikes[cvi] {
+                .CharTable(cid) => return char_table_ref_cid(vm, cid.to_u64(), ch_u),
+                _ => (),
+            }
         }
     }
-    runtime.value.V_NIL
+    runtime.value.V_UNBOUND
 }
 
 pub fn char_table_range(vm: runtime.gc.Vm, ct_val: u64, range_spec: u64) -> Result<u64, runtime.pool.HeapError> {
@@ -1211,7 +1374,7 @@ pub fn char_table_range(vm: runtime.gc.Vm, ct_val: u64, range_spec: u64) -> Resu
         if ch < 0 || ch > MAX_CHAR {
             return .Err(.InvalidArgument { what: "char-out-of-range" })
         }
-        return .Ok(char_table_ref_fast(vm, ct_val, ch.to_u64()))
+        return .Ok(char_table_ref_cid(vm, ci, ch.to_u64()))
     }
     if runtime.value.is_cons(range_spec) {
         let a = vm.car(range_spec)?
@@ -1224,7 +1387,7 @@ pub fn char_table_range(vm: runtime.gc.Vm, ct_val: u64, range_spec: u64) -> Resu
         if ca < 0 || ca > MAX_CHAR || cb < 0 || cb > MAX_CHAR {
             return .Err(.InvalidArgument { what: "char-out-of-range" })
         }
-        return .Ok(char_table_ref_fast(vm, ct_val, ca.to_u64()))
+        return .Ok(char_table_ref_cid(vm, ci, ca.to_u64()))
     }
     .Err(.InvalidArgument { what: "invalid-char-table-range" })
 }
@@ -1267,11 +1430,9 @@ priv fn emit_resolved_span(vm: runtime.gc.Vm, ci: u64, from: i64, to: i64, raw_v
         emit_run(mut out, from, to, defalt)
         return
     }
-    let parent = vm.char_tables[ci].parent
-    if parent != runtime.value.V_NIL {
-        if ct_slab_id(vm, parent) is .Ok(pi) {
-            map_ct_subrange(vm, pi, from, to, mut out)
-        }
+    let pcid = vm.char_tables[ci].parent_cid
+    if pcid != SUB_NONE {
+        map_ct_subrange(vm, pcid.to_u64(), from, to, mut out)
     }
 }
 
@@ -1279,33 +1440,38 @@ priv fn emit_resolved_span(vm: runtime.gc.Vm, ci: u64, from: i64, to: i64, raw_v
 @overflow(wrap)
 priv fn map_ct_subrange(vm: runtime.gc.Vm, ci: u64, from: i64, to: i64, mut out: Vec<(i64, i64, u64)>) {
     if from > to { return }
+    let no_fallback = vm.char_tables[ci].defalt == runtime.value.V_NIL && vm.char_tables[ci].parent_cid == SUB_NONE
+    let max_ch = vm.char_tables[ci].max_explicit_ch
+    if no_fallback && from.to_u64() > max_ch { return }
+    let eff_to = if no_fallback && to.to_u64() > max_ch { max_ch.to_i64() } else { to }
     let s_start = (from >> 16).to_u64()
-    let s_end = (to >> 16).to_u64()
+    let s_end = (eff_to >> 16).to_u64()
     for s in s_start..=s_end {
         let s_base = (s << 16).to_i64()
         let s_lo = if from > s_base { from } else { s_base }
-        let s_hi = if to < (s_base + 65535) { to } else { s_base + 65535 }
+        let s_hi = if eff_to < (s_base + 65535) { eff_to } else { s_base + 65535 }
         let sb = vm.char_tables[ci].super_sub[s]
         if sb == SUB_NONE {
             emit_resolved_span(vm, ci, s_lo, s_hi, vm.char_tables[ci].super_vals[s], mut out)
         } else {
-            let bi_slab = sb.to_u64()
+            let bi_base = sb.to_u64() << 8
             let b_start = ((s_lo - s_base) >> 8).to_u64()
             let b_end = ((s_hi - s_base) >> 8).to_u64()
             for bi in b_start..=b_end {
                 let b_base = s_base + (bi << 8).to_i64()
                 let b_lo = if s_lo > b_base { s_lo } else { b_base }
                 let b_hi = if s_hi < (b_base + 255) { s_hi } else { b_base + 255 }
-                let lf = vm.char_tables[ci].blocks[bi_slab].sub[bi]
+                let bpos = bi_base + bi
+                let lf = vm.char_tables[ci].block_sub[bpos]
                 if lf == SUB_NONE {
-                    emit_resolved_span(vm, ci, b_lo, b_hi, vm.char_tables[ci].blocks[bi_slab].vals[bi], mut out)
+                    emit_resolved_span(vm, ci, b_lo, b_hi, vm.char_tables[ci].block_vals[bpos], mut out)
                 } else {
-                    let li_slab = lf.to_u64()
+                    let li_base = lf.to_u64() << 8
                     let c_start = (b_lo - b_base).to_u64()
                     let c_end = (b_hi - b_base).to_u64()
                     for ci_off in c_start..=c_end {
                         let ch = b_base + ci_off.to_i64()
-                        emit_resolved_span(vm, ci, ch, ch, vm.char_tables[ci].leaves[li_slab].vals[ci_off], mut out)
+                        emit_resolved_span(vm, ci, ch, ch, vm.char_tables[ci].leaf_vals[li_base + ci_off], mut out)
                     }
                 }
             }
@@ -1323,7 +1489,7 @@ pub fn uniprop_decode_value(vm: runtime.gc.Vm, ct_val: u64, val: u64) -> u64 {
     let is_uniprop = match runtime.symbol.sym_id_of(vm.char_tables[ci].purpose) {
         .Some(psid) => {
             let pi = psid.to_u64()
-            pi < vm.syms.len() && vm.sym_names[pi] == "char-code-property-table"
+            pi < vm.syms.len() && vm.sym_name_eq(pi, "char-code-property-table")
         },
         .None => false,
     }
@@ -1334,21 +1500,60 @@ pub fn uniprop_decode_value(vm: runtime.gc.Vm, ct_val: u64, val: u64) -> u64 {
     if !runtime.value.is_veclike(vv) { return val }
     let vvi = runtime.value.as_idx(vv)
     if vvi >= vm.veclikes.len() { return val }
+    let iu = idx.to_u64()
     match vm.veclikes[vvi] {
-        .Vector(velems) => {
-            let iu = idx.to_u64()
-            if iu < velems.len() { velems[iu] } else { val }
+        .Vector(velems) => if iu < velems.len() { velems[iu] } else { val },
+        .VectorArena { off, len } => {
+            if iu < len.to_u64() { vm.dump_vl_arena[off.to_u64() + iu] } else { val }
         },
         _ => val,
     }
 }
 
 @overflow(wrap)
-pub fn map_char_table_entries(vm: runtime.gc.Vm, ct_val: u64) -> Result<Vec<(i64, i64, u64)>, runtime.pool.HeapError> {
+pub fn map_char_table_range_entries(vm: runtime.gc.Vm, ct_val: u64, from: i64, to: i64) -> Result<Vec<(i64, i64, u64)>, runtime.pool.HeapError> {
     let ci = ct_slab_id(vm, ct_val)?
-    let out: Vec<(i64, i64, u64)> = Vec.new()
-    map_ct_subrange(vm, ci, 0, MAX_CHAR, mut out)
+    let est: u64 = if vm.char_tables[ci].leaf_vals.is_empty() && vm.char_tables[ci].parent_cid == SUB_NONE { 16 } else { 64 }
+    let out: Vec<(i64, i64, u64)> = Vec.with_capacity(est)
+    map_ct_subrange(vm, ci, from, to, mut out)
     .Ok(out)
+}
+
+@overflow(wrap)
+pub fn map_char_table_entries(vm: runtime.gc.Vm, ct_val: u64) -> Result<Vec<(i64, i64, u64)>, runtime.pool.HeapError> {
+    map_char_table_range_entries(vm, ct_val, 0, MAX_CHAR)
+}
+
+/// Direct O(slabs) clone of a `CharTableData` with explicit `purpose`, `clear_defalt`, and `new_parent`
+/// (used by `copy-syntax-table` to avoid `map_char_table_entries` + thousands of cons allocations).
+pub fn copy_char_table_direct(
+    mut vm: runtime.gc.Vm,
+    src_ct: u64,
+    purpose: u64,
+    clear_defalt: bool,
+    new_parent: u64,
+) -> Result<u64, runtime.pool.HeapError> {
+    let sci = ct_slab_id(vm, src_ct)?
+    let def = if clear_defalt { runtime.value.V_NIL } else { vm.char_tables[sci].defalt }
+    let copied = CharTableData {
+        purpose: purpose,
+        defalt: def,
+        parent: runtime.value.V_NIL,
+        parent_cid: SUB_NONE,
+        max_explicit_ch: vm.char_tables[sci].max_explicit_ch,
+        extras: vm.char_tables[sci].extras.clone(),
+        ascii: vm.char_tables[sci].ascii.clone(),
+        super_vals: vm.char_tables[sci].super_vals.clone(),
+        super_sub: vm.char_tables[sci].super_sub.clone(),
+        block_vals: vm.char_tables[sci].block_vals.clone(),
+        block_sub: vm.char_tables[sci].block_sub.clone(),
+        leaf_vals: vm.char_tables[sci].leaf_vals.clone(),
+    }
+    let copy_val = vm.alloc_char_table_slab(move copied)?
+    if new_parent != runtime.value.V_NIL {
+        set_char_table_parent(mut vm, copy_val, new_parent)?
+    }
+    .Ok(copy_val)
 }
 
 // =========================================================================
@@ -1389,6 +1594,11 @@ priv fn purecopy_inner(mut vm: runtime.gc.Vm, v: u64, mut seen: Map<u64, u64>) -
         if idx < vm.veclikes.len() {
             let elems_opt: Option<Vec<u64>> = match vm.veclikes[idx] {
                 .Vector(elems) => .Some(elems.clone()),
+                .VectorArena { off, len } => {
+                    let o = off.to_u64()
+                    let l = len.to_u64()
+                    .Some(if l == 0 { Vec.new() } else { vm.dump_vl_arena.view_of()[o..o + l].to_vec() })
+                },
                 _ => .None,
             }
             if elems_opt is .Some(elems) {
@@ -1413,28 +1623,33 @@ pub fn purecopy(mut vm: runtime.gc.Vm, v: u64) -> Result<u64, runtime.pool.HeapE
 
 /// Collapses uniform leaves into their parent block slot and uniform blocks into their superblock slot,
 /// then compacts away all unreferenced blocks and leaves (1:1 GNU Emacs `optimize-char-table`).
+@overflow(wrap)
 pub fn optimize_char_table_data(mut ct: CharTableData) {
-    if ct.blocks.is_empty() && ct.leaves.is_empty() {
+    let nblk = ct.block_vals.len() >> 8
+    let nlf = ct.leaf_vals.len() >> 8
+    if nblk == 0 && nlf == 0 {
         return
     }
     // Step 1: collapse any uniform leaf into its parent block entry
-    for b in 0..ct.blocks.len() {
-        for j in 0..ct.blocks[b].sub.len() {
-            let li = ct.blocks[b].sub[j]
+    for b in 0..nblk {
+        let bbase = b << 8
+        for j in 0..256u64 {
+            let li = ct.block_sub[bbase + j]
             if li != SUB_NONE {
                 let lu = li.to_u64()
-                if lu < ct.leaves.len() && !ct.leaves[lu].vals.is_empty() {
-                    let first = ct.leaves[lu].vals[0]
+                if lu < nlf {
+                    let lbase = lu << 8
+                    let first = ct.leaf_vals[lbase]
                     let uniform = true
-                    for k in 1..ct.leaves[lu].vals.len() {
-                        if ct.leaves[lu].vals[k] != first {
+                    for k in 1..256u64 {
+                        if ct.leaf_vals[lbase + k] != first {
                             uniform = false
                             break
                         }
                     }
                     if uniform {
-                        ct.blocks[b].vals[j] = first
-                        ct.blocks[b].sub[j] = SUB_NONE
+                        ct.block_vals[bbase + j] = first
+                        ct.block_sub[bbase + j] = SUB_NONE
                     }
                 }
             }
@@ -1446,11 +1661,12 @@ pub fn optimize_char_table_data(mut ct: CharTableData) {
         let bi = ct.super_sub[s]
         if bi != SUB_NONE {
             let bu = bi.to_u64()
-            if bu < ct.blocks.len() && !ct.blocks[bu].vals.is_empty() {
-                let first = ct.blocks[bu].vals[0]
+            if bu < nblk {
+                let bbase = bu << 8
+                let first = ct.block_vals[bbase]
                 let uniform = true
-                for j in 0..ct.blocks[bu].vals.len() {
-                    if ct.blocks[bu].sub[j] != SUB_NONE || ct.blocks[bu].vals[j] != first {
+                for j in 0..256u64 {
+                    if ct.block_sub[bbase + j] != SUB_NONE || ct.block_vals[bbase + j] != first {
                         uniform = false
                         break
                     }
@@ -1463,42 +1679,51 @@ pub fn optimize_char_table_data(mut ct: CharTableData) {
         }
     }
 
-    // Step 3: compact live blocks and leaves into dense vectors
-    let blk_remap: Vec<u32> = Vec.filled(ct.blocks.len(), SUB_NONE)
-    let lf_remap: Vec<u32> = Vec.filled(ct.leaves.len(), SUB_NONE)
-    let new_blocks: Vec<CharBlock> = Vec.new()
-    let new_leaves: Vec<CharLeaf> = Vec.new()
+    // Step 3: compact live blocks and leaves into flat contiguous slabs
+    let blk_remap: Vec<u32> = Vec.filled(nblk, SUB_NONE)
+    let lf_remap: Vec<u32> = Vec.filled(nlf, SUB_NONE)
+    let new_bvals: Vec<u64> = Vec.new()
+    let new_bsub: Vec<u32> = Vec.new()
+    let new_lvals: Vec<u64> = Vec.new()
 
-    let old_blocks = std.mem.take(mut ct.blocks)
-    let old_leaves = std.mem.take(mut ct.leaves)
+    let old_bvals = std.mem.take(mut ct.block_vals)
+    let old_bsub = std.mem.take(mut ct.block_sub)
+    let old_lvals = std.mem.take(mut ct.leaf_vals)
 
     for s in 0..ct.super_sub.len() {
         let bi = ct.super_sub[s]
         if bi != SUB_NONE {
             let bu = bi.to_u64()
-            if bu < old_blocks.len() {
+            if bu < nblk {
                 if blk_remap[bu] == SUB_NONE {
-                    let nbi = new_blocks.len().to_u32()
+                    let nbi = (new_bvals.len() >> 8).to_u32()
                     blk_remap[bu] = nbi
-                    let blk = std.mem.replace(mut old_blocks[bu], CharBlock { vals: Vec.new(), sub: Vec.new() })
-                    for j in 0..blk.sub.len() {
-                        let li = blk.sub[j]
+                    let bbase = bu << 8
+                    new_bvals.reserve(256)
+                    new_bsub.reserve(256)
+                    for j in 0..256u64 {
+                        new_bvals.push(old_bvals[bbase + j])
+                        let li = old_bsub[bbase + j]
                         if li != SUB_NONE {
                             let lu = li.to_u64()
-                            if lu < old_leaves.len() {
+                            if lu < nlf {
                                 if lf_remap[lu] == SUB_NONE {
-                                    let nli = new_leaves.len().to_u32()
+                                    let nli = (new_lvals.len() >> 8).to_u32()
                                     lf_remap[lu] = nli
-                                    let lf = std.mem.replace(mut old_leaves[lu], CharLeaf { vals: Vec.new() })
-                                    new_leaves.push(move lf)
+                                    let lbase = lu << 8
+                                    new_lvals.reserve(256)
+                                    for k in 0..256u64 {
+                                        new_lvals.push(old_lvals[lbase + k])
+                                    }
                                 }
-                                blk.sub[j] = lf_remap[lu]
+                                new_bsub.push(lf_remap[lu])
                             } else {
-                                blk.sub[j] = SUB_NONE
+                                new_bsub.push(SUB_NONE)
                             }
+                        } else {
+                            new_bsub.push(SUB_NONE)
                         }
                     }
-                    new_blocks.push(move blk)
                 }
                 ct.super_sub[s] = blk_remap[bu]
             } else {
@@ -1507,8 +1732,9 @@ pub fn optimize_char_table_data(mut ct: CharTableData) {
         }
     }
 
-    ct.blocks = move new_blocks
-    ct.leaves = move new_leaves
+    ct.block_vals = move new_bvals
+    ct.block_sub = move new_bsub
+    ct.leaf_vals = move new_lvals
 }
 
 @overflow(wrap)
@@ -1567,6 +1793,27 @@ priv fn populate_sub_chartab_val(
                         .None
                     }
                 },
+                .VectorArena { off, len } => {
+                    let o = off.to_u64()
+                    let l = len.to_u64()
+                    if l >= 3 {
+                        let v0 = vm.dump_vl_arena[o]
+                        let v1 = vm.dump_vl_arena[o + 1]
+                        if runtime.value.is_fix(v0) && runtime.value.is_fix(v1) {
+                            let d = runtime.value.as_fix(v0)
+                            let expected_len: u64 = if d == 1 { 18 } else if d == 2 { 34 } else if d == 3 { 130 } else { 0 }
+                            if expected_len > 0 && l == expected_len {
+                                .Some((d, l - 2))
+                            } else {
+                                .None
+                            }
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                },
                 _ => .None,
             }
             if sub_info is .Some(info) {
@@ -1576,6 +1823,7 @@ priv fn populate_sub_chartab_val(
                 for k in 0..count {
                     let child_v: u64 = match vm.veclikes[vi] {
                         .Vector(velems) => velems[2 + k],
+                        .VectorArena { off, .. } => vm.dump_vl_arena[off.to_u64() + 2 + k],
                         _ => runtime.value.V_NIL,
                     }
                     let cbase = base_char + k * child_span
@@ -1588,7 +1836,7 @@ priv fn populate_sub_chartab_val(
     if uncompress_uniprop && span == 128 && runtime.value.is_str(v) {
         let si = runtime.value.as_idx(v)
         if si < vm.strings.len() && vm.strings[si].alive {
-            let bs = vm.strings[si].bytes.view_of()
+            let bs = vm.str_bytes_view(si)
             if bs.len() > 1 && bs[0] == 1 {
                 let d0 = decode_uniprop_char(bs, 1)
                 let idx = d0.0
@@ -1652,7 +1900,7 @@ pub fn make_char_table_from_literal(mut vm: runtime.gc.Vm, elems: [u64]) -> Resu
                 let ev = elems[k]
                 if runtime.value.is_veclike(ev) {
                     let vi = runtime.value.as_idx(ev)
-                    if vi < vm.veclikes.len() && vm.veclikes[vi] is .Vector(_) {
+                    if vi < vm.veclikes.len() && runtime.pool.veclike_kind(vm.veclikes[vi]) == .Vector {
                         has_sub = true
                         break
                     }
@@ -1680,7 +1928,7 @@ pub fn make_char_table_from_literal(mut vm: runtime.gc.Vm, elems: [u64]) -> Resu
         let is_uniprop_purpose = match runtime.symbol.sym_id_of(purpose) {
             .Some(psid) => {
                 let pi = psid.to_u64()
-                pi < vm.syms.len() && vm.sym_names[pi] == "char-code-property-table"
+                pi < vm.syms.len() && vm.sym_name_eq(pi, "char-code-property-table")
             },
             .None => false,
         }
@@ -1697,8 +1945,9 @@ pub fn make_char_table_from_literal(mut vm: runtime.gc.Vm, elems: [u64]) -> Resu
                 ascii: Vec.new(),
                 super_vals: Vec.new(),
                 super_sub: Vec.new(),
-                blocks: Vec.new(),
-                leaves: Vec.new(),
+                block_vals: Vec.new(),
+                block_sub: Vec.new(),
+                leaf_vals: Vec.new(),
             },
         )
         // Populate top-level 64 slots (`0..64`, each `65536` chars), then overlay explicit `ascii` (`elems[3]`).

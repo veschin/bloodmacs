@@ -28,6 +28,7 @@ pub const CHAR_MODIFIER_MASK: u32 = 0xFC00000
 @derive(Copy, Eq)
 priv enum FrameKind {
     List
+    ListRun
     Vector
     Record
     Prefix
@@ -73,6 +74,35 @@ priv struct LabelMap {
 
 priv fn label_map_new() -> LabelMap {
     LabelMap { used: [], keys: [], vals: [], count: 0, mask: 0 }
+}
+
+priv fn label_map_clear(mut m: LabelMap) {
+    if m.count == 0 { return }
+    let n = m.used.len()
+    for i in 0..n {
+        m.used[i] = 0u8
+    }
+    m.count = 0
+}
+
+/// Reusable scratch buffers for multi-form `.el` / `.elc` reading (0 alloc on `new()`,
+/// reused across every form, string, and escaped symbol in a file!).
+pub struct ReadScratch {
+    frames: Vec<ReadFrame>
+    vec_buf: Vec<u64>
+    labels: LabelMap
+    pending_labels: Vec<u64>
+    str_buf: std.bytes.Bytes
+}
+
+pub fn ReadScratch.new() -> ReadScratch {
+    ReadScratch {
+        frames: Vec.new(),
+        vec_buf: Vec.new(),
+        labels: label_map_new(),
+        pending_labels: Vec.new(),
+        str_buf: std.bytes.Bytes.new(),
+    }
 }
 
 @inline(always)
@@ -694,7 +724,61 @@ priv fn read_escape(vm: runtime.gc.Vm, src: [u8], start: u64, in_string: bool) -
 // =========================================================================
 
 @overflow(wrap)
-priv fn read_string(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(u64, u64), runtime.pool.HeapError> {
+@inline(never)
+priv fn read_string_mixed_slow(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(u64, u64), runtime.pool.HeapError> {
+    let n = src.len()
+    let pos = start + 1
+    let prom = std.bytes.Bytes.with_capacity(64)
+    while pos < n {
+        let b = src[pos]
+        if b == '"' {
+            let v = vm.alloc_bytes(prom.view_of(), true)?
+            return .Ok((v, pos + 1))
+        }
+        if b == '\\' {
+            let esc = read_escape(vm, src, pos + 1, true)?
+            pos = esc.next_pos
+            if !esc.is_ignored {
+                if esc.is_raw_byte {
+                    let rb = (esc.cp & 255).to_u8()
+                    prom.push_byte((0xC0u8 | ((rb >> 6) & 1u8)))
+                    prom.push_byte((0x80u8 | (rb & 0x3Fu8)))
+                } else {
+                    push_utf8(mut prom, esc.cp)
+                }
+            }
+            continue
+        }
+        if b < 128 {
+            let run_start = pos
+            pos += 1
+            while pos < n {
+                let c = src[pos]
+                if c == '"' || c == '\\' || c >= 128 { break }
+                pos += 1
+            }
+            prom.push_bytes(src[run_start..pos])
+            continue
+        }
+        if decode_utf8_at(src, pos) is .Some(dec) {
+            prom.push_bytes(src[pos..pos + dec.1])
+            pos += dec.1
+        } else {
+            prom.push_byte((0xC0u8 | ((b >> 6) & 1u8)))
+            prom.push_byte((0x80u8 | (b & 0x3Fu8)))
+            pos += 1
+        }
+    }
+    .Err(.EndOfFile)
+}
+
+@overflow(wrap)
+pub fn read_string_buf(
+    mut vm: runtime.gc.Vm,
+    src: [u8],
+    start: u64,
+    mut str_buf: std.bytes.Bytes
+) -> Result<(u64, u64), runtime.pool.HeapError> {
     let n = src.len()
     let pos = start + 1
     // Fast zero-copy path for plain ASCII strings without escapes
@@ -710,54 +794,78 @@ priv fn read_string(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(u64
     }
     if pos >= n { return .Err(.EndOfFile) }
 
-    let out = std.bytes.Bytes.with_capacity(pos - plain_start + 16)
+    str_buf.clear()
     if pos > plain_start {
-        out.push_bytes(src[plain_start..pos])
+        str_buf.push_bytes(src[plain_start..pos])
     }
     let has_raw_byte = false
     let has_multibyte_char = false
-    let raw_offsets: Vec<u64> = Vec.new()
     while pos < n {
         let b = src[pos]
         if b == '"' {
             if has_raw_byte && has_multibyte_char {
-                // Promote raw 8-bit bytes inside a multibyte string to Emacs UTF-8 (`0xC0/0xC1 0x80..0xBF`)
-                let raw_bs = out.view_of()
-                let prom = std.bytes.Bytes.with_capacity(raw_bs.len() + raw_offsets.len())
-                let ri: u64 = 0
-                let rlen = raw_offsets.len()
-                let prev: u64 = 0
-                while ri < rlen {
-                    let off = raw_offsets[ri]
-                    if off > prev {
-                        prom.push_bytes(raw_bs[prev..off])
-                    }
-                    let rb = raw_bs[off]
-                    prom.push_byte((0xC0u8 | ((rb >> 6) & 1u8)))
-                    prom.push_byte((0x80u8 | (rb & 0x3Fu8)))
-                    prev = off + 1
-                    ri += 1
-                }
-                if prev < raw_bs.len() {
-                    prom.push_bytes(raw_bs[prev..raw_bs.len()])
-                }
-                let v = vm.alloc_bytes(prom.view_of(), true)?
-                return .Ok((v, pos + 1))
+                // Rare (<0.1%) mixed raw-byte + multibyte string: re-parse & promote in cold path (0 Vec<u64> on common path!)
+                return read_string_mixed_slow(mut vm, src, start)
             }
-            let v = vm.alloc_bytes(out.view_of(), has_multibyte_char)?
+            let v = vm.alloc_bytes(str_buf.view_of(), has_multibyte_char)?
             return .Ok((v, pos + 1))
         }
         if b == '\\' {
-            let esc = read_escape(vm, src, pos + 1, true)?
+            let p1 = pos + 1
+            if p1 >= n { return .Err(.EndOfFile) }
+            let e = src[p1]
+            // Inline hot paths for `.elc` octal bytecode escapes (`\300\201...`) and common ASCII escapes
+            if e >= '0' && e <= '7' {
+                let val: u32 = (e - '0').to_u32()
+                pos = p1 + 1
+                if pos < n && src[pos] >= '0' && src[pos] <= '7' {
+                    val = (val << 3) | (src[pos] - '0').to_u32()
+                    pos += 1
+                    if pos < n && src[pos] >= '0' && src[pos] <= '7' {
+                        val = (val << 3) | (src[pos] - '0').to_u32()
+                        pos += 1
+                    }
+                }
+                if val < 128 {
+                    str_buf.push_byte(val.to_u8())
+                } else if val <= 255 {
+                    str_buf.push_byte(val.to_u8())
+                    has_raw_byte = true
+                } else {
+                    has_multibyte_char = true
+                    push_utf8(mut str_buf, val)
+                }
+                continue
+            } else if e == 'n' {
+                str_buf.push_byte(10u8)
+                pos = p1 + 1
+                continue
+            } else if e == 't' {
+                str_buf.push_byte(9u8)
+                pos = p1 + 1
+                continue
+            } else if e == '\\' {
+                str_buf.push_byte(92u8)
+                pos = p1 + 1
+                continue
+            } else if e == '"' {
+                str_buf.push_byte(34u8)
+                pos = p1 + 1
+                continue
+            } else if e == 'r' {
+                str_buf.push_byte(13u8)
+                pos = p1 + 1
+                continue
+            }
+            let esc = read_escape(vm, src, p1, true)?
             pos = esc.next_pos
             if !esc.is_ignored {
                 if esc.is_raw_byte {
-                    raw_offsets.push(out.len())
-                    out.push_byte((esc.cp & 255).to_u8())
+                    str_buf.push_byte((esc.cp & 255).to_u8())
                     has_raw_byte = true
                 } else {
                     if esc.cp >= 128 { has_multibyte_char = true }
-                    push_utf8(mut out, esc.cp)
+                    push_utf8(mut str_buf, esc.cp)
                 }
             }
             continue
@@ -770,16 +878,15 @@ priv fn read_string(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(u64
                 if c == '"' || c == '\\' || c >= 128 { break }
                 pos += 1
             }
-            out.push_bytes(src[run_start..pos])
+            str_buf.push_bytes(src[run_start..pos])
             continue
         }
         if decode_utf8_at(src, pos) is .Some(dec) {
-            out.push_bytes(src[pos..pos + dec.1])
+            str_buf.push_bytes(src[pos..pos + dec.1])
             pos += dec.1
             has_multibyte_char = true
         } else {
-            raw_offsets.push(out.len())
-            out.push_byte(b)
+            str_buf.push_byte(b)
             pos += 1
             has_raw_byte = true
         }
@@ -1005,8 +1112,8 @@ priv fn lookup_ucs_name_fallback(vm: runtime.gc.Vm, nbs: [u8]) -> Result<u32, ru
                                         let sk = keys[slot]
                                         if runtime.value.is_str(sk) {
                                             let ski = runtime.value.as_idx(sk)
-                                            if ski < vm.strings.len() && vm.strings[ski].alive && vm.strings[ski].bytes.len() == n {
-                                                let sbs = vm.strings[ski].bytes.view_of()
+                                            if ski < vm.strings.len() && vm.strings[ski].alive && vm.str_byte_len(ski) == n {
+                                                let sbs = vm.str_bytes_view(ski)
                                                 let eq = true
                                                 for j in 0..n {
                                                     if sbs[j] != ubs[j] { eq = false; break }
@@ -1048,19 +1155,10 @@ priv fn is_pure_alnum_ascii(bs: [u8]) -> bool {
     true
 }
 
-priv fn apply_read_symbol_shorthands(vm: runtime.gc.Vm, bs: [u8]) -> Option<Vec<u8>> {
+priv fn apply_read_symbol_shorthands(vm: runtime.gc.Vm, bs: [u8], rsh_val: u64) -> Option<Vec<u8>> {
     let n = bs.len()
     if n == 0 || is_pure_alnum_ascii(bs) { return .None }
-    let rsh_i: u64 = if vm.sym_rsh_id != 0 {
-        vm.sym_rsh_id.to_u64()
-    } else {
-        let .Some(sh_sym) = runtime.obarray.intern_soft_str(vm, "read-symbol-shorthands") else { return .None }
-        let .Some(sid) = runtime.symbol.sym_id_of(sh_sym) else { return .None }
-        sid.to_u64()
-    }
-    if rsh_i >= vm.syms.len() || (vm.syms[rsh_i].flags & runtime.symbol.SYM_BOUND) == 0 { return .None }
-    let cur = vm.syms[rsh_i].val
-    if !runtime.value.is_cons(cur) { return .None }
+    let cur = rsh_val
     let guard: u64 = 0
     while runtime.value.is_cons(cur) && guard < 1024 {
         guard += 1
@@ -1074,7 +1172,7 @@ priv fn apply_read_symbol_shorthands(vm: runtime.gc.Vm, bs: [u8]) -> Option<Vec<
                 if shi < vm.strings.len() && vm.strings[shi].alive
                     && lhi < vm.strings.len() && vm.strings[lhi].alive
                 {
-                    let sh_bs = vm.strings[shi].bytes.view_of()
+                    let sh_bs = vm.str_bytes_view(shi)
                     let sh_len = sh_bs.len()
                     if sh_len > 0 && sh_len <= n {
                         let matched = true
@@ -1082,7 +1180,7 @@ priv fn apply_read_symbol_shorthands(vm: runtime.gc.Vm, bs: [u8]) -> Option<Vec<
                             if bs[j] != sh_bs[j] { matched = false; break }
                         }
                         if matched {
-                            let lh_bs = vm.strings[lhi].bytes.view_of()
+                            let lh_bs = vm.str_bytes_view(lhi)
                             let out: Vec<u8> = Vec.with_capacity(lh_bs.len() + (n - sh_len))
                             for j in 0..lh_bs.len() { out.push(lh_bs[j]) }
                             for j in sh_len..n { out.push(bs[j]) }
@@ -1113,15 +1211,23 @@ priv fn intern_bytes_raw(mut vm: runtime.gc.Vm, bs: [u8]) -> Result<u64, runtime
     let ctrl = vm.obarray.ctrl.view_of()
     let sym_ids = vm.obarray.syms.view_of()
     let hashes = vm.sym_hashes.view_of()
-    let names = vm.sym_names.view_of()
+    let spans = vm.sym_name_spans.view_of()
+    let arena = vm.dump_sym_arena.view_of()
     while true {
         let c = ctrl[slot]
         if c == runtime.obarray.CTRL_EMPTY { break }
         if c == tag {
             let id = sym_ids[slot]
             let si = id.to_u64()
-            if hashes[si] == h && str_eq_bytes(names[si], bs) {
-                return .Ok(runtime.symbol.sym_val_of(id))
+            if hashes[si] == h {
+                let sp = spans[si]
+                let slen = sp & 0xFFFFFFFFu64
+                if slen == len {
+                    let soff = sp >> 32
+                    if arena[soff..soff + slen].eq(bs) {
+                        return .Ok(runtime.symbol.sym_val_of(id))
+                    }
+                }
             }
         }
         slot = (slot + 1) & mask
@@ -1132,8 +1238,26 @@ priv fn intern_bytes_raw(mut vm: runtime.gc.Vm, bs: [u8]) -> Result<u64, runtime
 
 @overflow(wrap)
 priv fn intern_bytes(mut vm: runtime.gc.Vm, bs: [u8]) -> Result<u64, runtime.pool.HeapError> {
-    if apply_read_symbol_shorthands(vm, bs) is .Some(rewritten) {
-        return intern_bytes_raw(mut vm, rewritten.view_of())
+    // O(1) guard BEFORE scanning `bs`: 99.9% of reads have `read-symbol-shorthands == nil`.
+    let rsh_i: u64 = if vm.sym_rsh_id != 0 {
+        vm.sym_rsh_id.to_u64()
+    } else if runtime.obarray.intern_soft_str(vm, "read-symbol-shorthands") is .Some(sh_sym) {
+        if runtime.symbol.sym_id_of(sh_sym) is .Some(sid) {
+            vm.sym_rsh_id = sid
+            sid.to_u64()
+        } else {
+            std.u64.MAX
+        }
+    } else {
+        std.u64.MAX
+    }
+    if rsh_i < vm.syms.len() && (vm.syms[rsh_i].flags & runtime.symbol.SYM_BOUND) != 0 {
+        let rsh_val = vm.syms[rsh_i].val
+        if runtime.value.is_cons(rsh_val) {
+            if apply_read_symbol_shorthands(vm, bs, rsh_val) is .Some(rewritten) {
+                return intern_bytes_raw(mut vm, rewritten.view_of())
+            }
+        }
     }
     intern_bytes_raw(mut vm, bs)
 }
@@ -1377,42 +1501,57 @@ priv fn read_escaped_sym_bytes(src: [u8], tok_start: u64, first_bs: u64, mut buf
     .Ok(pos)
 }
 
-priv fn read_atom(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(u64, u64), runtime.pool.HeapError> {
+pub fn read_atom_buf(
+    mut vm: runtime.gc.Vm,
+    src: [u8],
+    start: u64,
+    mut str_buf: std.bytes.Bytes
+) -> Result<(u64, u64), runtime.pool.HeapError> {
     let n = src.len()
     let end = scan_unescaped_end(src, start)
     if end >= n || src[end] != '\\' {
         let v = classify_and_parse_atom(mut vm, src[start..end])?
         return .Ok((v, end))
     }
-    let buf = std.bytes.Bytes.with_capacity(end - start + 16)
-    let next_pos = read_escaped_sym_bytes(src, start, end, mut buf)?
-    let v = intern_bytes_raw(mut vm, buf.view_of())?
+    str_buf.clear()
+    let next_pos = read_escaped_sym_bytes(src, start, end, mut str_buf)?
+    let v = intern_bytes_raw(mut vm, str_buf.view_of())?
     .Ok((v, next_pos))
 }
 
-priv fn read_uninterned_sym(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(u64, u64), runtime.pool.HeapError> {
+pub fn read_uninterned_sym_buf(
+    mut vm: runtime.gc.Vm,
+    src: [u8],
+    start: u64,
+    mut str_buf: std.bytes.Bytes
+) -> Result<(u64, u64), runtime.pool.HeapError> {
     let n = src.len()
     let end = scan_unescaped_end(src, start)
     if end >= n || src[end] != '\\' {
         let v = runtime.obarray.make_symbol(mut vm, bytes_to_sym_str(src[start..end]))?
         return .Ok((v, end))
     }
-    let buf = std.bytes.Bytes.with_capacity(end - start + 16)
-    let next_pos = read_escaped_sym_bytes(src, start, end, mut buf)?
-    let v = runtime.obarray.make_symbol(mut vm, bytes_to_sym_str(buf.view_of()))?
+    str_buf.clear()
+    let next_pos = read_escaped_sym_bytes(src, start, end, mut str_buf)?
+    let v = runtime.obarray.make_symbol(mut vm, bytes_to_sym_str(str_buf.view_of()))?
     .Ok((v, next_pos))
 }
 
-priv fn read_interned_sym_only(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(u64, u64), runtime.pool.HeapError> {
+pub fn read_interned_sym_only_buf(
+    mut vm: runtime.gc.Vm,
+    src: [u8],
+    start: u64,
+    mut str_buf: std.bytes.Bytes
+) -> Result<(u64, u64), runtime.pool.HeapError> {
     let n = src.len()
     let end = scan_unescaped_end(src, start)
     if end >= n || src[end] != '\\' {
         let v = intern_bytes(mut vm, src[start..end])?
         return .Ok((v, end))
     }
-    let buf = std.bytes.Bytes.with_capacity(end - start + 16)
-    let next_pos = read_escaped_sym_bytes(src, start, end, mut buf)?
-    let v = intern_bytes_raw(mut vm, buf.view_of())?
+    str_buf.clear()
+    let next_pos = read_escaped_sym_bytes(src, start, end, mut str_buf)?
+    let v = intern_bytes_raw(mut vm, str_buf.view_of())?
     .Ok((v, next_pos))
 }
 
@@ -1433,6 +1572,37 @@ pub fn read_from_bytes(mut vm: runtime.gc.Vm, src: [u8], start: u64) -> Result<(
 }
 
 @overflow(wrap)
+pub fn read_from_bytes_scratch(
+    mut vm: runtime.gc.Vm,
+    src: [u8],
+    start: u64,
+    mut sc: ReadScratch
+) -> Result<(u64, u64), runtime.pool.HeapError> {
+    let ep = PosBox { pos: start }
+    read_from_bytes_pos_opts_scratch(mut vm, src, start, mut ep, false, 0, mut sc)
+}
+
+@overflow(wrap)
+pub fn read_from_bytes_with_str_buf(
+    mut vm: runtime.gc.Vm,
+    src: [u8],
+    start: u64,
+    mut str_buf: std.bytes.Bytes
+) -> Result<(u64, u64), runtime.pool.HeapError> {
+    let ep = PosBox { pos: start }
+    let sc = ReadScratch {
+        frames: Vec.new(),
+        vec_buf: Vec.new(),
+        labels: label_map_new(),
+        pending_labels: Vec.new(),
+        str_buf: std.mem.take(mut str_buf),
+    }
+    let res = read_from_bytes_pos_opts_scratch(mut vm, src, start, mut ep, false, 0, mut sc)
+    str_buf = std.mem.take(mut sc.str_buf)
+    res
+}
+
+@overflow(wrap)
 priv fn read_from_bytes_pos(mut vm: runtime.gc.Vm, src: [u8], start: u64, mut err_pos: PosBox) -> Result<(u64, u64), runtime.pool.HeapError> {
     read_from_bytes_pos_opts(mut vm, src, start, mut err_pos, false, 0)
 }
@@ -1446,15 +1616,44 @@ priv fn read_from_bytes_pos_opts(
     pos_syms: bool,
     base_char_pos: i64
 ) -> Result<(u64, u64), runtime.pool.HeapError> {
+    let sc = ReadScratch.new()
+    read_from_bytes_pos_opts_scratch(mut vm, src, start, mut err_pos, pos_syms, base_char_pos, mut sc)
+}
+
+@overflow(wrap)
+priv fn read_from_bytes_pos_opts_scratch(
+    mut vm: runtime.gc.Vm,
+    src: [u8],
+    start: u64,
+    mut err_pos: PosBox,
+    pos_syms: bool,
+    base_char_pos: i64,
+    mut sc: ReadScratch
+) -> Result<(u64, u64), runtime.pool.HeapError> {
     let n = src.len()
     let pos = start
-    // Lazy zero-alloc frame stack: top-level atoms (symbols, numbers, strings —
-    // 55k+ calls per `.elc` load via `elc_loader`) allocate zero heap bytes.
-    // Lists reserve upfront (including consecutive `(((` runs for deep10k_read).
-    let frames: Vec<ReadFrame> = Vec.new()
-    let vec_buf: Vec<u64> = []
-    let labels = label_map_new()
-    let pending_labels: Vec<u64> = []
+    // Reusable zero-alloc frame stack & scratch `Bytes`: top-level atoms allocate zero heap bytes,
+    // and multi-form loops (`eval_bytes_forms`, `load_internal`) reuse buffers across the entire file.
+    let frames = std.mem.take(mut sc.frames)
+    let vec_buf = std.mem.take(mut sc.vec_buf)
+    let labels = std.mem.replace(mut sc.labels, label_map_new())
+    let pending_labels = std.mem.take(mut sc.pending_labels)
+    let str_buf = std.mem.take(mut sc.str_buf)
+    frames.clear()
+    vec_buf.clear()
+    label_map_clear(mut labels)
+    pending_labels.clear()
+    defer {
+        frames.clear()
+        vec_buf.clear()
+        label_map_clear(mut labels)
+        pending_labels.clear()
+        sc.frames = move frames
+        sc.vec_buf = move vec_buf
+        sc.labels = move labels
+        sc.pending_labels = move pending_labels
+        sc.str_buf = move str_buf
+    }
     let locate_syms = pos_syms
     let sym_cursor = CharCursor { byte_pos: 0, char_pos: 0 }
 
@@ -1542,20 +1741,24 @@ priv fn read_from_bytes_pos_opts(
                         let k = elems[hi]
                         let v = elems[hi + 1]
                         if runtime.symbol.sym_id_of(k) is .Some(ksid) {
-                            let kn = vm.sym_names[ksid.to_u64()].clone()
-                            if kn == "test" {
-                                if runtime.symbol.sym_id_of(v) is .Some(vsid) {
-                                    let vn = vm.sym_names[vsid.to_u64()].clone()
-                                    if vn == "eq" { test_kind = .Eq }
-                                    else if vn == "equal" { test_kind = .Equal }
-                                    else if vn == "eql" { test_kind = .Eql }
-                                    else {
-                                        test_kind = .Equal
-                                        custom_test_sym = v
+                            let ksi = ksid.to_u64()
+                            if ksi < vm.syms.len() {
+                                if vm.sym_name_eq(ksi, "test") {
+                                    if runtime.symbol.sym_id_of(v) is .Some(vsid) {
+                                        let vsi = vsid.to_u64()
+                                        if vsi < vm.syms.len() {
+                                            if vm.sym_name_eq(vsi, "eq") { test_kind = .Eq }
+                                            else if vm.sym_name_eq(vsi, "equal") { test_kind = .Equal }
+                                            else if vm.sym_name_eq(vsi, "eql") { test_kind = .Eql }
+                                            else {
+                                                test_kind = .Equal
+                                                custom_test_sym = v
+                                            }
+                                        }
                                     }
+                                } else if vm.sym_name_eq(ksi, "data") {
+                                    data_list = v
                                 }
-                            } else if kn == "data" {
-                                data_list = v
                             }
                         }
                         hi += 2
@@ -1589,6 +1792,7 @@ priv fn read_from_bytes_pos_opts(
                     }
                     if f.head != runtime.value.V_NIL {
                         let tmp_idx = runtime.value.as_idx(ht_val)
+                        vm.vl_ensure_owned(tmp_idx)
                         let ht_data = std.Vec.replace(mut vm.veclikes, tmp_idx, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
                         vm.veclikes[runtime.value.as_idx(f.head)] = ht_data
                         val = f.head
@@ -1676,6 +1880,7 @@ priv fn read_from_bytes_pos_opts(
                 let ct_val = runtime.tables.make_char_table_from_literal(mut vm, elems.view_of())?
                 if f.head != runtime.value.V_NIL {
                     let tmp_idx = runtime.value.as_idx(ct_val)
+                    vm.vl_ensure_owned(tmp_idx)
                     let ct_data = std.Vec.replace(mut vm.veclikes, tmp_idx, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
                     vm.veclikes[runtime.value.as_idx(f.head)] = ct_data
                     val = f.head
@@ -1710,27 +1915,18 @@ priv fn read_from_bytes_pos_opts(
             } else if b == '(' {
                 pos += 1
                 if pending_labels.is_empty() {
-                    if pos + 2 < n && src[pos] == '(' && src[pos + 1] == '(' {
+                    if frames.is_empty() {
+                        frames.reserve(16)
+                    }
+                    if pos < n && src[pos] == '(' {
+                        // Compress consecutive `(((` runs into ONE `ListRun` frame (0 240KB alloc on deep10k_read!)
                         let p2 = pos
-                        while p2 + 1 < n && src[p2] == '(' {
+                        while p2 < n && src[p2] == '(' {
                             p2 += 1
                         }
-                        let run = (p2 - pos) + 1
-                        let cap = if run > 16384 { 16384 } else { run }
-                        frames.reserve(cap)
-                        let f_tmpl = ReadFrame { kind: .List, head: runtime.value.V_NIL, tail: runtime.value.V_NIL, state: LIST_START }
-                        while pos < p2 {
-                            frames.push(f_tmpl)
-                            pos += 1
-                        }
-                    } else {
-                        if frames.is_empty() {
-                            frames.reserve(16)
-                        }
-                        while pos + 1 < n && src[pos] == '(' {
-                            frames.push(ReadFrame { kind: .List, head: runtime.value.V_NIL, tail: runtime.value.V_NIL, state: LIST_START })
-                            pos += 1
-                        }
+                        let run = p2 - pos
+                        frames.push(ReadFrame { kind: .ListRun, head: run, tail: runtime.value.V_NIL, state: LIST_START })
+                        pos = p2
                     }
                 } else if frames.is_empty() {
                     frames.reserve(16)
@@ -1792,7 +1988,7 @@ priv fn read_from_bytes_pos_opts(
                 frames.push(ReadFrame { kind: .Prefix, head: prealloc, tail: sym_val, state: 0 })
                 continue
             } else if b == '"' {
-                let sr = read_string(mut vm, src, pos)?
+                let sr = read_string_buf(mut vm, src, pos, mut str_buf)?
                 val = sr.0
                 pos = sr.1
             } else if b == '?' {
@@ -1878,10 +2074,10 @@ priv fn read_from_bytes_pos_opts(
                     if !has_d || pos >= n || src[pos] != '"' {
                         return .Err(.InvalidReadSyntax { detail: "invalid-bool-vector" })
                     }
-                    let sr = read_string(mut vm, src, pos)?
+                    let sr = read_string_buf(mut vm, src, pos, mut str_buf)?
                     pos = sr.1
                     let sidx = runtime.value.as_idx(sr.0)
-                    let bv_bytes: Vec<u8> = if sidx < vm.strings.len() { vm.strings[sidx].bytes.clone() } else { Vec.new() }
+                    let bv_bytes: Vec<u8> = if sidx < vm.strings.len() { vm.str_bytes_clone(sidx) } else { Vec.new() }
                     val = vm.alloc_veclike(move runtime.pool.VecLikeData.BoolVector { len: bv_len, bytes: bv_bytes })?
                 } else if c == ':' {
                     // `#:X` -- uninterned symbol (`#:` alone is uninterned empty symbol, not wrapped in SymWithPos)
@@ -1890,7 +2086,7 @@ priv fn read_from_bytes_pos_opts(
                         val = runtime.obarray.make_symbol(mut vm, "")?
                     } else {
                         let sym_start = pos
-                        let ur = read_uninterned_sym(mut vm, src, pos)?
+                        let ur = read_uninterned_sym_buf(mut vm, src, pos, mut str_buf)?
                         val = ur.0
                         pos = ur.1
                         if locate_syms {
@@ -1904,7 +2100,7 @@ priv fn read_from_bytes_pos_opts(
                         val = runtime.obarray.intern_str(mut vm, "")?
                     } else {
                         let sym_start = pos
-                        let ir = read_interned_sym_only(mut vm, src, pos)?
+                        let ir = read_interned_sym_only_buf(mut vm, src, pos, mut str_buf)?
                         val = ir.0
                         pos = ir.1
                         if locate_syms {
@@ -1997,7 +2193,7 @@ priv fn read_from_bytes_pos_opts(
                 }
             } else {
                 let atom_start = pos
-                let ar = read_atom(mut vm, src, pos)?
+                let ar = read_atom_buf(mut vm, src, pos, mut str_buf)?
                 val = ar.0
                 pos = ar.1
                 if locate_syms {
@@ -2011,19 +2207,52 @@ priv fn read_from_bytes_pos_opts(
             bind_pending(mut labels, mut pending_labels, val)
         }
 
-        // Iterative delivery loop: unwinds Prefix frames and appends to List / Vector / Record
+        // Iterative delivery loop: unwinds Prefix / ListRun frames and appends to List / Vector / Record
         while !frames.is_empty() {
             let top = frames.len() - 1
             let kind = frames[top].kind
-            if kind == .Prefix {
+            if kind == .ListRun {
+                let count = frames[top].head
+                while count > 0 && pos < n && src[pos] == ')' {
+                    let c_fast = vm.alloc_cons_fast(val, runtime.value.V_NIL)
+                    let cell = if c_fast != runtime.value.V_UNBOUND {
+                        c_fast
+                    } else {
+                        vm.alloc_cons(val, runtime.value.V_NIL)?
+                    }
+                    val = cell
+                    pos += 1
+                    count -= 1
+                }
+                if count == 0 {
+                    frames.truncate(top)
+                    continue
+                }
+                let c_fast = vm.alloc_cons_fast(val, runtime.value.V_NIL)
+                let cell = if c_fast != runtime.value.V_UNBOUND {
+                    c_fast
+                } else {
+                    vm.alloc_cons(val, runtime.value.V_NIL)?
+                }
+                count -= 1
+                if count == 0 {
+                    frames[top] = ReadFrame { kind: .List, head: cell, tail: cell, state: LIST_ELEMS }
+                } else {
+                    frames[top].head = count
+                    frames.push(ReadFrame { kind: .List, head: cell, tail: cell, state: LIST_ELEMS })
+                }
+                break
+            } else if kind == .Prefix {
                 let pf = frames[top]
                 frames.truncate(top)
-                let inner = vm.alloc_cons(val, runtime.value.V_NIL)?
+                let c_in = vm.alloc_cons_fast(val, runtime.value.V_NIL)
+                let inner = if c_in != runtime.value.V_UNBOUND { c_in } else { vm.alloc_cons(val, runtime.value.V_NIL)? }
                 if pf.head != runtime.value.V_NIL {
                     vm.cons[runtime.value.as_cons_idx(pf.head)].cdr = inner
                     val = pf.head
                 } else {
-                    val = vm.alloc_cons(pf.tail, inner)?
+                    let c_out = vm.alloc_cons_fast(pf.tail, inner)
+                    val = if c_out != runtime.value.V_UNBOUND { c_out } else { vm.alloc_cons(pf.tail, inner)? }
                 }
             } else if kind == .List {
                 let st = frames[top].state
@@ -2313,7 +2542,7 @@ priv fn read_from_stream_opts(mut vm: runtime.gc.Vm, stream: u64, pos_syms: bool
         if si >= vm.strings.len() || !vm.strings[si].alive {
             return .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: eff }
         }
-        let raw = vm.strings[si].bytes.clone()
+        let raw = vm.str_bytes_clone(si)
         let ep = PosBox { pos: 0 }
         return match read_from_bytes_pos_opts(mut vm, raw.view_of(), 0, mut ep, pos_syms, 0) {
             .Ok(pair) => .Ok(pair.0),
@@ -2629,6 +2858,7 @@ pub fn substitute_object_in_subtree(mut vm: runtime.gc.Vm, object: u64, placehol
         if runtime.value.is_veclike(cur) {
             let vi = runtime.value.as_idx(cur)
             if vi >= vm.veclikes.len() { continue }
+            vm.vl_ensure_owned(vi)
             let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
             match move old {
                 .Vector(elems) => {
@@ -2686,15 +2916,11 @@ pub fn substitute_object_in_subtree(mut vm: runtime.gc.Vm, object: u64, placehol
                         for k in 0..vm.char_tables[ci].super_vals.len() {
                             if vm.char_tables[ci].super_vals[k] == placeholder { vm.char_tables[ci].super_vals[k] = object } else { work.push(vm.char_tables[ci].super_vals[k]) }
                         }
-                        for bi in 0..vm.char_tables[ci].blocks.len() {
-                            for k in 0..vm.char_tables[ci].blocks[bi].vals.len() {
-                                if vm.char_tables[ci].blocks[bi].vals[k] == placeholder { vm.char_tables[ci].blocks[bi].vals[k] = object } else { work.push(vm.char_tables[ci].blocks[bi].vals[k]) }
-                            }
+                        for k in 0..vm.char_tables[ci].block_vals.len() {
+                            if vm.char_tables[ci].block_vals[k] == placeholder { vm.char_tables[ci].block_vals[k] = object } else { work.push(vm.char_tables[ci].block_vals[k]) }
                         }
-                        for li in 0..vm.char_tables[ci].leaves.len() {
-                            for k in 0..vm.char_tables[ci].leaves[li].vals.len() {
-                                if vm.char_tables[ci].leaves[li].vals[k] == placeholder { vm.char_tables[ci].leaves[li].vals[k] = object } else { work.push(vm.char_tables[ci].leaves[li].vals[k]) }
-                            }
+                        for k in 0..vm.char_tables[ci].leaf_vals.len() {
+                            if vm.char_tables[ci].leaf_vals[k] == placeholder { vm.char_tables[ci].leaf_vals[k] = object } else { work.push(vm.char_tables[ci].leaf_vals[k]) }
                         }
                     }
                 },
@@ -2767,7 +2993,7 @@ pub fn get_byte(mut vm: runtime.gc.Vm, position: u64, string: u64) -> runtime.co
     if si >= vm.strings.len() || !vm.strings[si].alive {
         return .Signal { sym: runtime.symbol.SYM_ERROR, data: string }
     }
-    let bs = vm.strings[si].bytes.view_of()
+    let bs = vm.str_bytes_view(si)
     let mb = vm.strings[si].multibyte
     let idx: u64 = if position == runtime.value.V_NIL {
         0

@@ -48,6 +48,16 @@ pub fn version_str() -> str needs { abi.bridge.AbiBridge } {
     }
 }
 
+@inline(never)
+priv fn fetch_db_err(db_ptr: i64, fallback: str) -> str needs { abi.bridge.AbiBridge } {
+    let ebuf: [u8; 512] = [0u8; 512]
+    let elen: u64 = 0
+    let _ = abi.bridge.AbiBridge.sqlite_errmsg(db_ptr, mut ebuf, mut elen)
+    if elen == 0 { return fallback.clone() }
+    let lim = if elen <= 512 { elen } else { 512 }
+    buf_to_err_str(ebuf[0..lim], lim, fallback)
+}
+
 priv fn buf_to_err_str(buf: [u8], out_len: u64, fallback: str) -> str {
     if out_len == 0 { return fallback.clone() }
     let n = if out_len <= buf.len() { out_len } else { buf.len() }
@@ -73,7 +83,7 @@ priv fn str_is_binary_blob(vm: runtime.gc.Vm, si: u64) -> bool {
                         let val = vm.car_fast(rest)
                         if runtime.symbol.sym_id_of(val) is .Some(vsid) {
                             let vi = vsid.to_u64()
-                            if vi < vm.sym_names.len() && vm.sym_names[vi] == "binary" {
+                            if vi < vm.syms.len() && vm.sym_name_eq(vi, "binary") {
                                 return true
                             }
                         }
@@ -96,12 +106,12 @@ priv fn bind_one_param(
     v: u64
 ) -> Result<(), libs.sqlite_bridge.SqliteError> needs { abi.bridge.AbiBridge } {
     let rc: i32 = 0
-    if v == runtime.value.V_NIL {
+    if runtime.value.is_fix(v) {
+        rc = abi.bridge.AbiBridge.sqlite_bind_int64(stmt_ptr, idx, runtime.value.as_fix(v))
+    } else if v == runtime.value.V_NIL {
         rc = abi.bridge.AbiBridge.sqlite_bind_null(stmt_ptr, idx)
     } else if v == runtime.value.V_T {
         rc = abi.bridge.AbiBridge.sqlite_bind_int64(stmt_ptr, idx, 1)
-    } else if runtime.value.is_fix(v) {
-        rc = abi.bridge.AbiBridge.sqlite_bind_int64(stmt_ptr, idx, runtime.value.as_fix(v))
     } else if runtime.value.is_float(v) {
         let fi = runtime.value.as_idx(v)
         let fv = if fi < vm.floats.len() { vm.floats[fi] } else { 0.0 }
@@ -111,14 +121,14 @@ priv fn bind_one_param(
         if si >= vm.strings.len() || !vm.strings[si].alive {
             return .Err(.Error { detail: "invalid string argument" })
         }
-        let is_blob = vm.strings[si].bytes.len() > 0 && str_is_binary_blob(vm, si)
+        let is_blob = vm.str_byte_len(si) > 0 && str_is_binary_blob(vm, si)
         if is_blob {
             if vm.strings[si].multibyte {
                 return .Err(.Error { detail: "BLOB values must be unibyte" })
             }
-            rc = abi.bridge.AbiBridge.sqlite_bind_blob(stmt_ptr, idx, vm.strings[si].bytes.view_of())
+            rc = abi.bridge.AbiBridge.sqlite_bind_blob(stmt_ptr, idx, vm.str_bytes_view(si))
         } else {
-            rc = abi.bridge.AbiBridge.sqlite_bind_text(stmt_ptr, idx, vm.strings[si].bytes.view_of())
+            rc = abi.bridge.AbiBridge.sqlite_bind_text(stmt_ptr, idx, vm.str_bytes_view(si))
         }
     } else if runtime.value.is_veclike(v) {
         let vi = runtime.value.as_idx(v)
@@ -142,7 +152,7 @@ priv fn bind_one_param(
         }
     } else if runtime.symbol.sym_id_of(v) is .Some(sid) {
         let sidx = sid.to_u64()
-        if sidx < vm.sym_names.len() && vm.sym_names[sidx] == ":false" {
+        if sidx < vm.syms.len() && vm.sym_name_eq(sidx, ":false") {
             rc = abi.bridge.AbiBridge.sqlite_bind_int64(stmt_ptr, idx, 0)
         } else {
             return .Err(.Error { detail: "invalid argument" })
@@ -151,10 +161,7 @@ priv fn bind_one_param(
         return .Err(.Error { detail: "invalid argument" })
     }
     if rc != 0 {
-        let ebuf: Vec<u8> = Vec.filled(256, 0u8)
-        let elen: u64 = 0
-        let _ = abi.bridge.AbiBridge.sqlite_errmsg(db_ptr, mut ebuf.view_of_mut(), mut elen)
-        return .Err(.Error { detail: buf_to_err_str(ebuf.view_of(), elen, "sqlite bind error") })
+        return .Err(.Error { detail: fetch_db_err(db_ptr, "sqlite bind error") })
     }
     .Ok(())
 }
@@ -188,11 +195,19 @@ priv fn bind_all_params(
             if is_vec {
                 let n: u64 = match vm.veclikes[vi] {
                     .Vector(items) => items.len(),
+                    .VectorArena { off: _va_off, len: _va_len } => {
+                        let items = vm.dump_vl_arena.view_of()[_va_off.to_u64().._va_off.to_u64() + _va_len.to_u64()]
+                        items.len()
+                    },
                     _ => 0,
                 }
                 for i in 0..n {
                     let elem: u64 = match vm.veclikes[vi] {
                         .Vector(items) => items[i],
+                        .VectorArena { off: _va_off, len: _va_len } => {
+                            let items = vm.dump_vl_arena.view_of()[_va_off.to_u64().._va_off.to_u64() + _va_len.to_u64()]
+                            items[i]
+                        },
                         _ => runtime.value.V_NIL,
                     }
                     bind_one_param(vm, db_ptr, stmt_ptr, (i + 1).to_i32(), elem)?
@@ -407,11 +422,11 @@ pub fn NativeSqlitePool.execute(
     let sbs: [u8] = sql
     let rc: i32 = 0
     let ext: i32 = 0
-    let ebuf: Vec<u8> = Vec.filled(512, 0u8)
+    let dummy: [u8; 1] = [0u8]
     let elen: u64 = 0
-    let stmt_ptr = abi.bridge.AbiBridge.sqlite_prepare(db_ptr, sbs, mut rc, mut ext, mut ebuf.view_of_mut(), mut elen)
+    let stmt_ptr = abi.bridge.AbiBridge.sqlite_prepare(db_ptr, sbs, mut rc, mut ext, mut dummy, mut elen)
     if stmt_ptr == 0 {
-        let msg = buf_to_err_str(ebuf.view_of(), elen, "sqlite prepare error")
+        let msg = fetch_db_err(db_ptr, "sqlite prepare error")
         if rc == 5 || rc == 6 { return .Err(.Locked { detail: msg }) }
         return .Err(.Error { detail: msg })
     }
@@ -422,7 +437,7 @@ pub fn NativeSqlitePool.execute(
             return .Err(e)
         },
     }
-    let step_rc = abi.bridge.AbiBridge.sqlite_step(stmt_ptr, db_ptr, mut ebuf.view_of_mut(), mut elen)
+    let step_rc = abi.bridge.AbiBridge.sqlite_step(stmt_ptr, db_ptr, mut dummy, mut elen)
     if step_rc == 100 {
         let rmark = vm.roots_stack.len()
         let rows = runtime.value.V_NIL
@@ -446,7 +461,7 @@ pub fn NativeSqlitePool.execute(
                 },
             }
             vm.roots_stack.push(rows)
-            cur_rc = abi.bridge.AbiBridge.sqlite_step(stmt_ptr, db_ptr, mut ebuf.view_of_mut(), mut elen)
+            cur_rc = abi.bridge.AbiBridge.sqlite_step(stmt_ptr, db_ptr, mut dummy, mut elen)
         }
         let _ = abi.bridge.AbiBridge.sqlite_finalize(stmt_ptr)
         let out = reverse_list(mut vm, rows)
@@ -458,31 +473,28 @@ pub fn NativeSqlitePool.execute(
         let _ = abi.bridge.AbiBridge.sqlite_finalize(stmt_ptr)
         return i64_to_lisp(mut vm, ch)
     }
+    let msg = fetch_db_err(db_ptr, "sqlite execute error")
     let _ = abi.bridge.AbiBridge.sqlite_finalize(stmt_ptr)
-    let msg = buf_to_err_str(ebuf.view_of(), elen, "sqlite execute error")
     if step_rc == 5 || step_rc == 6 { return .Err(.Locked { detail: msg }) }
     .Err(.Error { detail: msg })
 }
 
-pub fn NativeSqlitePool.select(
-    mut pool: NativeSqlitePool,
+/// Zero-allocation fast path for `.Rows` and `.Full` `sqlite-select` queries directly over raw SQL bytes
+/// (zero query clone, zero `take_pool`/`put_pool`, zero 512B error buffer heap alloc).
+pub fn select_values_raw(
     mut vm: runtime.gc.Vm,
-    h: libs.sqlite_bridge.SqliteDbHandle,
-    sql: str,
+    db_ptr: i64,
+    sbs: [u8],
     params: Option<u64>,
-    ret_type: libs.sqlite_bridge.SqliteReturnType
-) -> Result<libs.sqlite_bridge.SqliteSelectOut, libs.sqlite_bridge.SqliteError> needs { abi.bridge.AbiBridge } {
-    let .Some(db_ptr) = pool.db_ptr_of(h) else {
-        return .Err(.Error { detail: "Database closed" })
-    }
-    let sbs: [u8] = sql
+    is_full: bool,
+) -> Result<u64, libs.sqlite_bridge.SqliteError> needs { abi.bridge.AbiBridge } {
     let rc: i32 = 0
     let ext: i32 = 0
-    let ebuf: Vec<u8> = Vec.filled(512, 0u8)
+    let dummy: [u8; 1] = [0u8]
     let elen: u64 = 0
-    let stmt_ptr = abi.bridge.AbiBridge.sqlite_prepare(db_ptr, sbs, mut rc, mut ext, mut ebuf.view_of_mut(), mut elen)
+    let stmt_ptr = abi.bridge.AbiBridge.sqlite_prepare(db_ptr, sbs, mut rc, mut ext, mut dummy, mut elen)
     if stmt_ptr == 0 {
-        let msg = buf_to_err_str(ebuf.view_of(), elen, "sqlite prepare error")
+        let msg = fetch_db_err(db_ptr, "sqlite prepare error")
         if rc == 5 || rc == 6 { return .Err(.Locked { detail: msg }) }
         return .Err(.Error { detail: msg })
     }
@@ -493,27 +505,12 @@ pub fn NativeSqlitePool.select(
             return .Err(e)
         },
     }
-    if ret_type == .Set {
-        for i in 0..pool.sets.len() {
-            if !pool.sets[i].alive {
-                let g = pool.sets[i].gen + 1
-                pool.sets[i].alive = true
-                pool.sets[i].gen = g
-                pool.sets[i].db_ptr = db_ptr
-                pool.sets[i].stmt_ptr = stmt_ptr
-                pool.sets[i].eof = false
-                return .Ok(.Set(libs.sqlite_bridge.SqliteSetHandle { id: i.to_u32(), gen: g }))
-            }
-        }
-        let sid = pool.sets.len().to_u32()
-        pool.sets.push(NativeSetSlot { alive: true, gen: 1, db_ptr: db_ptr, stmt_ptr: stmt_ptr, eof: false })
-        return .Ok(.Set(libs.sqlite_bridge.SqliteSetHandle { id: sid, gen: 1 }))
-    }
 
     let rmark = vm.roots_stack.len()
     let rows = runtime.value.V_NIL
+    let row_count: u64 = 0
     while true {
-        let step_rc = abi.bridge.AbiBridge.sqlite_step(stmt_ptr, db_ptr, mut ebuf.view_of_mut(), mut elen)
+        let step_rc = abi.bridge.AbiBridge.sqlite_step(stmt_ptr, db_ptr, mut dummy, mut elen)
         if step_rc == 100 {
             let row = match row_to_lisp(mut vm, stmt_ptr) {
                 .Ok(r) => r,
@@ -533,19 +530,20 @@ pub fn NativeSqlitePool.select(
                 },
             }
             vm.roots_stack.push(rows)
+            row_count += 1
             continue
         }
         if step_rc == 101 || step_rc == 0 {
             break
         }
         vm.roots_stack.truncate(rmark)
+        let msg = fetch_db_err(db_ptr, "sqlite select error")
         let _ = abi.bridge.AbiBridge.sqlite_finalize(stmt_ptr)
-        let msg = buf_to_err_str(ebuf.view_of(), elen, "sqlite select error")
         if step_rc == 5 || step_rc == 6 { return .Err(.Locked { detail: msg }) }
         return .Err(.Error { detail: msg })
     }
-    let ordered = reverse_list(mut vm, rows)
-    let out: u64 = if ret_type == .Full {
+    let ordered = if row_count <= 1 { rows } else { reverse_list(mut vm, rows) }
+    let out: u64 = if is_full {
         vm.roots_stack.push(ordered)
         let cols = match cols_to_lisp(mut vm, stmt_ptr) {
             .Ok(c) => c,
@@ -569,7 +567,67 @@ pub fn NativeSqlitePool.select(
     }
     let _ = abi.bridge.AbiBridge.sqlite_finalize(stmt_ptr)
     vm.roots_stack.truncate(rmark)
-    .Ok(.Value(out))
+    .Ok(out)
+}
+
+pub fn NativeSqlitePool.select_bytes(
+    mut pool: NativeSqlitePool,
+    mut vm: runtime.gc.Vm,
+    h: libs.sqlite_bridge.SqliteDbHandle,
+    sbs: [u8],
+    params: Option<u64>,
+    ret_type: libs.sqlite_bridge.SqliteReturnType
+) -> Result<libs.sqlite_bridge.SqliteSelectOut, libs.sqlite_bridge.SqliteError> needs { abi.bridge.AbiBridge } {
+    let .Some(db_ptr) = pool.db_ptr_of(h) else {
+        return .Err(.Error { detail: "Database closed" })
+    }
+    if ret_type != .Set {
+        let out = select_values_raw(mut vm, db_ptr, sbs, params, ret_type == .Full)?
+        return .Ok(.Value(out))
+    }
+    let rc: i32 = 0
+    let ext: i32 = 0
+    let dummy: [u8; 1] = [0u8]
+    let elen: u64 = 0
+    let stmt_ptr = abi.bridge.AbiBridge.sqlite_prepare(db_ptr, sbs, mut rc, mut ext, mut dummy, mut elen)
+    if stmt_ptr == 0 {
+        let msg = fetch_db_err(db_ptr, "sqlite prepare error")
+        if rc == 5 || rc == 6 { return .Err(.Locked { detail: msg }) }
+        return .Err(.Error { detail: msg })
+    }
+    match bind_all_params(vm, db_ptr, stmt_ptr, params) {
+        .Ok(()) => (),
+        .Err(e) => {
+            let _ = abi.bridge.AbiBridge.sqlite_finalize(stmt_ptr)
+            return .Err(e)
+        },
+    }
+    for i in 0..pool.sets.len() {
+        if !pool.sets[i].alive {
+            let g = pool.sets[i].gen + 1
+            pool.sets[i].alive = true
+            pool.sets[i].gen = g
+            pool.sets[i].db_ptr = db_ptr
+            pool.sets[i].stmt_ptr = stmt_ptr
+            pool.sets[i].eof = false
+            return .Ok(.Set(libs.sqlite_bridge.SqliteSetHandle { id: i.to_u32(), gen: g }))
+        }
+    }
+    let sid = pool.sets.len().to_u32()
+    pool.sets.push(NativeSetSlot { alive: true, gen: 1, db_ptr: db_ptr, stmt_ptr: stmt_ptr, eof: false })
+    .Ok(.Set(libs.sqlite_bridge.SqliteSetHandle { id: sid, gen: 1 }))
+}
+
+pub fn NativeSqlitePool.select(
+    mut pool: NativeSqlitePool,
+    mut vm: runtime.gc.Vm,
+    h: libs.sqlite_bridge.SqliteDbHandle,
+    sql: str,
+    params: Option<u64>,
+    ret_type: libs.sqlite_bridge.SqliteReturnType
+) -> Result<libs.sqlite_bridge.SqliteSelectOut, libs.sqlite_bridge.SqliteError> needs { abi.bridge.AbiBridge } {
+    let sbs: [u8] = sql
+    pool.select_bytes(mut vm, h, sbs, params, ret_type)
 }
 
 pub fn NativeSqlitePool.set_alive(pool: NativeSqlitePool, sh: libs.sqlite_bridge.SqliteSetHandle) -> bool {
@@ -591,15 +649,15 @@ pub fn NativeSqlitePool.next(
     }
     let stmt_ptr = pool.sets[si].stmt_ptr
     let db_ptr = pool.sets[si].db_ptr
-    let ebuf: Vec<u8> = Vec.filled(512, 0u8)
+    let dummy: [u8; 1] = [0u8]
     let elen: u64 = 0
-    let rc = abi.bridge.AbiBridge.sqlite_step(stmt_ptr, db_ptr, mut ebuf.view_of_mut(), mut elen)
+    let rc = abi.bridge.AbiBridge.sqlite_step(stmt_ptr, db_ptr, mut dummy, mut elen)
     if rc == 101 || rc == 0 {
         pool.sets[si].eof = true
         return .Ok(runtime.value.V_NIL)
     }
     if rc != 100 {
-        let msg = buf_to_err_str(ebuf.view_of(), elen, "sqlite next error")
+        let msg = fetch_db_err(db_ptr, "sqlite next error")
         if rc == 5 || rc == 6 { return .Err(.Locked { detail: msg }) }
         return .Err(.Error { detail: msg })
     }

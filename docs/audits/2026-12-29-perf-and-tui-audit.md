@@ -548,3 +548,39 @@ Replacing all hand-written readiness estimates, `scripts/engine_parity_audit.py`
 - **Course Confirmation (Next Parallel Batch):**
   1. **Tasks `91` + `92`** (`core/ui/redisplay.blood`, `cli/gui_loop.blood`, `core/host_redisplay.blood`): overlays (`before-string`, `after-string`, `priority`, `window`, `cursor`), `invisible` + `buffer-invisibility-spec` + ellipsis (unlocks `doom_org_fold`), `window-margins`, `cursor-type`, and unify `cli/gui_loop.blood` onto `layout_window_xdisp` (`xdisp_props_nw/gui >= 20/28`, composite parity `> 90%`).
   2. **Task `96/113` Optimization** (`scratch/track_b_jit.patch`): apply `META_FLAG_JIT_USES_SPECPDL`, cost-benefit admission (eliminating the `tty_scroll_10k` / `bc_closure_100k` / `abi_ffi_100k` fiber-yield overhead), and IC limit `<= 2048` so `bench_gate` stays `GATE: PASS` (`<= 51%`) while `el-bytecomp < 0.85x`.
+
+---
+
+## 18. Final PGO+LTO Release Audit — `RETRO-AOT1` (`Task 119`) & `WAVE-EXIT 1` (`Task 76`)
+
+### 18.1 Observed Performance & Memory Results (`artifacts/tools/bloodmacs`, `--opt 3 --lto thin --pgo=use`, `0 stale fn(s)`)
+
+| Workload / Gate | Bloodmacs (PGO+LTO) | Oracle GNU Emacs 32.0.50 | Ratio (`BM / Emacs`) | Status |
+|---|---:|---:|---:|---|
+| `bench_gate --strict-all` (66 workloads, median 5) | `66/66 < 1.0x`, `geomean = 44%` | `100%` | **`0.44x`** (2.27x faster) | **PASS** (`rc=0`) |
+| `bench_gate` post-GC `VmRSS` | `91,288 KiB` | `124,576 KiB` | **`0.73x`** (-27% RSS) | **PASS** |
+| `bench_gate --planted-slow` calibration | `rc = 2` | — | Honest fail on planted slow | **PASS** (`rc=2`) |
+| `cold-eval` (`(+ 1 2)`, ABBA 6+1w) | `3.624 ms` (`31.64 MiB`) | `15.580 ms` (`45.52 MiB`) | **`0.233x`** (4.30x faster) | **PASS** (`< 4.5 ms`) |
+| `el-bytecomp` (`seq.el`, ABBA 6+1w) | `32.434 ms` (`31.89 MiB`) | `42.481 ms` (`51.51 MiB`) | **`0.764x`** (1.31x faster) | **PASS** (`< 0.80x` / `< 0.85x`; `0.6 ms` above T114 `< 0.75x`) |
+| `doom-version` (med of 3) | `93.70 ms` | `76.84 ms` | `1.219x` | Blocked (`T97 < 0.85x`: uncompiled Doom `.el` vs `.eln`) |
+| Interactive Doom `-nw` boot (`window-setup-hook`, 316 pkgs) | `1,600.7 ms` (`829` features, `0` err) | Sys Emacs 31.1 `.eln`: `5,718.0 ms` (`763` features) | **`0.280x`** (3.57x faster) | **PASS** |
+| Canonical `bloodmacs.bdmp` size & `ldd` hygiene | `13 MiB` (`libc.so.6` + `linux-vdso` only) | — | `<= 20 MiB` | **PASS** |
+
+Selected `bench_gate --strict-all` wins and tightest tails (`66/66 < 1.0x`):
+- Top wins: `search_fwd_10mb = 10%`, `bc_loop_1M = 10%`, `bc_self_compiled = 11%`, `coding_50mb_utf8 = 12%`, `proc_pipe_100mb = 13%`, `cons_walk_1M = 14%`, `bc_fib_24 = 16%`, `bc_closure_100k = 16%`, `eval_defun_call_1k = 17%`, `batch_compile_3mod = 17%`, `subr_arith_20k = 18%`, `re_search_10mb = 19%`, `mvp1_cold_start = 21%`, `sqlite_select_100k = 33%`, `tty_scroll_10k = 32%`, `tty_frame_200x60 = 37%`.
+- Tightest passing tails: `bytecomp_file_5k = 88%`, `macroexpand_all_1k = 92%`, `unicode_2k = 93%`, `zlib_decomp_10mb = 95%`, `proc_call_500 = 95%`, `chartab_1M = 96%`, `file_notify_200d = 99%` (`80%` on quiet run).
+
+### 18.2 Parity, Interactive Smoke Suites, Oracle ERT & Step 8 Review
+- **Machine Parity Audit (`python3 scripts/engine_parity_audit.py`):** **`91.2%` Composite Parity** (`C DEFUNs 1516/1516 100%`, `faces 190/190 100%`, `features 109/109 100%`, `frame_params 17/17 100%`, `config_features 20/20 100%` including `NATIVE_COMP`, `errors 95/95 100%`, `defvars 2884/2920 98.8%`, `loop_hooks_nw 14/14 100%`, `loop_hooks_gui 13/14 92.9%`).
+- **Wayland PGTK GUI (`scripts/gui-smoke-suite.py --mode all --strict --table`):** **`32/32 PASS`** (`16/16` Vanilla in `139.94 ms`, `16/16` Doom in `1,560.61 ms`, `rc = 0`).
+- **TUI `-nw` (`tui-smoke-suite.py --mode all --strict --oracle-strict --table --wait-doom 15`):** **`9/9` Vanilla PASS + `18/19` Doom PASS**. The sole failure (`doom_magit_status`) reproduces identically (`void-variable $`) on read-only Oracle GNU Emacs 32.0.50 against the owner's pre-existing `~/.config/emacs/.local/straight/build-32.0.50/magit-section/magit-section.elc` (compiled Dec 29 14:27 prior to the `read-symbol-shorthands` fix); compiling `magit-section.el` to `/tmp` with current Bloodmacs passes `magit-status-setup-buffer` (`rc = 0, lines = 51876`). Task `111` stays honestly `blocked` until the owner runs `bdoom sync`.
+- **Oracle ERT & Blood Test Suites (100% PASS, 0 unexpected):** `bytecomp-tests.el` (`111/111`), `eval-tests.el` (`27/27`), `data-tests.el` (`64/64`), `fns-tests.el` (`95/95`), `lread-tests.el` (`55/55`), `buffer-tests.el` (`409/409`), `editfns-tests.el` (`36/36`), `fileio-tests.el` (`21/21`), `sqlite-tests.el` (`13/13`), `xdisp-tests.el` (`12/12`), `comp-tests.el` non-expensive (`185/185`), `tests/mvp3-p0-exit/bootstrap_dump_tests.blood` (`13/13`), `tests/ui-tty/ui_tty_tests.blood` (`15/15`), `scripts/judge.py verify-freeze` (`PASS`).
+- **Independent Step 8 Zero-Trust Review:** Completed by fresh `Gemini Helium High` subagent (`63ed3422-a3a1-44d9-a0ff-b3e5ca23af1c`); initial `REJECT` caught 5 defects (including `.VectorArena`/`.ClosureArena` handling and `V_UNBOUND`/`subr_set_default` flag preservation), all 5 plus 4 whole-class siblings were fixed across 10 files, and re-verification returned **`FINAL VERDICT: ACCEPT`**.
+
+### 18.3 Honest Gate Disposition
+- **Closed (`done`):** `96`, `113`, `119` (`RETRO-AOT1`), `98`, `76` (`WAVE-EXIT 1`).
+- **Honestly Blocked (No Threshold Weakening):**
+  - `111` (and downstream `112`/`93`/`100`/`118`): owner needs one `bdoom sync` to rebuild stale read-only `~/.config/emacs/.local/straight/build-32.0.50/magit-section/magit-section.elc` (`18/19` currently PASS; `19/19` verified on fresh `/tmp` compile).
+  - `114` (and downstream `115`/`50`/`116`): `el-bytecomp` measured `0.764x` vs `< 0.75x` gate (`0.6 ms` gap; real `.beln` cache, `.bdmp` baked native, `NATIVE_COMP 20/20`, `bootstrap_dump_tests 13/13`, and `comp-tests.el 185/185` already pass).
+  - `97` (and downstream `99`): `cold-eval` passes at `3.624 ms (0.233x < 4.5 ms)`, while `doom-version` measures `93.70 ms (1.219x)` vs `< 0.85x` gate due to uncompiled Doom CLI `.el` execution vs Oracle `.eln`.
+

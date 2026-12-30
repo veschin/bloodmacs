@@ -53,11 +53,17 @@ pub struct Vm {
     free_floats: Vec<u32>
     pub strings: Vec<runtime.pool.RawStr>
     free_strings: Vec<u32>
+    pub dump_str_arena: Vec<u8>
     pub veclikes: Vec<runtime.pool.VecLikeData>
     free_veclikes: Vec<u32>
+    pub dump_vl_arena: Vec<u64>
+    pub dump_bv_arena: Vec<u8>
 
-    // Dense symbol table (32B @repr(C) SymbolCell, 0 Set<str>!) + parallel names/hashes + global SwissTable obarray
+    // Dense symbol table (32B @repr(C) SymbolCell, 0 Set<str>!) + flat symbol name arena + parallel hashes + global SwissTable obarray
     pub syms: Vec<runtime.symbol.SymbolCell>
+    pub dump_sym_arena: Vec<u8>
+    pub sym_name_spans: Vec<u64>
+    pub sym_names_lazy: bool
     pub sym_names: Vec<str>
     pub sym_hashes: Vec<u64>
     pub obarray: runtime.obarray.ObarrayData
@@ -126,6 +132,17 @@ pub struct Vm {
     pub bc_caches: Vec<runtime.bytecode.BcCache>
     // Nesting depth of active `exec_bytecode_loop` frames lending the shared `BcCache` (guards `can_clear`)
     pub bc_active_depth: u32
+    // Deferred `.bdmp` Segment 8 AOT cache bytes, imported lazily on first `BcCache` initialization (0-alloc when absent)
+    pub pending_aot_bytes: Vec<u8>
+    // Queued `.beln` AOT images loaded while `BcCache` is popped inside `exec_bytecode` (drained lazily on next entry)
+    pub pending_aot_queue: Vec<Vec<u8>>
+    // Cached existence probe for `~/.cache/bloodmacs/beln` (`0` = unchecked, `-1` = missing, `1` = exists)
+    pub aot_cache_dir_state: i8
+    // `.elc` files loaded without an existing `.beln` hit in this session (parallel vecs, 0-alloc at `Vm.new`)
+    pub aot_elc_paths: Vec<str>
+    pub aot_elc_hashes: Vec<u64>
+    pub aot_elc_vi_starts: Vec<u64>
+    pub aot_elc_vi_ends: Vec<u64>
 
     // Live Lisp backtrace frames & args (0-alloc at `Vm.new`, GC-rooted in `gc_collect`)
     pub bt_frames: Vec<BtFrame>
@@ -160,9 +177,15 @@ pub fn Vm.new(capacity: u64) -> Vm {
         free_floats: Vec.new(),
         strings: Vec.with_capacity(256),
         free_strings: Vec.new(),
+        dump_str_arena: Vec.new(),
         veclikes: Vec.with_capacity(256),
         free_veclikes: Vec.new(),
+        dump_vl_arena: Vec.new(),
+        dump_bv_arena: Vec.new(),
         syms: Vec.with_capacity(256),
+        dump_sym_arena: Vec.with_capacity(2048),
+        sym_name_spans: Vec.with_capacity(256),
+        sym_names_lazy: false,
         sym_names: Vec.with_capacity(256),
         sym_hashes: Vec.with_capacity(256),
         obarray: runtime.obarray.ObarrayData.new(512),
@@ -206,6 +229,13 @@ pub fn Vm.new(capacity: u64) -> Vm {
         print_unreadable_map: Vec.new(),
         bc_caches: Vec.new(),
         bc_active_depth: 0,
+        pending_aot_bytes: Vec.new(),
+        pending_aot_queue: Vec.new(),
+        aot_cache_dir_state: 0i8,
+        aot_elc_paths: Vec.new(),
+        aot_elc_hashes: Vec.new(),
+        aot_elc_vi_starts: Vec.new(),
+        aot_elc_vi_ends: Vec.new(),
         bt_frames: Vec.new(),
         bt_args: Vec.new(),
         host: Vec.new(),
@@ -292,6 +322,246 @@ priv fn recompute_cons_bump(mut vm: Vm) {
 }
 
 pub fn Vm.capacity(vm: Vm) -> u64 { vm.capacity }
+
+// =========================================================================
+// Flat COW Arena Helpers (Strings, Symbols, VecLikes)
+// =========================================================================
+
+@inline(always)
+pub fn Vm.str_bytes_view(vm: Vm, si: u64) -> [u8] {
+    let off = vm.strings[si].arena_off
+    if off != runtime.pool.ARENA_NONE {
+        let o = off.to_u64()
+        let l = vm.strings[si].arena_len.to_u64()
+        return vm.dump_str_arena.view_of()[o..o + l]
+    }
+    vm.strings[si].bytes.view_of()
+}
+
+@inline(always)
+pub fn Vm.str_byte_len(vm: Vm, si: u64) -> u64 {
+    if vm.strings[si].arena_off != runtime.pool.ARENA_NONE {
+        return vm.strings[si].arena_len.to_u64()
+    }
+    vm.strings[si].bytes.len()
+}
+
+@inline(always)
+pub fn Vm.str_byte_at(vm: Vm, si: u64, pos: u64) -> u8 {
+    let off = vm.strings[si].arena_off
+    if off != runtime.pool.ARENA_NONE {
+        return vm.dump_str_arena[off.to_u64() + pos]
+    }
+    vm.strings[si].bytes[pos]
+}
+
+@inline(always)
+pub fn Vm.str_bytes_clone(vm: Vm, si: u64) -> Vec<u8> {
+    let off = vm.strings[si].arena_off
+    if off != runtime.pool.ARENA_NONE {
+        let o = off.to_u64()
+        let l = vm.strings[si].arena_len.to_u64()
+        if l == 0 { return Vec.new() }
+        return vm.dump_str_arena.view_of()[o..o + l].to_vec()
+    }
+    vm.strings[si].bytes.clone()
+}
+
+/// Materializes an arena-backed `RawStr` into an owned `Vec<u8>` on first mutation (COW).
+@inline(never)
+pub fn Vm.str_ensure_owned(mut vm: Vm, si: u64) {
+    let off = vm.strings[si].arena_off
+    if off == runtime.pool.ARENA_NONE { return }
+    let o = off.to_u64()
+    let l = vm.strings[si].arena_len.to_u64()
+    let owned: Vec<u8> = if l == 0 { Vec.new() } else { vm.dump_str_arena.view_of()[o..o + l].to_vec() }
+    vm.strings[si].bytes = move owned
+    vm.strings[si].arena_off = runtime.pool.ARENA_NONE
+    vm.strings[si].arena_len = 0u32
+}
+
+@inline(always)
+pub fn Vm.sym_name_bytes(vm: Vm, si: u64) -> [u8] {
+    let sp = vm.sym_name_spans[si]
+    let off = sp >> 32
+    let len = sp & 0xFFFFFFFFu64
+    vm.dump_sym_arena.view_of()[off..off + len]
+}
+
+@inline(always)
+pub fn Vm.sym_name_len(vm: Vm, si: u64) -> u64 {
+    vm.sym_name_spans[si] & 0xFFFFFFFFu64
+}
+
+@inline(always)
+pub fn Vm.sym_name_eq(vm: Vm, si: u64, expected: str) -> bool {
+    let ebs: [u8] = expected
+    let sp = vm.sym_name_spans[si]
+    let len = sp & 0xFFFFFFFFu64
+    if len != ebs.len() { return false }
+    let off = sp >> 32
+    vm.dump_sym_arena.view_of()[off..off + len].eq(ebs)
+}
+
+@inline(never)
+pub fn Vm.sym_name_str(vm: Vm, si: u64) -> str {
+    let bs = vm.sym_name_bytes(si)
+    match try std.text.from_utf8_slice(bs) {
+        .Ok(s) => s,
+        .Err(_) => std.text.from_utf8_lossy(bs),
+    }
+}
+
+pub fn Vm.push_sym_name(mut vm: Vm, name_bs: [u8]) {
+    let off = vm.dump_sym_arena.len()
+    let n = name_bs.len()
+    if n > 0 {
+        std.Vec.resize_u8(mut vm.dump_sym_arena, off + n, 0u8)
+        std.Vec.copy_from_slice(mut vm.dump_sym_arena, off, name_bs, 0, n)
+    }
+    vm.sym_name_spans.push((off << 32) | n)
+    if !vm.sym_names_lazy {
+        let s = match try std.text.from_utf8_slice(name_bs) {
+            .Ok(ok_s) => ok_s,
+            .Err(_) => std.text.from_utf8_lossy(name_bs),
+        }
+        vm.sym_names.push(s)
+    }
+}
+
+/// Populates the legacy `vm.sym_names: Vec<str>` cache lazily when entering code that reads `vm.sym_names` directly.
+@inline(never)
+pub fn Vm.ensure_sym_names_materialized(mut vm: Vm) {
+    let target = vm.sym_name_spans.len()
+    if !vm.sym_names_lazy && vm.sym_names.len() >= target { return }
+    let cur = vm.sym_names.len()
+    if target > cur {
+        vm.sym_names.reserve(target - cur)
+        for i in cur..target {
+            vm.sym_names.push(vm.sym_name_str(i))
+        }
+    }
+    vm.sym_names_lazy = false
+}
+
+/// Zero-`sym_names` predicate matching `compiler.native_comp.is_native_comp_function`.
+@inline(always)
+pub fn Vm.maybe_native_comp_fn(vm: Vm, v: u64) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return false }
+    match vm.veclikes[vi] {
+        .Record(elems) => {
+            if elems.len() < 14 { return false }
+            if runtime.symbol.sym_id_of(elems[0]) is .Some(sid) {
+                let si = sid.to_u64()
+                return si < vm.syms.len() && vm.sym_name_eq(si, "native-comp-function")
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+@inline(always)
+pub fn Vm.vl_slice(vm: Vm, vi: u64) -> [u64] {
+    match vm.veclikes[vi] {
+        .Vector(elems) => elems.view_of(),
+        .VectorArena { off, len } => {
+            let o = off.to_u64()
+            let l = len.to_u64()
+            vm.dump_vl_arena.view_of()[o..o + l]
+        },
+        .Closure(elems) => elems.view_of(),
+        .ClosureArena { off, len } => {
+            let o = off.to_u64()
+            let l = len.to_u64()
+            vm.dump_vl_arena.view_of()[o..o + l]
+        },
+        .Record(elems) => elems.view_of(),
+        _ => vm.dump_vl_arena.view_of()[0..0],
+    }
+}
+
+@inline(always)
+pub fn Vm.vl_len(vm: Vm, vi: u64) -> u64 {
+    match vm.veclikes[vi] {
+        .Vector(elems) => elems.len(),
+        .VectorArena { len, .. } => len.to_u64(),
+        .Closure(elems) => elems.len(),
+        .ClosureArena { len, .. } => len.to_u64(),
+        .Record(elems) => elems.len(),
+        _ => 0,
+    }
+}
+
+/// Materializes an arena-backed `.VectorArena` or `.ClosureArena` into an owned heap `Vec<u64>` (COW).
+@inline(never)
+pub fn Vm.vl_ensure_owned(mut vm: Vm, vi: u64) {
+    let info: (u8, u32, u32) = match vm.veclikes[vi] {
+        .VectorArena { off, len } => (1u8, off, len),
+        .ClosureArena { off, len } => (2u8, off, len),
+        _ => (0u8, 0u32, 0u32),
+    }
+    if info.0 == 0u8 { return }
+    let o = info.1.to_u64()
+    let l = info.2.to_u64()
+    let owned: Vec<u64> = if l == 0 { Vec.new() } else { vm.dump_vl_arena.view_of()[o..o + l].to_vec() }
+    if info.0 == 1u8 {
+        vm.veclikes[vi] = runtime.pool.VecLikeData.Vector(move owned)
+    } else {
+        vm.veclikes[vi] = runtime.pool.VecLikeData.Closure(move owned)
+    }
+}
+
+@inline(always)
+pub fn Vm.bv_bytes_view(vm: Vm, vi: u64) -> [u8] {
+    match vm.veclikes[vi] {
+        .BoolVector { bytes, .. } => bytes.view_of(),
+        .BoolVectorArena { off, nb, .. } => {
+            let o = off.to_u64()
+            let n = nb.to_u64()
+            vm.dump_bv_arena.view_of()[o..o + n]
+        },
+        _ => vm.dump_bv_arena.view_of()[0..0],
+    }
+}
+
+@inline(always)
+pub fn Vm.bv_len(vm: Vm, vi: u64) -> u64 {
+    match vm.veclikes[vi] {
+        .BoolVector { len, .. } => len,
+        .BoolVectorArena { len, .. } => len,
+        _ => 0,
+    }
+}
+
+@inline(always)
+pub fn Vm.bv_bytes_clone(vm: Vm, vi: u64) -> Vec<u8> {
+    match vm.veclikes[vi] {
+        .BoolVector { bytes, .. } => bytes.clone(),
+        .BoolVectorArena { off, nb, .. } => {
+            let o = off.to_u64()
+            let n = nb.to_u64()
+            if n == 0 { Vec.new() } else { vm.dump_bv_arena.view_of()[o..o + n].to_vec() }
+        },
+        _ => Vec.new(),
+    }
+}
+
+/// Materializes an arena-backed `.BoolVectorArena` into an owned heap `.BoolVector` (COW).
+@inline(never)
+pub fn Vm.bv_ensure_owned(mut vm: Vm, vi: u64) {
+    let info: (bool, u64, u32, u32) = match vm.veclikes[vi] {
+        .BoolVectorArena { len, off, nb } => (true, len, off, nb),
+        _ => (false, 0, 0u32, 0u32),
+    }
+    if !info.0 { return }
+    let o = info.2.to_u64()
+    let n = info.3.to_u64()
+    let owned: Vec<u8> = if n == 0 { Vec.new() } else { vm.dump_bv_arena.view_of()[o..o + n].to_vec() }
+    vm.veclikes[vi] = runtime.pool.VecLikeData.BoolVector { len: info.1, bytes: move owned }
+}
 
 /// Prepares `ctx` for inline x86-64 JIT cons allocation (Task 95).
 /// Returns `bump_start_len` (`std.u64.MAX` if using bitmap freelist).
@@ -733,7 +1003,7 @@ pub fn Vm.alloc_vec_bytes(mut vm: Vm, move buf: Vec<u8>, multibyte: bool) -> Res
     }
     if !vm.free_strings.is_empty() {
         let idx = vm.free_strings.pop() ?? 0
-        vm.strings[idx.to_u64()] = runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true, has_props: false }
+        vm.strings[idx.to_u64()] = runtime.pool.RawStr { bytes: buf, arena_off: runtime.pool.ARENA_NONE, arena_len: 0u32, multibyte: multibyte, alive: true, has_props: false }
         vm.live_total += 1
         vm.alloc_total += 1
         vm.stats.live_strings += 1
@@ -745,7 +1015,7 @@ pub fn Vm.alloc_vec_bytes(mut vm: Vm, move buf: Vec<u8>, multibyte: bool) -> Res
         return .Err(.OutOfMemory { capacity: vm.capacity })
     }
     let idx = vm.strings.len().to_u32()
-    vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true, has_props: false })
+    vm.strings.push(runtime.pool.RawStr { bytes: buf, arena_off: runtime.pool.ARENA_NONE, arena_len: 0u32, multibyte: multibyte, alive: true, has_props: false })
     vm.live_total += 1
     vm.alloc_total += 1
     vm.stats.live_strings += 1
@@ -783,7 +1053,7 @@ pub fn Vm.alloc_str_substr_fast(mut vm: Vm, src_idx: u64, bf: u64, bt: u64, mult
     if total == 0 {
         buf.clear()
     } else if buf.is_empty() && total <= 32 {
-        let src_bs = vm.strings[src_idx].bytes.view_of()
+        let src_bs = vm.str_bytes_view(src_idx)
         for j in 0..total {
             buf.push(src_bs[bf + j])
         }
@@ -793,16 +1063,18 @@ pub fn Vm.alloc_str_substr_fast(mut vm: Vm, src_idx: u64, bf: u64, bt: u64, mult
         } else if buf.len() > total {
             buf.truncate(total)
         }
-        std.Vec.copy_from_slice(mut buf, 0, vm.strings[src_idx].bytes.view_of(), bf, total)
+        std.Vec.copy_from_slice(mut buf, 0, vm.str_bytes_view(src_idx), bf, total)
     }
     if reused {
         let i = idx.to_u64()
         vm.strings[i].bytes = buf
+        vm.strings[i].arena_off = runtime.pool.ARENA_NONE
+        vm.strings[i].arena_len = 0u32
         vm.strings[i].multibyte = multibyte
         vm.strings[i].alive = true
         vm.strings[i].has_props = false
     } else {
-        vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true, has_props: false })
+        vm.strings.push(runtime.pool.RawStr { bytes: buf, arena_off: runtime.pool.ARENA_NONE, arena_len: 0u32, multibyte: multibyte, alive: true, has_props: false })
     }
     vm.live_total += 1
     vm.alloc_total += 1
@@ -843,7 +1115,7 @@ pub fn Vm.alloc_str_concat_fast(mut vm: Vm, parts: [u64], total_bytes: u64, mult
             let sv = parts[k]
             if sv != runtime.value.V_NIL {
                 let si = runtime.value.as_idx(sv)
-                let sbs = vm.strings[si].bytes.view_of()
+                let sbs = vm.str_bytes_view(si)
                 for j in 0..sbs.len() {
                     buf.push(sbs[j])
                 }
@@ -860,9 +1132,9 @@ pub fn Vm.alloc_str_concat_fast(mut vm: Vm, parts: [u64], total_bytes: u64, mult
             let sv = parts[k]
             if sv != runtime.value.V_NIL {
                 let si = runtime.value.as_idx(sv)
-                let slen = vm.strings[si].bytes.len()
+                let slen = vm.str_byte_len(si)
                 if slen > 0 {
-                    std.Vec.copy_from_slice(mut buf, off, vm.strings[si].bytes.view_of(), 0, slen)
+                    std.Vec.copy_from_slice(mut buf, off, vm.str_bytes_view(si), 0, slen)
                     off += slen
                 }
             }
@@ -871,11 +1143,13 @@ pub fn Vm.alloc_str_concat_fast(mut vm: Vm, parts: [u64], total_bytes: u64, mult
     if reused {
         let i = idx.to_u64()
         vm.strings[i].bytes = buf
+        vm.strings[i].arena_off = runtime.pool.ARENA_NONE
+        vm.strings[i].arena_len = 0u32
         vm.strings[i].multibyte = multibyte
         vm.strings[i].alive = true
         vm.strings[i].has_props = false
     } else {
-        vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true, has_props: false })
+        vm.strings.push(runtime.pool.RawStr { bytes: buf, arena_off: runtime.pool.ARENA_NONE, arena_len: 0u32, multibyte: multibyte, alive: true, has_props: false })
     }
     vm.live_total += 1
     vm.alloc_total += 1
@@ -919,7 +1193,7 @@ pub fn Vm.alloc_str_concat_args(mut vm: Vm, arg_base: u64, arg_len: u64, total: 
         let pos: u64 = 0
         for i in 0..arg_len {
             let si = runtime.value.as_idx(vm.arg_stack[arg_base + i])
-            let sl = vm.strings[si].bytes.view_of()
+            let sl = vm.str_bytes_view(si)
             let n = sl.len()
             if n > 0 {
                 std.Vec.copy_from_slice(mut buf, pos, sl, 0, n)
@@ -930,11 +1204,13 @@ pub fn Vm.alloc_str_concat_args(mut vm: Vm, arg_base: u64, arg_len: u64, total: 
     if reused {
         let i = idx.to_u64()
         vm.strings[i].bytes = buf
+        vm.strings[i].arena_off = runtime.pool.ARENA_NONE
+        vm.strings[i].arena_len = 0u32
         vm.strings[i].multibyte = multibyte
         vm.strings[i].alive = true
         vm.strings[i].has_props = false
     } else {
-        vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true, has_props: false })
+        vm.strings.push(runtime.pool.RawStr { bytes: buf, arena_off: runtime.pool.ARENA_NONE, arena_len: 0u32, multibyte: multibyte, alive: true, has_props: false })
     }
     vm.live_total += 1
     vm.alloc_total += 1
@@ -943,7 +1219,7 @@ pub fn Vm.alloc_str_concat_args(mut vm: Vm, arg_base: u64, arg_len: u64, total: 
     .Ok(runtime.value.mk_str(idx))
 }
 
-/// Zero-malloc recycled substring slice copy directly from `vm.strings[src_idx].bytes[bf..bt]`.
+/// Zero-malloc recycled substring slice copy directly from `vm.str_bytes_view(src_idx)[bf..bt]`.
 pub fn Vm.alloc_str_substr(mut vm: Vm, src_idx: u64, bf: u64, bt: u64, multibyte: bool) -> Result<u64, runtime.pool.HeapError> {
     let fast_bump = vm.alloc_budget == 0 && vm.cons_bump_rem > 1
     let fast_free = !fast_bump && vm.alloc_budget == 0 && vm.cons_free_rem > 0 && vm.live_total + vm.cons_free_rem_start + 1 < vm.capacity
@@ -972,7 +1248,7 @@ pub fn Vm.alloc_str_substr(mut vm: Vm, src_idx: u64, bf: u64, bt: u64, multibyte
     if total == 0 {
         buf.clear()
     } else if buf.is_empty() && total <= 32 {
-        let src_bs = vm.strings[src_idx].bytes.view_of()
+        let src_bs = vm.str_bytes_view(src_idx)
         for j in 0..total {
             buf.push(src_bs[bf + j])
         }
@@ -982,16 +1258,18 @@ pub fn Vm.alloc_str_substr(mut vm: Vm, src_idx: u64, bf: u64, bt: u64, multibyte
         } else if buf.len() > total {
             buf.truncate(total)
         }
-        std.Vec.copy_from_slice(mut buf, 0, vm.strings[src_idx].bytes.view_of(), bf, total)
+        std.Vec.copy_from_slice(mut buf, 0, vm.str_bytes_view(src_idx), bf, total)
     }
     if reused {
         let i = idx.to_u64()
         vm.strings[i].bytes = buf
+        vm.strings[i].arena_off = runtime.pool.ARENA_NONE
+        vm.strings[i].arena_len = 0u32
         vm.strings[i].multibyte = multibyte
         vm.strings[i].alive = true
         vm.strings[i].has_props = false
     } else {
-        vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true, has_props: false })
+        vm.strings.push(runtime.pool.RawStr { bytes: buf, arena_off: runtime.pool.ARENA_NONE, arena_len: 0u32, multibyte: multibyte, alive: true, has_props: false })
     }
     vm.live_total += 1
     vm.alloc_total += 1
@@ -1033,7 +1311,7 @@ pub fn Vm.alloc_str_concat(mut vm: Vm, parts: [u64], total_bytes: u64, multibyte
             let sv = parts[k]
             if sv != runtime.value.V_NIL {
                 let si = runtime.value.as_idx(sv)
-                let sbs = vm.strings[si].bytes.view_of()
+                let sbs = vm.str_bytes_view(si)
                 for j in 0..sbs.len() {
                     buf.push(sbs[j])
                 }
@@ -1050,9 +1328,9 @@ pub fn Vm.alloc_str_concat(mut vm: Vm, parts: [u64], total_bytes: u64, multibyte
             let sv = parts[k]
             if sv != runtime.value.V_NIL {
                 let si = runtime.value.as_idx(sv)
-                let slen = vm.strings[si].bytes.len()
+                let slen = vm.str_byte_len(si)
                 if slen > 0 {
-                    std.Vec.copy_from_slice(mut buf, off, vm.strings[si].bytes.view_of(), 0, slen)
+                    std.Vec.copy_from_slice(mut buf, off, vm.str_bytes_view(si), 0, slen)
                     off += slen
                 }
             }
@@ -1061,11 +1339,13 @@ pub fn Vm.alloc_str_concat(mut vm: Vm, parts: [u64], total_bytes: u64, multibyte
     if reused {
         let i = idx.to_u64()
         vm.strings[i].bytes = buf
+        vm.strings[i].arena_off = runtime.pool.ARENA_NONE
+        vm.strings[i].arena_len = 0u32
         vm.strings[i].multibyte = multibyte
         vm.strings[i].alive = true
         vm.strings[i].has_props = false
     } else {
-        vm.strings.push(runtime.pool.RawStr { bytes: buf, multibyte: multibyte, alive: true, has_props: false })
+        vm.strings.push(runtime.pool.RawStr { bytes: buf, arena_off: runtime.pool.ARENA_NONE, arena_len: 0u32, multibyte: multibyte, alive: true, has_props: false })
     }
     vm.live_total += 1
     vm.alloc_total += 1
@@ -1108,11 +1388,13 @@ pub fn Vm.alloc_bytes(mut vm: Vm, raw: [u8], multibyte: bool) -> Result<u64, run
             std.Vec.copy_from_slice(mut buf, 0, raw, 0, total)
         }
         vm.strings[i].bytes = move buf
+        vm.strings[i].arena_off = runtime.pool.ARENA_NONE
+        vm.strings[i].arena_len = 0u32
         vm.strings[i].multibyte = multibyte
         vm.strings[i].alive = true
         vm.strings[i].has_props = false
     } else {
-        vm.strings.push(runtime.pool.RawStr { bytes: raw.to_vec(), multibyte: multibyte, alive: true, has_props: false })
+        vm.strings.push(runtime.pool.RawStr { bytes: raw.to_vec(), arena_off: runtime.pool.ARENA_NONE, arena_len: 0u32, multibyte: multibyte, alive: true, has_props: false })
     }
     vm.live_total += 1
     vm.alloc_total += 1
@@ -1147,7 +1429,7 @@ pub fn Vm.alloc_str_concat_slice(mut vm: Vm, vals: [u64], total: u64, multibyte:
             let iv = vals[i]
             if iv == runtime.value.V_NIL { continue }
             let si = runtime.value.as_idx(iv)
-            let sl = vm.strings[si].bytes.view_of()
+            let sl = vm.str_bytes_view(si)
             let n = sl.len()
             if n > 0 {
                 std.Vec.copy_from_slice(mut buf, pos, sl, 0, n)
@@ -1158,11 +1440,13 @@ pub fn Vm.alloc_str_concat_slice(mut vm: Vm, vals: [u64], total: u64, multibyte:
     if reused {
         let i = idx.to_u64()
         vm.strings[i].bytes = move buf
+        vm.strings[i].arena_off = runtime.pool.ARENA_NONE
+        vm.strings[i].arena_len = 0u32
         vm.strings[i].multibyte = multibyte
         vm.strings[i].alive = true
         vm.strings[i].has_props = false
     } else {
-        vm.strings.push(runtime.pool.RawStr { bytes: move buf, multibyte: multibyte, alive: true, has_props: false })
+        vm.strings.push(runtime.pool.RawStr { bytes: move buf, arena_off: runtime.pool.ARENA_NONE, arena_len: 0u32, multibyte: multibyte, alive: true, has_props: false })
     }
     vm.live_total += 1
     vm.alloc_total += 1
@@ -1179,7 +1463,7 @@ pub fn Vm.str_bytes(vm: Vm, v: u64) -> Result<Vec<u8>, runtime.pool.HeapError> {
     if i >= vm.strings.len() || !vm.strings[i].alive {
         return .Err(.InvalidArgument { what: "dead-string" })
     }
-    .Ok(vm.strings[i].bytes.clone())
+    .Ok(vm.str_bytes_clone(i))
 }
 
 @inline(always)
@@ -1286,8 +1570,9 @@ pub fn Vm.alloc_char_table_slab(mut vm: Vm, move ct: runtime.tables.CharTableDat
         .Ok(v) => .Ok(v),
         .Err(e) => {
             let ci = cid.to_u64()
-            vm.char_tables[ci].blocks.clear()
-            vm.char_tables[ci].leaves.clear()
+            vm.char_tables[ci].block_vals.clear()
+            vm.char_tables[ci].block_sub.clear()
+            vm.char_tables[ci].leaf_vals.clear()
             vm.char_tables[ci].extras.clear()
             for s in 0..vm.char_tables[ci].super_sub.len() {
                 vm.char_tables[ci].super_sub[s] = runtime.tables.SUB_NONE
@@ -1325,6 +1610,11 @@ pub fn Vm.vec_get(vm: Vm, v: u64, idx: u64) -> Result<u64, runtime.pool.HeapErro
             if idx >= elems.len() { return .Err(.IndexOutOfBounds { index: idx, len: elems.len() }) }
             .Ok(elems[idx])
         },
+        .VectorArena { off, len } => {
+            let l = len.to_u64()
+            if idx >= l { return .Err(.IndexOutOfBounds { index: idx, len: l }) }
+            .Ok(vm.dump_vl_arena[off.to_u64() + idx])
+        },
         _ => .Err(.TypeMismatch { expected: "vectorp", got: "non-vector" }),
     }
 }
@@ -1335,6 +1625,7 @@ pub fn Vm.vec_set(mut vm: Vm, v: u64, idx: u64, val: u64) -> Result<(), runtime.
     }
     let i = runtime.value.as_idx(v)
     if i >= vm.veclikes.len() { return .Err(.InvalidArgument { what: "dead-vector" }) }
+    vm.vl_ensure_owned(i)
     let old = std.Vec.replace(mut vm.veclikes, i, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
     match move old {
         .Vector(elems) => {
@@ -1721,7 +2012,7 @@ priv fn push_char_table_pairs(vm: Vm, ca: u64, cb: u64, mut sa: Vec<u64>, mut sb
         let xb = vm.char_tables[cb].extras[j]
         if xa != xb { sa.push(xa); sb.push(xb) }
     }
-    for s in 0..64 {
+    for s in 0..64u64 {
         let sba = vm.char_tables[ca].super_sub[s]
         let sbb = vm.char_tables[cb].super_sub[s]
         if sba == runtime.tables.SUB_NONE && sbb == runtime.tables.SUB_NONE {
@@ -1729,67 +2020,67 @@ priv fn push_char_table_pairs(vm: Vm, ca: u64, cb: u64, mut sa: Vec<u64>, mut sb
             let vb = vm.char_tables[cb].super_vals[s]
             if va != vb { sa.push(va); sb.push(vb) }
         } else if sba != runtime.tables.SUB_NONE && sbb != runtime.tables.SUB_NONE {
-            let ba = sba.to_u64()
-            let bb = sbb.to_u64()
-            for bi in 0..256 {
-                let lfa = vm.char_tables[ca].blocks[ba].sub[bi]
-                let lfb = vm.char_tables[cb].blocks[bb].sub[bi]
+            let ba = sba.to_u64() << 8
+            let bb = sbb.to_u64() << 8
+            for bi in 0..256u64 {
+                let lfa = vm.char_tables[ca].block_sub[ba + bi]
+                let lfb = vm.char_tables[cb].block_sub[bb + bi]
                 if lfa == runtime.tables.SUB_NONE && lfb == runtime.tables.SUB_NONE {
-                    let va = vm.char_tables[ca].blocks[ba].vals[bi]
-                    let vb = vm.char_tables[cb].blocks[bb].vals[bi]
+                    let va = vm.char_tables[ca].block_vals[ba + bi]
+                    let vb = vm.char_tables[cb].block_vals[bb + bi]
                     if va != vb { sa.push(va); sb.push(vb) }
                 } else if lfa != runtime.tables.SUB_NONE && lfb != runtime.tables.SUB_NONE {
-                    let la = lfa.to_u64()
-                    let lb = lfb.to_u64()
-                    for ci in 0..256 {
-                        let va = vm.char_tables[ca].leaves[la].vals[ci]
-                        let vb = vm.char_tables[cb].leaves[lb].vals[ci]
+                    let la = lfa.to_u64() << 8
+                    let lb = lfb.to_u64() << 8
+                    for ci in 0..256u64 {
+                        let va = vm.char_tables[ca].leaf_vals[la + ci]
+                        let vb = vm.char_tables[cb].leaf_vals[lb + ci]
                         if va != vb { sa.push(va); sb.push(vb) }
                     }
                 } else if lfa == runtime.tables.SUB_NONE {
-                    let va = vm.char_tables[ca].blocks[ba].vals[bi]
-                    let lb = lfb.to_u64()
-                    for ci in 0..256 {
-                        let vb = vm.char_tables[cb].leaves[lb].vals[ci]
+                    let va = vm.char_tables[ca].block_vals[ba + bi]
+                    let lb = lfb.to_u64() << 8
+                    for ci in 0..256u64 {
+                        let vb = vm.char_tables[cb].leaf_vals[lb + ci]
                         if va != vb { sa.push(va); sb.push(vb) }
                     }
                 } else {
-                    let la = lfa.to_u64()
-                    let vb = vm.char_tables[cb].blocks[bb].vals[bi]
-                    for ci in 0..256 {
-                        let va = vm.char_tables[ca].leaves[la].vals[ci]
+                    let la = lfa.to_u64() << 8
+                    let vb = vm.char_tables[cb].block_vals[bb + bi]
+                    for ci in 0..256u64 {
+                        let va = vm.char_tables[ca].leaf_vals[la + ci]
                         if va != vb { sa.push(va); sb.push(vb) }
                     }
                 }
             }
         } else if sba == runtime.tables.SUB_NONE {
             let va = vm.char_tables[ca].super_vals[s]
-            let bb = sbb.to_u64()
-            for bi in 0..256 {
-                let lfb = vm.char_tables[cb].blocks[bb].sub[bi]
+            let bb = sbb.to_u64() << 8
+            for bi in 0..256u64 {
+                let lfb = vm.char_tables[cb].block_sub[bb + bi]
                 if lfb == runtime.tables.SUB_NONE {
-                    let vb = vm.char_tables[cb].blocks[bb].vals[bi]
+                    let vb = vm.char_tables[cb].block_vals[bb + bi]
                     if va != vb { sa.push(va); sb.push(vb) }
                 } else {
-                    let lb = lfb.to_u64()
-                    for ci in 0..256 {
-                        let vb = vm.char_tables[cb].leaves[lb].vals[ci]
+                    let lb = lfb.to_u64() << 8
+                    for ci in 0..256u64 {
+                        let vb = vm.char_tables[cb].leaf_vals[lb + ci]
                         if va != vb { sa.push(va); sb.push(vb) }
                     }
                 }
             }
         } else {
-            let ba = sba.to_u64()
+            let ba = sba.to_u64() << 8
             let vb = vm.char_tables[cb].super_vals[s]
-            for bi in 0..256 {
-                let lfa = vm.char_tables[ca].blocks[ba].sub[bi]
+            for bi in 0..256u64 {
+                let lfa = vm.char_tables[ca].block_sub[ba + bi]
                 if lfa == runtime.tables.SUB_NONE {
-                    let va = vm.char_tables[ca].blocks[ba].vals[bi]
+                    let va = vm.char_tables[ca].block_vals[ba + bi]
                     if va != vb { sa.push(va); sb.push(vb) }
                 } else {
-                    let la = lfa.to_u64()
-                    for ci in 0..256 {
-                        let va = vm.char_tables[ca].leaves[la].vals[ci]
+                    let la = lfa.to_u64() << 8
+                    for ci in 0..256u64 {
+                        let va = vm.char_tables[ca].leaf_vals[la + ci]
                         if va != vb { sa.push(va); sb.push(vb) }
                     }
                 }
@@ -1802,11 +2093,14 @@ priv fn push_char_table_pairs(vm: Vm, ca: u64, cb: u64, mut sa: Vec<u64>, mut sb
 priv fn veclike_structural_tag(d: runtime.pool.VecLikeData) -> u8 {
     match d {
         .Vector(_) => 1,
+        .VectorArena { .. } => 1,
         .Record(_) => 2,
         .Closure(_) => 3,
+        .ClosureArena { .. } => 3,
         .CharTable(_) => 4,
         .Overlay(_) => 5,
         .BoolVector { .. } => 6,
+        .BoolVectorArena { .. } => 6,
         .Marker(_) => 7,
         _ => 0,
     }
@@ -1824,8 +2118,8 @@ pub fn Vm.equal(vm: Vm, a0: u64, b0: u64) -> bool {
         let ib = runtime.value.as_idx(b0)
         if ia >= vm.strings.len() || ib >= vm.strings.len() { return false }
         if !vm.strings[ia].alive || !vm.strings[ib].alive { return false }
-        let ba = vm.strings[ia].bytes.view_of()
-        let bb = vm.strings[ib].bytes.view_of()
+        let ba = vm.str_bytes_view(ia)
+        let bb = vm.str_bytes_view(ib)
         if !ba.eq(bb) { return false }
         if vm.strings[ia].multibyte != vm.strings[ib].multibyte && !all_ascii(ba) {
             return false
@@ -1858,27 +2152,23 @@ pub fn Vm.equal(vm: Vm, a0: u64, b0: u64) -> bool {
         let tb = veclike_structural_tag(vm.veclikes[ib])
         if ta == 0 || ta != tb { return false }
         if ta == 6 {
-            return match vm.veclikes[ia] {
-                .BoolVector { len: la, bytes: ba } => match vm.veclikes[ib] {
-                    .BoolVector { len: lb, bytes: bb } => {
-                        if la != lb { return false }
-                        let nbytes = (la + 7) / 8
-                        if ba.len() < nbytes || bb.len() < nbytes { return false }
-                        let full = la / 8
-                        for k in 0..full {
-                            if ba[k] != bb[k] { return false }
-                        }
-                        let rem = la % 8
-                        if rem > 0 {
-                            let mask = ((1u64 << rem) - 1u64).to_u8()
-                            if (ba[full] & mask) != (bb[full] & mask) { return false }
-                        }
-                        true
-                    },
-                    _ => false,
-                },
-                _ => false,
+            let la = vm.bv_len(ia)
+            let lb = vm.bv_len(ib)
+            if la != lb { return false }
+            let ba = vm.bv_bytes_view(ia)
+            let bb = vm.bv_bytes_view(ib)
+            let nbytes = (la + 7) / 8
+            if ba.len() < nbytes || bb.len() < nbytes { return false }
+            let full = la / 8
+            for k in 0..full {
+                if ba[k] != bb[k] { return false }
             }
+            let rem = la % 8
+            if rem > 0 {
+                let mask = ((1u64 << rem) - 1u64).to_u8()
+                if (ba[full] & mask) != (bb[full] & mask) { return false }
+            }
+            return true
         }
         if ta == 7 {
             return match vm.veclikes[ia] {
@@ -1907,8 +2197,8 @@ priv fn equal_str_inline(vm: Vm, a: u64, b: u64) -> bool {
     let ib = runtime.value.as_idx(b)
     if ia >= vm.strings.len() || ib >= vm.strings.len() { return false }
     if !vm.strings[ia].alive || !vm.strings[ib].alive { return false }
-    let ba = vm.strings[ia].bytes.view_of()
-    let bb = vm.strings[ib].bytes.view_of()
+    let ba = vm.str_bytes_view(ia)
+    let bb = vm.str_bytes_view(ib)
     if !ba.eq(bb) { return false }
     if vm.strings[ia].multibyte != vm.strings[ib].multibyte && !all_ascii(ba) {
         return false
@@ -2021,8 +2311,8 @@ priv fn Vm.equal_containers(vm: Vm, a0: u64, b0: u64) -> bool {
             let ib = runtime.value.as_idx(b)
             if ia >= vm.strings.len() || ib >= vm.strings.len() { return false }
             if !vm.strings[ia].alive || !vm.strings[ib].alive { return false }
-            let ba = vm.strings[ia].bytes.view_of()
-            let bb = vm.strings[ib].bytes.view_of()
+            let ba = vm.str_bytes_view(ia)
+            let bb = vm.str_bytes_view(ib)
             if !ba.eq(bb) { return false }
             if vm.strings[ia].multibyte != vm.strings[ib].multibyte && !all_ascii(ba) {
                 return false
@@ -2031,49 +2321,43 @@ priv fn Vm.equal_containers(vm: Vm, a0: u64, b0: u64) -> bool {
             let ia = runtime.value.as_idx(a)
             let ib = runtime.value.as_idx(b)
             if ia >= vm.veclikes.len() || ib >= vm.veclikes.len() { return false }
+            let ta = veclike_structural_tag(vm.veclikes[ia])
+            let tb = veclike_structural_tag(vm.veclikes[ib])
+            if ta == 0 || ta != tb { return false }
+            if ta == 1 || ta == 2 || ta == 3 {
+                let ea = vm.vl_slice(ia)
+                let eb = vm.vl_slice(ib)
+                let n = ea.len()
+                if n != eb.len() { return false }
+                if work_steps >= 32 && !seen.insert((a, b)) { continue }
+                work_steps += 1
+                for k in 0..n {
+                    let j = n - 1 - k
+                    sa.push(ea[j])
+                    sb.push(eb[j])
+                }
+                continue
+            }
+            if ta == 6 {
+                let la = vm.bv_len(ia)
+                let lb = vm.bv_len(ib)
+                if la != lb { return false }
+                let ba = vm.bv_bytes_view(ia)
+                let bb = vm.bv_bytes_view(ib)
+                let nbytes = (la + 7) / 8
+                if ba.len() < nbytes || bb.len() < nbytes { return false }
+                let full = la / 8
+                for k in 0..full {
+                    if ba[k] != bb[k] { return false }
+                }
+                let rem = la % 8
+                if rem > 0 {
+                    let mask = ((1u64 << rem) - 1u64).to_u8()
+                    if (ba[full] & mask) != (bb[full] & mask) { return false }
+                }
+                continue
+            }
             match vm.veclikes[ia] {
-                .Vector(ea) => match vm.veclikes[ib] {
-                    .Vector(eb) => {
-                        let n = ea.len()
-                        if n != eb.len() { return false }
-                        if work_steps >= 32 && !seen.insert((a, b)) { continue }
-                        work_steps += 1
-                        for k in 0..n {
-                            let j = n - 1 - k
-                            sa.push(ea[j])
-                            sb.push(eb[j])
-                        }
-                    },
-                    _ => return false,
-                },
-                .Record(ea) => match vm.veclikes[ib] {
-                    .Record(eb) => {
-                        let n = ea.len()
-                        if n != eb.len() { return false }
-                        if work_steps >= 32 && !seen.insert((a, b)) { continue }
-                        work_steps += 1
-                        for k in 0..n {
-                            let j = n - 1 - k
-                            sa.push(ea[j])
-                            sb.push(eb[j])
-                        }
-                    },
-                    _ => return false,
-                },
-                .Closure(ea) => match vm.veclikes[ib] {
-                    .Closure(eb) => {
-                        let n = ea.len()
-                        if n != eb.len() { return false }
-                        if work_steps >= 32 && !seen.insert((a, b)) { continue }
-                        work_steps += 1
-                        for k in 0..n {
-                            let j = n - 1 - k
-                            sa.push(ea[j])
-                            sb.push(eb[j])
-                        }
-                    },
-                    _ => return false,
-                },
                 .CharTable(cid_a) => match vm.veclikes[ib] {
                     .CharTable(cid_b) => {
                         let ca = cid_a.to_u64()
@@ -2083,23 +2367,6 @@ priv fn Vm.equal_containers(vm: Vm, a0: u64, b0: u64) -> bool {
                         if work_steps >= 32 && !seen.insert((a, b)) { continue }
                         work_steps += 1
                         push_char_table_pairs(vm, ca, cb, mut sa, mut sb)
-                    },
-                    _ => return false,
-                },
-                .BoolVector { len: la, bytes: ba } => match vm.veclikes[ib] {
-                    .BoolVector { len: lb, bytes: bb } => {
-                        if la != lb { return false }
-                        let nbytes = (la + 7) / 8
-                        if ba.len() < nbytes || bb.len() < nbytes { return false }
-                        let full = la / 8
-                        for k in 0..full {
-                            if ba[k] != bb[k] { return false }
-                        }
-                        let rem = la % 8
-                        if rem > 0 {
-                            let mask = ((1u64 << rem) - 1u64).to_u8()
-                            if (ba[full] & mask) != (bb[full] & mask) { return false }
-                        }
                     },
                     _ => return false,
                 },
@@ -2258,11 +2525,21 @@ priv fn drain_mark_worklist(mut vm: Vm) {
                 .Vector(elems) => {
                     for j in 0..elems.len() { let _ = mark_push(mut vm, elems[j]) }
                 },
+                .VectorArena { off, len } => {
+                    let o = off.to_u64()
+                    let l = len.to_u64()
+                    for j in 0..l { let _ = mark_push(mut vm, vm.dump_vl_arena[o + j]) }
+                },
                 .Record(elems) => {
                     for j in 0..elems.len() { let _ = mark_push(mut vm, elems[j]) }
                 },
                 .Closure(elems) => {
                     for j in 0..elems.len() { let _ = mark_push(mut vm, elems[j]) }
+                },
+                .ClosureArena { off, len } => {
+                    let o = off.to_u64()
+                    let l = len.to_u64()
+                    for j in 0..l { let _ = mark_push(mut vm, vm.dump_vl_arena[o + j]) }
                 },
                 .Finalizer { payload, .. } => {
                     let _ = mark_push(mut vm, payload)
@@ -2293,20 +2570,20 @@ priv fn drain_mark_worklist(mut vm: Vm) {
                     let nex = vm.char_tables[ci].extras.len()
                     for j in 0..nex { let _ = mark_push(mut vm, vm.char_tables[ci].extras[j]) }
                     // Traverse ONLY reachable superblock -> block -> leaf entries (never mark orphaned blocks/leaves!)
-                    for s in 0..64 {
+                    for s in 0..64u64 {
                         let sb = vm.char_tables[ci].super_sub[s]
                         if sb == runtime.tables.SUB_NONE {
                             let _ = mark_push(mut vm, vm.char_tables[ci].super_vals[s])
                         } else {
-                            let bi_slab = sb.to_u64()
-                            for bi in 0..256 {
-                                let lf = vm.char_tables[ci].blocks[bi_slab].sub[bi]
+                            let bi_base = sb.to_u64() << 8
+                            for bi in 0..256u64 {
+                                let lf = vm.char_tables[ci].block_sub[bi_base + bi]
                                 if lf == runtime.tables.SUB_NONE {
-                                    let _ = mark_push(mut vm, vm.char_tables[ci].blocks[bi_slab].vals[bi])
+                                    let _ = mark_push(mut vm, vm.char_tables[ci].block_vals[bi_base + bi])
                                 } else {
-                                    let li_slab = lf.to_u64()
-                                    for ci_off in 0..256 {
-                                        let _ = mark_push(mut vm, vm.char_tables[ci].leaves[li_slab].vals[ci_off])
+                                    let li_base = lf.to_u64() << 8
+                                    for ci_off in 0..256u64 {
+                                        let _ = mark_push(mut vm, vm.char_tables[ci].leaf_vals[li_base + ci_off])
                                     }
                                 }
                             }
@@ -2607,6 +2884,8 @@ pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
                 live_strings += 1
             } else {
                 vm.strings[i].alive = false
+                vm.strings[i].arena_off = runtime.pool.ARENA_NONE
+                vm.strings[i].arena_len = 0u32
                 if vm.strings[i].bytes.len() <= 64 {
                     vm.strings[i].bytes.clear()
                 } else {
@@ -2643,8 +2922,9 @@ pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
                     },
                     .CharTable(cid) => {
                         let ci = cid.to_u64()
-                        vm.char_tables[ci].blocks = Vec.new()
-                        vm.char_tables[ci].leaves = Vec.new()
+                        vm.char_tables[ci].block_vals = Vec.new()
+                        vm.char_tables[ci].block_sub = Vec.new()
+                        vm.char_tables[ci].leaf_vals = Vec.new()
                         vm.char_tables[ci].extras = Vec.new()
                         vm.char_tables[ci].ascii = Vec.new()
                         vm.char_tables[ci].super_vals = Vec.new()
@@ -2779,6 +3059,11 @@ pub fn Vm.compact_cons(mut vm: Vm) {
         vm.veclikes[i] = move updated
     }
 
+    // 3b. Rewrite flat VecLike arena elements in place
+    for j in 0..vm.dump_vl_arena.len() {
+        vm.dump_vl_arena[j] = remap_cons_val(vm.dump_vl_arena[j], remap_ro)
+    }
+
     // 4. Rewrite hash table keys/vals for ALL occupied slots (ctrl[j] >= 2: 2..=129!)
     //    Record table indices with Cons keys; rehash happens AFTER installing compacted `vm.cons`!
     let rehash_ids: Vec<u64> = Vec.new()
@@ -2812,15 +3097,11 @@ pub fn Vm.compact_cons(mut vm: Vm) {
         for j in 0..vm.char_tables[i].super_vals.len() {
             vm.char_tables[i].super_vals[j] = remap_cons_val(vm.char_tables[i].super_vals[j], remap_ro)
         }
-        for b in 0..vm.char_tables[i].blocks.len() {
-            for j in 0..vm.char_tables[i].blocks[b].vals.len() {
-                vm.char_tables[i].blocks[b].vals[j] = remap_cons_val(vm.char_tables[i].blocks[b].vals[j], remap_ro)
-            }
+        for j in 0..vm.char_tables[i].block_vals.len() {
+            vm.char_tables[i].block_vals[j] = remap_cons_val(vm.char_tables[i].block_vals[j], remap_ro)
         }
-        for l in 0..vm.char_tables[i].leaves.len() {
-            for j in 0..vm.char_tables[i].leaves[l].vals.len() {
-                vm.char_tables[i].leaves[l].vals[j] = remap_cons_val(vm.char_tables[i].leaves[l].vals[j], remap_ro)
-            }
+        for j in 0..vm.char_tables[i].leaf_vals.len() {
+            vm.char_tables[i].leaf_vals[j] = remap_cons_val(vm.char_tables[i].leaf_vals[j], remap_ro)
         }
     }
 
@@ -2833,6 +3114,8 @@ pub fn Vm.compact_cons(mut vm: Vm) {
     let btop = if vm.bc_stack_top < vm.bc_stack.len() { vm.bc_stack_top } else { vm.bc_stack.len() }
     for i in 0..btop { vm.bc_stack[i] = remap_cons_val(vm.bc_stack[i], remap_ro) }
     for i in 0..vm.handlers.len() { vm.handlers[i].tag_or_clauses = remap_cons_val(vm.handlers[i].tag_or_clauses, remap_ro) }
+    for i in 0..vm.bt_frames.len() { vm.bt_frames[i].fun = remap_cons_val(vm.bt_frames[i].fun, remap_ro) }
+    for i in 0..vm.bt_args.len() { vm.bt_args[i] = remap_cons_val(vm.bt_args[i], remap_ro) }
     for i in 0..vm.finalizer_log.len() { vm.finalizer_log[i] = remap_cons_val(vm.finalizer_log[i], remap_ro) }
     vm.pure_str_table = remap_cons_val(vm.pure_str_table, remap_ro)
     if !vm.str_props.is_empty() {
@@ -2912,4 +3195,328 @@ pub fn Vm.compact_cons(mut vm: Vm) {
             }
         }
     }
+}
+
+@inline(always)
+priv fn remap_tagged_val_gc(v: u64, tag: u64, remap: [u32]) -> u64 {
+    if (v & 7) == tag {
+        let old = runtime.value.as_idx(v)
+        if old < remap.len() {
+            let nw = remap[old]
+            if nw != 0xFFFFFFFFu32 {
+                if tag == runtime.value.TAG_STR {
+                    return runtime.value.mk_str(nw)
+                } else if tag == runtime.value.TAG_FLOAT {
+                    return runtime.value.mk_float(nw)
+                } else {
+                    return runtime.value.mk_veclike(nw)
+                }
+            }
+        }
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn rewrite_all_tagged_refs(mut vm: Vm, tag: u64, remap_ro: [u32]) -> Vec<u64> {
+    // 1. Cons
+    for i in 0..vm.cons.len() {
+        let c = vm.cons[i]
+        vm.cons[i] = runtime.pool.Cons {
+            car: remap_tagged_val_gc(c.car, tag, remap_ro),
+            cdr: remap_tagged_val_gc(c.cdr, tag, remap_ro),
+        }
+    }
+    // 2. Symbols
+    for i in 0..vm.syms.len() {
+        vm.syms[i].val = remap_tagged_val_gc(vm.syms[i].val, tag, remap_ro)
+        vm.syms[i].func = remap_tagged_val_gc(vm.syms[i].func, tag, remap_ro)
+        vm.syms[i].plist = remap_tagged_val_gc(vm.syms[i].plist, tag, remap_ro)
+    }
+    // 3. VecLikes + dump_vl_arena
+    for i in 0..vm.veclikes.len() {
+        let vl = std.mem.replace(mut vm.veclikes[i], runtime.pool.VecLikeData.Free)
+        let updated = match move vl {
+            .Vector(elems) => {
+                let v = elems
+                for j in 0..v.len() { v[j] = remap_tagged_val_gc(v[j], tag, remap_ro) }
+                runtime.pool.VecLikeData.Vector(move v)
+            },
+            .Record(elems) => {
+                let v = elems
+                for j in 0..v.len() { v[j] = remap_tagged_val_gc(v[j], tag, remap_ro) }
+                runtime.pool.VecLikeData.Record(move v)
+            },
+            .Closure(elems) => {
+                let v = elems
+                for j in 0..v.len() { v[j] = remap_tagged_val_gc(v[j], tag, remap_ro) }
+                runtime.pool.VecLikeData.Closure(move v)
+            },
+            .Finalizer { payload, fired } => {
+                runtime.pool.VecLikeData.Finalizer {
+                    payload: remap_tagged_val_gc(payload, tag, remap_ro),
+                    fired: fired,
+                }
+            },
+            .SymWithPos { sym, pos } => {
+                runtime.pool.VecLikeData.SymWithPos {
+                    sym: remap_tagged_val_gc(sym, tag, remap_ro),
+                    pos: remap_tagged_val_gc(pos, tag, remap_ro),
+                }
+            },
+            .WeakTable { weakness, entries } => {
+                let v = entries
+                for j in 0..v.len() {
+                    let e = v[j]
+                    v[j] = runtime.pool.WeakEntry {
+                        key: remap_tagged_val_gc(e.key, tag, remap_ro),
+                        val: remap_tagged_val_gc(e.val, tag, remap_ro),
+                    }
+                }
+                runtime.pool.VecLikeData.WeakTable { weakness: weakness, entries: move v }
+            },
+            other => other,
+        }
+        vm.veclikes[i] = move updated
+    }
+    for j in 0..vm.dump_vl_arena.len() {
+        vm.dump_vl_arena[j] = remap_tagged_val_gc(vm.dump_vl_arena[j], tag, remap_ro)
+    }
+    // 4. Hash tables (record tables whose key hashes depend on the moved tag)
+    let rehash_ids: Vec<u64> = Vec.new()
+    for i in 0..vm.hash_tables.len() {
+        let cap = vm.hash_tables[i].ctrl.len()
+        let kind = vm.hash_tables[i].test_kind
+        let needs_rehash = false
+        for j in 0..cap {
+            if vm.hash_tables[i].ctrl[j] >= 2u8 {
+                let ok = vm.hash_tables[i].keys[j]
+                if (ok & 7) == tag {
+                    if tag == runtime.value.TAG_STR && (kind == .Eq || kind == .Eql) {
+                        needs_rehash = true
+                    } else if tag == runtime.value.TAG_FLOAT && kind == .Eq {
+                        needs_rehash = true
+                    } else if tag == runtime.value.TAG_VECLIKE {
+                        needs_rehash = true
+                    }
+                } else if tag == runtime.value.TAG_VECLIKE && kind == .Equal && runtime.value.is_cons(ok) {
+                    needs_rehash = true
+                }
+                vm.hash_tables[i].keys[j] = remap_tagged_val_gc(ok, tag, remap_ro)
+                vm.hash_tables[i].vals[j] = remap_tagged_val_gc(vm.hash_tables[i].vals[j], tag, remap_ro)
+            }
+        }
+        if needs_rehash && cap > 0 {
+            rehash_ids.push(i)
+        }
+    }
+    // 5. Char tables
+    for i in 0..vm.char_tables.len() {
+        vm.char_tables[i].purpose = remap_tagged_val_gc(vm.char_tables[i].purpose, tag, remap_ro)
+        vm.char_tables[i].defalt = remap_tagged_val_gc(vm.char_tables[i].defalt, tag, remap_ro)
+        vm.char_tables[i].parent = remap_tagged_val_gc(vm.char_tables[i].parent, tag, remap_ro)
+        for j in 0..vm.char_tables[i].extras.len() {
+            vm.char_tables[i].extras[j] = remap_tagged_val_gc(vm.char_tables[i].extras[j], tag, remap_ro)
+        }
+        for j in 0..vm.char_tables[i].ascii.len() {
+            vm.char_tables[i].ascii[j] = remap_tagged_val_gc(vm.char_tables[i].ascii[j], tag, remap_ro)
+        }
+        for j in 0..vm.char_tables[i].super_vals.len() {
+            vm.char_tables[i].super_vals[j] = remap_tagged_val_gc(vm.char_tables[i].super_vals[j], tag, remap_ro)
+        }
+        for j in 0..vm.char_tables[i].block_vals.len() {
+            vm.char_tables[i].block_vals[j] = remap_tagged_val_gc(vm.char_tables[i].block_vals[j], tag, remap_ro)
+        }
+        for j in 0..vm.char_tables[i].leaf_vals.len() {
+            vm.char_tables[i].leaf_vals[j] = remap_tagged_val_gc(vm.char_tables[i].leaf_vals[j], tag, remap_ro)
+        }
+    }
+    // 6. Roots, stacks, finalizer_log, pure_str_table, str_props plists, HostState
+    for i in 0..vm.roots_globals.len() { vm.roots_globals[i] = remap_tagged_val_gc(vm.roots_globals[i], tag, remap_ro) }
+    for i in 0..vm.roots_stack.len() { vm.roots_stack[i] = remap_tagged_val_gc(vm.roots_stack[i], tag, remap_ro) }
+    for i in 0..vm.specpdl.len() { vm.specpdl[i].old_val = remap_tagged_val_gc(vm.specpdl[i].old_val, tag, remap_ro) }
+    for i in 0..vm.lex_stack.len() { vm.lex_stack[i].val = remap_tagged_val_gc(vm.lex_stack[i].val, tag, remap_ro) }
+    for i in 0..vm.arg_stack.len() { vm.arg_stack[i] = remap_tagged_val_gc(vm.arg_stack[i], tag, remap_ro) }
+    let btop = if vm.bc_stack_top < vm.bc_stack.len() { vm.bc_stack_top } else { vm.bc_stack.len() }
+    for i in 0..btop { vm.bc_stack[i] = remap_tagged_val_gc(vm.bc_stack[i], tag, remap_ro) }
+    for i in 0..vm.handlers.len() { vm.handlers[i].tag_or_clauses = remap_tagged_val_gc(vm.handlers[i].tag_or_clauses, tag, remap_ro) }
+    for i in 0..vm.bt_frames.len() { vm.bt_frames[i].fun = remap_tagged_val_gc(vm.bt_frames[i].fun, tag, remap_ro) }
+    for i in 0..vm.bt_args.len() { vm.bt_args[i] = remap_tagged_val_gc(vm.bt_args[i], tag, remap_ro) }
+    for i in 0..vm.finalizer_log.len() { vm.finalizer_log[i] = remap_tagged_val_gc(vm.finalizer_log[i], tag, remap_ro) }
+    vm.pure_str_table = remap_tagged_val_gc(vm.pure_str_table, tag, remap_ro)
+    if !vm.str_props.is_empty() {
+        let spk = vm.str_props.keys_view()
+        let spk_copy: Vec<u32> = Vec.with_capacity(spk.len())
+        for i in 0..spk.len() { spk_copy.push(spk[i]) }
+        let new_sp: Map<u32, Vec<runtime.pool.StrPropRun>> = Map.new()
+        for i in 0..spk_copy.len() {
+            let old_k = spk_copy[i]
+            let new_k: u32 = if tag == runtime.value.TAG_STR {
+                let oku = old_k.to_u64()
+                if oku < remap_ro.len() && remap_ro[oku] != 0xFFFFFFFFu32 { remap_ro[oku] } else { continue }
+            } else {
+                old_k
+            }
+            if vm.str_props.get_view(old_k) is .Some(runs) {
+                let nr: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(runs.len())
+                for j in 0..runs.len() {
+                    let r = runs[j]
+                    nr.push(runtime.pool.StrPropRun {
+                        beg: r.beg,
+                        end: r.end,
+                        plist: remap_tagged_val_gc(r.plist, tag, remap_ro),
+                    })
+                }
+                new_sp.insert(new_k, move nr)
+            }
+        }
+        vm.str_props = move new_sp
+    }
+    core.host.remap_host_tagged(mut vm, tag, remap_ro)
+    rehash_ids
+}
+
+@overflow(wrap)
+priv fn rehash_tables_by_id(mut vm: Vm, rehash_ids: [u64]) {
+    for r in 0..rehash_ids.len() {
+        let hi = rehash_ids[r]
+        let cap = vm.hash_tables[hi].ctrl.len()
+        let pairs_k: Vec<u64> = Vec.with_capacity(vm.hash_tables[hi].count)
+        let pairs_v: Vec<u64> = Vec.with_capacity(vm.hash_tables[hi].count)
+        for j in 0..cap {
+            if vm.hash_tables[hi].ctrl[j] >= 2u8 {
+                pairs_k.push(vm.hash_tables[hi].keys[j])
+                pairs_v.push(vm.hash_tables[hi].vals[j])
+            }
+        }
+        for j in 0..cap {
+            vm.hash_tables[hi].ctrl[j] = runtime.tables.HT_EMPTY
+            vm.hash_tables[hi].keys[j] = runtime.value.V_NIL
+            vm.hash_tables[hi].vals[j] = runtime.value.V_NIL
+        }
+        for j in 0..vm.hash_tables[hi].hashes.len() {
+            vm.hash_tables[hi].hashes[j] = 0
+        }
+        vm.hash_tables[hi].count = 0
+        vm.hash_tables[hi].tombstones = 0
+        let ht_val = runtime.value.V_NIL
+        let found_vl = false
+        for vi in 0..vm.veclikes.len() {
+            if vm.veclikes[vi] is .HashTable(hid) {
+                if hid.to_u64() == hi {
+                    ht_val = runtime.value.mk_veclike(vi.to_u32())
+                    found_vl = true
+                    break
+                }
+            }
+        }
+        if found_vl {
+            for p in 0..pairs_k.len() {
+                let _ = runtime.tables.puthash(mut vm, ht_val, pairs_k[p], pairs_v[p])
+            }
+        }
+    }
+}
+
+/// Pre-dump full-pool compaction: clears ephemeral `HostState` and bytecode caches (persistent host
+/// tables were already packed into `roots_globals` by `core.host.pack_host_state_for_dump`), runs GC +
+/// CharTable optimization, and densely compacts `cons`, `strings`, `floats`, and `veclikes` (zero dead holes!).
+@overflow(wrap)
+pub fn Vm.compact_pools_for_dump(mut vm: Vm) {
+    // `.bdmp` never serializes `vm.host`, `vm.bc_caches`, or `vm.print_unreadable_map`.
+    // Clearing them before GC lets GC reclaim ephemeral host-only garbage and makes full dense
+    // `veclikes` compaction 100% safe with zero stale `TAG_VECLIKE` handles anywhere.
+    vm.host.clear()
+    if vm.bc_active_depth == 0 {
+        vm.bc_caches.clear()
+        vm.pending_aot_bytes.clear()
+        vm.pending_aot_queue.clear()
+    }
+    vm.print_unreadable_map.clear()
+
+    vm.compact_cons()
+
+    // 1. Compact `strings` (drops all dead `!alive` slots & clears `free_strings`)
+    let old_slen = vm.strings.len()
+    if old_slen > 0 && vm.stats.live_strings < old_slen {
+        let sremap: Vec<u32> = Vec.filled(old_slen, 0xFFFFFFFFu32)
+        let new_strings: Vec<runtime.pool.RawStr> = Vec.with_capacity(vm.stats.live_strings)
+        let old_strings = std.mem.take(mut vm.strings)
+        let sremap_mut = sremap.view_of_mut()
+        for i in 0..old_slen {
+            if old_strings[i].alive {
+                sremap_mut[i] = new_strings.len().to_u32()
+                let entry = std.mem.replace(
+                    mut old_strings[i],
+                    runtime.pool.RawStr {
+                        bytes: Vec.new(),
+                        arena_off: runtime.pool.ARENA_NONE,
+                        arena_len: 0u32,
+                        multibyte: false,
+                        alive: false,
+                        has_props: false,
+                    },
+                )
+                new_strings.push(move entry)
+            }
+        }
+        vm.strings = move new_strings
+        vm.free_strings.clear()
+        vm.stats.live_strings = vm.strings.len()
+        vm.bc_watched_str.reset(vm.strings.len())
+        let rehash_s = rewrite_all_tagged_refs(mut vm, runtime.value.TAG_STR, sremap.view_of())
+        vm.gc_epoch += 1
+        vm.mut_epoch += 1
+        rehash_tables_by_id(mut vm, rehash_s.view_of())
+    }
+
+    // 2. Compact `floats` (drops all dead `!float_alive` slots & clears `free_floats`)
+    let old_flen = vm.floats.len()
+    if old_flen > 0 && vm.stats.live_floats < old_flen {
+        let fremap: Vec<u32> = Vec.filled(old_flen, 0xFFFFFFFFu32)
+        let new_floats: Vec<f64> = Vec.with_capacity(vm.stats.live_floats)
+        let new_falive: Vec<bool> = Vec.with_capacity(vm.stats.live_floats)
+        let fremap_mut = fremap.view_of_mut()
+        for i in 0..old_flen {
+            if vm.float_alive[i] {
+                fremap_mut[i] = new_floats.len().to_u32()
+                new_floats.push(vm.floats[i])
+                new_falive.push(true)
+            }
+        }
+        vm.floats = move new_floats
+        vm.float_alive = move new_falive
+        vm.free_floats.clear()
+        vm.stats.live_floats = vm.floats.len()
+        let rehash_f = rewrite_all_tagged_refs(mut vm, runtime.value.TAG_FLOAT, fremap.view_of())
+        vm.gc_epoch += 1
+        rehash_tables_by_id(mut vm, rehash_f.view_of())
+    }
+
+    // 3. Compact `veclikes` densely (drops all interior & trailing `.Free` holes & clears `free_veclikes`)
+    let old_vlen = vm.veclikes.len()
+    if old_vlen > 0 && vm.stats.live_veclikes < old_vlen {
+        let vl_remap: Vec<u32> = Vec.filled(old_vlen, 0xFFFFFFFFu32)
+        let new_veclikes: Vec<runtime.pool.VecLikeData> = Vec.with_capacity(vm.stats.live_veclikes)
+        let old_veclikes = std.mem.take(mut vm.veclikes)
+        let vl_remap_mut = vl_remap.view_of_mut()
+        for i in 0..old_vlen {
+            if runtime.pool.veclike_kind(old_veclikes[i]) != .Free {
+                vl_remap_mut[i] = new_veclikes.len().to_u32()
+                let entry = std.mem.replace(mut old_veclikes[i], runtime.pool.VecLikeData.Free)
+                new_veclikes.push(move entry)
+            }
+        }
+        vm.veclikes = move new_veclikes
+        vm.free_veclikes.clear()
+        vm.stats.live_veclikes = vm.veclikes.len()
+        vm.bc_watched_vl.reset(vm.veclikes.len())
+        let rehash_v = rewrite_all_tagged_refs(mut vm, runtime.value.TAG_VECLIKE, vl_remap.view_of())
+        vm.gc_epoch += 1
+        vm.mut_epoch += 1
+        rehash_tables_by_id(mut vm, rehash_v.view_of())
+    }
+
+    vm.live_total = vm.stats.live_cons + vm.stats.live_floats + vm.stats.live_strings + vm.stats.live_veclikes
+    recompute_cons_bump(mut vm)
 }
