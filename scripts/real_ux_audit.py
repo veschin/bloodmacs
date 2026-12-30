@@ -108,9 +108,21 @@ def check_3_doom_nw_vertico_and_evil_ex(bm):
     return (ex_ok and srch_ok and vertico_ok), detail
 
 
+def _isolated_gui_cmd_env(cmd, env):
+    """Run automated GUI audits inside headless Xvfb by default so they never pop windows
+    or steal desktop focus on the owner's live Wayland/X11 session. Set BLOODMACS_LIVE_DISPLAY=1
+    only if intentionally testing on the live desktop."""
+    out_env = env.copy()
+    if out_env.get("BLOODMACS_LIVE_DISPLAY") != "1" and shutil.which("xvfb-run"):
+        out_env.pop("WAYLAND_DISPLAY", None)
+        out_env["GDK_BACKEND"] = "x11"
+        return ["xvfb-run", "-a"] + list(cmd), out_env
+    return list(cmd), out_env
+
+
 def check_4_gui_zero_stdout_leak(bm):
     """GUI mode minibuffer MUST write 0 bytes to stdout (Alacritty leak check)."""
-    if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
+    if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY") and not shutil.which("xvfb-run"):
         return True, "SKIP (headless)"
     env = os.environ.copy()
     env["BLOODMACS_GUI_EVAL"] = (
@@ -118,7 +130,8 @@ def check_4_gui_zero_stdout_leak(bm):
         '(read-from-minibuffer "Prompt: ") (kill-emacs 0))'
     )
     env["BLOODMACS_GUI_AUTOCLOSE_MS"] = "3000"
-    p = subprocess.run([bm, "-Q"], env=env, capture_output=True, timeout=20)
+    cmd, run_env = _isolated_gui_cmd_env([bm, "-Q"], env)
+    p = subprocess.run(cmd, env=run_env, capture_output=True, timeout=20)
     nbytes = len(p.stdout)
     ok = (p.returncode == 0) and (nbytes == 0)
     return ok, f"rc={p.returncode}, stdout_bytes={nbytes}, sample={p.stdout[:60]!r}"
@@ -127,7 +140,7 @@ def check_4_gui_zero_stdout_leak(bm):
 def check_5_gui_doom_startup_and_settings(bm):
     """GUI Doom startup MUST set window-system=pgtk BEFORE init.el, run command-line-1/doom-finalize,
     enable font-lock & vertico & corfu, and honor doom-font (Agave 14) + real Fontconfig families."""
-    if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
+    if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY") and not shutil.which("xvfb-run"):
         return True, "SKIP (headless)"
     out_file = tempfile.mktemp(prefix="bm_ux_gui_", suffix=".txt")
     try:
@@ -154,7 +167,8 @@ def check_5_gui_doom_startup_and_settings(bm):
             f'(kill-emacs 0))'
         )
         env["BLOODMACS_GUI_AUTOCLOSE_MS"] = "6000"
-        p = subprocess.run([bm], env=env, capture_output=True, text=True, timeout=30)
+        cmd, run_env = _isolated_gui_cmd_env([bm], env)
+        p = subprocess.run(cmd, env=run_env, capture_output=True, text=True, timeout=30)
         raw = open(out_file).read().strip() if os.path.exists(out_file) else f"MISSING rc={p.returncode}"
         checks = [
             "ws=pgtk" in raw,

@@ -133,5 +133,6 @@ No wave advances until its blocking `WAVE-EXIT` passes the **5-axis non-compensa
     ulimit -s 8192 && BLOOD_JOBS=4 BLOOD_THREADS=4 BLOOD_CPU=native nice -n 19 blood build cli.main --opt 3 --lto thin -o artifacts/tools/bloodmacs
     ```
 - **Subagent Authors:** NEVER run `blood build/check/test` in parallel authoring subagents. Only the coordinator builds/tests sequentially.
+- **Desktop Focus Discipline (STRICT — NEVER steal owner focus):** NEVER launch automated GUI Bloodmacs/Emacs tests against the owner's live desktop (`WAYLAND_DISPLAY` / `DISPLAY`). ALWAYS isolate automated GUI checks inside headless Xvfb (`env -u WAYLAND_DISPLAY GDK_BACKEND=x11 xvfb-run -a ...`). `scripts/real_ux_audit.py` enforces this automatically by default.
 - **Git Identity & Hygiene:** `Oleg Veschin <veschindev@gmail.com>`. Track new files immediately (`git add -N`/`git add`), merge `--no-ff` into `main` after closed gates, push `origin`.
 - **Project Skills:** Read `.agents/skills/bloodmacs-integrity/SKILL.md`, `.agents/skills/emacs-parity/SKILL.md`, `.agents/skills/bloodmacs-bench/SKILL.md`, `.agents/skills/bloodmacs-debug/SKILL.md`, and `.agents/skills/bloodmacs-profile/SKILL.md` before authoring, debugging, profiling, or reviewing code (plus P4+ design skills `bloodmacs-vector-author` and `bloodmacs-design-contribute` when working on P4+ vectors).
