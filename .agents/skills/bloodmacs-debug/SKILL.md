@@ -13,6 +13,7 @@ HARD GATE: Never assume an interactive feature or TUI fix works from batch unit 
 
 | Script | Purpose | Mutates state? |
 |---|---|---|
+| `/home/veschin/work/bloodmacs/scripts/audit/poc_h4_interactive_tui_diff.py` | Vanilla GNU Emacs 32.0.50 `-Q -nw` side-by-side PTY screen, cursor, menu-bar, mode-line, keystroke (`C-n`), and `first_render_ms` differential audit | No |
 | `/home/veschin/work/bloodmacs/scripts/real_ux_audit.py` | End-to-end UX/GUI/TUI/Font/Startup/Perf regression judge (6 checks: `-Q` & Doom syntax highlighting, `display-line-numbers`, Evil `:`/`/` + Vertico + Corfu, 0-byte GUI stdout leak, GUI Doom startup + real Fontconfig/Pango font, `loaddefs-generate` speed) | No (temp files cleaned up) |
 | `/home/veschin/work/bloodmacs/.agents/skills/bloodmacs-debug/scripts/tui-smoke-suite.py` | Warmed-Emacs differential interactive test suite (9 vanilla + 19 Doom scenarios) | No (temp files in `/tmp/bm_smoke_*` only, cleaned up) |
 | `/home/veschin/work/bloodmacs/.agents/skills/bloodmacs-debug/scripts/capture-tui.py` | Live 120x35 `tmux` screen capture (plain + ANSI SGR + cursor + key steps + `--inspect` VM dump) | No |
