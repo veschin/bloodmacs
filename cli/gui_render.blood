@@ -1,0 +1,425 @@
+namespace cli.gui_loop
+
+// =========================================================================
+// Unified Buffer / Window / Menu-Bar / Scroll Helpers (1:1 core.host_redisplay)
+// =========================================================================
+
+priv fn alist_get_eq(vm: runtime.gc.Vm, alist: u64, key: u64) -> Option<u64> {
+    let cur = alist
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 512 {
+        let entry = vm.car_fast(cur)
+        if runtime.value.is_cons(entry) && vm.car_fast(entry) == key {
+            return .Some(vm.cdr_fast(entry))
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    .None
+}
+
+priv fn vec_slot_or_nil(vm: runtime.gc.Vm, vec_v: u64, idx: u64) -> u64 {
+    if !runtime.value.is_veclike(vec_v) { return runtime.value.V_NIL }
+    let vi = runtime.value.as_idx(vec_v)
+    if vi >= vm.veclikes.len() { return runtime.value.V_NIL }
+    match vm.veclikes[vi] {
+        .Vector(elems) => if idx < elems.len() { elems[idx] } else { runtime.value.V_NIL },
+        .VectorArena { off: _va_off, len: _va_len } => {
+            let elems = vm.dump_vl_arena.view_of()[_va_off.to_u64().._va_off.to_u64() + _va_len.to_u64()]
+            if idx < elems.len() { elems[idx] } else { runtime.value.V_NIL }
+        },
+        _ => runtime.value.V_NIL,
+    }
+}
+
+priv fn window_margins_cols(vm: runtime.gc.Vm, wid: u32) -> (u16, u16) {
+    let table = get_sym_val_or_nil(vm, "internal--tui-win-meta")
+    let key = runtime.value.mk_fix(wid.to_i64())
+    let .Some(wm) = alist_get_eq(vm, table, key) else { return (0u16, 0u16) }
+    let lm_v = vec_slot_or_nil(vm, wm, WM_LEFT_MARGIN)
+    let rm_v = vec_slot_or_nil(vm, wm, WM_RIGHT_MARGIN)
+    let lm: u16 = if runtime.value.is_fix(lm_v) {
+        let n = runtime.value.as_fix(lm_v)
+        if n > 0 && n <= 250 { n.to_u16() } else { 0u16 }
+    } else {
+        0u16
+    }
+    let rm: u16 = if runtime.value.is_fix(rm_v) {
+        let n = runtime.value.as_fix(rm_v)
+        if n > 0 && n <= 250 { n.to_u16() } else { 0u16 }
+    } else {
+        0u16
+    }
+    (lm, rm)
+}
+
+priv fn window_cursor_type_code(vm: runtime.gc.Vm, wid: u32, bid: u32, cur_b: u32) -> u8 {
+    let ct = runtime.value.V_T
+    let table = get_sym_val_or_nil(vm, "internal--tui-win-meta")
+    if alist_get_eq(vm, table, runtime.value.mk_fix(wid.to_i64())) is .Some(wm) {
+        ct = vec_slot_or_nil(vm, wm, WM_CURSOR_TYPE)
+    }
+    if ct == runtime.value.V_T {
+        let (cb, cv) = get_buf_var_val(vm, "cursor-type", bid, cur_b)
+        ct = if cb { cv } else { runtime.value.V_T }
+    }
+    if ct == runtime.value.V_NIL {
+        return ui.redisplay.CURSOR_NONE
+    }
+    let head = if runtime.value.is_cons(ct) { vm.car_fast(ct) } else { ct }
+    if runtime.symbol.sym_id_of(head) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.syms.len() {
+            let nm = vm.sym_name_str(si)
+            if nm == "bar" { return ui.redisplay.CURSOR_BAR }
+            if nm == "hbar" { return ui.redisplay.CURSOR_HBAR }
+            if nm == "hollow" { return ui.redisplay.CURSOR_HOLLOW }
+        }
+    }
+    ui.redisplay.CURSOR_BOX
+}
+
+priv fn menu_bar_active(mut vm: runtime.gc.Vm) -> bool needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if is_sym_fbound(vm, "frame-parameter") is .Some(fp_sym) {
+        if runtime.obarray.intern_soft_str(vm, "menu-bar-lines") is .Some(mbl_sym) {
+            let fargs: [u64; 2] = [runtime.value.V_NIL, mbl_sym]
+            match runtime.eval.funcall(mut vm, fp_sym, fargs) {
+                .Ok(v) => {
+                    if runtime.value.is_fix(v) {
+                        return runtime.value.as_fix(v) > 0
+                    }
+                    return v != runtime.value.V_NIL
+                },
+                _ => { runtime.eval.clear_signal_state(mut vm) },
+            }
+        }
+    }
+    get_sym_val_or_nil(vm, "menu-bar-mode") != runtime.value.V_NIL
+}
+
+priv fn menu_bar_item_label(vm: runtime.gc.Vm, entry: u64) -> Option<str> {
+    if !runtime.value.is_cons(entry) { return .None }
+    let rest = vm.cdr_fast(entry)
+    if !runtime.value.is_cons(rest) { return .None }
+    let first = vm.car_fast(rest)
+    if is_live_str(vm, first) {
+        let si = runtime.value.as_idx(first)
+        return .Some(bytes_to_str_lossy(vm.str_bytes_view(si)))
+    }
+    if runtime.symbol.sym_id_of(first) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.syms.len() && vm.sym_name_eq(si, "menu-item") {
+            let r2 = vm.cdr_fast(rest)
+            if runtime.value.is_cons(r2) {
+                let lbl = vm.car_fast(r2)
+                if is_live_str(vm, lbl) {
+                    let lsi = runtime.value.as_idx(lbl)
+                    return .Some(bytes_to_str_lossy(vm.str_bytes_view(lsi)))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn render_menu_bar_row(mut eng: ui.redisplay.DisplayEngine, cols: u16, text: str) {
+    let blank = ui.redisplay.GlyphCell {
+        ch: 32u32,
+        fg: ui.redisplay.COLOR_DEFAULT,
+        bg: ui.redisplay.COLOR_DEFAULT,
+        attrs: ui.redisplay.ATTR_INVERSE,
+        width: 1,
+    }
+    eng.desired.clear_rect(0, 0, cols, 1, blank)
+    let bs: [u8] = text
+    let x: u16 = 0
+    let i: u64 = 0
+    while i < bs.len() && x < cols {
+        let b = bs[i]
+        i += 1
+        if b >= 32 && b <= 126 {
+            eng.desired.set_cell(x, 0, ui.redisplay.GlyphCell {
+                ch: b.to_u32(),
+                fg: ui.redisplay.COLOR_DEFAULT,
+                bg: ui.redisplay.COLOR_DEFAULT,
+                attrs: ui.redisplay.ATTR_INVERSE,
+                width: 1,
+            })
+            x += 1
+        }
+    }
+}
+
+priv fn line_start_offset(bytes: [u8], pos: u64) -> u64 {
+    let i = if pos > bytes.len() { bytes.len() } else { pos }
+    while i > 0 {
+        if bytes[i - 1] == 10u8 { return i }
+        i -= 1
+    }
+    0
+}
+
+priv fn count_lines_before(bytes: [u8], pos: u64) -> u64 {
+    let lim = if pos > bytes.len() { bytes.len() } else { pos }
+    let lines: u64 = 1
+    for i in 0..lim {
+        if bytes[i] == 10u8 { lines += 1 }
+    }
+    lines
+}
+
+priv fn byte_to_char_pos(bytes: [u8], byte_off: u64) -> u64 {
+    let lim = if byte_off > bytes.len() { bytes.len() } else { byte_off }
+    let chars: u64 = 1
+    let i: u64 = 0
+    while i < lim {
+        let step = editor.casefiddle.decode_utf8(bytes, i).1
+        i += if step > 0 { step } else { 1 }
+        chars += 1
+    }
+    chars
+}
+
+priv fn step_lines_from(bytes: [u8], pos: u64, delta: i64) -> u64 {
+    let n = bytes.len()
+    let p = if pos > n { n } else { pos }
+    if delta > 0 {
+        let rem = delta.to_u64()
+        while rem > 0 && p < n {
+            if bytes[p] == 10u8 { rem -= 1 }
+            p += 1
+        }
+        return p
+    }
+    if delta < 0 {
+        let rem = (-delta).to_u64()
+        p = line_start_offset(bytes, p)
+        while rem > 0 && p > 0 {
+            p -= 1
+            p = line_start_offset(bytes, p)
+            rem -= 1
+        }
+        return p
+    }
+    p
+}
+
+priv fn ensure_point_visible(bytes: [u8], win_start: u64, pt: u64, text_rows: u16) -> u64 {
+    let ws = line_start_offset(bytes, win_start)
+    if pt < ws {
+        return line_start_offset(bytes, pt)
+    }
+    let visible: u64 = if text_rows > 1 { text_rows.to_u64() } else { 1 }
+    let lines_between: u64 = 0
+    let i = ws
+    let lim = if pt > bytes.len() { bytes.len() } else { pt }
+    while i < lim {
+        if bytes[i] == 10u8 { lines_between += 1 }
+        i += 1
+    }
+    if lines_between >= visible {
+        let half = visible / 2
+        return step_lines_from(bytes, line_start_offset(bytes, pt), -(half.to_i64()))
+    }
+    ws
+}
+
+priv fn get_buf_var_val(vm: runtime.gc.Vm, name: str, bid: u32, cur_b: u32) -> (bool, u64) {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if bid == cur_b {
+                if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                    return (true, vm.syms[si].val)
+                }
+                return (false, runtime.value.V_NIL)
+            }
+            if vm.host[0].buffers.buffer_local_value(sid, bid) is .Some(bv) {
+                return (true, bv)
+            }
+            if vm.host[0].buffers.default_value(sid) is .Some(dv) {
+                return (true, dv)
+            }
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                return (true, vm.syms[si].val)
+            }
+        }
+    }
+    (false, runtime.value.V_NIL)
+}
+
+priv fn run_hook_if_nonnil(mut vm: runtime.gc.Vm, hook_name: str) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if get_sym_val_or_nil(vm, hook_name) == runtime.value.V_NIL {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let .Some(rh) = is_sym_fbound(vm, "run-hooks") else {
+        return .Ok(runtime.value.V_NIL)
+    }
+    let hs = match runtime.obarray.intern_str(mut vm, hook_name) {
+        .Ok(s) => s,
+        .Err(he) => return runtime.control.sig_of_heap_err(he),
+    }
+    let hargs: [u64; 1] = [hs]
+    runtime.eval.funcall(mut vm, rh, hargs)
+}
+
+priv fn run_hook_with_frame_arg(mut vm: runtime.gc.Vm, hook_name: str) -> Option<u8> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if get_sym_val_or_nil(vm, hook_name) == runtime.value.V_NIL {
+        return .None
+    }
+    if is_sym_fbound(vm, "run-hook-with-args") is .Some(rhwa) {
+        if runtime.obarray.intern_soft_str(vm, hook_name) is .Some(hsym) {
+            if is_sym_fbound(vm, "selected-frame") is .Some(sf_sym) {
+                let no_sf: [u64; 0] = []
+                match runtime.eval.funcall(mut vm, sf_sym, no_sf) {
+                    .Ok(fr_v) => {
+                        let wargs: [u64; 2] = [hsym, fr_v]
+                        match runtime.eval.funcall(mut vm, rhwa, wargs) {
+                            .Ok(_) => (),
+                            .Exit(code) => return .Some(code),
+                            _ => { runtime.eval.clear_signal_state(mut vm) },
+                        }
+                    },
+                    .Exit(code) => return .Some(code),
+                    _ => { runtime.eval.clear_signal_state(mut vm) },
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_ignore_sym(vm: runtime.gc.Vm, v: u64) -> bool {
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        return si < vm.syms.len() && vm.sym_name_eq(si, "ignore")
+    }
+    false
+}
+
+priv fn run_pre_redisplay_hooks(mut vm: runtime.gc.Vm) -> Option<u8> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if get_sym_val_or_nil(vm, "inhibit-redisplay") != runtime.value.V_NIL {
+        return .None
+    }
+    if get_sym_val_or_nil(vm, "pre-redisplay-functions") != runtime.value.V_NIL {
+        if is_sym_fbound(vm, "run-hook-with-args") is .Some(rhwa) {
+            if runtime.obarray.intern_soft_str(vm, "pre-redisplay-functions") is .Some(prf) {
+                let pargs: [u64; 2] = [prf, runtime.value.V_NIL]
+                match runtime.eval.funcall(mut vm, rhwa, pargs) {
+                    .Ok(_) => (),
+                    .Exit(code) => return .Some(code),
+                    _ => { runtime.eval.clear_signal_state(mut vm) },
+                }
+            }
+        }
+    }
+    let prfn = get_sym_val_or_nil(vm, "pre-redisplay-function")
+    if prfn != runtime.value.V_NIL && !is_ignore_sym(vm, prfn) {
+        let fr_arg: u64 = runtime.value.V_NIL
+        if is_sym_fbound(vm, "selected-frame") is .Some(sf_sym) {
+            let no_sf: [u64; 0] = []
+            match runtime.eval.funcall(mut vm, sf_sym, no_sf) {
+                .Ok(fv) => { fr_arg = fv },
+                .Exit(code) => return .Some(code),
+                _ => { runtime.eval.clear_signal_state(mut vm) },
+            }
+        }
+        let parg1: [u64; 1] = [fr_arg]
+        match runtime.eval.funcall(mut vm, prfn, parg1) {
+            .Ok(_) => (),
+            .Exit(code) => return .Some(code),
+            _ => { runtime.eval.clear_signal_state(mut vm) },
+        }
+    }
+    .None
+}
+
+priv fn run_focus_hooks(mut vm: runtime.gc.Vm, gained: bool) -> Option<u8> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let hname: str = if gained { "focus-in-hook" } else { "focus-out-hook" }
+    match run_hook_if_nonnil(mut vm, hname) {
+        .Ok(_) => (),
+        .Exit(code) => return .Some(code),
+        _ => { runtime.eval.clear_signal_state(mut vm) },
+    }
+    let afcf = get_sym_val_or_nil(vm, "after-focus-change-function")
+    if afcf != runtime.value.V_NIL && !is_ignore_sym(vm, afcf) {
+        let no_a: [u64; 0] = []
+        match runtime.eval.funcall(mut vm, afcf, no_a) {
+            .Ok(_) => (),
+            .Exit(code) => return .Some(code),
+            _ => { runtime.eval.clear_signal_state(mut vm) },
+        }
+    }
+    .None
+}
+
+priv fn format_bar_line(
+    mut vm: runtime.gc.Vm,
+    wid: u32,
+    bid: u32,
+    cur_b: u32,
+    var_name: str,
+    allow_fallback: bool,
+    content: [u8],
+    pt_rel: u64,
+    buf_name: str,
+    modified: bool,
+    read_only: bool,
+) -> (u64, Vec<u8>) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let (fmt_bound, fmt_val) = get_buf_var_val(vm, var_name, bid, cur_b)
+    if !fmt_bound || fmt_val == runtime.value.V_NIL {
+        return (runtime.value.V_NIL, Vec.new())
+    }
+    let fmark = vm.roots_stack.len()
+    vm.roots_stack.push(fmt_val)
+    if core.host_ui.get_or_alloc_window_handle(mut vm, wid) is .Ok(win_h) {
+        vm.roots_stack.push(win_h)
+        if core.host.get_or_alloc_buf_handle(mut vm, bid) is .Ok(buf_h) {
+            let live_fmt = vm.roots_stack[fmark]
+            let live_win = vm.roots_stack[fmark + 1]
+            let ab = vm.arg_stack.len()
+            vm.arg_stack.push(live_fmt)
+            vm.arg_stack.push(runtime.value.V_NIL)
+            vm.arg_stack.push(live_win)
+            vm.arg_stack.push(buf_h)
+            let ctrl = core.host_tui_xdisp.dispatch(mut vm, 1988, ab, 4)
+            vm.arg_stack.truncate(ab)
+            vm.roots_stack.truncate(fmark)
+            match ctrl {
+                .Ok(bar_v) => {
+                    if is_live_str(vm, bar_v) {
+                        let bsi = runtime.value.as_idx(bar_v)
+                        return (bar_v, vm.str_bytes_clone(bsi))
+                    }
+                    return (runtime.value.V_NIL, Vec.new())
+                },
+                _ => {
+                    runtime.eval.clear_signal_state(mut vm)
+                },
+            }
+        } else {
+            vm.roots_stack.truncate(fmark)
+        }
+    } else {
+        vm.roots_stack.truncate(fmark)
+    }
+    if !allow_fallback {
+        return (runtime.value.V_NIL, Vec.new())
+    }
+    let mod_tag: str = if read_only {
+        if modified { "%*" } else { "%%" }
+    } else if modified {
+        "**"
+    } else {
+        "--"
+    }
+    let line_no = count_lines_before(content, pt_rel)
+    let ls = line_start_offset(content, pt_rel)
+    let col_no = byte_to_char_pos(content[ls..pt_rel], pt_rel - ls) - 1
+    let ml_str = "-UUU:${mod_tag}--F1  ${buf_name}   L${line_no} C${col_no}  (PGTK)"
+    let ml_bs: [u8] = ml_str
+    let out: Vec<u8> = Vec.with_capacity(ml_bs.len())
+    for k in 0..ml_bs.len() { out.push(ml_bs[k]) }
+    (runtime.value.V_NIL, out)
+}
+

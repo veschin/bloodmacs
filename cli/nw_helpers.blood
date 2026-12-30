@@ -1,0 +1,438 @@
+namespace cli.nw_loop
+
+priv fn run_nw_loop(
+    mut vm: runtime.gc.Vm,
+    initial_echo: str,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge } {
+    let echo_msg = initial_echo.clone()
+    let rbuf: [u8; 256] = [0; 256]
+    let filtered_buf: Vec<u8> = Vec.with_capacity(64)
+    let tty_evs: Vec<u32> = Vec.with_capacity(64)
+    let last_sel_win: u32 = vm.host[0].frame.windows.selected_window
+    let last_win_bufs: Vec<u64> = snapshot_window_buffers(vm)
+    let did_tty_term_init = false
+
+    while true {
+        // Keep buffered batch stdio empty so `(message ...)` never accumulates RAM
+        vm.stdout_buf.clear()
+        vm.stderr_buf.clear()
+
+        if vm.live_count() * 4 >= vm.capacity() * 3 {
+            let _ = vm.gc_collect()
+        }
+
+        // Sync `current-buffer` to `selected-window` if a timer or command switched window buffers
+        sync_current_buf_to_selected_window(mut vm)
+
+        // Check for SIGWINCH / terminal size changes before every redisplay
+        let (nc, nr) = query_tty_size()
+        if nc != vm.host[0].frame.cols || nr != vm.host[0].frame.rows {
+            core.host_redisplay.resize_tty_session(mut vm, nc, nr)
+            vm.host[0].frame.resize(nc, nr)
+            if run_hook_with_frame_arg(mut vm, "window-size-change-functions") is .Some(code) { return code }
+        }
+
+        let now_sel_win = vm.host[0].frame.windows.selected_window
+        if now_sel_win != last_sel_win {
+            last_sel_win = now_sel_win
+            if run_hook_with_frame_arg(mut vm, "window-selection-change-functions") is .Some(code) { return code }
+        }
+        let now_win_bufs = snapshot_window_buffers(vm)
+        if window_buffers_differ(last_win_bufs.view_of(), now_win_bufs.view_of()) {
+            last_win_bufs = now_win_bufs
+            if run_hook_with_frame_arg(mut vm, "window-buffer-change-functions") is .Some(code) { return code }
+        }
+
+        if run_pre_redisplay_hooks(mut vm) is .Some(code) { return code }
+
+        if !render_vm_frame(mut vm, echo_msg) {
+            return 0
+        }
+
+        // Run `tty-run-terminal-initialization` right AFTER initial frame 1 is on screen
+        // so XTVERSION queries never stall first-frame paint (1:1 GNU Emacs startup UX).
+        if !did_tty_term_init {
+            did_tty_term_init = true
+            let tty_init_src: [u8] = b"(when (fboundp 'tty-run-terminal-initialization) (ignore-errors (require 'term/xterm nil t)) (let ((xterm-extra-capabilities nil) (xterm-query-timeout 0) (xterm-query-redisplay-timeout 0)) (ignore-errors (tty-run-terminal-initialization (selected-frame) nil t))))"
+            if runtime.reader.read_from_bytes(mut vm, tty_init_src, 0) is .Ok(rr) {
+                let _ = runtime.eval.eval_with_lexical(mut vm, rr.0, true)
+                runtime.eval.clear_signal_state(mut vm)
+            }
+        }
+
+        // Wait for next TTY input event (unless unread-command-events already has queued keys)
+        let got_eof = false
+        if !unread_events_nonempty(vm) {
+            core.host_ui.mark_idle_start(mut vm)
+        }
+        while !unread_events_nonempty(vm) {
+            // Check wall-clock + idle timers & async subprocesses while idle
+            let _ = core.host_ui.run_due_lisp_timers(mut vm)
+            sync_current_buf_to_selected_window(mut vm)
+            let _ = core.host_os.poll_processes_for_ms(mut vm, 0i32)
+
+            let eof_flag: i32 = 0
+            let nread = abi.bridge.AbiBridge.poll_read_fd(0i32, 50i32, mut rbuf, mut eof_flag)
+            if nread > 0 {
+                let nr_u = nread.to_u64()
+                let focus_res = extract_tty_focus_events(rbuf[0..nr_u], mut filtered_buf)
+                if focus_res.0 {
+                    if run_focus_hooks(mut vm, focus_res.1) is .Some(code) { return code }
+                    if !focus_res.2 {
+                        if run_pre_redisplay_hooks(mut vm) is .Some(code) { return code }
+                        if !render_vm_frame(mut vm, echo_msg) {
+                            return 0
+                        }
+                        continue
+                    }
+                }
+                tty_evs.clear()
+                if focus_res.0 {
+                    let _ = ui.tty.decode_tty_bytes_raw(filtered_buf.view_of(), mut tty_evs)
+                } else {
+                    let _ = ui.tty.decode_tty_bytes_raw(rbuf[0..nr_u], mut tty_evs)
+                }
+                if !tty_evs.is_empty() {
+                    core.host_ui.clear_idle_state(mut vm)
+                    let lisp_evs: Vec<u64> = Vec.with_capacity(tty_evs.len())
+                    for k in 0..tty_evs.len() {
+                        lisp_evs.push(core.host_ui.tty_code_to_lisp_event(mut vm, tty_evs[k]))
+                    }
+                    core.host_ui.push_unread_events_front(mut vm, lisp_evs.view_of(), 0)
+                    break
+                }
+            }
+            if eof_flag != 0 {
+                got_eof = true
+                break
+            }
+            // Handle SIGWINCH resize immediately even while idle!
+            let (ic, ir) = query_tty_size()
+            if ic != vm.host[0].frame.cols || ir != vm.host[0].frame.rows {
+                core.host_redisplay.resize_tty_session(mut vm, ic, ir)
+                vm.host[0].frame.resize(ic, ir)
+                if run_hook_with_frame_arg(mut vm, "window-size-change-functions") is .Some(code) { return code }
+                if run_pre_redisplay_hooks(mut vm) is .Some(code) { return code }
+                if !render_vm_frame(mut vm, echo_msg) {
+                    return 0
+                }
+            }
+        }
+        if got_eof {
+            return 0
+        }
+
+        // Sync `current-buffer` to `selected-window` before keymap lookup & command execution
+        sync_current_buf_to_selected_window(mut vm)
+
+        // Clear stale echo message when starting the next command (1:1 GNU Emacs)
+        echo_msg = ""
+        vm.host[0].frame.clear_echo()
+        core.host_redisplay.set_echo_fallback(mut vm, "")
+
+        // 1. Read a complete key sequence via real Emacs `read-key-sequence-vector` (`sid = 1758`)
+        let ab_rks = vm.arg_stack.len()
+        vm.arg_stack.push(runtime.value.V_NIL)
+        let rks_ctrl = core.host_tui_keyboard.dispatch(mut vm, 1758, ab_rks, 1)
+        vm.arg_stack.truncate(ab_rks)
+
+        let seq_vec = match rks_ctrl {
+            .Ok(v) => v,
+            .Exit(code) => return code,
+            .Quit => {
+                clear_prefix_state(mut vm)
+                vm.host[0].frame.clear_echo()
+                echo_msg = "Quit"
+                continue
+            },
+            other => {
+                clear_prefix_state(mut vm)
+                vm.host[0].frame.clear_echo()
+                echo_msg = format_control_err(mut vm, other)
+                continue
+            },
+        }
+
+        if get_sym_val_or_nil(vm, "bloodmacs--nw-tty-eof") != runtime.value.V_NIL {
+            return 0
+        }
+
+        let seq_elems = key_seq_elements(vm, seq_vec)
+        if seq_elems.is_empty() {
+            continue
+        }
+        let last_ev = seq_elems[seq_elems.len() - 1]
+        set_sym_special(mut vm, "last-command-event", last_ev)
+        set_sym_special(mut vm, "last-input-event", last_ev)
+
+        // 2. Look up live binding via real Emacs `key-binding` (`sid = 1715`)
+        let rmark = vm.roots_stack.len()
+        vm.roots_stack.push(seq_vec)
+        let ab_kb = vm.arg_stack.len()
+        vm.arg_stack.push(seq_vec)
+        vm.arg_stack.push(runtime.value.V_T)
+        let kb_ctrl = core.host_tui_keymap.dispatch(mut vm, 1715, ab_kb, 2)
+        vm.arg_stack.truncate(ab_kb)
+        let orig_cmd = match kb_ctrl {
+            .Ok(v) => v,
+            .Exit(code) => { vm.roots_stack.truncate(rmark); return code },
+            other => {
+                vm.roots_stack.truncate(rmark)
+                clear_prefix_state(mut vm)
+                echo_msg = format_control_err(mut vm, other)
+                continue
+            },
+        }
+
+        // Unbound `C-g` at end of partial prefix sequence -> run `pre-command-hook` (hides `which-key`), clean `Quit`
+        if orig_cmd == runtime.value.V_NIL && last_ev == runtime.value.mk_fix(7) {
+            vm.roots_stack.truncate(rmark)
+            if is_sym_fbound(vm, "keyboard-quit") is .Some(kq_sym) {
+                set_sym_special(mut vm, "this-command", kq_sym)
+                set_sym_special(mut vm, "real-this-command", kq_sym)
+                let _ = run_hook_if_nonnil(mut vm, "pre-command-hook")
+            }
+            clear_prefix_state(mut vm)
+            vm.host[0].frame.clear_echo()
+            echo_msg = "Quit"
+            continue
+        }
+
+        if orig_cmd == runtime.value.V_NIL {
+            let live_seq = vm.roots_stack[rmark]
+            vm.roots_stack.truncate(rmark)
+            if seq_elems.len() == 1 {
+                if runtime.symbol.sym_id_of(seq_elems[0]) is .Some(ev_sid) {
+                    let ev_si = ev_sid.to_u64()
+                    if ev_si < vm.syms.len() {
+                        if vm.sym_name_eq(ev_si, "focus-in") {
+                            if run_focus_hooks(mut vm, true) is .Some(code) { return code }
+                            continue
+                        }
+                        if vm.sym_name_eq(ev_si, "focus-out") {
+                            if run_focus_hooks(mut vm, false) is .Some(code) { return code }
+                            continue
+                        }
+                    }
+                }
+            }
+            let desc = format_key_desc(mut vm, live_seq)
+            clear_prefix_state(mut vm)
+            echo_msg = "${desc} is undefined"
+            continue
+        }
+
+        // Ignore incomplete prefix keymap (e.g. partial sequence interrupted by EOF)
+        if is_keymap_val(mut vm, orig_cmd) {
+            vm.roots_stack.truncate(rmark)
+            continue
+        }
+
+        // Apply `[remap cmd]` command remapping (`sid = 1714`)
+        vm.roots_stack.push(orig_cmd)
+        let cmd = orig_cmd
+        if runtime.symbol.sym_id_of(orig_cmd) is .Some(_) {
+            let ab_rm = vm.arg_stack.len()
+            vm.arg_stack.push(orig_cmd)
+            let rm_ctrl = core.host_tui_keymap.dispatch(mut vm, 1714, ab_rm, 1)
+            vm.arg_stack.truncate(ab_rm)
+            if rm_ctrl is .Ok(rv) {
+                if rv != runtime.value.V_NIL {
+                    cmd = rv
+                }
+            }
+        }
+        let live_seq = vm.roots_stack[rmark]
+        let live_orig = vm.roots_stack[rmark + 1]
+        vm.roots_stack.truncate(rmark)
+
+        // 3. Execute command inside `Vm` matching GNU Emacs `keyboard.c:command_loop_1`:
+        //    prefix-arg -> current-prefix-arg -> this-command / real-this-command
+        //    -> pre-command-hook -> undo-auto--add-boundary -> command-execute
+        //    -> last-prefix-arg -> post-command-hook -> last-command.
+        let pa = get_sym_val_or_nil(vm, "prefix-arg")
+        set_sym_special(mut vm, "current-prefix-arg", pa)
+        set_sym_special(mut vm, "prefix-arg", runtime.value.V_NIL)
+        set_sym_special(mut vm, "this-command", cmd)
+        set_sym_special(mut vm, "real-this-command", cmd)
+        set_sym_special(mut vm, "this-original-command", live_orig)
+
+        let seq_rmark = vm.roots_stack.len()
+        vm.roots_stack.push(live_seq)
+
+        let pre_ctrl = run_hook_if_nonnil(mut vm, "pre-command-hook")
+        match pre_ctrl {
+            .Ok(_) => (),
+            .Exit(code) => { vm.roots_stack.truncate(seq_rmark); return code },
+            .Quit => {
+                vm.roots_stack.truncate(seq_rmark)
+                clear_prefix_state(mut vm)
+                vm.host[0].frame.clear_echo()
+                echo_msg = "Quit"
+                continue
+            },
+            other => {
+                vm.roots_stack.truncate(seq_rmark)
+                clear_prefix_state(mut vm)
+                vm.host[0].frame.clear_echo()
+                echo_msg = format_control_err(mut vm, other)
+                continue
+            },
+        }
+
+        let live_cmd = get_sym_val_or_nil(vm, "this-command")
+        if live_cmd == runtime.value.V_NIL {
+            vm.roots_stack.truncate(seq_rmark)
+            set_sym_special(mut vm, "last-command", runtime.value.V_NIL)
+            continue
+        }
+
+        // Root `live_cmd` across `undo-auto--add-boundary` in case `this-command` holds a
+        // non-symbol closure and GC runs inside `undo-auto--add-boundary`.
+        vm.roots_stack.push(live_cmd)
+        let used_uab = false
+        if is_sym_fbound(vm, "undo-auto--add-boundary") is .Some(uab_sym) {
+            used_uab = true
+            let no_uab: [u64; 0] = []
+            match runtime.eval.funcall(mut vm, uab_sym, no_uab) {
+                .Ok(_) => (),
+                .Exit(code) => { vm.roots_stack.truncate(seq_rmark); return code },
+                _ => { runtime.eval.clear_signal_state(mut vm) },
+            }
+        }
+
+        let rooted_seq = vm.roots_stack[seq_rmark]
+        let rooted_cmd = vm.roots_stack[seq_rmark + 1]
+        vm.roots_stack.truncate(seq_rmark)
+
+        let exec_ctrl: runtime.control.Control = if is_sym_fbound(vm, "command-execute") is .Some(ce_sym) {
+            let cargs: [u64; 3] = [rooted_cmd, runtime.value.V_NIL, rooted_seq]
+            runtime.eval.funcall(mut vm, ce_sym, cargs)
+        } else {
+            let ab_ci = vm.arg_stack.len()
+            vm.arg_stack.push(rooted_cmd)
+            vm.arg_stack.push(runtime.value.V_NIL)
+            vm.arg_stack.push(rooted_seq)
+            let ci_res = core.host_tui_keyboard.dispatch(mut vm, 1779, ab_ci, 3)
+            vm.arg_stack.truncate(ab_ci)
+            ci_res
+        }
+
+        set_sym_special(mut vm, "last-prefix-arg", get_sym_val_or_nil(vm, "current-prefix-arg"))
+
+        match exec_ctrl {
+            .Ok(_) => {
+                let post_ctrl = run_hook_if_nonnil(mut vm, "post-command-hook")
+                match post_ctrl {
+                    .Ok(_) => (),
+                    .Exit(code) => return code,
+                    .Quit => {
+                        clear_prefix_state(mut vm)
+                        vm.host[0].frame.clear_echo()
+                        echo_msg = "Quit"
+                    },
+                    other => {
+                        // Trap non-quit errors inside `post-command-hook` (`keyboard.c:safe_run_hooks`)
+                        echo_msg = format_control_err(mut vm, other)
+                    },
+                }
+                set_sym_special(mut vm, "last-command", get_sym_val_or_nil(vm, "this-command"))
+                set_sym_special(mut vm, "real-last-command", get_sym_val_or_nil(vm, "real-this-command"))
+                set_sym_special(mut vm, "this-command", runtime.value.V_NIL)
+                set_sym_special(mut vm, "current-prefix-arg", runtime.value.V_NIL)
+                if !used_uab {
+                    if is_sym_fbound(vm, "undo-boundary") is .Some(ub_sym) {
+                        let no_a: [u64; 0] = []
+                        let _ = runtime.eval.funcall(mut vm, ub_sym, no_a)
+                    }
+                }
+            },
+            .Exit(code) => return code,
+            .Quit => {
+                clear_prefix_state(mut vm)
+                vm.host[0].frame.clear_echo()
+                echo_msg = "Quit"
+            },
+            other => {
+                clear_prefix_state(mut vm)
+                vm.host[0].frame.clear_echo()
+                echo_msg = format_control_err(mut vm, other)
+            },
+        }
+    }
+    0
+}
+
+/// Entrypoint for live interactive `bloodmacs -nw` over `Vm`.
+/// Guarantees terminal raw-mode & alternate-screen cleanup via `defer` on EVERY exit path.
+pub fn run_nw(
+    mut vm: runtime.gc.Vm,
+    opts: cli.args.CliOptions,
+    raw_args: [str],
+    init_warn: Option<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge } {
+    core.host.ensure_host(mut vm)
+    set_sym_special(mut vm, "noninteractive", runtime.value.V_NIL)
+    set_sym_special(mut vm, "inhibit-interaction", runtime.value.V_NIL)
+    set_sym_special(mut vm, "window-system", runtime.value.V_NIL)
+    set_sym_special(mut vm, "bloodmacs--nw-tty-eof", runtime.value.V_NIL)
+    set_sym_special(mut vm, "bloodmacs--nw-tty-dirty", runtime.value.V_NIL)
+
+    let (cols, rows) = query_tty_size()
+    vm.host[0].frame.resize(cols, rows)
+
+    let sel_w = vm.host[0].frame.windows.selected_window
+    let has_live_win_buf = if vm.host[0].frame.windows.get_window(sel_w) is .Some(sw) {
+        sw.buf_id != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(sw.buf_id)
+    } else {
+        false
+    }
+    if has_live_win_buf {
+        // 1:1 GNU Emacs: preserve the buffer selected by startup hooks (`*doom*` / `*splash*`),
+        // syncing `current-buffer` to `selected-window` instead of clobbering it with `*scratch*`!
+        sync_current_buf_to_selected_window(mut vm)
+    } else {
+        let cur_b = core.host_editor.ensure_live_current_buf(mut vm)
+        vm.host[0].frame.windows.set_window_buffer(sel_w, cur_b)
+    }
+
+    if make_lisp_str_list(mut vm, opts.args_left.view_of()) is .Ok(alv) {
+        set_sym_special(mut vm, "command-line-args-left", alv)
+        set_sym_special(mut vm, "argv", alv)
+    }
+
+    let initial_echo = match init_warn {
+        .Some(w) => w.clone(),
+        .None => "",
+    }
+
+    // CLI `-L`/`-l`/`-e`/`-f` actions already ran in `cli/main.blood` before startup hooks;
+    // open CLI file arguments via real Elisp `(find-file FILE)` on `vm`.
+    let _ = raw_args
+    if open_cli_files_nw(mut vm, opts.args_left.view_of(), mut initial_echo) is .Some(code) {
+        return code
+    }
+
+    // Enter raw termios & alternate screen with guaranteed `defer` cleanup on every exit path
+    let raw_guard = enter_raw_termios()
+    defer restore_raw_termios(mut raw_guard)
+
+    let (cur_cols, cur_rows) = query_tty_size()
+    vm.host[0].frame.resize(cur_cols, cur_rows)
+    let use_truecolor = detect_truecolor()
+    core.host_redisplay.attach_tty_session(mut vm, cur_cols, cur_rows, use_truecolor)
+    defer core.host_redisplay.detach_tty_session(mut vm)
+
+    set_sym_special(mut vm, "bloodmacs--nw-tty-active", runtime.value.V_T)
+    match run_hook_if_nonnil(mut vm, "tty-setup-hook") {
+        .Ok(_) => (),
+        .Exit(code) => {
+            set_sym_special(mut vm, "bloodmacs--nw-tty-active", runtime.value.V_NIL)
+            return code
+        },
+        _ => { runtime.eval.clear_signal_state(mut vm) },
+    }
+    let exit_code = run_nw_loop(mut vm, initial_echo)
+    set_sym_special(mut vm, "bloodmacs--nw-tty-active", runtime.value.V_NIL)
+    exit_code
+}
