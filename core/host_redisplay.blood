@@ -7,7 +7,7 @@ namespace core.host_redisplay
 // Two-phase borrow-safe architecture:
 // - Phase A (`mut vm`): SIGWINCH check, dirty invalidation, pre-redisplay hooks, menu bar,
 //   per-window `format-mode-line` for BOTH `mode-line-format` and `header-line-format`,
-//   window-start scroll, and `ui.redisplay.trigger_viewport_fontification` (ALL Elisp finishes here!).
+//   window-start scroll, and `trigger_viewport_fontification` (ALL Elisp finishes here!).
 // - Phase B (`std.mem.take` + `defer` restore): moves `tty_sess` and `content_buf` out of
 //   `vm.host[0].live_disp`, runs `ui.redisplay.layout_window_xdisp` with disjoint borrows,
 //   renders echo area, and flushes via `ui.tty.flush_frame_abi` (zero `std.sys.Stdio` ripple!).
@@ -231,6 +231,102 @@ priv fn get_buf_var_val(vm: runtime.gc.Vm, name: str, bid: u32, cur_b: u32) -> (
         }
     }
     (false, runtime.value.V_NIL)
+}
+
+/// Triggers GNU Emacs `fontification-functions` (`jit-lock`) on unfontified (`fontified` = nil)
+/// character spans inside the visible viewport `[start_char, end_char)` (1:1 `xdisp.c`).
+/// Lives in `core.host_redisplay` (M4/host pre-redisplay phase) so `core/ui/redisplay.blood`
+/// stays strictly pure (zero `Fs`/`Process`/`AbiBridge` needs).
+/// Bounded to <= 8192 chars and <= 4 spans per frame with reentrancy & error protection.
+pub fn trigger_viewport_fontification(
+    mut vm: runtime.gc.Vm,
+    bid: u32,
+    text_bid: u32,
+    cur_b: u32,
+    start_char: u64,
+    end_char: u64,
+) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if start_char >= end_char { return }
+    let (_, ir_val) = get_buf_var_val(vm, "inhibit-redisplay", cur_b, cur_b)
+    if ir_val != runtime.value.V_NIL { return }
+    let (_, guard_val) = get_buf_var_val(vm, "bloodmacs--in-fontify", cur_b, cur_b)
+    if guard_val != runtime.value.V_NIL { return }
+    let (_, ff_val) = get_buf_var_val(vm, "fontification-functions", bid, cur_b)
+    if ff_val == runtime.value.V_NIL { return }
+
+    let .Some(rhwa) = runtime.obarray.intern_soft_str(vm, "run-hook-with-args") else { return }
+    if runtime.symbol.sym_id_of(rhwa) is .Some(rsid) {
+        let rsi = rsid.to_u64()
+        if rsi >= vm.syms.len() || (vm.syms[rsi].flags & runtime.symbol.SYM_FBOUND) == 0 { return }
+    } else {
+        return
+    }
+    let .Some(ff_sym) = runtime.obarray.intern_soft_str(vm, "fontification-functions") else { return }
+    let .Some(fontified_sym) = runtime.obarray.intern_soft_str(vm, "fontified") else { return }
+
+    let lim = if end_char > start_char + 8192 { start_char + 8192 } else { end_char }
+    let pos = start_char
+    let calls: u32 = 0
+
+    // Set reentrancy guard
+    if runtime.obarray.intern_str(mut vm, "bloodmacs--in-fontify") is .Ok(guard_sv) {
+        if runtime.symbol.sym_id_of(guard_sv) is .Some(gsid) {
+            let gsi = gsid.to_u64()
+            if gsi < vm.syms.len() {
+                vm.syms[gsi].val = runtime.value.V_T
+                vm.syms[gsi].flags = vm.syms[gsi].flags | runtime.symbol.SYM_SPECIAL | runtime.symbol.SYM_BOUND
+            }
+        }
+    }
+
+    let saved_buf = vm.host[0].buffers.current_buf
+    while pos < lim && calls < 4 {
+        let is_font = false
+        let next_change = lim
+        if vm.host[0].buf_intervals.get_view(text_bid) is .Some(tree) {
+            let fv = editor.intervals.get_text_property(vm, tree, pos, fontified_sym)
+            is_font = fv != runtime.value.V_NIL
+            next_change = editor.intervals.next_single_property_change(vm, tree, pos, fontified_sym, lim) ?? lim
+        }
+        if is_font {
+            pos = if next_change > pos { next_change } else { pos + 1 }
+            continue
+        }
+        // Unfontified span starting at `pos`: invoke `(run-hook-with-args 'fontification-functions pos)` in `bid`
+        let _ = vm.host[0].buffers.set_buffer(bid)
+        let hargs: [u64; 2] = [ff_sym, runtime.value.mk_fix(pos.to_i64())]
+        match runtime.eval.funcall(mut vm, rhwa, hargs) {
+            .Ok(_) => (),
+            _ => { runtime.eval.clear_signal_state(mut vm) },
+        }
+        if !vm.host[0].buffers.is_alive(bid) || !vm.host[0].buffers.is_alive(text_bid) {
+            break
+        }
+        let _ = vm.host[0].buffers.set_buffer(saved_buf)
+        calls += 1
+
+        // Re-check whether `pos` became fontified; if not, stop to avoid spinning.
+        let now_font = false
+        let after_pos = lim
+        if vm.host[0].buf_intervals.get_view(text_bid) is .Some(tree2) {
+            let fv2 = editor.intervals.get_text_property(vm, tree2, pos, fontified_sym)
+            now_font = fv2 != runtime.value.V_NIL
+            if now_font {
+                after_pos = editor.intervals.next_single_property_change(vm, tree2, pos, fontified_sym, lim) ?? lim
+            }
+        }
+        if !now_font { break }
+        pos = if after_pos > pos { after_pos } else { pos + 1 }
+    }
+
+    if runtime.obarray.intern_soft_str(vm, "bloodmacs--in-fontify") is .Some(guard_sv2) {
+        if runtime.symbol.sym_id_of(guard_sv2) is .Some(gsid2) {
+            let gsi2 = gsid2.to_u64()
+            if gsi2 < vm.syms.len() {
+                vm.syms[gsi2].val = runtime.value.V_NIL
+            }
+        }
+    }
 }
 
 priv fn alist_get_eq(vm: runtime.gc.Vm, alist: u64, key: u64) -> Option<u64> {
@@ -1472,7 +1568,7 @@ pub fn flush_live_frame_checked(
         if ff_bound && ff_v != runtime.value.V_NIL {
             let approx_end = eff_ws_char + (text_h.to_u64() + 4) * (w.width.to_u64() + 2)
             let font_end = if approx_end > zv_c { zv_c } else { approx_end }
-            ui.redisplay.trigger_viewport_fontification(mut vm, bid, text_bid, cur_b, eff_ws_char, font_end)
+            trigger_viewport_fontification(mut vm, bid, text_bid, cur_b, eff_ws_char, font_end)
         }
 
         // Re-verify buffer liveness and re-read bounds after Elisp hooks (`format_bar_line`,
