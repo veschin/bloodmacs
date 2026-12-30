@@ -38,3 +38,7 @@ Every benchmark in `scripts/bench_gate/main.blood` MUST measure **apples-to-appl
    ```
 
 7. **Stop-Tuning Threshold:** Once an honest end-to-end workload is **`<= 0.80x`** vs byte-compiled Emacs C and RSS `<=` C, STOP tuning and move on.
+
+8. **Real-Package Compiler & Native-Comp Honesty (NO Synthetic Loop Substitution):**
+   - **FORBIDDEN:** Citing tight integer/list micro-loop JIT numbers as proof that `.eln` native compilation or `bdoom sync` cold builds are fast or equivalent to GNU Emacs.
+   - **REQUIRED:** Verify real multi-file packages (`magit` single-file + full 47-file `.elc`/`.eln` compile times, real `.eln` vs `.elc` runtime on `magit-status-setup-buffer` / `magit-process-git-arguments` with bit-exact output MD5 parity, `loaddefs-generate` deleting the output file before each run, and multi-package `byte-compile-file`) against `artifacts/oracle/install/bin/emacs`.

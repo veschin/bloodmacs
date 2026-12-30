@@ -3027,9 +3027,40 @@ priv fn subr_make_terminal_frame(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
         .Ok(h) => h,
         .Err(sig) => return sig,
     }
-    // Give each new frame its own distinct minibuffer window mapped to `next_fid` so
-    // `(window-frame (minibuffer-window other))` does not collide with the selected frame
-    // inside `frame-deletable-p`!
+    // Give each new frame its own dedicated live `.Leaf` root window AND distinct minibuffer
+    // window mapped to `next_fid` so `(frame-root-window child)` (e.g. Corfu/Posframe) never
+    // collides with the primary frame's combination root window!
+    let cur_root_buf = core.host_editor.ensure_live_current_buf(mut vm)
+    let root_wid = vm.host[0].frame.windows.windows.len().to_u32()
+    vm.host[0].frame.windows.windows.push(ui.window.Window {
+        id: root_wid,
+        buf_id: cur_root_buf,
+        left: 0,
+        top: 0,
+        width: vm.host[0].frame.cols,
+        height: if vm.host[0].frame.rows > 1 { vm.host[0].frame.rows - 1 } else { 1 },
+        window_start: 0,
+        window_point: 0,
+        hscroll: 0,
+        alive: true,
+        is_minibuf: false,
+        kind: .Leaf,
+        parent: ui.window.NO_NODE,
+        first_child: ui.window.NO_NODE,
+        second_child: ui.window.NO_NODE,
+    })
+    if get_or_alloc_window_handle(mut vm, root_wid) is .Ok(rw_h) {
+        vec_set(mut vm, fv, FM_SEL_WIN, rw_h)
+    }
+    let fr_map = get_sym_val_opt(vm, "internal--frame-root-map") ?? runtime.value.V_NIL
+    if alist_set_eq(mut vm, fr_map, runtime.value.mk_fix(next_fid.to_i64()), runtime.value.mk_fix(root_wid.to_i64())) is .Ok(nfr) {
+        set_internal_sym(mut vm, "internal--frame-root-map", nfr)
+    }
+    let wf_map0 = get_sym_val_opt(vm, "internal--win-frame-map") ?? runtime.value.V_NIL
+    if alist_set_eq(mut vm, wf_map0, runtime.value.mk_fix(root_wid.to_i64()), runtime.value.mk_fix(next_fid.to_i64())) is .Ok(nwf0) {
+        set_internal_sym(mut vm, "internal--win-frame-map", nwf0)
+    }
+
     let mb_wid = vm.host[0].frame.windows.windows.len().to_u32()
     let mb_buf_id = if vm.host[0].frame.windows.get_window(vm.host[0].frame.windows.minibuf_id) is .Some(mb0) {
         mb0.buf_id
@@ -3122,9 +3153,20 @@ priv fn subr_make_terminal_frame(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
         cur = vm.cdr_fast(cur)
         steps += 1
     }
-    // If native Linux PGTK GUI is active and caller did not ask for a TTY frame, open a real GTK3 OS window!
+    // If native Linux PGTK GUI is active and caller did not ask for a TTY frame, open a real GTK3 OS window
+    // ONLY for top-level frames (`parent_win == 0`). Wayland childframes (`parent_win > 0`, e.g. Corfu/Posframe)
+    // are composited directly onto the parent Cairo surface in `core/host_redisplay.blood` so pixel positioning
+    // works reliably on Wayland (where `gtk_window_move` is ignored on popup surfaces)!
     let pgtk_active = (get_sym_val_opt(vm, "internal--pgtk-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL
-    if pgtk_active && !explicit_tty {
+    if pgtk_active && !explicit_tty && parent_win > 0 {
+        if intern_sym(mut vm, "window-system") is .Ok(sws) {
+            if intern_sym(mut vm, "pgtk") is .Ok(spgtk) {
+                if alist_set_eq(mut vm, p_alist, sws, spgtk) is .Ok(na) {
+                    p_alist = na
+                }
+            }
+        }
+    } else if pgtk_active && !explicit_tty {
         let title_bs: [u8] = req_title
         let cw0: i64 = 9
         let ch0: i64 = 18
@@ -4303,10 +4345,16 @@ priv fn subr_modify_frame_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_l
                     }
                 }
             } else if is_sym_named(vm, k, "font") {
-                if os_wid > 0 {
-                    if core.host.extract_str(vm, v) is .Some(fs) {
-                        let fbs: [u8] = fs
+                if ui.font.format_pango_font_desc(vm, v) is .Some(fs) {
+                    let fbs: [u8] = fs
+                    if vm.alloc_bytes(fbs, true) is .Ok(fsv) {
+                        if alist_set_eq(mut vm, alist, k, fsv) is .Ok(na_f) {
+                            alist = na_f
+                        }
+                    }
+                    if os_wid > 0 {
                         let _ = abi.bridge.AbiBridge.pgtk_set_font(os_wid, fbs)
+                        core.host_redisplay.mark_display_dirty(mut vm)
                     }
                 }
             } else if is_sym_named(vm, k, "left") && runtime.value.is_fix(v) {
@@ -4334,4 +4382,75 @@ priv fn subr_modify_frame_parameters(mut vm: runtime.gc.Vm, arg_base: u64, arg_l
     }
     vec_set(mut vm, fv, FM_PARAMS, alist)
     .Ok(runtime.value.V_NIL)
+}
+
+pub fn ensure_frame_entry_pub(mut vm: runtime.gc.Vm, fid: u32) -> Result<u64, runtime.control.Control> {
+    ensure_frame_entry(mut vm, fid)
+}
+
+pub fn set_frame_param_kv_pub(mut vm: runtime.gc.Vm, fv: u64, key: u64, val: u64) {
+    let cur_alist = vec_get(vm, fv, FM_PARAMS)
+    if alist_set_eq(mut vm, cur_alist, key, val) is .Ok(na) {
+        vec_set(mut vm, fv, FM_PARAMS, na)
+    }
+}
+
+/// Collects visible secondary childframes whose `parent-frame` matches `parent_fid` for
+/// Wayland-safe compositing onto the parent Cairo surface: `(root_wid, left_px, top_px, cols, rows)`.
+pub fn collect_visible_childframes_pub(vm: runtime.gc.Vm, parent_fid: u32) -> Vec<(u32, i32, i32, u16, u16)> {
+    let out: Vec<(u32, i32, i32, u16, u16)> = Vec.new()
+    let .Some(tbl) = get_sym_val_opt(vm, "internal--tui-frame-table") else { return out }
+    let fr_map = get_sym_val_opt(vm, "internal--frame-root-map") ?? runtime.value.V_NIL
+    let cur = tbl
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 64 {
+        let pair = vm.car_fast(cur)
+        if runtime.value.is_cons(pair) {
+            let fid_v = vm.car_fast(pair)
+            let fv = vm.cdr_fast(pair)
+            if runtime.value.is_fix(fid_v) {
+                let fid_i = runtime.value.as_fix(fid_v)
+                if fid_i > 0 && fid_i.to_u32() != parent_fid {
+                    let alive = vec_get(vm, fv, FM_LIVE) != runtime.value.V_NIL
+                    let vis = vec_get(vm, fv, FM_VISIBLE) != runtime.value.V_NIL
+                    let par = vec_get(vm, fv, FM_PARENT)
+                    let matches_parent = false
+                    if runtime.value.is_veclike(par) {
+                        let pvi = runtime.value.as_idx(par)
+                        if pvi < vm.veclikes.len() {
+                            match vm.veclikes[pvi] {
+                                .Frame(pf) => { if pf == parent_fid { matches_parent = true } },
+                                _ => (),
+                            }
+                        }
+                    }
+                    if alive && vis && matches_parent {
+                        if alist_get_eq(vm, fr_map, fid_v) is .Some(rw_v) {
+                            if runtime.value.is_fix(rw_v) && runtime.value.as_fix(rw_v) >= 0 {
+                                let rwid = runtime.value.as_fix(rw_v).to_u32()
+                                let lx_v = vec_get(vm, fv, FM_LEFT)
+                                let ty_v = vec_get(vm, fv, FM_TOP)
+                                let cc_v = vec_get(vm, fv, FM_COLS)
+                                let rr_v = vec_get(vm, fv, FM_ROWS)
+                                let lx = if runtime.value.is_fix(lx_v) { runtime.value.as_fix(lx_v).to_i32() } else { 0i32 }
+                                let ty = if runtime.value.is_fix(ty_v) { runtime.value.as_fix(ty_v).to_i32() } else { 0i32 }
+                                let cc = if runtime.value.is_fix(cc_v) && runtime.value.as_fix(cc_v) > 0 {
+                                    let n = runtime.value.as_fix(cc_v)
+                                    if n <= 200 { n.to_u16() } else { 80u16 }
+                                } else { 24u16 }
+                                let rr = if runtime.value.is_fix(rr_v) && runtime.value.as_fix(rr_v) > 0 {
+                                    let n = runtime.value.as_fix(rr_v)
+                                    if n <= 100 { n.to_u16() } else { 24u16 }
+                                } else { 6u16 }
+                                out.push((rwid, lx, ty, cc, rr))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    out
 }

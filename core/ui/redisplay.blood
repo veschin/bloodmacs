@@ -1645,6 +1645,35 @@ priv fn resolve_face_cached(
     st
 }
 
+/// Resolves a named Emacs face (`"default"`, `"cursor"`, `"fringe"`, `"mode-line"`) into
+/// live 24-bit `(fg_rgb, bg_rgb)` using the active theme (`internal--face-alist`) with
+/// clean fallbacks when unspecified. Used by PGTK GUI redisplay so themes apply 1:1.
+pub fn resolve_face_colors_rgb(
+    vm: runtime.gc.Vm,
+    face_name: str,
+    fallback_fg: u32,
+    fallback_bg: u32,
+) -> (u32, u32) {
+    let cur_b = if !vm.host.is_empty() { vm.host[0].buffers.current_buf } else { 0u32 }
+    let syms = load_face_syms(vm, cur_b, cur_b)
+    let f_sym = soft_sym(vm, face_name)
+    if f_sym == runtime.value.V_UNBOUND {
+        return (fallback_fg, fallback_bg)
+    }
+    let st = resolve_face_spec_rec(vm, syms, f_sym, true, 0)
+    let fg: u32 = if (st.fg & COLOR_RGB_TAG) != 0 {
+        st.fg & 0x00FFFFFFu32
+    } else {
+        fallback_fg
+    }
+    let bg: u32 = if (st.bg & COLOR_RGB_TAG) != 0 {
+        st.bg & 0x00FFFFFFu32
+    } else {
+        fallback_bg
+    }
+    (fg, bg)
+}
+
 /// Triggers GNU Emacs `fontification-functions` (`jit-lock`) on unfontified (`fontified` = nil)
 /// character spans inside the visible viewport `[start_char, end_char)` (1:1 `xdisp.c`).
 /// Bounded to <= 8192 chars and <= 4 spans per frame with reentrancy & error protection.
@@ -3506,9 +3535,87 @@ pub fn layout_window_xdisp(
     let text_left: u16 = req.left + lm
     let text_w: u16 = w - lm - rm
 
+    // Real GNU Emacs `display-line-numbers` (`t`, `'relative`, `'visual`), honoring
+    // `display-line-numbers-disable`, `display-line-numbers-width`, and `line-number` /
+    // `line-number-current-line` faces identically in BOTH `-nw` TUI and PGTK GUI!
+    let dln_mode: u8 = 0u8 // 0=off, 1=absolute(t), 2=relative/visual
+    let dln_gutter_w: u16 = 0u16
+    let dln_gutter_left: u16 = text_left
+    let dln_start_line: u64 = 1u64
+    let dln_pt_line: u64 = 1u64
+    let is_mb_win = req.wid == vm.host[0].frame.windows.minibuf_id
+    if !is_mb_win && text_w >= 8 {
+        let dln_dis = buf_or_global_var(vm, "display-line-numbers-disable", req.bid, req.cur_b)
+        if dln_dis == runtime.value.V_NIL {
+            let dln_v = buf_or_global_var(vm, "display-line-numbers", req.bid, req.cur_b)
+            if dln_v != runtime.value.V_NIL {
+                dln_mode = 1u8
+                if runtime.symbol.sym_id_of(dln_v) is .Some(dsid) {
+                    let dsi = dsid.to_u64()
+                    if dsi < vm.syms.len() && (vm.sym_name_eq(dsi, "relative") || vm.sym_name_eq(dsi, "visual")) {
+                        dln_mode = 2u8
+                    }
+                }
+                let tbi_ln = req.text_bid.to_u64()
+                if tbi_ln < vm.host[0].buffers.bufs.len() {
+                    let ws_b_ln = vm.host[0].buffers.bufs[tbi_ln].gap.charpos_to_bytepos(req.ws_char)
+                    let pt_b_ln = vm.host[0].buffers.bufs[tbi_ln].gap.charpos_to_bytepos(req.pt_char)
+                    let tot_b_ln = vm.host[0].buffers.bufs[tbi_ln].gap.len_bytes()
+                    dln_start_line = 1u64 + vm.host[0].buffers.bufs[tbi_ln].gap.count_newlines_range(0, ws_b_ln)
+                    dln_pt_line = 1u64 + vm.host[0].buffers.bufs[tbi_ln].gap.count_newlines_range(0, pt_b_ln)
+                    let total_lines = 1u64 + vm.host[0].buffers.bufs[tbi_ln].gap.count_newlines_range(0, tot_b_ln)
+                    let digits: u16 = 1u16
+                    let tmp_n = total_lines
+                    while tmp_n >= 10 {
+                        tmp_n = tmp_n / 10
+                        digits += 1
+                    }
+                    let min_w: u16 = 2u16
+                    let dw_v = buf_or_global_var(vm, "display-line-numbers-width", req.bid, req.cur_b)
+                    if runtime.value.is_fix(dw_v) {
+                        let dwn = runtime.value.as_fix(dw_v)
+                        if dwn >= 1 && dwn <= 12 { min_w = dwn.to_u16() }
+                    }
+                    let eff_d = if digits > min_w { digits } else { min_w }
+                    let want_gw = eff_d + 2u16
+                    if want_gw + 4u16 <= text_w {
+                        dln_gutter_w = want_gw
+                        dln_gutter_left = text_left
+                        text_left = text_left + dln_gutter_w
+                        text_w = text_w - dln_gutter_w
+                    } else {
+                        dln_mode = 0u8
+                    }
+                } else {
+                    dln_mode = 0u8
+                }
+            }
+        }
+    }
+
     let syms = load_xdisp_syms(vm, req.bid, req.cur_b)
     let cache: Vec<(u64, FaceStyle)> = Vec.with_capacity(32)
     let def_style = resolve_face_cached(vm, syms.f, syms.f.s_default, use_truecolor, mut cache)
+    let ln_style = if dln_mode != 0u8 {
+        let ln_sym = runtime.obarray.intern_soft_str(vm, "line-number") ?? runtime.value.V_NIL
+        if ln_sym != runtime.value.V_NIL {
+            merge_face_style(resolve_face_cached(vm, syms.f, ln_sym, use_truecolor, mut cache), def_style)
+        } else {
+            def_style
+        }
+    } else {
+        def_style
+    }
+    let ln_cur_style = if dln_mode != 0u8 {
+        let lnc_sym = runtime.obarray.intern_soft_str(vm, "line-number-current-line") ?? runtime.value.V_NIL
+        if lnc_sym != runtime.value.V_NIL {
+            merge_face_style(resolve_face_cached(vm, syms.f, lnc_sym, use_truecolor, mut cache), ln_style)
+        } else {
+            ln_style
+        }
+    } else {
+        def_style
+    }
     let def_blank = GlyphCell { ch: 32u32, fg: def_style.fg, bg: def_style.bg, attrs: def_style.attrs, width: 1 }
     let geom = SpaceGeom {
         text_w: text_w.to_i64(),
@@ -3520,7 +3627,7 @@ pub fn layout_window_xdisp(
     }
 
     // -------------------------------------------------------------------------
-    // TIER 0 FAST BYPASS: zero intervals, zero overlays, zero margins/header/prefix
+    // TIER 0 FAST BYPASS: zero intervals, zero overlays, zero margins/header/prefix/linum
     // -------------------------------------------------------------------------
     let has_intervals: bool = !vm.host[0].buf_intervals.is_empty()
         && match vm.host[0].buf_intervals.get_view(req.text_bid) {
@@ -3535,7 +3642,7 @@ pub fn layout_window_xdisp(
     let buf_lp = buf_or_global_var(vm, "line-prefix", req.bid, req.cur_b)
     let buf_wp = buf_or_global_var(vm, "wrap-prefix", req.bid, req.cur_b)
 
-    if !has_intervals && !has_overlays && lm == 0 && rm == 0 && !has_hl
+    if dln_mode == 0u8 && !has_intervals && !has_overlays && lm == 0 && rm == 0 && !has_hl
         && buf_lp == runtime.value.V_NIL && buf_wp == runtime.value.V_NIL
     {
         let empty_ml: [u8] = b""
@@ -3583,6 +3690,10 @@ pub fn layout_window_xdisp(
     // -------------------------------------------------------------------------
     if lm > 0 { eng.desired.clear_rect(req.left, text_top, lm, text_rows, def_blank) }
     if rm > 0 { eng.desired.clear_rect(text_left + text_w, text_top, rm, text_rows, def_blank) }
+    if dln_gutter_w > 0 {
+        let ln_blank = GlyphCell { ch: 32u32, fg: ln_style.fg, bg: ln_style.bg, attrs: ln_style.attrs, width: 1 }
+        eng.desired.clear_rect(dln_gutter_left, text_top, dln_gutter_w, text_rows, ln_blank)
+    }
 
     // Borrow reusable overlay scratch buffers from `eng` (0 steady-state allocations; cleared before restore)
     let ov_stk = std.mem.take(mut eng.ov_stk)
@@ -3604,6 +3715,7 @@ pub fn layout_window_xdisp(
     let tleft_u = text_left.to_u64()
     let row: u16 = 0
     let col: u16 = 0
+    let cur_log_line: u64 = dln_start_line
     let skipping = false
     let at_bol = true
     let in_invis = false
@@ -3648,6 +3760,7 @@ pub fn layout_window_xdisp(
             pos = nl_pos + 1
             row += 1
             col = 0
+            cur_log_line += 1
             skipping = false
             at_bol = true
             in_invis = false
@@ -3767,12 +3880,52 @@ pub fn layout_window_xdisp(
             in_invis_ellipsis = false
         }
 
-        // 2. At visible boundaries (or start of an invisible span), emit `line-prefix` and overlay strings
+        // 2. At visible boundaries (or start of an invisible span), paint line number, `line-prefix`, and overlay strings
         if cur_invis_code == 0u8 || !in_invis {
             if at_bol {
                 let emit_lp = cur_invis_code != 1u8 || (!ov_spans.is_empty() && has_ov_boundary_str_at(ov_spans.view_of(), char_pos))
                 if emit_lp {
                     at_bol = false
+                    if dln_mode != 0u8 && dln_gutter_w >= 3 && row < text_rows {
+                        let is_cur_ln = cur_log_line == dln_pt_line
+                        let st_ln = if is_cur_ln { ln_cur_style } else { ln_style }
+                        let disp_num: u64 = if dln_mode == 2u8 && !is_cur_ln {
+                            if cur_log_line > dln_pt_line { cur_log_line - dln_pt_line } else { dln_pt_line - cur_log_line }
+                        } else {
+                            cur_log_line
+                        }
+                        let digs: [u8; 20] = [0; 20]
+                        let nd: u64 = 0
+                        let tmp_v = disp_num
+                        if tmp_v == 0 {
+                            digs[0] = 48u8
+                            nd = 1
+                        } else {
+                            while tmp_v > 0 && nd < 20 {
+                                digs[nd] = (48u64 + (tmp_v % 10)).to_u8()
+                                tmp_v = tmp_v / 10
+                                nd += 1
+                            }
+                        }
+                        let num_field_w = (dln_gutter_w - 1u16).to_u64()
+                        let gx_base = dln_gutter_left
+                        let gy = text_top + row
+                        let pad = if num_field_w > nd { num_field_w - nd } else { 0 }
+                        for gx in 0..dln_gutter_w.to_u64() {
+                            let ch_g: u32 = if gx >= pad && gx < pad + nd {
+                                digs[(nd - 1) - (gx - pad)].to_u32()
+                            } else {
+                                32u32
+                            }
+                            eng.desired.set_cell(gx_base + gx.to_u16(), gy, GlyphCell {
+                                ch: ch_g,
+                                fg: st_ln.fg,
+                                bg: st_ln.bg,
+                                attrs: st_ln.attrs,
+                                width: 1,
+                            })
+                        }
+                    }
                     let lp_eff = lookup_prefix_at(vm, req.text_bid, has_intervals, ov_spans.view_of(), char_pos, syms.s_line_prefix, OVF_LINE_PFX, buf_lp)
                     if lp_eff != runtime.value.V_NIL {
                         emit_prefix_val(vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, use_truecolor, def_style, mut cache, lp_eff, mut row, mut col)
@@ -3810,13 +3963,13 @@ pub fn layout_window_xdisp(
             let saw_nl = false
             let moved_invis = false
             while char_pos < target_char && pos < n {
-                if vis_slice[pos] == 10u8 { saw_nl = true }
+                if vis_slice[pos] == 10u8 { saw_nl = true; cur_log_line += 1 }
                 pos = decode_utf8_at(vis_slice, pos).next
                 char_pos += 1
                 moved_invis = true
             }
             if !moved_invis && pos < n {
-                if vis_slice[pos] == 10u8 { saw_nl = true }
+                if vis_slice[pos] == 10u8 { saw_nl = true; cur_log_line += 1 }
                 pos = decode_utf8_at(vis_slice, pos).next
                 char_pos += 1
             }
@@ -3862,13 +4015,13 @@ pub fn layout_window_xdisp(
             let saw_nl = false
             let moved_disp = false
             while char_pos < target_char && pos < n {
-                if vis_slice[pos] == 10u8 { saw_nl = true }
+                if vis_slice[pos] == 10u8 { saw_nl = true; cur_log_line += 1 }
                 pos = decode_utf8_at(vis_slice, pos).next
                 char_pos += 1
                 moved_disp = true
             }
             if !moved_disp && pos < n {
-                if vis_slice[pos] == 10u8 { saw_nl = true }
+                if vis_slice[pos] == 10u8 { saw_nl = true; cur_log_line += 1 }
                 pos = decode_utf8_at(vis_slice, pos).next
                 char_pos += 1
             }
@@ -3949,6 +4102,7 @@ pub fn layout_window_xdisp(
             clear_row_tail_styled(mut eng.desired, row_base, col, text_w, def_blank)
             row += 1
             col = 0
+            cur_log_line += 1
             skipping = false
             at_bol = true
             continue

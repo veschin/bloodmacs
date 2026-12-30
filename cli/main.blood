@@ -915,6 +915,23 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
     if vm.alloc_bytes(ued_bs, true) is .Ok(ued_v) {
         bind_special_var(mut vm, "user-emacs-directory", ued_v)
     }
+    // Persistent `.eln` cache in `$XDG_CACHE_HOME/bloodmacs/eln/` (or `$HOME/.cache/bloodmacs/eln/`)
+    // instead of ephemeral `/tmp/bloodmacs-eln-cache/` so compiled `.eln` files persist across reboots!
+    let eln_dir_opt: Option<str> = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(xdg) => if !xdg.is_empty() { .Some("${ensure_trailing_slash(xdg)}bloodmacs/eln/") } else { .None },
+        .None => match std.sys.Env.var("HOME") {
+            .Some(hm) => if !hm.is_empty() { .Some("${ensure_trailing_slash(hm)}.cache/bloodmacs/eln/") } else { .None },
+            .None => .None,
+        },
+    }
+    if eln_dir_opt is .Some(eln_dir) {
+        let ed_bs: [u8] = eln_dir
+        if vm.alloc_bytes(ed_bs, true) is .Ok(ed_v) {
+            if vm.alloc_cons(ed_v, runtime.value.V_NIL) is .Ok(ed_lp) {
+                bind_special_var(mut vm, "native-comp-eln-load-path", ed_lp)
+            }
+        }
+    }
     if make_command_line_args(mut vm, raw_args) is .Ok(cla_v) {
         bind_special_var(mut vm, "command-line-args", cla_v)
     }
@@ -1056,9 +1073,10 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
         }
     }
     // 1:1 GNU Emacs `startup.el:command-line`: initialize `custom-delayed-init-variables`
-    // (`auto-save-file-name-transforms`, `temporary-file-directory`, `user-emacs-directory`, etc.)
-    // in load order, then mark `custom-delayed-init-variables` = `t`.
-    if loaded_from_dump {
+    // (`global-font-lock-mode`, `auto-save-file-name-transforms`, `temporary-file-directory`,
+    // `user-emacs-directory`, etc.) ONLY in live sessions (NEVER during `--dump-out`, or
+    // `global-font-lock-mode = nil` would get permanently baked into `bloodmacs.bdmp`!).
+    if loaded_from_dump && opts.dump_out is .None {
         let need_delayed = false
         if runtime.obarray.intern_soft_str(vm, "custom-delayed-init-variables") is .Some(cdv_sym) {
             if runtime.obarray.symbol_value(vm, cdv_sym) is .Ok(cdv_val) {
@@ -1085,8 +1103,8 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
     }
 
     // 1:1 GNU Emacs `startup.el:command-line`: record `before-init-time`, load `early-init.el`,
-    // run `before-init-hook`, load `init.el`, set `after-init-time`, run `after-init-hook`
-    // (skipped under `--batch`/`-Q`/`-q`/`--script`: `-batch` implies `-q`).
+    // initialize initial GUI frame (`frame-initialize`) OR TTY terminal, run `before-init-hook`,
+    // load `init.el`, set `after-init-time`, run `after-init-hook`.
     if loaded_from_dump {
         if runtime.obarray.intern_soft_str(vm, "current-time") is .Some(ct_sym) {
             let ct_empty: [u64; 0] = []
@@ -1097,6 +1115,21 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
     }
     let init_warn_for_tty: Option<str> = .None
     let tty_term_inited = false
+    let gui_win_id: Option<i32> = .None
+    let gui_fell_back = false
+    let early_raw_tty = false
+    defer {
+        if early_raw_tty {
+            abi.bridge.AbiBridge.tty_restore()
+        }
+    }
+    defer {
+        if gui_win_id is .Some(_) {
+            cli.gui_loop.shutdown_gui_session(mut vm)
+        }
+    }
+
+    // Load `early-init.el` BEFORE frame creation (1:1 GNU Emacs `startup.el:1572`)
     if !opts.no_init && !opts.batch {
         let early_p = "${ued}early-init.el"
         if stat_is_file(early_p) {
@@ -1110,11 +1143,25 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
                 if init_warn_for_tty is .None { init_warn_for_tty = .Some(w.clone()) }
             }
         }
-        // 1:1 GNU Emacs `term.c:init_tty`: seed `input-decode-map` with standard ANSI/VT100
-        // terminfo ESC-prefix bindings BEFORE `init.el` / `after-init-hook` so packages like
-        // `evil-esc-mode` (`evil-init-esc`) wrap a live ESC sub-keymap instead of `nil`
-        // (preventing later `(define-key input-decode-map "\e[M" ...)` from clobbering `evil-esc`).
-        if opts.no_window_system && loaded_from_dump && opts.dump_out is .None {
+    }
+
+    // Initialize initial GUI frame (`window-system = 'pgtk`) BEFORE `before-init-hook` & `init.el`
+    // so Doom/init.el font setup, theme setup, and `(display-graphic-p)` see the real PGTK frame!
+    if !opts.no_window_system && !opts.batch && opts.dump_out is .None && opts.daemon_mode is .None {
+        if cli.gui_loop.init_gui_session(mut vm) is .Some(gwid) {
+            gui_win_id = .Some(gwid)
+        } else {
+            gui_fell_back = true
+        }
+    }
+
+    // For `-nw` (or headless fallback), enter raw termios BEFORE `init.el` so user keystrokes
+    // during startup never echo into the terminal emulator, and seed `input-decode-map` before `init.el`.
+    if (opts.no_window_system || gui_fell_back) && !opts.batch && opts.dump_out is .None && opts.daemon_mode is .None {
+        if abi.bridge.AbiBridge.tty_enter_raw(0i32) == 0 {
+            early_raw_tty = true
+        }
+        if loaded_from_dump {
             core.host.ensure_host(mut vm)
             bind_special_var(mut vm, "noninteractive", runtime.value.V_NIL)
             bind_special_var(mut vm, "inhibit-interaction", runtime.value.V_NIL)
@@ -1124,6 +1171,9 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
             init_tty_input_and_terminal(mut vm)?
             tty_term_inited = true
         }
+    }
+
+    if !opts.no_init && !opts.batch {
         if loaded_from_dump {
             if eval_one_expr(mut vm, b"(run-hooks 'before-init-hook)")? is .Some(code) {
                 return code
@@ -1403,8 +1453,10 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
             let post_init_expr: [u8] = b"(progn (let* ((bm-root (if (and (boundp 'invocation-directory) (stringp invocation-directory)) (expand-file-name \"../../\" invocation-directory) default-directory)) (etc-with-doc (expand-file-name \"artifacts/oracle/install/share/emacs/32.0.50/etc/\" bm-root)) (env-data (getenv \"EMACSDATA\")) (env-doc (getenv \"EMACSDOC\"))) (when (and (boundp 'data-directory) (stringp data-directory) (not (file-name-absolute-p data-directory))) (setq data-directory (cond ((and env-data (file-directory-p env-data)) (file-name-as-directory env-data)) ((file-exists-p (expand-file-name \"DOC\" etc-with-doc)) etc-with-doc) (t (file-name-as-directory (expand-file-name data-directory bm-root)))))) (when (and (boundp 'doc-directory) (stringp doc-directory) (not (file-name-absolute-p doc-directory))) (setq doc-directory (cond ((and env-doc (file-directory-p env-doc)) (file-name-as-directory env-doc)) ((file-exists-p (expand-file-name \"DOC\" etc-with-doc)) etc-with-doc) (t data-directory)))) (when (and (boundp 'source-directory) (stringp source-directory) (not (file-name-absolute-p source-directory))) (setq source-directory (file-name-as-directory (expand-file-name source-directory bm-root)))) (when (and (boundp 'configure-info-directory) (stringp configure-info-directory) (not (file-name-absolute-p configure-info-directory))) (setq configure-info-directory (expand-file-name configure-info-directory bm-root))) (when (and (boundp 'charset-map-path) (null charset-map-path) (boundp 'data-directory) (stringp data-directory)) (setq charset-map-path (list (expand-file-name \"charsets\" data-directory))))) (when (and (boundp 'coding-system-alist) (fboundp 'coding-system-list)) (dolist (cs (coding-system-list)) (let ((nm (symbol-name cs))) (unless (assoc nm coding-system-alist) (push (list nm) coding-system-alist))))) (when (fboundp 'prefer-coding-system) (prefer-coding-system 'utf-8)) (unless (and (boundp 'locale-coding-system) locale-coding-system) (setq locale-coding-system 'utf-8)) (unless (and (boundp 'overlay-arrow-string) overlay-arrow-string) (setq overlay-arrow-string \"=>\")) (setq-default buffer-file-coding-system 'utf-8-unix) (when (and (boundp 'default-directory) (stringp default-directory) (fboundp 'abbreviate-file-name)) (setq default-directory (abbreviate-file-name default-directory))) (let ((sb (get-buffer \"*scratch*\"))) (when sb (with-current-buffer sb (when (fboundp 'abbreviate-file-name) (setq default-directory (abbreviate-file-name default-directory))) (unless (local-variable-p 'trusted-content) (setq-local trusted-content :all))))) (setq after-init-time (current-time)))"
             let _ = eval_one_expr(mut vm, post_init_expr)?
         }
-        if !opts.no_init && !opts.batch {
-            if eval_one_expr(mut vm, b"(run-hooks 'after-init-hook)")? is .Some(code) {
+        // 1:1 GNU Emacs `startup.el:1718`: `after-init-hook` runs in ALL non-batch sessions
+        // (including `-Q`), enabling `global-font-lock-mode` and delayed standard minor modes!
+        if !opts.batch {
+            if eval_one_expr(mut vm, b"(run-hooks 'after-init-hook 'delayed-warnings-hook)")? is .Some(code) {
                 return code
             }
             flush_stdio(mut vm)?
@@ -1600,13 +1652,40 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
     }
 
     // Live interactive native Linux PGTK GUI (`bloodmacs [file]`, without `-nw` and without `--batch`)
-    // Opens a real GTK3/Cairo/Pango/HarfBuzz Wayland/X11 window; falls back cleanly to TTY (`-nw`) if headless.
-    let gui_fell_back = false
-    if !opts.no_window_system && !opts.batch && opts.dump_out is .None {
-        if cli.gui_loop.try_run_gui(mut vm, opts, raw_args, init_warn_for_tty) is .Some(code) {
-            return code
+    // Frame was already initialized before `init.el`; now finish `startup.el` (`command-line-1`,
+    // `emacs-startup-hook`, `frame-notice-user-settings`, `window-setup-hook`) and run the loop!
+    if gui_win_id is .Some(gwid) {
+        if loaded_from_dump {
+            if !opts.no_init {
+                if run_command_line_1_nw(mut vm)? is .Some(code) { return code }
+                flush_stdio(mut vm)?
+            }
+            let inhibit_sh_gui = match runtime.obarray.intern_soft_str(vm, "inhibit-startup-hooks") {
+                .Some(ish_s) => match runtime.obarray.symbol_value(vm, ish_s) {
+                    .Ok(v) => v != runtime.value.V_NIL,
+                    .Err(_) => false,
+                },
+                .None => false,
+            }
+            if !inhibit_sh_gui {
+                if runtime.obarray.intern_soft_str(vm, "run-hooks") is .Some(rh_sym) {
+                    if runtime.obarray.intern_str(mut vm, "emacs-startup-hook") is .Ok(esh_sym) {
+                        let hargs1: [u64; 1] = [esh_sym]
+                        let hctrl1 = runtime.eval.funcall(mut vm, rh_sym, hargs1)
+                        if handle_control(mut vm, hctrl1)? is .Some(code) { return code }
+                        flush_stdio(mut vm)?
+                    }
+                    let _ = eval_one_expr(mut vm, b"(when (fboundp 'frame-notice-user-settings) (ignore-errors (frame-notice-user-settings)))")?
+                    if runtime.obarray.intern_str(mut vm, "window-setup-hook") is .Ok(wsh_sym) {
+                        let hargs2: [u64; 1] = [wsh_sym]
+                        let hctrl2 = runtime.eval.funcall(mut vm, rh_sym, hargs2)
+                        if handle_control(mut vm, hctrl2)? is .Some(code) { return code }
+                        flush_stdio(mut vm)?
+                    }
+                }
+            }
         }
-        gui_fell_back = true
+        return cli.gui_loop.run_gui_loop(mut vm, opts, raw_args, gwid, init_warn_for_tty)
     }
 
     // Live interactive TTY command-loop driven by `Vm` (`bloodmacs -nw [file]`, or headless fallback)
@@ -1642,6 +1721,7 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
                         if handle_control(mut vm, hctrl1)? is .Some(code) { return code }
                         flush_stdio(mut vm)?
                     }
+                    let _ = eval_one_expr(mut vm, b"(when (fboundp 'frame-notice-user-settings) (ignore-errors (frame-notice-user-settings)))")?
                     if run_window_setup_hook_nw(mut vm, rh_sym)? is .Some(code) { return code }
                     flush_stdio(mut vm)?
                 }

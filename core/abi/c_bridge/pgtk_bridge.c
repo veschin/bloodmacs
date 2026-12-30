@@ -207,6 +207,10 @@ typedef struct {
 
     // Pango & PangoCairo (HarfBuzz shaping is built into Pango >= 1.44)
     PangoFontDescription *(*pango_font_description_from_string)(const char *str);
+    PangoFontDescription *(*pango_font_description_copy)(const PangoFontDescription *desc);
+    void (*pango_font_description_set_family)(PangoFontDescription *desc, const char *family);
+    int (*pango_font_description_get_size)(const PangoFontDescription *desc);
+    void (*pango_font_description_set_size)(PangoFontDescription *desc, int size);
     void (*pango_font_description_free)(PangoFontDescription *desc);
     PangoFontMetrics *(*pango_context_get_metrics)(PangoContext *ctx, const PangoFontDescription *desc, void *lang);
     int (*pango_font_metrics_get_approximate_char_width)(PangoFontMetrics *m);
@@ -1245,4 +1249,101 @@ int32_t bm_abi_pgtk_clear_clipboard(int32_t sel_kind) {
 int32_t bm_abi_pgtk_set_im_enabled(int32_t enabled) {
     g_im_enabled = enabled ? 1 : 0;
     return 0;
+}
+
+// =========================================================================
+// Real Linux Fontconfig System Font Enumeration (`font-family-list`)
+// Works in --batch, -nw, AND GUI via lazy dlopen("libfontconfig.so.1").
+// =========================================================================
+
+typedef void FcConfig;
+typedef void FcPattern;
+typedef void FcObjectSet;
+typedef struct { int nfont; int sfont; FcPattern **fonts; } BmFcFontSet;
+
+static char *g_fc_families_buf = NULL;
+static size_t g_fc_families_len = 0;
+static int g_fc_families_loaded = 0;
+
+static int cmp_cstr_ptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+int32_t bm_abi_pgtk_list_font_families(uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!g_fc_families_loaded) {
+        g_fc_families_loaded = 1;
+        void *h_fc = dlopen("libfontconfig.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (h_fc) {
+            FcConfig *(*fc_init_load)(void) = (FcConfig *(*)(void))dlsym(h_fc, "FcInitLoadConfigAndFonts");
+            FcPattern *(*fc_pat_create)(void) = (FcPattern *(*)(void))dlsym(h_fc, "FcPatternCreate");
+            void (*fc_pat_destroy)(FcPattern *) = (void (*)(FcPattern *))dlsym(h_fc, "FcPatternDestroy");
+            FcObjectSet *(*fc_os_create)(void) = (FcObjectSet *(*)(void))dlsym(h_fc, "FcObjectSetCreate");
+            int (*fc_os_add)(FcObjectSet *, const char *) = (int (*)(FcObjectSet *, const char *))dlsym(h_fc, "FcObjectSetAdd");
+            void (*fc_os_destroy)(FcObjectSet *) = (void (*)(FcObjectSet *))dlsym(h_fc, "FcObjectSetDestroy");
+            BmFcFontSet *(*fc_font_list)(FcConfig *, FcPattern *, FcObjectSet *) =
+                (BmFcFontSet *(*)(FcConfig *, FcPattern *, FcObjectSet *))dlsym(h_fc, "FcFontList");
+            void (*fc_fs_destroy)(BmFcFontSet *) = (void (*)(BmFcFontSet *))dlsym(h_fc, "FcFontSetDestroy");
+            int (*fc_pat_get_str)(const FcPattern *, const char *, int, unsigned char **) =
+                (int (*)(const FcPattern *, const char *, int, unsigned char **))dlsym(h_fc, "FcPatternGetString");
+
+            if (fc_init_load && fc_pat_create && fc_pat_destroy && fc_os_create && fc_os_add &&
+                fc_os_destroy && fc_font_list && fc_fs_destroy && fc_pat_get_str) {
+                FcConfig *cfg = fc_init_load();
+                FcPattern *pat = fc_pat_create();
+                FcObjectSet *os = fc_os_create();
+                if (pat && os) {
+                    fc_os_add(os, "family");
+                    BmFcFontSet *fs = fc_font_list(cfg, pat, os);
+                    if (fs && fs->nfont > 0 && fs->fonts) {
+                        const char **names = (const char **)malloc((size_t)fs->nfont * sizeof(const char *));
+                        size_t n_names = 0;
+                        if (names) {
+                            for (int i = 0; i < fs->nfont; i++) {
+                                unsigned char *fam = NULL;
+                                if (fc_pat_get_str(fs->fonts[i], "family", 0, &fam) == 0 && fam && fam[0] != '\0') {
+                                    names[n_names++] = (const char *)fam;
+                                }
+                            }
+                            if (n_names > 1) {
+                                qsort(names, n_names, sizeof(const char *), cmp_cstr_ptr);
+                            }
+                            size_t total = 0;
+                            for (size_t i = 0; i < n_names; i++) {
+                                if (i > 0 && strcmp(names[i], names[i - 1]) == 0) continue;
+                                total += strlen(names[i]) + 1;
+                            }
+                            if (total > 0) {
+                                g_fc_families_buf = (char *)malloc(total + 1);
+                                if (g_fc_families_buf) {
+                                    size_t pos = 0;
+                                    for (size_t i = 0; i < n_names; i++) {
+                                        if (i > 0 && strcmp(names[i], names[i - 1]) == 0) continue;
+                                        size_t sl = strlen(names[i]);
+                                        memcpy(g_fc_families_buf + pos, names[i], sl);
+                                        pos += sl;
+                                        g_fc_families_buf[pos++] = '\n';
+                                    }
+                                    g_fc_families_buf[pos] = '\0';
+                                    g_fc_families_len = pos;
+                                }
+                            }
+                            free(names);
+                        }
+                    }
+                    if (fs) fc_fs_destroy(fs);
+                }
+                if (os) fc_os_destroy(os);
+                if (pat) fc_pat_destroy(pat);
+            }
+        }
+    }
+    if (!g_fc_families_buf || g_fc_families_len == 0) return 0;
+    size_t copy_n = g_fc_families_len;
+    if (copy_n > (size_t)out_cap) copy_n = (size_t)out_cap;
+    if (out_buf && copy_n > 0) memcpy(out_buf, g_fc_families_buf, copy_n);
+    if (out_len) *out_len = (uint64_t)copy_n;
+    return 1;
 }

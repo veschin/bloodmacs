@@ -36,8 +36,10 @@ HARD GATE: Never guess performance causes from code reading or quote metrics fro
    # Real Elisp macroexpand & byte-compile A/B + allocs
    python3 /home/veschin/work/bloodmacs/.agents/skills/bloodmacs-profile/scripts/profile-workflow.py --workflow el-macroexpand --with-alloc
    python3 /home/veschin/work/bloodmacs/.agents/skills/bloodmacs-profile/scripts/profile-workflow.py --workflow el-bytecomp --with-alloc
+   # Real cold-sync & native-comp package audit (loaddefs-generate, multi-package byte-compile, magit .elc/.eln + MD5)
+   python3 /home/veschin/work/bloodmacs/scripts/real_ux_audit.py --strict
    ```
-   For mutating `doom-sync` / `doom-sync-u`, explicitly pass `--allow-mutate --with-execve --timeout 300` ONLY when authorized, or isolate `DOOMDIR`/`EMACSDIR` in `/tmp`.
+   For mutating `doom-sync` / `doom-sync-u`, explicitly pass `--allow-mutate --with-execve --timeout 300` ONLY when authorized, or isolate `DOOMDIR`/`EMACSDIR` in `/tmp`. NEVER cite synthetic tight-loop JIT benchmarks as proof of `.eln` performance; always measure compiling and running a real multi-file package (`magit`) with bit-exact output MD5 parity against Oracle Emacs 32.
 
 3. **Break down Elisp loads, hooks, GC, and subprocesses:**
    ```sh
@@ -62,8 +64,11 @@ HARD GATE: Never guess performance causes from code reading or quote metrics fro
 | `doom-boot-nw` takes >5s before first PTY byte | Synchronous child spawns (`straight` rebuilds, `native-compile-async`) during startup | Run `--workflow doom-boot-nw --with-execve` and inspect `first_spawns` |
 | `post_inited=nil` in `scout-env.py` | `bloodmacs.bdmp` lacks `bloodmacs--dump-post-inited`, triggering slow `post_init_expr` every startup | Check `cli/main.blood` dump-post-init fast path and `.bdmp` generation |
 | `blood profile --sample` says `perf not found` | Host lacks `perf` and `libprof.so` | State `[PERF_UNAVAILABLE]` and use `--alloc` + `--profdata` + `profile-elisp.py` |
+| `loaddefs-generate` or `emacs-lisp-mode` `re-search-forward` is 5x–20x slower than Emacs while raw ASCII buffer search is faster | `parse-sexp-lookup-properties = t` triggers full-buffer `collect_syntax_prop_runs` on regexes with `uses_syntax == false` (disabling `fastmap`), or non-cached `bytepos_to_charpos` is O(N^2) on multibyte buffers | Guard `collect_syntax_prop_runs` behind `prog.uses_syntax`, restrict to `[search_lo..search_hi]`, and use `*_cached` byte/char conversions |
+| Real-package `.eln` runs slower than `.elc` despite faster tight loops | `exec_native_func` allocates & copies the entire unit `consts_buf` per call / per `vm.mut_epoch` bump, or bounces via `NC_HOST_*` trampolines | Cache `consts_cache` on `CompUnitCode` keyed by `(cu_val, gc_epoch)`, never refresh on `vm.mut_epoch`, and profile real package calls (`magit`) |
 
 ## Session Mistakes
-- None yet.
+- Never benchmark `loaddefs-generate` twice into the same output file without deleting it between runs (`loaddefs-generate` incremental mode skips unchanged files on run 2!).
+- Never run `(setq noninteractive nil)` globally inside `--batch` probes (Oracle Emacs hangs waiting for interactive input); bind `(let ((noninteractive nil)) ...)` locally.
 
 Self-check before yielding: did every latency, instruction count, RSS, and hotspot come from live A/B script output above (`nice -n 19`), with zero guessed causes?

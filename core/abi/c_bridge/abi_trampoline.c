@@ -3009,6 +3009,9 @@ static struct termios bm_saved_termios;
 static int bm_saved_termios_fd = -1;
 
 int32_t bm_abi_tty_enter_raw(int32_t fd) {
+    if (bm_saved_termios_fd >= 0) {
+        return 0;
+    }
     struct termios orig;
     if (tcgetattr(fd, &orig) != 0) {
         return -1;

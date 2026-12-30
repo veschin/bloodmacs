@@ -37,13 +37,17 @@ This skill exists because an earlier run produced ~45,000 lines of unwired libra
    - Writing "80% ready", "88%", or "100%" in chat, `README.md`, or `TODO.md` by hand from internal checkboxes or DEFUN registration counts alone.
    - **Rule:** NEVER conflate `1,516/1,516 DEFUN` registration with full engine/UI parity. Every parity report MUST come verbatim from running `python3 scripts/engine_parity_audit.py` (which machine-extracts `DEFUN`, `face-list`, `features`, `frame-parameters`, `system-configuration-features`, `error-message`, `defvar` types, `emacs/src/*.c` C-invoked hooks & `*-function(s)` callbacks, and `xdisp.c` render properties, printing both per-layer breakdowns and the equal-weight composite `TOTAL PARITY %` + bottleneck layer). Public `README.md` numbers MUST come from `./scripts/parity_report.sh`.
 
+7. **Shallow / Synthetic-Only Verification Theater ("Green Smoke" While Core UX Is Broken):**
+   - Treating a shallow smoke pass (`M-x emacs-version` via a fake readline bypass, batch `font-family-list` returning 8 hardcoded strings, or synthetic loop JIT benchmarks) as proof that interactive editing, fonts, GUI, or native-comp actually work.
+   - **Rule:** Interactive, GUI, font, startup, and compiler claims MUST pass `python3 scripts/real_ux_audit.py --strict` (verifying real `face-prop-runs > 0` syntax highlighting in `-Q -nw`, Doom `-nw`, and Doom GUI; real `display-line-numbers`; real `:w` / `/font` / multi-line Vertico + Corfu; `0` bytes GUI stdout leak; real Fontconfig families + `Agave 14` frame font; and real `loaddefs-generate` <= 1.0x Oracle) AND real multi-file package compile/runtime MD5 parity (`magit`).
+
 ---
 
 ## 2. Mandatory Gate Evidence Checklist (Before Closing ANY Task)
 
 Every task closure and adversarial review MUST verify all 6 items:
 1. **Live CLI Proof:** Exact command `./artifacts/tools/bloodmacs ...` proving the new primitives/behavior work from Elisp after regenerating `bloodmacs.bdmp` (not just Blood unit tests).
-2. **Frozen Judge & Real Oracle Proof:** `python3 scripts/judge.py verify-freeze` PASS AND `python3 scripts/judge.py run --task NN --strict` EXIT `0` (`100%` DEFUNs for the task, `0 unexpected` on unmodified `emacs/test/src/*-tests.el`; plus `scripts/parity_report.sh` delta on `RETRO`/`WAVE-EXIT`).
+2. **Frozen Judge, Real UX Audit & Real Oracle Proof:** `python3 scripts/judge.py verify-freeze` PASS, `python3 scripts/judge.py run --task NN --strict` EXIT `0` (`100%` DEFUNs for the task, `0 unexpected` on unmodified `emacs/test/src/*-tests.el`; plus `scripts/parity_report.sh` delta on `RETRO`/`WAVE-EXIT`), and on UI/startup/minibuffer/perf tasks `python3 scripts/real_ux_audit.py --strict` EXIT `0` + `tui-smoke-suite.py --mode all --strict` EXIT `0`.
 3. **End-to-End Honest Benchmark:** Rebuilt `./artifacts/tools/bench_gate` EXIT `0` (`< 1.0x` vs byte-compiled Emacs 32.0.50, `RSS <= C`) AND `./artifacts/tools/bench_gate --planted-slow` EXIT `2` (see `bloodmacs-bench` skill).
 4. **Tracker & Zero Dead/Untracked Artifacts:** `todo.py validate` EXIT `0`, `todo.py audit-links` EXIT `0`, `blood lint` clean, and `git status` has zero untracked `??` files and zero dead packages outside the live binary dependency graph.
 5. **Whole-Class Fix Sweep:** Whenever any bug or doc error is found, sweep and fix the entire class of that bug across the repository, not only the single failing test.

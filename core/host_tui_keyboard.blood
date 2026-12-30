@@ -1219,7 +1219,7 @@ priv fn subr_recursive_edit(
     }
     let in_kbd_macro = get_sym_or_nil(vm, "executing-kbd-macro") != runtime.value.V_NIL
     let has_kbd_input = !at_end_of_kbd_macro(vm) || requeued_events_pending(vm)
-    let res = if in_kbd_macro || has_kbd_input {
+    let res = if in_kbd_macro {
         // 1:1 `keyboard.c:1338-1340`: run `post-command-hook` safely on entry to `command_loop_1`
         let _ = run_hook_if_nonnil(mut vm, "post-command-hook")
         if !at_end_of_kbd_macro(vm) || requeued_events_pending(vm) {
@@ -1227,6 +1227,12 @@ priv fn subr_recursive_edit(
         } else {
             .Ok(runtime.value.V_NIL)
         }
+    } else if core.host_redisplay.is_live_active(vm) {
+        let _ = run_hook_if_nonnil(mut vm, "post-command-hook")
+        run_live_interactive_command_loop(mut vm, true)
+    } else if has_kbd_input {
+        let _ = run_hook_if_nonnil(mut vm, "post-command-hook")
+        run_kbd_macro_command_loop(mut vm, true)
     } else {
         core.host_ui.dispatch_ext(mut vm, 1684, 0, 0)
     }
@@ -3733,6 +3739,463 @@ pub fn run_kbd_macro_command_loop(
                 core.host_editor.switch_buffer_locals(mut vm, cur_b, target_b)
                 let _ = vm.host[0].buffers.set_buffer(target_b)
             }
+        }
+    }
+
+    set_sym_val(mut vm, "this-command", runtime.value.V_NIL)
+    if catch_exit && exit_tag != runtime.value.V_NIL {
+        runtime.control.handler_pop_to(mut vm, exit_hmark)
+    }
+    out_ctrl
+}
+
+priv fn sync_cur_buf_to_sel_win_live(mut vm: runtime.gc.Vm) {
+    core.host.ensure_host(mut vm)
+    let sel_id = vm.host[0].frame.windows.selected_window
+    let .Some(sw) = vm.host[0].frame.windows.get_window(sel_id) else { return }
+    if sw.buf_id == editor.buffer.BUF_NONE || !vm.host[0].buffers.is_alive(sw.buf_id) { return }
+    let cur_b = vm.host[0].buffers.current_buf
+    if sw.buf_id != cur_b {
+        if cur_b != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(cur_b) {
+            core.host_editor.switch_buffer_locals(mut vm, cur_b, sw.buf_id)
+        }
+        let _ = vm.host[0].buffers.set_buffer(sw.buf_id)
+        core.host_editor.sync_enable_multibyte_var(mut vm)
+    }
+}
+
+priv fn clear_prefix_state_live(mut vm: runtime.gc.Vm) {
+    set_sym_val(mut vm, "prefix-arg", runtime.value.V_NIL)
+    set_sym_val(mut vm, "current-prefix-arg", runtime.value.V_NIL)
+    set_sym_val(mut vm, "this-command", runtime.value.V_NIL)
+}
+
+priv fn format_err_echo_live(mut vm: runtime.gc.Vm, ctrl: runtime.control.Control) -> str {
+    match ctrl {
+        .Quit => "Quit",
+        .Signal { sym, data } => {
+            runtime.eval.clear_signal_state(mut vm)
+            if sym == runtime.symbol.SYM_QUIT {
+                "Quit"
+            } else {
+                let msg_bs = runtime.subr_data.format_signal_message(vm, runtime.symbol.sym_val_of(sym), data)
+                try { std.text.from_utf8_slice(msg_bs.view_of())? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(msg_bs.view_of()) }
+            }
+        },
+        .Throw { tag, val } => {
+            let ts = runtime.printer.prin1_to_str(vm, tag)
+            let vs = runtime.printer.prin1_to_str(vm, val)
+            "No catch for tag: ${ts}, ${vs}"
+        },
+        _ => "",
+    }
+}
+
+priv fn wait_for_live_event_in_loop(
+    mut vm: runtime.gc.Vm,
+    mut rbuf: [u8; 256],
+    mut tty_evs: Vec<u32>,
+) -> i32 needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    // Returns: 1 = event queued in `unread-command-events`, 0 = EOF / window closed, -1 = error
+    if runtime.value.is_cons(get_sym_or_nil(vm, "unread-command-events")) {
+        return 1i32
+    }
+    core.host_ui.mark_idle_start(mut vm)
+    let is_gui = core.host_redisplay.is_gui_active(vm)
+    while !runtime.value.is_cons(get_sym_or_nil(vm, "unread-command-events")) {
+        let _ = core.host_ui.run_due_lisp_timers(mut vm)
+        sync_cur_buf_to_sel_win_live(mut vm)
+        let _ = core.host_os.poll_processes_for_ms(mut vm, 0i32)
+
+        if is_gui {
+            let ev_text: [u8; 64] = [0; 64]
+            let kind: i32 = 0
+            let ev_wid: i32 = 0
+            let ea: i64 = 0
+            let eb: i64 = 0
+            let ec: i64 = 0
+            let ed: i64 = 0
+            let tlen: u64 = 0
+            let has_ev = abi.bridge.AbiBridge.pgtk_poll_event(
+                16i32, mut kind, mut ev_wid, mut ea, mut eb, mut ec, mut ed, mut ev_text, mut tlen
+            )
+            if has_ev <= 0 { continue }
+            if kind == 4 {
+                if ev_wid == vm.host[0].live_disp.gui_win_id {
+                    return 0i32
+                }
+            } else if kind == 3 {
+                let _ = core.host_redisplay.flush_live_frame_checked(mut vm, true, true)
+            } else if kind == 9 || kind == 10 {
+                core.host_redisplay.set_gui_focused(mut vm, kind == 9)
+                let _ = core.host_redisplay.flush_live_frame_checked(mut vm, false, true)
+            } else if kind == 1 {
+                if core.host_ui.pgtk_gdk_key_to_lisp_event(mut vm, ea.to_u32(), eb.to_u32(), ec.to_u32()) is .Some(lev) {
+                    core.host_ui.clear_idle_state(mut vm)
+                    let one: [u64; 1] = [lev]
+                    core.host_ui.push_unread_events_front(mut vm, one, 0)
+                    return 1i32
+                }
+            } else if kind == 2 && tlen > 0 {
+                let evs: Vec<u64> = Vec.with_capacity(tlen)
+                let pos: u64 = 0
+                while pos < tlen {
+                    let dec = editor.casefiddle.decode_utf8(ev_text[0..tlen], pos)
+                    evs.push(runtime.value.mk_fix(dec.0.to_i64()))
+                    pos += if dec.1 > 0 { dec.1 } else { 1 }
+                }
+                if !evs.is_empty() {
+                    core.host_ui.clear_idle_state(mut vm)
+                    core.host_ui.push_unread_events_front(mut vm, evs.view_of(), 0)
+                    return 1i32
+                }
+            }
+        } else {
+            let eof_flag: i32 = 0
+            let nread = abi.bridge.AbiBridge.poll_read_fd(0i32, 50i32, mut rbuf, mut eof_flag)
+            if nread > 0 {
+                let nr_u = nread.to_u64()
+                tty_evs.clear()
+                let _ = ui.tty.decode_tty_bytes_raw(rbuf[0..nr_u], mut tty_evs)
+                if !tty_evs.is_empty() {
+                    core.host_ui.clear_idle_state(mut vm)
+                    let lisp_evs: Vec<u64> = Vec.with_capacity(tty_evs.len())
+                    for k in 0..tty_evs.len() {
+                        lisp_evs.push(core.host_ui.tty_code_to_lisp_event(mut vm, tty_evs[k]))
+                    }
+                    core.host_ui.push_unread_events_front(mut vm, lisp_evs.view_of(), 0)
+                    return 1i32
+                }
+            }
+            if eof_flag != 0 {
+                set_sym_val(mut vm, "bloodmacs--nw-tty-eof", runtime.value.V_T)
+                return 0i32
+            }
+            let nc: u16 = 0
+            let nr: u16 = 0
+            if abi.bridge.AbiBridge.tty_get_size(0i32, mut nc, mut nr) == 0
+                && (nc != vm.host[0].frame.cols || nr != vm.host[0].frame.rows)
+            {
+                let _ = core.host_redisplay.flush_live_frame_checked(mut vm, true, true)
+            }
+        }
+    }
+    1i32
+}
+
+/// Real re-entrant interactive `command_loop_1` for live TTY (`-nw`) AND PGTK GUI sessions.
+/// Used by `recursive-edit` and `read-from-minibuffer` (`catch_exit = true`), running full
+/// `pre-command-hook`, `key-binding`, `[remap]`, `command-execute`, `post-command-hook`,
+/// and unified `core.host_redisplay.flush_live_frame_checked` (supporting Vertico, Evil-Ex,
+/// Corfu, and nested minibuffers 1:1 with GNU Emacs `keyboard.c:command_loop_1`!).
+pub fn run_live_interactive_command_loop(
+    mut vm: runtime.gc.Vm,
+    catch_exit: bool,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let exit_tag = if catch_exit {
+        match runtime.obarray.intern_str(mut vm, "exit") {
+            .Ok(s) => s,
+            .Err(_) => runtime.value.V_NIL,
+        }
+    } else {
+        runtime.value.V_NIL
+    }
+    let exit_hmark: u32 = if catch_exit && exit_tag != runtime.value.V_NIL {
+        runtime.control.handler_push(mut vm, .Catch, exit_tag, 0)
+    } else {
+        vm.handlers.len().to_u32()
+    }
+
+    let rbuf: [u8; 256] = [0; 256]
+    let tty_evs: Vec<u32> = Vec.with_capacity(64)
+    let out_ctrl: runtime.control.Control = .Ok(runtime.value.V_NIL)
+
+    while true {
+        vm.stdout_buf.clear()
+        vm.stderr_buf.clear()
+        if vm.live_count() * 4 >= vm.capacity() * 3 {
+            let _ = vm.gc_collect()
+        }
+
+        sync_cur_buf_to_sel_win_live(mut vm)
+        let flushed = core.host_redisplay.flush_live_frame_checked(mut vm, false, true)
+        if flushed < 0 {
+            out_ctrl = .Signal { sym: runtime.symbol.SYM_END_OF_FILE, data: runtime.value.V_NIL }
+            break
+        }
+
+        let wait_rc = wait_for_live_event_in_loop(mut vm, mut rbuf, mut tty_evs)
+        if wait_rc <= 0 {
+            if catch_exit {
+                out_ctrl = .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+            }
+            break
+        }
+
+        sync_cur_buf_to_sel_win_live(mut vm)
+        vm.host[0].frame.clear_echo()
+        core.host_redisplay.set_echo_fallback(mut vm, "")
+
+        let ab_rks = vm.arg_stack.len()
+        vm.arg_stack.push(runtime.value.V_NIL)
+        let rks_ctrl = dispatch(mut vm, 1758, ab_rks, 1)
+        vm.arg_stack.truncate(ab_rks)
+
+        let seq_vec = match rks_ctrl {
+            .Ok(v) => v,
+            .Exit(code) => { out_ctrl = .Exit(code); break },
+            .Quit => {
+                clear_prefix_state_live(mut vm)
+                if catch_exit {
+                    out_ctrl = .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                    break
+                }
+                continue
+            },
+            .Signal { sym, data } => {
+                clear_prefix_state_live(mut vm)
+                if catch_exit && sym == runtime.symbol.SYM_QUIT {
+                    out_ctrl = .Signal { sym: sym, data: data }
+                    break
+                }
+                let em = format_err_echo_live(mut vm, .Signal { sym: sym, data: data })
+                vm.host[0].frame.echo_area = em
+                continue
+            },
+            .Throw { tag, val } => {
+                if catch_exit && tag == exit_tag {
+                    if val != runtime.value.V_NIL {
+                        out_ctrl = .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                    }
+                    break
+                }
+                out_ctrl = .Throw { tag: tag, val: val }
+                break
+            },
+        }
+
+        if get_sym_or_nil(vm, "bloodmacs--nw-tty-eof") != runtime.value.V_NIL {
+            out_ctrl = .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+            break
+        }
+
+        let seq_len: u64 = if runtime.value.is_veclike(seq_vec) {
+            let vi = runtime.value.as_idx(seq_vec)
+            if vi < vm.veclikes.len() {
+                match vm.veclikes[vi] {
+                    .Vector(elems) => elems.len(),
+                    .VectorArena { len, .. } => len.to_u64(),
+                    _ => 0,
+                }
+            } else { 0 }
+        } else { 0 }
+        if seq_len == 0 { continue }
+
+        let last_ev: u64 = match vm.vec_get(seq_vec, seq_len - 1) {
+            .Ok(v) => v,
+            .Err(_) => runtime.value.V_NIL,
+        }
+        set_sym_val(mut vm, "last-command-event", last_ev)
+        set_sym_val(mut vm, "last-input-event", last_ev)
+        let nik = get_sym_fix(vm, "num-input-keys", 0)
+        set_sym_val(mut vm, "num-input-keys", runtime.value.mk_fix(nik + 1))
+
+        let rmark = vm.roots_stack.len()
+        vm.roots_stack.push(seq_vec)
+        let ab_kb = vm.arg_stack.len()
+        vm.arg_stack.push(seq_vec)
+        vm.arg_stack.push(runtime.value.V_T)
+        let kb_ctrl = core.host_tui_keymap.dispatch(mut vm, 1715, ab_kb, 2)
+        vm.arg_stack.truncate(ab_kb)
+        let orig_cmd = match kb_ctrl {
+            .Ok(v) => v,
+            .Exit(code) => { vm.roots_stack.truncate(rmark); out_ctrl = .Exit(code); break },
+            other => {
+                vm.roots_stack.truncate(rmark)
+                clear_prefix_state_live(mut vm)
+                vm.host[0].frame.echo_area = format_err_echo_live(mut vm, other)
+                continue
+            },
+        }
+
+        // Unbound `C-g`: quit cleanly (exits minibuffer when `catch_exit`)
+        if orig_cmd == runtime.value.V_NIL && last_ev == runtime.value.mk_fix(7) {
+            vm.roots_stack.truncate(rmark)
+            clear_prefix_state_live(mut vm)
+            if catch_exit {
+                out_ctrl = .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                break
+            }
+            vm.host[0].frame.echo_area = "Quit"
+            continue
+        }
+
+        if orig_cmd == runtime.value.V_NIL {
+            vm.roots_stack.truncate(rmark)
+            clear_prefix_state_live(mut vm)
+            continue
+        }
+
+        // Apply `[remap cmd]` command remapping (`sid = 1714`)
+        vm.roots_stack.push(orig_cmd)
+        let cmd = orig_cmd
+        if runtime.symbol.sym_id_of(orig_cmd) is .Some(_) {
+            let ab_rm = vm.arg_stack.len()
+            vm.arg_stack.push(orig_cmd)
+            let rm_ctrl = core.host_tui_keymap.dispatch(mut vm, 1714, ab_rm, 1)
+            vm.arg_stack.truncate(ab_rm)
+            if rm_ctrl is .Ok(rv) {
+                if rv != runtime.value.V_NIL { cmd = rv }
+            }
+        }
+        let live_seq = vm.roots_stack[rmark]
+        let live_orig = vm.roots_stack[rmark + 1]
+        vm.roots_stack.truncate(rmark)
+
+        let pa = get_sym_or_nil(vm, "prefix-arg")
+        set_sym_val(mut vm, "current-prefix-arg", pa)
+        set_sym_val(mut vm, "prefix-arg", runtime.value.V_NIL)
+        set_sym_val(mut vm, "this-command", cmd)
+        set_sym_val(mut vm, "real-this-command", cmd)
+        set_sym_val(mut vm, "this-original-command", live_orig)
+
+        let seq_rmark = vm.roots_stack.len()
+        vm.roots_stack.push(live_seq)
+
+        let pre_ctrl = run_hook_if_nonnil(mut vm, "pre-command-hook")
+        match pre_ctrl {
+            .Ok(_) => (),
+            .Exit(code) => { vm.roots_stack.truncate(seq_rmark); out_ctrl = .Exit(code); break },
+            .Throw { tag, val } => {
+                vm.roots_stack.truncate(seq_rmark)
+                if catch_exit && tag == exit_tag {
+                    if val != runtime.value.V_NIL {
+                        out_ctrl = .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                    }
+                    break
+                }
+                out_ctrl = .Throw { tag: tag, val: val }
+                break
+            },
+            .Quit => {
+                vm.roots_stack.truncate(seq_rmark)
+                clear_prefix_state_live(mut vm)
+                if catch_exit {
+                    out_ctrl = .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                    break
+                }
+                continue
+            },
+            other => {
+                vm.roots_stack.truncate(seq_rmark)
+                clear_prefix_state_live(mut vm)
+                vm.host[0].frame.echo_area = format_err_echo_live(mut vm, other)
+                continue
+            },
+        }
+
+        let live_cmd = get_sym_or_nil(vm, "this-command")
+        if live_cmd == runtime.value.V_NIL {
+            vm.roots_stack.truncate(seq_rmark)
+            set_sym_val(mut vm, "last-command", runtime.value.V_NIL)
+            continue
+        }
+
+        vm.roots_stack.push(live_cmd)
+        if runtime.obarray.intern_soft_str(vm, "undo-auto--add-boundary") is .Some(uab_sym) {
+            if is_fbound_sym(vm, uab_sym) {
+                let no_uab: [u64; 0] = []
+                let _ = runtime.eval.funcall(mut vm, uab_sym, no_uab)
+            }
+        }
+        let rooted_seq = vm.roots_stack[seq_rmark]
+        let rooted_cmd = vm.roots_stack[seq_rmark + 1]
+        vm.roots_stack.truncate(seq_rmark)
+
+        let exec_ctrl: runtime.control.Control = if runtime.obarray.intern_soft_str(vm, "command-execute") is .Some(ce_sym) {
+            if is_fbound_sym(vm, ce_sym) {
+                let cargs: [u64; 3] = [rooted_cmd, runtime.value.V_NIL, rooted_seq]
+                runtime.eval.funcall(mut vm, ce_sym, cargs)
+            } else {
+                let ab_ci = vm.arg_stack.len()
+                vm.arg_stack.push(rooted_cmd)
+                vm.arg_stack.push(runtime.value.V_NIL)
+                vm.arg_stack.push(rooted_seq)
+                let ci_res = dispatch(mut vm, 1779, ab_ci, 3)
+                vm.arg_stack.truncate(ab_ci)
+                ci_res
+            }
+        } else {
+            let ab_ci = vm.arg_stack.len()
+            vm.arg_stack.push(rooted_cmd)
+            vm.arg_stack.push(runtime.value.V_NIL)
+            vm.arg_stack.push(rooted_seq)
+            let ci_res = dispatch(mut vm, 1779, ab_ci, 3)
+            vm.arg_stack.truncate(ab_ci)
+            ci_res
+        }
+
+        set_sym_val(mut vm, "last-prefix-arg", get_sym_or_nil(vm, "current-prefix-arg"))
+
+        match exec_ctrl {
+            .Ok(_) => {
+                let post_ctrl = run_hook_if_nonnil(mut vm, "post-command-hook")
+                match post_ctrl {
+                    .Ok(_) => (),
+                    .Exit(code) => { out_ctrl = .Exit(code); break },
+                    .Throw { tag, val } => {
+                        if catch_exit && tag == exit_tag {
+                            if val != runtime.value.V_NIL {
+                                out_ctrl = .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                            }
+                            break
+                        }
+                        out_ctrl = .Throw { tag: tag, val: val }
+                        break
+                    },
+                    .Quit => {
+                        clear_prefix_state_live(mut vm)
+                        if catch_exit {
+                            out_ctrl = .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                            break
+                        }
+                    },
+                    other => {
+                        vm.host[0].frame.echo_area = format_err_echo_live(mut vm, other)
+                    },
+                }
+                set_sym_val(mut vm, "last-command", get_sym_or_nil(vm, "this-command"))
+                set_sym_val(mut vm, "real-last-command", get_sym_or_nil(vm, "real-this-command"))
+                set_sym_val(mut vm, "this-command", runtime.value.V_NIL)
+                set_sym_val(mut vm, "current-prefix-arg", runtime.value.V_NIL)
+            },
+            .Exit(code) => { out_ctrl = .Exit(code); break },
+            .Throw { tag, val } => {
+                if catch_exit && tag == exit_tag {
+                    if val != runtime.value.V_NIL {
+                        out_ctrl = .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                    }
+                    break
+                }
+                out_ctrl = .Throw { tag: tag, val: val }
+                break
+            },
+            .Quit => {
+                clear_prefix_state_live(mut vm)
+                if catch_exit {
+                    out_ctrl = .Signal { sym: runtime.symbol.SYM_QUIT, data: runtime.value.V_NIL }
+                    break
+                }
+                vm.host[0].frame.echo_area = "Quit"
+            },
+            .Signal { sym, data } => {
+                clear_prefix_state_live(mut vm)
+                if catch_exit && sym == runtime.symbol.SYM_QUIT {
+                    out_ctrl = .Signal { sym: sym, data: data }
+                    break
+                }
+                vm.host[0].frame.echo_area = format_err_echo_live(mut vm, .Signal { sym: sym, data: data })
+            },
         }
     }
 
