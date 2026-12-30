@@ -42,7 +42,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Re-evaluation criterion 1 (Behavior): poc_h3 40/40 (100%), c_hooks 8/8, interactive_form_mismatches = 0, poc_h5 4/4 Oracle match, upstream ERT 461/461 (0 divergent). (`TZ.md` FR-01, FR-02, FR-03, FR-04, FR-05, FR-06, FR-07, FR-08, FR-09, FR-10, FR-11, FR-12, NFR-01, NFR-02, NFR-03, NFR-04, NFR-05, NFR-06, NFR-07, NFR-08, NFR-09, NFR-10).
 ## Stage W2
 
-- [ ] 17 M6: Viewport-only incremental DisplayList (0 whole-buffer redisplay copies, <15 ms on 30 MiB JSON) -- `tasks/17-m6-viewport-displaylist-no-whole-buf-copy.toml` -- G16 -> G17 -- inline fail_cases
+- [x] 17 M6: Viewport-only incremental DisplayList (0 whole-buffer redisplay copies, <15 ms on 30 MiB JSON) -- `tasks/17-m6-viewport-displaylist-no-whole-buf-copy.toml` -- G16 -> G17 -- inline fail_cases
   Bad paths: Redisplay copies the entire [begv_b, zv_b] buffer per frame causing multi-second stalls on 28 MiB / 1.17M-line files; DisplayList migration introduces I/O effects in core/ui/redisplay.blood or regresses live syntax/overlay/line-number rendering (`TZ.md` FR-06, FR-12, NFR-01, NFR-03).
 - [x] 18 M8b: Clean official GTK3/Pango/Cairo C-bridge (0 raw GdkEvent offsets), Wayland ping/event pump, HiDPI & IM -- `tasks/18-m8b-clean-gtk3-pango-cairo-bridge-wayland.toml` -- G16 -> G18 -- inline fail_cases
   Bad paths: pgtk_bridge.c uses hardcoded memcpy(..., p + N, ...) byte offsets to decode GdkEvent structs; Direct GTK3 linking slows down --batch cold start or GUI writes ANSI bytes to FD 1 stdout (`TZ.md` FR-06, FR-12, NFR-01, NFR-03).

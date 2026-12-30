@@ -2156,18 +2156,12 @@ priv fn expand_ml_percent(
         let md = vm.host[0].buffers.bufs[bi].modified
         out.push(if md { 42u8 } else { 45u8 })
     } else if spec_ch == 108u8 {
-        // %l: 1-based line number of point
+        // %l: 1-based line number of point (AVX2 SIMD zero-copy over GapBuf)
         let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
         let pt_b = vm.host[0].buffers.bufs[bi].pt_byte
         let ti_ml = vm.host[0].buffers.text_buf_id(bi.to_u32()).to_u64()
-        let ln: i64 = 1
-        let nl_b: u8 = '\n'
-        let p = begv_b
-        while p < pt_b {
-            if vm.host[0].buffers.bufs[ti_ml].gap.byte_at(p) == nl_b { ln += 1 }
-            p += 1
-        }
-        push_i64_dec(mut out, ln)
+        let nl_cnt = ui.redisplay.count_newlines_gap_simd(vm.host[0].buffers.bufs[ti_ml].gap, begv_b, pt_b)
+        push_i64_dec(mut out, 1i64 + nl_cnt.to_i64())
     } else if spec_ch == 99u8 || spec_ch == 67u8 {
         // %c (0-based col) / %C (1-based col)
         let col = current_column_val(mut vm)
@@ -2193,11 +2187,27 @@ priv fn expand_ml_percent(
         let ws = win.window_start + 1
         let body_h: u64 = if win.height > 1 { (win.height - 1).to_u64() } else { 1 }
         let lines_total: u64 = 1
-        let nl_b: u8 = '\n'
-        let bp = begv_b
-        while bp < zv_b && lines_total <= body_h + 1 {
-            if vm.host[0].buffers.bufs[ti_ml].gap.byte_at(bp) == nl_b { lines_total += 1 }
-            bp += 1
+        if ws <= begv_c && zv_b > begv_b {
+            let nl_b: u8 = '\n'
+            let lim_l = body_h + 1
+            let av_ml = vm.host[0].buffers.bufs[ti_ml].gap.accessible_view(begv_b, zv_b)
+            let raw_ml = vm.host[0].buffers.bufs[ti_ml].gap.buf.view_of()
+            let p1_ml = av_ml.seg1_lo
+            while p1_ml < av_ml.seg1_hi && lines_total <= lim_l {
+                let h1 = ui.redisplay.find_newline_simd_range(raw_ml, p1_ml, av_ml.seg1_hi)
+                if h1 >= av_ml.seg1_hi { break }
+                lines_total += 1
+                p1_ml = h1 + 1
+            }
+            if lines_total <= lim_l && !av_ml.is_contiguous() {
+                let p2_ml = av_ml.seg2_lo
+                while p2_ml < av_ml.seg2_hi && lines_total <= lim_l {
+                    let h2 = ui.redisplay.find_newline_simd_range(raw_ml, p2_ml, av_ml.seg2_hi)
+                    if h2 >= av_ml.seg2_hi { break }
+                    lines_total += 1
+                    p2_ml = h2 + 1
+                }
+            }
         }
         if ws <= begv_c && lines_total <= body_h {
             let s: [u8] = "All"
@@ -3163,12 +3173,23 @@ priv fn subr_send_string_to_terminal(
 /// Counts visual screen lines spanned from `from_c` to `to_c` (inclusive of start line) in `bid`
 /// with window width `win_w` (ignores overlay `after-string` beyond `to_c` so point visibility
 /// matches GNU Emacs `xdisp.c:resize_mini_window` + `xdisp-tests--minibuffer-resizing`).
-priv fn visual_rows_between(vm: runtime.gc.Vm, bi: u64, from_c: u64, to_c: u64, win_w: u64, tab_w: u64) -> u64 {
-    if to_c <= from_c { return 0 }
+/// Bounded by `max_rows` so scrolling/jumping on multi-megabyte buffers never scans past the viewport.
+priv fn visual_rows_between(
+    vm: runtime.gc.Vm,
+    bi: u64,
+    from_c: u64,
+    to_c: u64,
+    win_w: u64,
+    tab_w: u64,
+    max_rows: u64,
+) -> u64 {
+    if to_c <= from_c || max_rows == 0 { return 0 }
     let ti = vm.host[0].buffers.text_buf_id(bi.to_u32()).to_u64()
     let w = if win_w == 0 { 80 } else { win_w }
     let tw = if tab_w == 0 { 8 } else { tab_w }
     let buf_mb = vm.host[0].buffers.bufs[ti].gap.multibyte
+    let begv_c = vm.host[0].buffers.bufs[bi].begv_char
+    let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
     let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
     let nl_b: u8 = '\n'
     let tab_b: u8 = '\t'
@@ -3176,8 +3197,14 @@ priv fn visual_rows_between(vm: runtime.gc.Vm, bi: u64, from_c: u64, to_c: u64, 
     let rows: u64 = 0
     let col: u64 = 0
     let pos = from_c
-    let bpos = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(pos)
-    while pos < to_c && bpos < zv_b {
+    let bpos = if pos == begv_c {
+        begv_b
+    } else if pos == vm.host[0].buffers.bufs[bi].pt_char {
+        vm.host[0].buffers.bufs[bi].pt_byte
+    } else {
+        vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(pos)
+    }
+    while pos < to_c && bpos < zv_b && rows < max_rows {
         let b = vm.host[0].buffers.bufs[ti].gap.byte_at(bpos)
         if b == nl_b {
             rows += 1
@@ -3217,25 +3244,20 @@ priv fn visual_rows_between(vm: runtime.gc.Vm, bi: u64, from_c: u64, to_c: u64, 
     rows
 }
 
-/// Walks backward `back_lines` buffer lines from the BOL of `pt_c` in `bi`.
-priv fn walk_back_lines_from_pt(vm: runtime.gc.Vm, bi: u64, pt_c: u64, back_lines: u64) -> u64 {
+/// Walks backward `back_lines` buffer lines from the BOL of `pt_c` in `bi` using AVX2 SIMD `GapBuf`.
+priv fn walk_back_lines_from_pt(mut vm: runtime.gc.Vm, bi: u64, pt_c: u64, back_lines: u64) -> u64 {
     let ti = vm.host[0].buffers.text_buf_id(bi.to_u32()).to_u64()
+    let begv_b = vm.host[0].buffers.bufs[bi].begv_byte
+    let zv_b = vm.host[0].buffers.bufs[bi].zv_byte
     let begv_c = vm.host[0].buffers.bufs[bi].begv_char
-    let pt_b = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(pt_c)
-    let bol = find_bol_for_indent(vm, bi, pt_c, pt_b, false)
-    let cur_c = bol.0
-    let cur_b = bol.1
-    let rem = back_lines
-    while rem > 0 && cur_c > begv_c {
-        // Step back over the '\n' ending the previous line
-        cur_c -= 1
-        cur_b -= 1
-        let prev_bol = find_bol_for_indent(vm, bi, cur_c, cur_b, false)
-        cur_c = prev_bol.0
-        cur_b = prev_bol.1
-        rem -= 1
+    let pt_b = if pt_c == vm.host[0].buffers.bufs[bi].pt_char {
+        vm.host[0].buffers.bufs[bi].pt_byte
+    } else {
+        vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos_cached(pt_c)
     }
-    cur_c
+    let bol_b = vm.host[0].buffers.bufs[ti].gap.forward_line_in_range(pt_b, -(back_lines.to_i64()), begv_b, zv_b).0
+    if bol_b <= begv_b { return begv_c }
+    vm.host[0].buffers.bufs[ti].gap.bytepos_to_charpos_cached(bol_b)
 }
 
 priv fn redisplay_update_windows(mut vm: runtime.gc.Vm) {
@@ -3285,7 +3307,7 @@ priv fn redisplay_update_windows(mut vm: runtime.gc.Vm) {
                 .None => if frame_rows >= 4 { frame_rows / 4 } else { 1 },
             }
             // Minibuffer grows up to `max_h` to fit buffer text
-            let total_rows = visual_rows_between(vm, bi, begv_c, zv_c, win_w, tab_w) + 1
+            let total_rows = visual_rows_between(vm, bi, begv_c, zv_c, win_w, tab_w, max_h) + 1
             let h = if total_rows > max_h { max_h } else { total_rows }
             let h1 = if h < 1 { 1 } else { h }
             vm.host[0].frame.windows.windows[wi].height = h1.to_u16()
@@ -3299,17 +3321,15 @@ priv fn redisplay_update_windows(mut vm: runtime.gc.Vm) {
         if ws > zv_c { ws = zv_c }
 
         if pt_c < ws {
-            // Point moved above window-start: scroll up to BOL of point
-            let ti_w = vm.host[0].buffers.text_buf_id(bid).to_u64()
-            let pt_b = vm.host[0].buffers.bufs[ti_w].gap.charpos_to_bytepos(pt_c)
-            ws = find_bol_for_indent(vm, bi, pt_c, pt_b, false).0
+            // Point moved above window-start: scroll up to BOL of point (AVX2 SIMD)
+            ws = walk_back_lines_from_pt(mut vm, bi, pt_c, 0)
         } else {
-            // Check if point is still visible within `[ws, ws + vis_lines)`
-            let row_of_pt = visual_rows_between(vm, bi, ws, pt_c, win_w, tab_w)
+            // Check if point is still visible within `[ws, ws + vis_lines)` (bounded O(viewport))
+            let row_of_pt = visual_rows_between(vm, bi, ws, pt_c, win_w, tab_w, vis_lines)
             if row_of_pt >= vis_lines {
                 // Point fell below window bottom: scroll so point sits on the bottom visible line
                 let back = if vis_lines > 1 { vis_lines - 1 } else { 0 }
-                ws = walk_back_lines_from_pt(vm, bi, pt_c, back)
+                ws = walk_back_lines_from_pt(mut vm, bi, pt_c, back)
             }
         }
         vm.host[0].frame.windows.windows[wi].window_start = if ws > 0 { ws - 1 } else { 0 }

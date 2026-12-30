@@ -8,7 +8,7 @@ pub const COLOR_DEFAULT: u32 = 0
 pub const COLOR_INDEXED_TAG: u32 = 16777216
 pub const COLOR_RGB_TAG: u32 = 33554432
 
-// Text attribute bitflags in GlyphCell.attrs (u8)
+// Text attribute bitflags in GlyphCell.attrs / DisplaySpan.attrs (u8)
 pub const ATTR_NONE: u8 = 0
 pub const ATTR_BOLD: u8 = 1
 pub const ATTR_DIM: u8 = 2
@@ -16,6 +16,23 @@ pub const ATTR_ITALIC: u8 = 4
 pub const ATTR_UNDERLINE: u8 = 8
 pub const ATTR_INVERSE: u8 = 16
 pub const ATTR_STRIKE: u8 = 32
+pub const ATTR_BOX: u8 = 64
+
+// Semantic span kinds in backend-agnostic DisplaySpan.kind (u8)
+pub const SPAN_KIND_TEXT: u8 = 0
+pub const SPAN_KIND_LINE_NUM: u8 = 1
+pub const SPAN_KIND_PREFIX: u8 = 2
+pub const SPAN_KIND_OVERLAY_BEFORE: u8 = 3
+pub const SPAN_KIND_OVERLAY_AFTER: u8 = 4
+pub const SPAN_KIND_INVIS_ELLIPSIS: u8 = 5
+pub const SPAN_KIND_SPACE_STRETCH: u8 = 6
+pub const SPAN_KIND_BAR: u8 = 7
+pub const SPAN_KIND_TRUNC: u8 = 8
+
+// DisplaySpan.flags bitflags (u32)
+pub const SPAN_FLAG_HAS_INK: u32 = 1u32
+pub const SPAN_FLAG_WIDE: u32 = 2u32
+pub const SPAN_FLAG_HSCROLL_CLIPPED: u32 = 4u32
 
 pub fn color_default() -> u32 {
     COLOR_DEFAULT
@@ -161,15 +178,505 @@ pub struct OvSpan {
     pub props: u64
 }
 
-/// Double-buffered zero-alloc diff redisplay engine (`current` vs `desired` + reusable ANSI `out_buf`).
+/// Compact 48-byte `Copy` per-buffer line-number cache entry for O(1) `display-line-numbers`
+/// across multi-million-line buffers (keyed by `(text_bid, modiff, len_bytes)`).
+@derive(Copy)
+pub struct LineNumCache {
+    pub text_bid: u32
+    pub modiff: i64
+    pub begv_byte: u64
+    pub zv_byte: u64
+    pub total_lines: u64
+    pub anchor_byte: u64
+    pub anchor_line: u64
+}
+
+/// Backend-agnostic styled glyph run within a visual row (32 bytes, `Copy`, zero heap allocs).
+/// Consumed uniformly by both TTY (`diff_to_ansi`) and GUI (PGTK Cairo/Pango) backends.
+@derive(Copy, Eq)
+pub struct DisplaySpan {
+    pub col: u16
+    pub width_cols: u16
+    pub face_id: u16
+    pub attrs: u8
+    pub kind: u8
+    pub text_off: u32
+    pub text_len: u32
+    pub fg: u32
+    pub bg: u32
+    pub flags: u32
+}
+
+/// Backend-agnostic visual row descriptor with 64-bit FNV-1a dirty hash (24 bytes, `Copy`).
+@derive(Copy, Eq)
+pub struct DisplayRow {
+    pub y: u16
+    pub cols: u16
+    pub span_start: u32
+    pub span_count: u32
+    pub hash: u64
+    pub dirty: bool
+    pub truncated: bool
+    pub hscrolled: bool
+    pub _pad: u8
+}
+
+/// Backend-agnostic incremental display list backed by flat reusable arenas (0 steady-state allocs).
+pub struct DisplayList {
+    pub cols: u16
+    pub rows_count: u16
+    pub rows: Vec<DisplayRow>
+    pub spans: Vec<DisplaySpan>
+    pub utf8_buf: std.bytes.Bytes
+    pub prev_hashes: Vec<u64>
+    pub dirty_rows: u32
+    pub frame_seq: u64
+}
+
+pub fn DisplayList.empty() -> DisplayList {
+    DisplayList {
+        cols: 0u16,
+        rows_count: 0u16,
+        rows: Vec.new(),
+        spans: Vec.new(),
+        utf8_buf: std.bytes.Bytes.new(),
+        prev_hashes: Vec.new(),
+        dirty_rows: 0u32,
+        frame_seq: 0u64,
+    }
+}
+
+pub fn DisplayList.new(cols: u16, rows: u16) -> DisplayList {
+    let c = safe_dim(cols)
+    let r = safe_dim(rows)
+    let ru = r.to_u64()
+    let row_vec: Vec<DisplayRow> = Vec.with_capacity(ru)
+    let prev_vec: Vec<u64> = Vec.with_capacity(ru)
+    for y in 0..ru {
+        row_vec.push(DisplayRow {
+            y: y.to_u16(),
+            cols: c,
+            span_start: 0u32,
+            span_count: 0u32,
+            hash: 0u64,
+            dirty: true,
+            truncated: false,
+            hscrolled: false,
+            _pad: 0u8,
+        })
+        prev_vec.push(0u64)
+    }
+    DisplayList {
+        cols: c,
+        rows_count: r,
+        rows: row_vec,
+        spans: Vec.with_capacity(ru * 4),
+        utf8_buf: std.bytes.Bytes.with_capacity(c.to_u64() * ru * 2 + 256),
+        prev_hashes: prev_vec,
+        dirty_rows: r.to_u32(),
+        frame_seq: 0u64,
+    }
+}
+
+pub fn DisplayList.resize(mut dl: DisplayList, cols: u16, rows: u16) {
+    let c = safe_dim(cols)
+    let r = safe_dim(rows)
+    let ru = r.to_u64()
+    dl.cols = c
+    dl.rows_count = r
+    dl.rows.clear()
+    dl.rows.reserve(ru)
+    dl.prev_hashes.clear()
+    dl.prev_hashes.reserve(ru)
+    for y in 0..ru {
+        dl.rows.push(DisplayRow {
+            y: y.to_u16(),
+            cols: c,
+            span_start: 0u32,
+            span_count: 0u32,
+            hash: 0u64,
+            dirty: true,
+            truncated: false,
+            hscrolled: false,
+            _pad: 0u8,
+        })
+        dl.prev_hashes.push(0u64)
+    }
+    dl.spans.clear()
+    dl.utf8_buf.clear()
+    dl.dirty_rows = r.to_u32()
+}
+
+pub fn DisplayList.invalidate(mut dl: DisplayList) {
+    for i in 0..dl.prev_hashes.len() {
+        dl.prev_hashes[i] = 0u64
+    }
+    for i in 0..dl.rows.len() {
+        dl.rows[i].dirty = true
+    }
+    dl.dirty_rows = dl.rows_count.to_u32()
+}
+
+/// Builds coalesced `DisplayRow` + `DisplaySpan` runs and per-row FNV-1a dirty hashes from
+/// `m` without reallocating on steady-state frames. Does NOT overwrite `prev_hashes` until
+/// `DisplayList.commit` is called after backend flush.
+@overflow(wrap)
+pub fn DisplayList.build_from_matrix(mut dl: DisplayList, m: GlyphMatrix, full_dirty: bool) {
+    let cols_u = m.cols.to_u64()
+    let rows_u = m.rows.to_u64()
+    if m.cells.len() < cols_u * rows_u { return }
+    if dl.cols != m.cols || dl.rows_count != m.rows || dl.rows.len() != rows_u || dl.prev_hashes.len() != rows_u {
+        dl.resize(m.cols, m.rows)
+    }
+    dl.spans.clear()
+    dl.utf8_buf.clear()
+    dl.dirty_rows = 0u32
+
+    let fnv_offset: u64 = 14695981039346656037u64
+    let fnv_prime: u64 = 1099511628211u64
+
+    for r in 0..rows_u {
+        let row_off = r * cols_u
+        let span_start = dl.spans.len().to_u32()
+        let h: u64 = fnv_offset
+        let truncated = false
+
+        let c: u64 = 0
+        while c < cols_u {
+            let cell0 = m.cells[row_off + c]
+            if cell0.width == 0 {
+                let w0 = cell0.ch.to_u64() ^ (cell0.fg.to_u64() << 32)
+                let w1 = cell0.bg.to_u64() ^ (cell0.attrs.to_u64() << 32) ^ (cell0.width.to_u64() << 40)
+                h = (h ^ w0) * fnv_prime
+                h = (h ^ w1) * fnv_prime
+                c += 1
+                continue
+            }
+            let fg0 = cell0.fg
+            let bg0 = cell0.bg
+            let attr0 = cell0.attrs
+            let run_start_col = c
+            let text_off = dl.utf8_buf.len().to_u32()
+            let flags: u32 = if (attr0 & (ATTR_UNDERLINE | ATTR_STRIKE | ATTR_BOX)) != 0 {
+                SPAN_FLAG_HAS_INK
+            } else {
+                0u32
+            }
+
+            while c < cols_u {
+                let cell = m.cells[row_off + c]
+                if cell.width == 0 {
+                    let cw0 = cell.ch.to_u64() ^ (cell.fg.to_u64() << 32)
+                    let cw1 = cell.bg.to_u64() ^ (cell.attrs.to_u64() << 32) ^ (cell.width.to_u64() << 40)
+                    h = (h ^ cw0) * fnv_prime
+                    h = (h ^ cw1) * fnv_prime
+                    c += 1
+                    continue
+                }
+                if cell.fg != fg0 || cell.bg != bg0 || cell.attrs != attr0 {
+                    break
+                }
+                let cw0 = cell.ch.to_u64() ^ (cell.fg.to_u64() << 32)
+                let cw1 = cell.bg.to_u64() ^ (cell.attrs.to_u64() << 32) ^ (cell.width.to_u64() << 40)
+                h = (h ^ cw0) * fnv_prime
+                h = (h ^ cw1) * fnv_prime
+                let cp = if cell.ch == 0 { 32u32 } else { cell.ch }
+                if cp != 32u32 {
+                    flags = flags | SPAN_FLAG_HAS_INK
+                }
+                if cell.width == 2 {
+                    flags = flags | SPAN_FLAG_WIDE
+                }
+                push_utf8(mut dl.utf8_buf, cp)
+                c += 1
+            }
+
+            let text_len = dl.utf8_buf.len().to_u32() - text_off
+            let run_cols = (c - run_start_col).to_u16()
+            let kind: u8 = if (attr0 & ATTR_INVERSE) != 0 {
+                SPAN_KIND_BAR
+            } else {
+                SPAN_KIND_TEXT
+            }
+            dl.spans.push(DisplaySpan {
+                col: run_start_col.to_u16(),
+                width_cols: run_cols,
+                face_id: 0u16,
+                attrs: attr0,
+                kind: kind,
+                text_off: text_off,
+                text_len: text_len,
+                fg: fg0,
+                bg: bg0,
+                flags: flags,
+            })
+        }
+
+        if cols_u > 0 {
+            let last_c = m.cells[row_off + cols_u - 1]
+            if last_c.ch == 36u32 && (last_c.attrs & ATTR_INVERSE) == 0 {
+                truncated = true
+            }
+        }
+        if h == 0u64 { h = 1u64 }
+        let is_dirty = full_dirty || dl.prev_hashes[r] == 0u64 || dl.prev_hashes[r] != h
+        if is_dirty { dl.dirty_rows += 1u32 }
+        let span_count = dl.spans.len().to_u32() - span_start
+        dl.rows[r] = DisplayRow {
+            y: r.to_u16(),
+            cols: m.cols,
+            span_start: span_start,
+            span_count: span_count,
+            hash: h,
+            dirty: is_dirty,
+            truncated: truncated,
+            hscrolled: false,
+            _pad: 0u8,
+        }
+    }
+    dl.frame_seq += 1u64
+}
+
+/// Marks the current `DisplayList` frame as committed to the backend, advancing `prev_hashes`.
+pub fn DisplayList.commit(mut dl: DisplayList) {
+    let n = dl.rows.len()
+    let pn = dl.prev_hashes.len()
+    let lim = if n < pn { n } else { pn }
+    for r in 0..lim {
+        dl.prev_hashes[r] = dl.rows[r].hash
+        dl.rows[r].dirty = false
+    }
+    dl.dirty_rows = 0u32
+}
+
+/// Projects a backend-agnostic `DisplayList` back into any `GlyphMatrix` (1:1 cell reconstruction).
+pub fn DisplayList.project_to_matrix(dl: DisplayList, mut m: GlyphMatrix) {
+    if m.cols != dl.cols || m.rows != dl.rows_count {
+        m.resize(dl.cols, dl.rows_count)
+    }
+    m.clear()
+    let ubuf = dl.utf8_buf.view_of()
+    let ulen = ubuf.len()
+    for r in 0..dl.rows.len() {
+        let drow = dl.rows[r]
+        let y = drow.y
+        let s0 = drow.span_start.to_u64()
+        let s1 = s0 + drow.span_count.to_u64()
+        let lim = if s1 <= dl.spans.len() { s1 } else { dl.spans.len() }
+        for si in s0..lim {
+            let sp = dl.spans[si]
+            let off = sp.text_off.to_u64()
+            let end_off = off + sp.text_len.to_u64()
+            if off > ulen || end_off > ulen { continue }
+            let slice = ubuf[off..end_off]
+            let col = sp.col
+            let pos: u64 = 0
+            let sn = slice.len()
+            while pos < sn && col < m.cols {
+                let st = decode_utf8_at(slice, pos)
+                pos = st.next
+                let cp = st.cp
+                let gw = char_display_width(cp)
+                if gw == 2 && col + 1 < m.cols {
+                    m.set_cell(col, y, GlyphCell { ch: cp, fg: sp.fg, bg: sp.bg, attrs: sp.attrs, width: 2 })
+                    m.set_cell(col + 1, y, GlyphCell.continuation(sp.fg, sp.bg, sp.attrs))
+                    col += 2
+                } else {
+                    m.set_cell(col, y, GlyphCell { ch: cp, fg: sp.fg, bg: sp.bg, attrs: sp.attrs, width: 1 })
+                    col += 1
+                }
+            }
+        }
+    }
+}
+
+/// 128-byte/iter AVX2 SIMD newline counter over raw byte slice `[lo .. hi)` (0 heap allocs).
+@overflow(wrap)
+pub fn count_newlines_simd_slice(raw: [u8], lo: u64, hi: u64) -> u64 {
+    if lo >= hi || lo >= raw.len() { return 0 }
+    let end = if hi > raw.len() { raw.len() } else { hi }
+    let pos = lo
+    let count: u64 = 0
+    let nl_v = std.simd.u8x32.splat(10u8)
+    while pos + 128 <= end {
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, pos) == nl_v).to_u64()
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, pos + 32) == nl_v).to_u64()
+        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, pos + 64) == nl_v).to_u64()
+        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, pos + 96) == nl_v).to_u64()
+        count += std.u64.popcount(m0 | (m1 << 32)) + std.u64.popcount(m2 | (m3 << 32))
+        pos += 128
+    }
+    while pos + 32 <= end {
+        let m = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, pos) == nl_v).to_u64()
+        count += std.u64.popcount(m)
+        pos += 32
+    }
+    while pos < end {
+        if raw[pos] == 10u8 { count += 1 }
+        pos += 1
+    }
+    count
+}
+
+/// Zero-copy AVX2 SIMD newline counter over logical range `[lo_b .. hi_b)` of a `GapBuf`.
+@overflow(wrap)
+pub fn count_newlines_gap_simd(g: editor.gap.GapBuf, lo_b: u64, hi_b: u64) -> u64 {
+    if lo_b >= hi_b { return 0 }
+    let v = g.accessible_view(lo_b, hi_b)
+    let raw = g.buf.view_of()
+    let c = count_newlines_simd_slice(raw, v.seg1_lo, v.seg1_hi)
+    if !v.is_contiguous() {
+        c += count_newlines_simd_slice(raw, v.seg2_lo, v.seg2_hi)
+    }
+    c
+}
+
+@overflow(wrap)
+priv fn line_index_for_byte_dln(starts: [u64], byte_pos: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo + 1 < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if starts[mid] <= byte_pos {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Resolves `(ws_line, pt_line, total_lines)` (1-based) for `display-line-numbers` in O(1)
+/// on cache hit / scrolling delta or O(log N) when `GapBuf.line_cache_valid`, honoring
+/// buffer narrowing (`begv_b..zv_b`) unless `dln_widen` (`display-line-numbers-widen`) is true.
+@overflow(wrap)
+priv fn resolve_dln_lines(
+    mut ln_cache: Vec<LineNumCache>,
+    text_bid: u32,
+    modiff: i64,
+    g: editor.gap.GapBuf,
+    begv_b: u64,
+    zv_b: u64,
+    ws_b: u64,
+    pt_b: u64,
+    dln_widen: bool,
+) -> (u64, u64, u64) {
+    let tot_b = g.len_bytes()
+    let base_b: u64 = if dln_widen { 0u64 } else if begv_b > tot_b { tot_b } else { begv_b }
+    let end_b: u64 = if dln_widen { tot_b } else if zv_b > tot_b { tot_b } else if zv_b < base_b { base_b } else { zv_b }
+    let ws = if ws_b < base_b { base_b } else if ws_b > end_b { end_b } else { ws_b }
+    let pt = if pt_b < base_b { base_b } else if pt_b > end_b { end_b } else { pt_b }
+
+    // Fast path 1: GapBuf already owns a valid line-start table -> O(log N) binary search!
+    if g.line_cache_valid && !g.line_starts.is_empty() {
+        let starts = g.line_starts.view_of()
+        let base_idx = if base_b > 0 { line_index_for_byte_dln(starts, base_b) } else { 0u64 }
+        let end_idx = if end_b < tot_b { line_index_for_byte_dln(starts, end_b) } else if starts.len() > 0 { starts.len() - 1 } else { 0u64 }
+        let total_lines = 1u64 + (if end_idx >= base_idx { end_idx - base_idx } else { 0u64 })
+        let ws_idx = line_index_for_byte_dln(starts, ws)
+        let pt_idx = line_index_for_byte_dln(starts, pt)
+        let ws_line = 1u64 + (if ws_idx >= base_idx { ws_idx - base_idx } else { 0u64 })
+        let pt_line = 1u64 + (if pt_idx >= base_idx { pt_idx - base_idx } else { 0u64 })
+        return (ws_line, pt_line, total_lines)
+    }
+
+    // Fast path 2: per-buffer `(text_bid, modiff, base_b, end_b)` cache hit -> O(delta) SIMD!
+    let hit_idx: u64 = std.u64.MAX
+    let slot_idx: u64 = std.u64.MAX
+    for i in 0..ln_cache.len() {
+        if ln_cache[i].text_bid == text_bid {
+            slot_idx = i
+            if ln_cache[i].modiff == modiff && ln_cache[i].begv_byte == base_b && ln_cache[i].zv_byte == end_b {
+                hit_idx = i
+            }
+            break
+        }
+    }
+
+    let ws_line: u64 = 1u64
+    let total_lines: u64 = 1u64
+    if hit_idx != std.u64.MAX {
+        let ent = ln_cache[hit_idx]
+        total_lines = ent.total_lines
+        let d0 = ws - base_b
+        let da = if ws >= ent.anchor_byte { ws - ent.anchor_byte } else { ent.anchor_byte - ws }
+        let de = end_b - ws
+        if da <= d0 && da <= de {
+            if ws == ent.anchor_byte {
+                ws_line = ent.anchor_line
+            } else if ws > ent.anchor_byte {
+                ws_line = ent.anchor_line + count_newlines_gap_simd(g, ent.anchor_byte, ws)
+            } else {
+                let back_nl = count_newlines_gap_simd(g, ws, ent.anchor_byte)
+                ws_line = if ent.anchor_line > back_nl { ent.anchor_line - back_nl } else { 1u64 }
+            }
+        } else if d0 <= de {
+            ws_line = 1u64 + count_newlines_gap_simd(g, base_b, ws)
+        } else {
+            let tail_nl = count_newlines_gap_simd(g, ws, end_b)
+            ws_line = if total_lines > tail_nl { total_lines - tail_nl } else { 1u64 }
+        }
+        ln_cache[hit_idx].anchor_byte = ws
+        ln_cache[hit_idx].anchor_line = ws_line
+    } else {
+        // Cold miss: ONE total AVX2 pass partitioned at `ws` (never scans any byte twice!)
+        let nl_before = count_newlines_gap_simd(g, base_b, ws)
+        let nl_after = count_newlines_gap_simd(g, ws, end_b)
+        ws_line = 1u64 + nl_before
+        total_lines = 1u64 + nl_before + nl_after
+        let entry = LineNumCache {
+            text_bid: text_bid,
+            modiff: modiff,
+            begv_byte: base_b,
+            zv_byte: end_b,
+            total_lines: total_lines,
+            anchor_byte: ws,
+            anchor_line: ws_line,
+        }
+        if slot_idx != std.u64.MAX {
+            ln_cache[slot_idx] = entry
+        } else if ln_cache.len() < 8 {
+            ln_cache.push(entry)
+        } else {
+            ln_cache[0] = entry
+        }
+    }
+
+    // Point is almost always inside the viewport right near `ws`: compute delta from closest anchor!
+    let pt_line: u64 = if pt == ws {
+        ws_line
+    } else {
+        let pd0 = pt - base_b
+        let pda = if pt >= ws { pt - ws } else { ws - pt }
+        let pde = end_b - pt
+        if pda <= pd0 && pda <= pde {
+            if pt > ws {
+                ws_line + count_newlines_gap_simd(g, ws, pt)
+            } else {
+                let bnl = count_newlines_gap_simd(g, pt, ws)
+                if ws_line > bnl { ws_line - bnl } else { 1u64 }
+            }
+        } else if pd0 <= pde {
+            1u64 + count_newlines_gap_simd(g, base_b, pt)
+        } else {
+            let tnl = count_newlines_gap_simd(g, pt, end_b)
+            if total_lines > tnl { total_lines - tnl } else { 1u64 }
+        }
+    }
+    (ws_line, pt_line, total_lines)
+}
+
+/// Double-buffered zero-alloc diff redisplay engine (`current` vs `desired` + `DisplayList` + reusable ANSI `out_buf`).
 pub struct DisplayEngine {
     pub current: GlyphMatrix
     pub desired: GlyphMatrix
+    pub display_list: DisplayList
     pub out_buf: std.bytes.Bytes
     pub dirty_full: bool
     priv ov_stk: Vec<editor.overlay.QueryFrame>
     priv ov_tids: Vec<u32>
     priv ov_spans: Vec<OvSpan>
+    priv ln_cache: Vec<LineNumCache>
     pub last_cursor_x: u16 = 0
     pub last_cursor_y: u16 = 0
     pub cursor_valid: bool = false
@@ -187,11 +694,13 @@ pub fn DisplayEngine.new(cols: u16, rows: u16) -> DisplayEngine {
     DisplayEngine {
         current: GlyphMatrix.new(c, r),
         desired: GlyphMatrix.new(c, r),
+        display_list: DisplayList.new(c, r),
         out_buf: std.bytes.Bytes.with_capacity(cap),
         dirty_full: true,
         ov_stk: Vec.new(),
         ov_tids: Vec.new(),
         ov_spans: Vec.new(),
+        ln_cache: Vec.with_capacity(8),
         last_cursor_x: 0,
         last_cursor_y: 0,
         cursor_valid: false,
@@ -199,12 +708,13 @@ pub fn DisplayEngine.new(cols: u16, rows: u16) -> DisplayEngine {
     }
 }
 
-/// Resizes both glyph matrices and grows `out_buf` only if the new screen exceeds previous capacity.
+/// Resizes both glyph matrices + `DisplayList` and grows `out_buf` only if needed.
 pub fn DisplayEngine.resize(mut eng: DisplayEngine, cols: u16, rows: u16) {
     let c = safe_dim(cols)
     let r = safe_dim(rows)
     eng.current.resize(c, r)
     eng.desired.resize(c, r)
+    eng.display_list.resize(c, r)
     let need = estimate_out_cap(c, r)
     if need > eng.out_cap {
         eng.out_buf = std.bytes.Bytes.with_capacity(need)
@@ -214,10 +724,24 @@ pub fn DisplayEngine.resize(mut eng: DisplayEngine, cols: u16, rows: u16) {
     eng.cursor_valid = false
 }
 
-/// Forces a full redraw on the next `diff_to_ansi` call without reallocating.
+/// Forces a full redraw on the next frame flush without reallocating.
 pub fn DisplayEngine.invalidate(mut eng: DisplayEngine) {
     eng.dirty_full = true
     eng.cursor_valid = false
+    eng.display_list.invalidate()
+}
+
+/// Synchronizes the backend-agnostic incremental `DisplayList` from `eng.desired`.
+pub fn DisplayEngine.build_display_list(mut eng: DisplayEngine) {
+    let dl = std.mem.replace(mut eng.display_list, move DisplayList.empty())
+    dl.build_from_matrix(eng.desired, eng.dirty_full)
+    eng.display_list = move dl
+}
+
+/// Marks the current `DisplayList` frame committed after backend flush.
+pub fn DisplayEngine.commit_display_list(mut eng: DisplayEngine) {
+    eng.display_list.commit()
+    eng.dirty_full = false
 }
 
 /// Returns terminal display column width for Unicode code point `cp`:
@@ -408,11 +932,13 @@ priv fn place_narrow_glyph(
 /// Fast 128-byte/iter AVX2 newline finder (`4 x std.simd.u8x32`) for O(viewport) `truncate_lines`
 /// skipping across 500k+ char lines (zero heap allocations).
 @overflow(wrap)
-pub fn find_newline_simd(src: [u8], from: u64) -> u64 {
-    let n = src.len()
+@overflow(wrap)
+pub fn find_newline_simd_range(src: [u8], from: u64, to: u64) -> u64 {
+    let lim = if to < src.len() { to } else { src.len() }
     let pos = from
+    if pos >= lim { return lim }
     let nl_v = std.simd.u8x32.splat(10u8)
-    while pos + 128 <= n {
+    while pos + 128 <= lim {
         let v0 = std.simd.u8x32.load_slice(src, pos)
         let v1 = std.simd.u8x32.load_slice(src, pos + 32)
         let v2 = std.simd.u8x32.load_slice(src, pos + 64)
@@ -429,18 +955,22 @@ pub fn find_newline_simd(src: [u8], from: u64) -> u64 {
         }
         pos += 128
     }
-    while pos + 32 <= n {
+    while pos + 32 <= lim {
         let m = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(src, pos) == nl_v)
         if m != 0u32 {
             return pos + std.u32.trailing_zeros(m).to_u64()
         }
         pos += 32
     }
-    while pos < n {
+    while pos < lim {
         if src[pos] == 10u8 { return pos }
         pos += 1
     }
-    n
+    lim
+}
+
+pub fn find_newline_simd(src: [u8], from: u64) -> u64 {
+    find_newline_simd_range(src, from, src.len())
 }
 
 priv fn clear_row_tail(mut m: GlyphMatrix, row_base: u64, from_col: u16, w: u16) {
@@ -1042,6 +1572,9 @@ pub fn diff_to_ansi(mut eng: DisplayEngine, cursor_x: u16, cursor_y: u16) {
     let target_cy: u16 = if rows > 0 && cursor_y >= rows { rows - 1 } else { cursor_y }
 
     let full = eng.dirty_full
+    let dl_sync = std.mem.replace(mut eng.display_list, move DisplayList.empty())
+    dl_sync.build_from_matrix(eng.desired, full)
+    eng.display_list = move dl_sync
     let any_emitted = false
     let cur_x: u16 = 65535
     let cur_y: u16 = 65535
@@ -1060,6 +1593,12 @@ pub fn diff_to_ansi(mut eng: DisplayEngine, cursor_x: u16, cursor_y: u16) {
     let idx: u64 = 0
     let cols_u = cols.to_u64()
     while y < rows {
+        let yi = y.to_u64()
+        if !full && yi < eng.display_list.rows.len() && !eng.display_list.rows[yi].dirty {
+            idx += cols_u
+            y += 1
+            continue
+        }
         let x: u16 = 0
         while x < cols {
             let des = eng.desired.cells[idx]
@@ -1118,6 +1657,7 @@ pub fn diff_to_ansi(mut eng: DisplayEngine, cursor_x: u16, cursor_y: u16) {
     }
     let _ = cols_u
 
+    eng.display_list.commit()
     eng.dirty_full = false
 
     let need_cursor_move = if any_emitted {
@@ -1766,6 +2306,13 @@ pub struct XdispWindowReq {
     pub zv_char: u64
     pub ml_val: u64
     pub hl_val: u64
+    pub hscroll: u32 = 0
+    pub first_line_hscroll: u32 = 0
+    pub ws_byte: u64 = 0
+    pub pt_byte: u64 = 0
+    pub begv_byte: u64 = 0
+    pub zv_byte: u64 = 0
+    pub has_byte_bounds: bool = false
 }
 
 /// Extended interned symbol cache for unified `xdisp` (zero allocations; soft-interned once per window).
@@ -3469,12 +4016,49 @@ pub fn layout_window_xdisp(
                 }
                 let tbi_ln = req.text_bid.to_u64()
                 if tbi_ln < vm.host[0].buffers.bufs.len() {
-                    let ws_b_ln = vm.host[0].buffers.bufs[tbi_ln].gap.charpos_to_bytepos(req.ws_char)
-                    let pt_b_ln = vm.host[0].buffers.bufs[tbi_ln].gap.charpos_to_bytepos(req.pt_char)
-                    let tot_b_ln = vm.host[0].buffers.bufs[tbi_ln].gap.len_bytes()
-                    dln_start_line = 1u64 + vm.host[0].buffers.bufs[tbi_ln].gap.count_newlines_range(0, ws_b_ln)
-                    dln_pt_line = 1u64 + vm.host[0].buffers.bufs[tbi_ln].gap.count_newlines_range(0, pt_b_ln)
-                    let total_lines = 1u64 + vm.host[0].buffers.bufs[tbi_ln].gap.count_newlines_range(0, tot_b_ln)
+                    let bi_ln = req.bid.to_u64()
+                    let ws_b_ln = if req.has_byte_bounds {
+                        req.ws_byte
+                    } else {
+                        vm.host[0].buffers.bufs[tbi_ln].gap.charpos_to_bytepos(req.ws_char)
+                    }
+                    let pt_b_ln = if req.has_byte_bounds {
+                        req.pt_byte
+                    } else {
+                        vm.host[0].buffers.bufs[tbi_ln].gap.charpos_to_bytepos(req.pt_char)
+                    }
+                    let begv_b_ln = if req.has_byte_bounds {
+                        req.begv_byte
+                    } else if bi_ln < vm.host[0].buffers.bufs.len() {
+                        vm.host[0].buffers.bufs[bi_ln].begv_byte
+                    } else {
+                        0u64
+                    }
+                    let zv_b_ln = if req.has_byte_bounds {
+                        req.zv_byte
+                    } else if bi_ln < vm.host[0].buffers.bufs.len() {
+                        vm.host[0].buffers.bufs[bi_ln].zv_byte
+                    } else {
+                        vm.host[0].buffers.bufs[tbi_ln].gap.len_bytes()
+                    }
+                    let dln_widen = buf_or_global_var(vm, "display-line-numbers-widen", req.bid, req.cur_b) != runtime.value.V_NIL
+                    let modiff_ln = vm.host[0].buffers.bufs[tbi_ln].modiff
+                    let ln_cache = std.mem.take(mut eng.ln_cache)
+                    let dln_res = resolve_dln_lines(
+                        mut ln_cache,
+                        req.text_bid,
+                        modiff_ln,
+                        vm.host[0].buffers.bufs[tbi_ln].gap,
+                        begv_b_ln,
+                        zv_b_ln,
+                        ws_b_ln,
+                        pt_b_ln,
+                        dln_widen,
+                    )
+                    eng.ln_cache = move ln_cache
+                    dln_start_line = dln_res.0
+                    dln_pt_line = dln_res.1
+                    let total_lines = dln_res.2
                     let digits: u16 = 1u16
                     let tmp_n = total_lines
                     while tmp_n >= 10 {
@@ -3553,7 +4137,7 @@ pub fn layout_window_xdisp(
     let buf_lp = buf_or_global_var(vm, "line-prefix", req.bid, req.cur_b)
     let buf_wp = buf_or_global_var(vm, "wrap-prefix", req.bid, req.cur_b)
 
-    if dln_mode == 0u8 && !has_intervals && !has_overlays && lm == 0 && rm == 0 && !has_hl
+    if dln_mode == 0u8 && req.hscroll == 0u32 && !has_intervals && !has_overlays && lm == 0 && rm == 0 && !has_hl
         && buf_lp == runtime.value.V_NIL && buf_wp == runtime.value.V_NIL
     {
         let empty_ml: [u8] = b""
@@ -3631,6 +4215,7 @@ pub fn layout_window_xdisp(
     let at_bol = true
     let in_invis = false
     let in_invis_ellipsis = false
+    let hskip_rem: u32 = req.first_line_hscroll
     let cur_track = CursorTrack { x: text_left, y: text_top, found: false }
 
     let pos: u64 = 0
@@ -3674,6 +4259,7 @@ pub fn layout_window_xdisp(
             cur_log_line += 1
             skipping = false
             at_bol = true
+            hskip_rem = req.hscroll
             in_invis = false
             in_invis_ellipsis = false
             cur_disp = runtime.value.V_NIL
@@ -3886,6 +4472,7 @@ pub fn layout_window_xdisp(
             }
             if col == 0 && saw_nl {
                 at_bol = true
+                hskip_rem = req.hscroll
             }
             continue
         }
@@ -3938,6 +4525,7 @@ pub fn layout_window_xdisp(
             }
             if col == 0 && (saw_nl || row > pre_row) {
                 at_bol = true
+                hskip_rem = req.hscroll
             }
             cur_disp = runtime.value.V_NIL
             run_end_char = 0
@@ -3947,6 +4535,29 @@ pub fn layout_window_xdisp(
         // 5. Hot inner loop: printable ASCII run bounded by `[char_pos .. run_end_char)` & `text_w`
         let b0 = vis_slice[pos]
         if b0 >= 32u8 && b0 <= 126u8 {
+            if hskip_rem > 0u32 {
+                let avail_bytes = n - pos
+                let avail_run = if run_end_char > char_pos { run_end_char - char_pos } else { 1 }
+                let rm1 = if avail_bytes < avail_run { avail_bytes } else { avail_run }
+                let skip_max = if rm1 < hskip_rem.to_u64() { rm1 } else { hskip_rem.to_u64() }
+                let start_pos = pos
+                let start_ch = char_pos
+                let end_pos = pos + skip_max
+                while pos < end_pos {
+                    let b = vis_slice[pos]
+                    if b < 32u8 || b > 126u8 { break }
+                    pos += 1
+                }
+                let skipped = pos - start_pos
+                if !cur_track.found && req.pt_char >= start_ch && req.pt_char < start_ch + skipped {
+                    cur_track.found = true
+                    cur_track.x = text_left
+                    cur_track.y = text_top + row
+                }
+                char_pos += skipped
+                hskip_rem -= skipped.to_u32()
+                continue
+            }
             if col >= text_w {
                 if truncate_lines {
                     put_trunc_marker_styled(mut eng.desired, text_left, text_top, text_w, row, col, def_style)
@@ -4016,6 +4627,39 @@ pub fn layout_window_xdisp(
             cur_log_line += 1
             skipping = false
             at_bol = true
+            hskip_rem = req.hscroll
+            continue
+        }
+        if hskip_rem > 0u32 {
+            let eff_tw_h: u32 = if tw == 0 { 8u32 } else { tw.to_u32() }
+            let cur_hcol: u32 = req.hscroll - hskip_rem
+            let w_ch: u32 = if cp == 9u32 {
+                eff_tw_h - (cur_hcol % eff_tw_h)
+            } else if cp == 13u32 {
+                if pos < n && vis_slice[pos] == 10u8 { 0u32 } else { 2u32 }
+            } else if (cp >= 4194176u32 && cp <= 4194303u32) || (cp >= 128u32 && cp <= 159u32) {
+                4u32
+            } else if cp < 32u32 || cp == 127u32 {
+                2u32
+            } else {
+                char_display_width(cp).to_u32()
+            }
+            if !cur_track.found && req.pt_char == this_char {
+                cur_track.found = true
+                cur_track.x = text_left
+                cur_track.y = text_top + row
+            }
+            if w_ch <= hskip_rem {
+                hskip_rem -= w_ch
+                continue
+            }
+            let rem_vis = w_ch - hskip_rem
+            hskip_rem = 0u32
+            let rs: u32 = 0u32
+            while rs < rem_vis && row < text_rows && !skipping {
+                emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 32u32, cur_style, def_style)
+                rs += 1u32
+            }
             continue
         }
         emit_single_char_styled(
