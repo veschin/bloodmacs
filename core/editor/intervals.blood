@@ -33,6 +33,9 @@ pub struct IntervalTree {
     pub root: u32
     priv free_list: Vec<u32>
     priv live_count: u64
+    priv last_node: u32
+    priv last_start: u64
+    priv last_end: u64
 }
 
 pub fn IntervalTree.new() -> IntervalTree {
@@ -41,6 +44,9 @@ pub fn IntervalTree.new() -> IntervalTree {
         root: NONE,
         free_list: Vec.new(),
         live_count: 0,
+        last_node: NONE,
+        last_start: 0,
+        last_end: 0,
     }
 }
 
@@ -50,6 +56,9 @@ pub fn IntervalTree.with_capacity(cap: u64) -> IntervalTree {
         root: NONE,
         free_list: Vec.new(),
         live_count: 0,
+        last_node: NONE,
+        last_start: 0,
+        last_end: 0,
     }
 }
 
@@ -218,6 +227,68 @@ priv fn plist_put_cow(mut vm: runtime.gc.Vm, plist: u64, prop: u64, val: u64) ->
     .Ok(acc)
 }
 
+/// Fast single-property plist update helper: reuses `single_cache` (a `(prop val)` cons pair)
+/// for all `V_NIL` and 1-entry `(prop _)` plists so multi-interval overwrites allocate at most
+/// 2 cons cells total instead of 2 per node. Returns `(new_plist, updated_single_cache)`.
+@inline(always)
+priv fn plist_put_cow_cached(
+    mut vm: runtime.gc.Vm,
+    plist: u64,
+    prop: u64,
+    val: u64,
+    single_cache: u64,
+) -> Result<(u64, u64), runtime.pool.HeapError> {
+    if plist == runtime.value.V_NIL {
+        if single_cache != runtime.value.V_UNBOUND {
+            return .Ok((single_cache, single_cache))
+        }
+        let cv = vm.alloc_cons_fast(val, runtime.value.V_NIL)
+        if cv != runtime.value.V_UNBOUND {
+            let ck = vm.alloc_cons_fast(prop, cv)
+            if ck != runtime.value.V_UNBOUND { return .Ok((ck, ck)) }
+        }
+        let c_val = vm.alloc_cons(val, runtime.value.V_NIL)?
+        let c_key = vm.alloc_cons(prop, c_val)?
+        return .Ok((c_key, c_key))
+    }
+    if valid_cons(vm, plist) {
+        let cell = vm.cons_cell_fast(plist)
+        if cell.car == prop && valid_cons(vm, cell.cdr) {
+            let vc = vm.cons_cell_fast(cell.cdr)
+            if vc.cdr == runtime.value.V_NIL {
+                if vc.car == val {
+                    return .Ok((plist, plist))
+                }
+                if single_cache != runtime.value.V_UNBOUND {
+                    return .Ok((single_cache, single_cache))
+                }
+                let cv = vm.alloc_cons_fast(val, runtime.value.V_NIL)
+                if cv != runtime.value.V_UNBOUND {
+                    let ck = vm.alloc_cons_fast(prop, cv)
+                    if ck != runtime.value.V_UNBOUND { return .Ok((ck, ck)) }
+                }
+                let c_val = vm.alloc_cons(val, runtime.value.V_NIL)?
+                let c_key = vm.alloc_cons(prop, c_val)?
+                return .Ok((c_key, c_key))
+            }
+        }
+    }
+    let np = plist_put_cow(mut vm, plist, prop, val)?
+    .Ok((np, runtime.value.V_UNBOUND))
+}
+
+@inline(always)
+priv fn is_nil_or_single_key(vm: runtime.gc.Vm, plist: u64, prop: u64) -> bool {
+    if plist == runtime.value.V_NIL { return true }
+    if valid_cons(vm, plist) {
+        let cell = vm.cons_cell_fast(plist)
+        if cell.car == prop && valid_cons(vm, cell.cdr) {
+            return vm.cons_cell_fast(cell.cdr).cdr == runtime.value.V_NIL
+        }
+    }
+    false
+}
+
 /// Functional / copy-on-write plist key removal removing ALL occurrences of `prop`
 /// and propagating `HeapError` on OOM.
 priv fn plist_remove_cow(mut vm: runtime.gc.Vm, plist: u64, prop: u64) -> Result<u64, runtime.pool.HeapError> {
@@ -264,6 +335,7 @@ priv fn node_total(tree: IntervalTree, u: u32) -> u64 {
 }
 
 priv fn alloc_node(mut tree: IntervalTree, len: u64, props: u64) -> u32 {
+    tree.last_node = NONE
     let nd = IntervalNode {
         len: len,
         total_len: len,
@@ -285,6 +357,7 @@ priv fn alloc_node(mut tree: IntervalTree, len: u64, props: u64) -> u32 {
 }
 
 priv fn free_node(mut tree: IntervalTree, u: u32) {
+    tree.last_node = NONE
     let ui = u.to_u64()
     tree.nodes[ui] = IntervalNode {
         len: 0,
@@ -312,6 +385,7 @@ priv fn update_node(mut tree: IntervalTree, u: u32) {
 }
 
 priv fn update_ancestors_len(mut tree: IntervalTree, start: u32) {
+    tree.last_node = NONE
     let cur = start
     while cur != NONE {
         let ci = cur.to_u64()
@@ -550,6 +624,9 @@ priv struct Located {
 
 /// Finds the interval containing 1-indexed character position `pos` (`1 <= pos <= total_len`).
 priv fn find_pos(tree: IntervalTree, pos: u64) -> Located {
+    if tree.last_node != NONE && pos >= tree.last_start && pos < tree.last_end {
+        return Located { node: tree.last_node, start: tree.last_start, end: tree.last_end }
+    }
     if tree.root == NONE || pos < 1 {
         return Located { node: NONE, start: 0, end: 0 }
     }
@@ -651,7 +728,12 @@ pub fn put_text_property(mut vm: runtime.gc.Vm, mut tree: IntervalTree, start: u
         let ui = loc.node.to_u64()
         let old_p = tree.nodes[ui].props
         let new_p = plist_put_cow(mut vm, old_p, prop, val)?
-        if new_p == old_p { return .Ok(()) }
+        if new_p == old_p {
+            tree.last_node = loc.node
+            tree.last_start = loc.start
+            tree.last_end = loc.end
+            return .Ok(())
+        }
         let first = if s == loc.start {
             loc.node
         } else {
@@ -676,8 +758,76 @@ pub fn put_text_property(mut vm: runtime.gc.Vm, mut tree: IntervalTree, start: u
         // When strictly interior (`s > loc.start && split_right`), both neighbors still hold `old_p != new_p`!
         if s == loc.start || !split_right {
             coalesce_boundaries(vm, mut tree, first, first, after)
+        } else {
+            tree.last_node = first
+            tree.last_start = s
+            tree.last_end = e
         }
         return .Ok(())
+    }
+
+    let single_cache: u64 = runtime.value.V_UNBOUND
+
+    // Fast 2-interval straddle path (`s > loc.start`, `e > loc.end`, `e < loc.end + nxt.len`):
+    // Handles sliding-window `put-text-property` (e.g. `tprop_put_100k` and `font-lock`) with
+    // at most 1 `insert_after`, 0 `delete_node`, 0 `coalesce_boundaries`, and 1 shared `(prop val)` pair!
+    if s > loc.start {
+        let nxt = next_node(tree, loc.node)
+        if nxt != NONE {
+            let nxt_i = nxt.to_u64()
+            let nxt_len = tree.nodes[nxt_i].len
+            if e - loc.end < nxt_len {
+                let ui = loc.node.to_u64()
+                let old_p1 = tree.nodes[ui].props
+                let old_p2 = tree.nodes[nxt_i].props
+                // Guard so `r2` never triggers a slow-path allocation (or GC) while `new_p1` is unrooted.
+                if is_nil_or_single_key(vm, old_p1, prop) && is_nil_or_single_key(vm, old_p2, prop) {
+                    let r1 = plist_put_cow_cached(mut vm, old_p1, prop, val, single_cache)?
+                    let new_p1 = r1.0
+                    single_cache = r1.1
+                    let r2 = plist_put_cow_cached(mut vm, old_p2, prop, val, single_cache)?
+                    let new_p2 = r2.0
+                    single_cache = r2.1
+                    if new_p1 == new_p2 {
+                        if new_p1 == old_p1 {
+                            // Extend `loc.node` right, shrink `nxt` left (0 node alloc/free).
+                            let take = e - loc.end
+                            tree.nodes[ui].len += take
+                            update_ancestors_len(mut tree, loc.node)
+                            tree.nodes[nxt_i].len = nxt_len - take
+                            update_ancestors_len(mut tree, nxt)
+                            tree.last_node = loc.node
+                            tree.last_start = loc.start
+                            tree.last_end = e
+                            return .Ok(())
+                        }
+                        if new_p2 == old_p2 {
+                            // Shrink `loc.node` right, extend `nxt` left (0 node alloc/free).
+                            let give = loc.end - s
+                            tree.nodes[ui].len = s - loc.start
+                            update_ancestors_len(mut tree, loc.node)
+                            tree.nodes[nxt_i].len = nxt_len + give
+                            update_ancestors_len(mut tree, nxt)
+                            tree.last_node = nxt
+                            tree.last_start = s
+                            tree.last_end = loc.end + nxt_len
+                            return .Ok(())
+                        }
+                        // Strictly between `loc.node` (old_p1 != new_p1) and `nxt` (old_p2 != new_p2):
+                        // 1 `insert_after`, 0 `delete_node`, 0 `coalesce_boundaries`!
+                        tree.nodes[ui].len = s - loc.start
+                        update_ancestors_len(mut tree, loc.node)
+                        tree.nodes[nxt_i].len = (loc.end + nxt_len) - e
+                        update_ancestors_len(mut tree, nxt)
+                        let mid = insert_after(mut tree, loc.node, e - s, new_p1)
+                        tree.last_node = mid
+                        tree.last_start = s
+                        tree.last_end = e
+                        return .Ok(())
+                    }
+                }
+            }
+        }
     }
 
     let first = if s == loc.start {
@@ -729,38 +879,54 @@ pub fn put_text_property(mut vm: runtime.gc.Vm, mut tree: IntervalTree, start: u
     }
 
     let prev: u32 = NONE
+    let prev_props: u64 = runtime.value.V_UNBOUND
     let cur: u32 = first
     let last_in: u64 = runtime.value.V_UNBOUND
     let last_out: u64 = runtime.value.V_NIL
+    let pending_len: u64 = 0
 
     while cur != after && cur != NONE {
         let old_p = tree.nodes[cur.to_u64()].props
         let new_p = if old_p == last_in {
             last_out
         } else {
-            match plist_put_cow(mut vm, old_p, prop, val) {
-                .Ok(np) => {
+            match plist_put_cow_cached(mut vm, old_p, prop, val, single_cache) {
+                .Ok(res) => {
                     last_in = old_p
-                    last_out = np
-                    np
+                    last_out = res.0
+                    single_cache = res.1
+                    res.0
                 },
                 .Err(err) => {
+                    if prev != NONE && pending_len > 0 {
+                        tree.nodes[prev.to_u64()].len += pending_len
+                        update_ancestors_len(mut tree, prev)
+                    }
                     coalesce_boundaries(vm, mut tree, first, prev, after)
                     return .Err(err)
                 },
             }
         }
         tree.nodes[cur.to_u64()].props = new_p
-        if prev != NONE && plists_eq(vm, tree.nodes[prev.to_u64()].props, new_p) {
+        if prev != NONE && (prev_props == new_p || plists_eq(vm, prev_props, new_p)) {
             let nxt = next_node(tree, cur)
-            tree.nodes[prev.to_u64()].len += tree.nodes[cur.to_u64()].len
-            update_ancestors_len(mut tree, prev)
+            pending_len += tree.nodes[cur.to_u64()].len
             delete_node(mut tree, cur)
             cur = nxt
         } else {
+            if prev != NONE && pending_len > 0 {
+                tree.nodes[prev.to_u64()].len += pending_len
+                update_ancestors_len(mut tree, prev)
+                pending_len = 0
+            }
             prev = cur
+            prev_props = new_p
             cur = next_node(tree, cur)
         }
+    }
+    if prev != NONE && pending_len > 0 {
+        tree.nodes[prev.to_u64()].len += pending_len
+        update_ancestors_len(mut tree, prev)
     }
 
     coalesce_boundaries(vm, mut tree, first, prev, after)
@@ -819,6 +985,36 @@ pub fn remove_text_property(mut vm: runtime.gc.Vm, mut tree: IntervalTree, start
 
     coalesce_boundaries(vm, mut tree, first, prev, after)
     .Ok(())
+}
+
+/// Replaces the entire property list on `[min(start,end), max(start,end))` with `props`
+/// WITHOUT merging with outer `before`/`after` neighbors (1:1 GNU Emacs `graft_intervals_into_buffer`,
+/// `emacs/src/intervals.c:1617-1699`).
+pub fn set_text_properties_no_coalesce(mut tree: IntervalTree, start: u64, end: u64, props: u64) {
+    if tree.root == NONE { return }
+    let tot = tree.total_len()
+    let lo = if start <= end { start } else { end }
+    let hi = if start <= end { end } else { start }
+    let s = if lo < 1 { 1 } else { lo }
+    let e = if hi > tot + 1 { tot + 1 } else { hi }
+    if s >= e { return }
+
+    let first = split_at(mut tree, s)
+    if first == NONE { return }
+    let after = split_at(mut tree, e)
+
+    // Collapse all nodes in `[first .. after)` into `first`.
+    let total_span = tree.nodes[first.to_u64()].len
+    let cur = next_node(tree, first)
+    while cur != after && cur != NONE {
+        let nxt = next_node(tree, cur)
+        total_span += tree.nodes[cur.to_u64()].len
+        delete_node(mut tree, cur)
+        cur = nxt
+    }
+    tree.nodes[first.to_u64()].len = total_span
+    tree.nodes[first.to_u64()].props = props
+    update_ancestors_len(mut tree, first)
 }
 
 /// Replaces the entire property list on `[min(start,end), max(start,end))` with `props`, coalescing neighbors.
@@ -1467,6 +1663,7 @@ pub fn on_delete(vm: runtime.gc.Vm, mut tree: IntervalTree, start: u64, end: u64
         tree.nodes.clear()
         tree.free_list.clear()
         tree.live_count = 0
+        tree.last_node = NONE
         return
     }
 
@@ -1910,28 +2107,39 @@ pub fn text_property_stickiness(
 }
 
 /// Extracts non-nil text-property runs in `[start, end)` as 0-based relative `StrPropRun` entries.
+/// Walks raw interval tree nodes directly so unmerged adjacent intervals produced by
+/// `graft_runs` / `set_text_properties_no_coalesce` match GNU Emacs 32 `buffer-substring`.
 pub fn extract_runs(vm: runtime.gc.Vm, tree: IntervalTree, start: u64, end: u64) -> Vec<runtime.pool.StrPropRun> {
     let runs: Vec<runtime.pool.StrPropRun> = Vec.with_capacity(4)
     if tree.root == NONE || start >= end { return runs }
-    let pos = start
-    while pos < end {
-        let pl = text_properties_at(tree, pos)
-        let nxt = next_property_change(vm, tree, pos, end) ?? end
-        let seg_end = if nxt <= pos { pos + 1 } else if nxt > end { end } else { nxt }
-        if pl != runtime.value.V_NIL {
-            runs.push(runtime.pool.StrPropRun { beg: pos - start, end: seg_end - start, plist: pl })
+    let loc = find_pos(tree, start)
+    let cur = loc.node
+    let cur_start = loc.start
+    let cur_end = loc.end
+    while cur != NONE && cur_start < end {
+        let seg_beg = if cur_start < start { start } else { cur_start }
+        let seg_end = if cur_end > end { end } else { cur_end }
+        let pl = tree.nodes[cur.to_u64()].props
+        if pl != runtime.value.V_NIL && seg_beg < seg_end {
+            runs.push(runtime.pool.StrPropRun { beg: seg_beg - start, end: seg_end - start, plist: pl })
         }
-        pos = seg_end
+        if cur_end >= end { break }
+        cur = next_node(tree, cur)
+        if cur != NONE {
+            cur_start = cur_end
+            cur_end += tree.nodes[cur.to_u64()].len
+        }
     }
     runs
 }
 
-/// Grafts 0-based relative `StrPropRun` entries onto `tree` starting at 1-indexed `dest_start`.
+/// Grafts 0-based relative `StrPropRun` entries onto `tree` starting at 1-indexed `dest_start`
+/// without merging with outer neighbor intervals (1:1 GNU Emacs `graft_intervals_into_buffer`).
 pub fn graft_runs(vm: runtime.gc.Vm, mut tree: IntervalTree, dest_start: u64, runs: [runtime.pool.StrPropRun]) {
     for i in 0..runs.len() {
         let r = runs[i]
         if r.beg < r.end {
-            set_text_properties(vm, mut tree, dest_start + r.beg, dest_start + r.end, r.plist)
+            set_text_properties_no_coalesce(mut tree, dest_start + r.beg, dest_start + r.end, r.plist)
         }
     }
 }
