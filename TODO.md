@@ -60,7 +60,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Re-evaluation criterion 1 (Display & GUI): 0 whole-buffer copies on redisplay, 0 raw GdkEvent memcpy offsets, responsive GTK3/Wayland on 28 MiB JSON, 0 GUI stdout leak, 6/6 real_ux_audit, 3/3 poc_h4, 4/4 poc_h5. (`TZ.md` FR-01, FR-02, FR-03, FR-04, FR-05, FR-06, FR-07, FR-08, FR-09, FR-10, FR-11, FR-12, NFR-01, NFR-02, NFR-03, NFR-04, NFR-05, NFR-06, NFR-07, NFR-08, NFR-09, NFR-10).
 ## Stage W3
 
-- [ ] 25 Real batch-byte-compile (magit 47/47 via unmodified bytecomp.el, delete broken native bypass) -- `tasks/25-real-batch-byte-compile-magit-47.toml` -- G24 -> G25 -- inline fail_cases
+- [x] 25 Real batch-byte-compile (magit 47/47 via unmodified bytecomp.el, delete broken native bypass) -- `tasks/25-real-batch-byte-compile-magit-47.toml` -- G24 -> G25 -- inline fail_cases
   Bad paths: Native batch-byte-compile bypass intercepts -f batch-byte-compile and fails on define-minor-mode/defclass/pcase macros (9/47 magit); batch-byte-compile fails to return non-zero on a file with a real syntax error (`TZ.md` FR-01, FR-02, NFR-01, NFR-05, NFR-10).
 - [ ] 26 Native .eln Engine: fix recursive fiber-nesting crash, direct intra-unit calls, and <=0.80x vs Oracle libgccjit -- `tasks/26-native-eln-recursion-and-speedup.toml` -- G24 -> G26 -- inline fail_cases
   Bad paths: Recursive .eln function (bm-fib 28) crashes with 'Native fiber nesting exceeded limit'; Redefining a native-compiled function via fset/advice is ignored by direct intra-unit calls (`TZ.md` FR-02, NFR-01, NFR-03).
