@@ -68,6 +68,8 @@ typedef struct {
     cairo_surface_t *surface;
     cairo_t *cr;
     PangoFontDescription *font_desc;
+    PangoLayout *layout;
+    int32_t surface_recreated;
     int32_t width_px;
     int32_t height_px;
     int32_t surf_w;
@@ -125,6 +127,7 @@ typedef struct {
     void (*p_gtk_widget_grab_focus)(GtkWidget *widget);
     void (*p_gtk_widget_add_events)(GtkWidget *widget, gint events);
     void (*p_gtk_widget_queue_draw)(GtkWidget *widget);
+    void (*p_gtk_widget_queue_draw_area)(GtkWidget *widget, gint x, gint y, gint width, gint height);
     gint (*p_gtk_widget_get_allocated_width)(GtkWidget *widget);
     gint (*p_gtk_widget_get_allocated_height)(GtkWidget *widget);
     gint (*p_gtk_widget_get_scale_factor)(GtkWidget *widget);
@@ -203,6 +206,7 @@ typedef struct {
     int (*p_pango_font_metrics_get_descent)(PangoFontMetrics *m);
     void (*p_pango_font_metrics_unref)(PangoFontMetrics *m);
     PangoLayout *(*p_pango_cairo_create_layout)(cairo_t *cr);
+    void (*p_pango_cairo_update_layout)(cairo_t *cr, PangoLayout *layout);
     void (*p_pango_layout_set_font_description)(PangoLayout *layout, const PangoFontDescription *desc);
     void (*p_pango_layout_set_text)(PangoLayout *layout, const char *text, int len);
     void (*p_pango_layout_set_attributes)(PangoLayout *layout, PangoAttrList *attrs);
@@ -351,6 +355,10 @@ static void ensure_surface(BmPgtkFrame *f) {
         G.p_cairo_destroy(f->cr);
         f->cr = NULL;
     }
+    if (f->layout) {
+        G.p_g_object_unref(f->layout);
+        f->layout = NULL;
+    }
     if (f->surface) {
         G.p_cairo_surface_destroy(f->surface);
         f->surface = NULL;
@@ -365,6 +373,7 @@ static void ensure_surface(BmPgtkFrame *f) {
     f->surf_w = w;
     f->surf_h = h;
     f->surf_scale = scale;
+    f->surface_recreated = 1;
     if (f->surface) {
         if (G.p_cairo_surface_set_device_scale && scale > 1) {
             G.p_cairo_surface_set_device_scale(f->surface, (double)scale, (double)scale);
@@ -714,6 +723,7 @@ int32_t bm_abi_pgtk_init(void) {
         LOAD_SYM(G.h_gtk, p_gtk_widget_grab_focus, "gtk_widget_grab_focus");
         LOAD_SYM(G.h_gtk, p_gtk_widget_add_events, "gtk_widget_add_events");
         LOAD_SYM(G.h_gtk, p_gtk_widget_queue_draw, "gtk_widget_queue_draw");
+        LOAD_OPT(G.h_gtk, p_gtk_widget_queue_draw_area, "gtk_widget_queue_draw_area");
         LOAD_SYM(G.h_gtk, p_gtk_widget_get_allocated_width, "gtk_widget_get_allocated_width");
         LOAD_SYM(G.h_gtk, p_gtk_widget_get_allocated_height, "gtk_widget_get_allocated_height");
         LOAD_OPT(G.h_gtk, p_gtk_widget_get_scale_factor, "gtk_widget_get_scale_factor");
@@ -788,6 +798,7 @@ int32_t bm_abi_pgtk_init(void) {
         LOAD_SYM(G.h_pango, p_pango_font_metrics_get_descent, "pango_font_metrics_get_descent");
         LOAD_SYM(G.h_pango, p_pango_font_metrics_unref, "pango_font_metrics_unref");
         LOAD_SYM(G.h_pangocairo, p_pango_cairo_create_layout, "pango_cairo_create_layout");
+        LOAD_OPT(G.h_pangocairo, p_pango_cairo_update_layout, "pango_cairo_update_layout");
         LOAD_SYM(G.h_pango, p_pango_layout_set_font_description, "pango_layout_set_font_description");
         LOAD_SYM(G.h_pango, p_pango_layout_set_text, "pango_layout_set_text");
         LOAD_SYM(G.h_pango, p_pango_layout_set_attributes, "pango_layout_set_attributes");
@@ -984,6 +995,7 @@ int32_t bm_abi_pgtk_destroy_frame(int32_t win_id) {
     if (!f) return -1;
     f->alive = 0;
     if (f->cr) { G.p_cairo_destroy(f->cr); f->cr = NULL; }
+    if (f->layout) { G.p_g_object_unref(f->layout); f->layout = NULL; }
     if (f->surface) { G.p_cairo_surface_destroy(f->surface); f->surface = NULL; }
     if (f->font_desc) { G.p_pango_font_description_free(f->font_desc); f->font_desc = NULL; }
     if (f->im_ctx) {
@@ -1031,6 +1043,8 @@ int32_t bm_abi_pgtk_set_font(int32_t win_id, const uint8_t *ptr, uint64_t len) {
     if (!nd) return -2;
     if (f->font_desc) G.p_pango_font_description_free(f->font_desc);
     f->font_desc = nd;
+    if (f->layout) G.p_pango_layout_set_font_description(f->layout, f->font_desc);
+    f->surface_recreated = 1;
     refresh_font_metrics(f);
     return 0;
 }
@@ -1111,7 +1125,7 @@ static void set_rgb24(cairo_t *cr, uint32_t rgb) {
     G.p_cairo_set_source_rgb(cr, r, g, b);
 }
 
-int32_t bm_abi_pgtk_begin_frame(int32_t win_id, uint32_t bg_rgb) {
+int32_t bm_abi_pgtk_begin_frame_partial(int32_t win_id, uint32_t bg_rgb, int32_t clear_full) {
     BmPgtkFrame *f = find_frame(win_id);
     if (!f) return -1;
     maybe_pump_wayland_ping();
@@ -1121,12 +1135,33 @@ int32_t bm_abi_pgtk_begin_frame(int32_t win_id, uint32_t bg_rgb) {
     }
     ensure_surface(f);
     if (!f->surface) return -2;
+    // `clear_full < 0` is a no-op probe: skip Cairo draw only when surface was NOT recreated.
+    if (clear_full < 0 && f->surface_recreated == 0) {
+        return 2;
+    }
+    int need_full = (clear_full > 0) || (f->surface_recreated != 0);
     if (f->cr) G.p_cairo_destroy(f->cr);
     f->cr = G.p_cairo_create(f->surface);
     if (!f->cr) return -3;
-    set_rgb24(f->cr, bg_rgb);
-    G.p_cairo_paint(f->cr);
+    f->surface_recreated = 0;
+    if (f->layout) {
+        if (G.p_pango_cairo_update_layout) {
+            G.p_pango_cairo_update_layout(f->cr, f->layout);
+        } else {
+            G.p_g_object_unref(f->layout);
+            f->layout = NULL;
+        }
+    }
+    if (need_full) {
+        set_rgb24(f->cr, bg_rgb);
+        G.p_cairo_paint(f->cr);
+        return 1;
+    }
     return 0;
+}
+
+int32_t bm_abi_pgtk_begin_frame(int32_t win_id, uint32_t bg_rgb) {
+    return bm_abi_pgtk_begin_frame_partial(win_id, bg_rgb, 1) >= 0 ? 0 : -1;
 }
 
 int32_t bm_abi_pgtk_fill_rect(int32_t win_id, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rgb) {
@@ -1153,11 +1188,35 @@ int32_t bm_abi_pgtk_draw_text(
     uint32_t eff_fg = (style_flags & BM_STYLE_INVERSE) ? bg_rgb : fg_rgb;
     uint32_t eff_bg = (style_flags & BM_STYLE_INVERSE) ? fg_rgb : bg_rgb;
 
-    PangoLayout *layout = G.p_pango_cairo_create_layout(f->cr);
-    if (!layout) return -2;
-    if (f->font_desc) G.p_pango_layout_set_font_description(layout, f->font_desc);
+    if (!f->layout) {
+        f->layout = G.p_pango_cairo_create_layout(f->cr);
+        if (!f->layout) return -2;
+        if (f->font_desc) G.p_pango_layout_set_font_description(f->layout, f->font_desc);
+    }
+    PangoLayout *layout = f->layout;
     int clamped_len = (utf8_len > (uint64_t)INT_MAX) ? INT_MAX : (int)utf8_len;
     G.p_pango_layout_set_text(layout, (const char *)utf8_ptr, clamped_len);
+
+    // Always set or clear attributes before measuring/drawing so styles never bleed across spans
+    if ((style_flags & (BM_STYLE_BOLD | BM_STYLE_ITALIC | BM_STYLE_UNDERLINE | BM_STYLE_STRIKE)) != 0) {
+        PangoAttrList *attrs = G.p_pango_attr_list_new();
+        if (attrs) {
+            if (style_flags & BM_STYLE_BOLD)
+                G.p_pango_attr_list_insert(attrs, G.p_pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+            if (style_flags & BM_STYLE_ITALIC)
+                G.p_pango_attr_list_insert(attrs, G.p_pango_attr_style_new(PANGO_STYLE_ITALIC));
+            if (style_flags & BM_STYLE_UNDERLINE)
+                G.p_pango_attr_list_insert(attrs, G.p_pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
+            if (style_flags & BM_STYLE_STRIKE)
+                G.p_pango_attr_list_insert(attrs, G.p_pango_attr_strikethrough_new(TRUE));
+            G.p_pango_layout_set_attributes(layout, attrs);
+            G.p_pango_attr_list_unref(attrs);
+        } else {
+            G.p_pango_layout_set_attributes(layout, NULL);
+        }
+    } else {
+        G.p_pango_layout_set_attributes(layout, NULL);
+    }
 
     if ((style_flags & (BM_STYLE_HAS_BG | BM_STYLE_INVERSE)) != 0) {
         int bg_w = clamped_len * f->char_w;
@@ -1173,26 +1232,9 @@ int32_t bm_abi_pgtk_draw_text(
         G.p_cairo_fill(f->cr);
     }
 
-    if ((style_flags & (BM_STYLE_BOLD | BM_STYLE_ITALIC | BM_STYLE_UNDERLINE | BM_STYLE_STRIKE)) != 0) {
-        PangoAttrList *attrs = G.p_pango_attr_list_new();
-        if (attrs) {
-            if (style_flags & BM_STYLE_BOLD)
-                G.p_pango_attr_list_insert(attrs, G.p_pango_attr_weight_new(PANGO_WEIGHT_BOLD));
-            if (style_flags & BM_STYLE_ITALIC)
-                G.p_pango_attr_list_insert(attrs, G.p_pango_attr_style_new(PANGO_STYLE_ITALIC));
-            if (style_flags & BM_STYLE_UNDERLINE)
-                G.p_pango_attr_list_insert(attrs, G.p_pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
-            if (style_flags & BM_STYLE_STRIKE)
-                G.p_pango_attr_list_insert(attrs, G.p_pango_attr_strikethrough_new(TRUE));
-            G.p_pango_layout_set_attributes(layout, attrs);
-            G.p_pango_attr_list_unref(attrs);
-        }
-    }
-
     set_rgb24(f->cr, eff_fg);
     G.p_cairo_move_to(f->cr, (double)x, (double)y);
     G.p_pango_cairo_show_layout(f->cr, layout);
-    G.p_g_object_unref(layout);
     return 0;
 }
 
@@ -1373,7 +1415,7 @@ int32_t bm_abi_pgtk_draw_image_bytes(
     return 0;
 }
 
-int32_t bm_abi_pgtk_end_frame(int32_t win_id) {
+int32_t bm_abi_pgtk_end_frame_damage(int32_t win_id, int32_t dx, int32_t dy, int32_t dw, int32_t dh) {
     BmPgtkFrame *f = find_frame(win_id);
     if (!f) return -1;
     if (f->cr) {
@@ -1381,10 +1423,31 @@ int32_t bm_abi_pgtk_end_frame(int32_t win_id) {
         f->cr = NULL;
     }
     if (f->darea) {
-        G.p_gtk_widget_queue_draw(f->darea);
+        if (dw > 0 && dh > 0 && G.p_gtk_widget_queue_draw_area) {
+            int64_t x0 = dx < 0 ? 0 : (int64_t)dx;
+            int64_t y0 = dy < 0 ? 0 : (int64_t)dy;
+            int64_t x1 = (int64_t)dx + (int64_t)dw;
+            int64_t y1 = (int64_t)dy + (int64_t)dh;
+            if (x1 > f->width_px) x1 = f->width_px;
+            if (y1 > f->height_px) y1 = f->height_px;
+            if (x1 > x0 && y1 > y0) {
+                G.p_gtk_widget_queue_draw_area(f->darea, (gint)x0, (gint)y0, (gint)(x1 - x0), (gint)(y1 - y0));
+            }
+        } else {
+            G.p_gtk_widget_queue_draw(f->darea);
+        }
     }
     (void)bm_abi_pgtk_pump_pending(16);
     flush_display();
+    return 0;
+}
+
+int32_t bm_abi_pgtk_end_frame(int32_t win_id) {
+    return bm_abi_pgtk_end_frame_damage(win_id, 0, 0, 0, 0);
+}
+
+int32_t bm_abi_pgtk_maybe_pump(void) {
+    maybe_pump_wayland_ping();
     return 0;
 }
 
@@ -1554,6 +1617,40 @@ int32_t bm_abi_pgtk_poll_event(
         memcpy(out_text, ev.text, (size_t)n);
         if (out_text_len) *out_text_len = n;
     }
+    return 1;
+}
+
+int32_t bm_abi_pgtk_unget_event(
+    int32_t kind,
+    int32_t win_id,
+    int64_t a,
+    int64_t b,
+    int64_t c,
+    int64_t d,
+    const uint8_t *text_ptr,
+    uint64_t text_len
+) {
+    if (!G.initialized || kind == BM_PGTK_EV_NONE) return 0;
+    uint32_t prev = (g_ev_head + BM_PGTK_EV_QUEUE_CAP - 1u) % BM_PGTK_EV_QUEUE_CAP;
+    if (prev == g_ev_tail) {
+        // Queue full: drop oldest tail to preserve head event ordering
+        g_ev_tail = (g_ev_tail + BM_PGTK_EV_QUEUE_CAP - 1u) % BM_PGTK_EV_QUEUE_CAP;
+    }
+    BmPgtkEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = kind;
+    ev.win_id = win_id;
+    ev.a = a;
+    ev.b = b;
+    ev.c = c;
+    ev.d = d;
+    if (text_ptr && text_len > 0) {
+        uint64_t n = text_len > 64u ? 64u : text_len;
+        memcpy(ev.text, text_ptr, (size_t)n);
+        ev.text_len = (uint32_t)n;
+    }
+    g_ev_head = prev;
+    g_ev_queue[g_ev_head] = ev;
     return 1;
 }
 
