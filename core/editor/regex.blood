@@ -2899,6 +2899,66 @@ pub fn re_search_forward_props_scratch(
     .Ok(.None)
 }
 
+/// Returns `Some(charset_idx)` when `prog` is a pure single-`CharSet` regex
+/// (`[...]` with 0 sub-groups, no syntax/category ops), eligible for zero-alloc scanning.
+@inline(always)
+pub fn single_charset_idx(prog: RegexProg) -> Option<u64> {
+    if prog.num_groups != 1 || prog.uses_syntax || prog.uses_category {
+        return .None
+    }
+    let n = prog.code.len()
+    if n == 4
+        && prog.code[0].op == .GroupStart
+        && prog.code[1].op == .CharSet
+        && prog.code[2].op == .GroupEnd
+        && prog.code[3].op == .Match
+    {
+        return .Some(prog.code[1].a.to_u64())
+    }
+    if n == 2 && prog.code[0].op == .CharSet && prog.code[1].op == .Match {
+        return .Some(prog.code[0].a.to_u64())
+    }
+    .None
+}
+
+/// Zero-allocation forward scan for a single-`CharSet` regex (`[...]`): skips `VmScratch`
+/// and VM thread state completely. Returns `Some((start_byte, end_byte))` or `None`.
+pub fn search_single_charset_forward(
+    prog: RegexProg,
+    csi: u64,
+    buf: [u8],
+    start: u64,
+    bound: u64,
+    tbl: editor.syntax.SyntaxTable,
+    tgt_mb: bool,
+) -> Option<(u64, u64)> {
+    let blen = buf.len()
+    let hi = if bound > blen { blen } else { bound }
+    let pos = if start > hi { hi } else { start }
+    let use_fm = prog.has_fastmap
+    let empty_runs: [editor.syntax.SyntaxPropRun; 0] = []
+    let empty_ov: [editor.syntax.SyntaxTable; 0] = []
+    while pos < hi {
+        if !use_fm || prog.fastmap[buf[pos].to_u64()] != 0 {
+            let dec = decode_char_mode(buf, pos, tgt_mb)
+            let cp = dec.0
+            let step = if dec.1 > 0 { dec.1 } else { 1 }
+            if pos + step <= hi
+                && charset_matches(prog.charsets[csi], cp, pos, tbl, empty_runs, empty_ov, tgt_mb)
+            {
+                return .Some((pos, pos + step))
+            }
+            pos += step
+        } else if !tgt_mb || buf[pos] < 128 {
+            pos += 1
+        } else {
+            let step = editor.casefiddle.decode_utf8(buf, pos).1
+            pos += if step > 0 { step } else { 1 }
+        }
+    }
+    .None
+}
+
 /// Full-featured forward regex search supporting `syntax-table` text properties, unibyte/multibyte, and POSIX.
 pub fn re_search_forward_props(
     prog: RegexProg,
@@ -3303,6 +3363,7 @@ pub struct RegexCacheEntry {
     pub pat_mb: bool
     pub pat_id: u64
     pub pat_epoch: u64
+    pub pat_str_epoch: u64
     pub stamp: u64
     pub pattern: Vec<u8>
     pub prog: RegexProg
@@ -3313,6 +3374,7 @@ pub struct RegexCache {
     pub clock: u64
     pub last_slot: u64
     pub prev_slot: u64
+    pub str_epoch: u64
     pub cat_epoch: u64
     pub cat_cache_ct: u64
     pub cat_cache_epoch: u64
@@ -3392,6 +3454,7 @@ pub fn RegexCache.new() -> RegexCache {
             pat_mb: true,
             pat_id: runtime.value.V_UNBOUND,
             pat_epoch: 0,
+            pat_str_epoch: std.u64.MAX,
             stamp: 0,
             pattern: Vec.new(),
             prog: empty_prog(),
@@ -3402,6 +3465,7 @@ pub fn RegexCache.new() -> RegexCache {
         clock: 0,
         last_slot: 0,
         prev_slot: 1,
+        str_epoch: 0,
         cat_epoch: 0,
         cat_cache_ct: 0,
         cat_cache_epoch: std.u64.MAX,
@@ -3440,6 +3504,63 @@ pub fn RegexCache.get_or_compile_opts(
     cache.get_or_compile_id(runtime.value.V_UNBOUND, 0, pattern, case_fold, pat_mb)
 }
 
+/// Pure integer-keyed O(1) fast-hit lookup (zero pattern-byte comparisons, zero string take/restore).
+pub fn RegexCache.lookup_by_id(
+    mut cache: RegexCache,
+    pat_id: u64,
+    pat_epoch: u64,
+    case_fold: bool,
+    pat_mb: bool,
+) -> Option<u64> {
+    if pat_id == runtime.value.V_UNBOUND { return .None }
+    let n = cache.entries.len()
+    let se = cache.str_epoch
+    let s0 = cache.last_slot
+    if s0 < n && cache.entries[s0].used
+        && cache.entries[s0].pat_id == pat_id
+        && cache.entries[s0].pat_epoch == pat_epoch
+        && cache.entries[s0].pat_str_epoch == se
+        && cache.entries[s0].case_fold == case_fold
+        && cache.entries[s0].pat_mb == pat_mb
+    {
+        cache.clock += 1
+        cache.entries[s0].stamp = cache.clock
+        return .Some(s0)
+    }
+    let s1 = cache.prev_slot
+    if s1 < n && s1 != s0 && cache.entries[s1].used
+        && cache.entries[s1].pat_id == pat_id
+        && cache.entries[s1].pat_epoch == pat_epoch
+        && cache.entries[s1].pat_str_epoch == se
+        && cache.entries[s1].case_fold == case_fold
+        && cache.entries[s1].pat_mb == pat_mb
+    {
+        cache.clock += 1
+        cache.entries[s1].stamp = cache.clock
+        cache.prev_slot = s0
+        cache.last_slot = s1
+        return .Some(s1)
+    }
+    for i in 0..n {
+        if cache.entries[i].used
+            && cache.entries[i].pat_id == pat_id
+            && cache.entries[i].pat_epoch == pat_epoch
+            && cache.entries[i].pat_str_epoch == se
+            && cache.entries[i].case_fold == case_fold
+            && cache.entries[i].pat_mb == pat_mb
+        {
+            cache.clock += 1
+            cache.entries[i].stamp = cache.clock
+            if i != cache.last_slot {
+                cache.prev_slot = cache.last_slot
+                cache.last_slot = i
+            }
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 /// O(1) `(pat_id, pat_epoch, case_fold, pat_mb)` fast-hit lookup with byte-comparison fallback.
 pub fn RegexCache.get_or_compile_id(
     mut cache: RegexCache,
@@ -3449,55 +3570,38 @@ pub fn RegexCache.get_or_compile_id(
     case_fold: bool,
     pat_mb: bool,
 ) -> Result<u64, str> {
+    if cache.lookup_by_id(pat_id, pat_epoch, case_fold, pat_mb) is .Some(hit) {
+        return .Ok(hit)
+    }
     let n = cache.entries.len()
-    // O(1) 2-slot MRU fast hit (covers alternating 2-regex loops like `char-from-name` with 0 scans!)
+    let se = cache.str_epoch
     let s0 = cache.last_slot
-    if s0 < n && cache.entries[s0].used && cache.entries[s0].case_fold == case_fold && cache.entries[s0].pat_mb == pat_mb {
-        if (pat_id != runtime.value.V_UNBOUND && cache.entries[s0].pat_id == pat_id && cache.entries[s0].pat_epoch == pat_epoch)
-            || bytes_eq(cache.entries[s0].pattern, pattern)
-        {
-            cache.clock += 1
-            cache.entries[s0].stamp = cache.clock
-            if pat_id != runtime.value.V_UNBOUND {
-                cache.entries[s0].pat_id = pat_id
-                cache.entries[s0].pat_epoch = pat_epoch
-            }
-            return .Ok(s0)
+    if s0 < n && cache.entries[s0].used && cache.entries[s0].case_fold == case_fold && cache.entries[s0].pat_mb == pat_mb
+        && bytes_eq(cache.entries[s0].pattern, pattern)
+    {
+        cache.clock += 1
+        cache.entries[s0].stamp = cache.clock
+        if pat_id != runtime.value.V_UNBOUND {
+            cache.entries[s0].pat_id = pat_id
+            cache.entries[s0].pat_epoch = pat_epoch
+            cache.entries[s0].pat_str_epoch = se
         }
+        return .Ok(s0)
     }
     let s1 = cache.prev_slot
-    if s1 < n && s1 != s0 && cache.entries[s1].used && cache.entries[s1].case_fold == case_fold && cache.entries[s1].pat_mb == pat_mb {
-        if (pat_id != runtime.value.V_UNBOUND && cache.entries[s1].pat_id == pat_id && cache.entries[s1].pat_epoch == pat_epoch)
-            || bytes_eq(cache.entries[s1].pattern, pattern)
-        {
-            cache.clock += 1
-            cache.entries[s1].stamp = cache.clock
-            if pat_id != runtime.value.V_UNBOUND {
-                cache.entries[s1].pat_id = pat_id
-                cache.entries[s1].pat_epoch = pat_epoch
-            }
-            cache.prev_slot = s0
-            cache.last_slot = s1
-            return .Ok(s1)
+    if s1 < n && s1 != s0 && cache.entries[s1].used && cache.entries[s1].case_fold == case_fold && cache.entries[s1].pat_mb == pat_mb
+        && bytes_eq(cache.entries[s1].pattern, pattern)
+    {
+        cache.clock += 1
+        cache.entries[s1].stamp = cache.clock
+        if pat_id != runtime.value.V_UNBOUND {
+            cache.entries[s1].pat_id = pat_id
+            cache.entries[s1].pat_epoch = pat_epoch
+            cache.entries[s1].pat_str_epoch = se
         }
-    }
-    if pat_id != runtime.value.V_UNBOUND {
-        for i in 0..n {
-            if cache.entries[i].used
-                && cache.entries[i].pat_id == pat_id
-                && cache.entries[i].pat_epoch == pat_epoch
-                && cache.entries[i].case_fold == case_fold
-                && cache.entries[i].pat_mb == pat_mb
-            {
-                cache.clock += 1
-                cache.entries[i].stamp = cache.clock
-                if i != cache.last_slot {
-                    cache.prev_slot = cache.last_slot
-                    cache.last_slot = i
-                }
-                return .Ok(i)
-            }
-        }
+        cache.prev_slot = s0
+        cache.last_slot = s1
+        return .Ok(s1)
     }
     let victim: u64 = 0
     let oldest_stamp: u64 = std.u64.MAX
@@ -3512,6 +3616,7 @@ pub fn RegexCache.get_or_compile_id(
                 cache.entries[i].stamp = cache.clock
                 cache.entries[i].pat_id = pat_id
                 cache.entries[i].pat_epoch = pat_epoch
+                cache.entries[i].pat_str_epoch = se
                 if i != cache.last_slot {
                     cache.prev_slot = cache.last_slot
                     cache.last_slot = i
@@ -3537,6 +3642,7 @@ pub fn RegexCache.get_or_compile_id(
         pat_mb: pat_mb,
         pat_id: pat_id,
         pat_epoch: pat_epoch,
+        pat_str_epoch: se,
         stamp: cache.clock,
         pattern: pat_copy,
         prog: prog,
