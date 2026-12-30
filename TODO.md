@@ -8,7 +8,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
 
 - [x] 01 Groom skills, upgrade global blood-lang skill, and clean stale build artifacts -- `tasks/01-groom-skills-bloodlang-artifacts.toml` -- no deps -> G01 -- inline fail_cases
   Bad paths: Preserved P4+ skills modified or deleted; Stale references to retired v1 skills remain in AGENTS.md; Read-only oracle binary damaged during artifact cleanup (`TZ.md` NFR-08, NFR-10).
-- [ ] 02 Author V2 YAML architecture contracts (M1..M8) and calibrated fitness validator -- `tasks/02-arch-yaml-contracts-validator.toml` -- G01 -> G02 -- inline fail_cases
+- [x] 02 Author V2 YAML architecture contracts (M1..M8) and calibrated fitness validator -- `tasks/02-arch-yaml-contracts-validator.toml` -- G01 -> G02 -- inline fail_cases
   Bad paths: Planted pure-layer Stdio leak or silent nil stub passes architecture validator; Invalid YAML syntax or missing emacs_src_refs / fitness_rules fields; Non-English prose leaked into docs/arch/*.yaml (`TZ.md` FR-01, FR-02, FR-03, FR-04, FR-05, FR-06, FR-07, FR-08, FR-09, FR-10, FR-11, FR-12, NFR-01, NFR-02, NFR-03, NFR-04, NFR-05, NFR-06, NFR-07, NFR-08, NFR-09, NFR-10).
 - [ ] 03 Fail-loud stub purge, remove shadowed subr duplicates, and fix unrooted HostState handle -- `tasks/03-fail-loud-purge-stubs-gc-root.toml` -- G02 -> G03 -- inline fail_cases
   Bad paths: Unimplemented primitive silently returns nil instead of signaling unimplemented-primitive; Duplicate register_subr silently shadows an earlier registration; HostState Lisp handle child_env_head collected by GC while referenced (`TZ.md` FR-01, NFR-02, NFR-05, NFR-10).
