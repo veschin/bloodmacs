@@ -80,8 +80,12 @@ Every capability in `base_*.yaml` and `qol_*.yaml` links directly to reusable re
 - **Golden Reference Bundles:** [`domains/postgresql/`](domains/postgresql/) (`inspector`) and [`domains/clojure/`](domains/clojure/), [`domains/java/`](domains/java/), [`domains/typescript/`](domains/typescript/), [`domains/go/`](domains/go/) (`language-pack`)
 - **Maintainer Triage Rules:** [`TRIAGE_RUBRIC.md`](TRIAGE_RUBRIC.md)
 - **Implementation Blueprint (45+ Pure-Blood PoCs):** [`P4_IMPLEMENTATION_BLUEPRINT.md`](P4_IMPLEMENTATION_BLUEPRINT.md)
-- **Primary-Source Research Dossiers (`1960s–2026`):**
-  - [`research/01_lsp_chronology_and_beyond.md`](research/01_lsp_chronology_and_beyond.md) — LSP chronology, barriers to replacement, academic incremental compilers & `bLSP`
-  - [`research/02_code_as_dbms_and_datalog.md`](research/02_code_as_dbms_and_datalog.md) — Code-as-DBMS, Datalog/IVM (DBSP), and SQL vs MCP/CodeQL for AI agents
-  - [`research/03_refactoring_lenses_and_typed_holes.md`](research/03_refactoring_lenses_and_typed_holes.md) — Refactoring engines, OpenRewrite LST, Bidirectional Lenses, and Typed-Hole synthesis
-  - [`research/04_live_repl_dap_and_observability.md`](research/04_live_repl_dap_and_observability.md) — Live REPL/hot-reload, DAP limitations, Safepoint Bias, JFR/eBPF, and non-STW snapshots
+- **Upstream Executable PoC Branch (`rnd/p4-poc@9037f92`):** [`https://github.com/veschin/bloodmacs/tree/rnd/p4-poc`](https://github.com/veschin/bloodmacs/tree/rnd/p4-poc) ([`RND_TODO.md`](https://github.com/veschin/bloodmacs/blob/rnd/p4-poc/RND_TODO.md))
+- **Verified Evidence Package & Facts-Only Distillates (`evidence-based-research` + `distill`):**
+  - [`research/00_bloodmacs_p4_evidence_distillate.md`](research/00_bloodmacs_p4_evidence_distillate.md) — Master Registered Report (`24` captured sources, `35` verbatim quotes, `24` claims; `check.sh` PASS)
+  - [`research/evidence/claims.jsonl`](research/evidence/claims.jsonl) & [`research/evidence/verification.txt`](research/evidence/verification.txt) (`research.py check` exit `0`)
+- **Primary-Source Research Dossiers & Per-Axis Distillates (`1960s–2026`):**
+  - [`research/01_lsp_chronology_and_beyond.md`](research/01_lsp_chronology_and_beyond.md) | [`research/01_lsp_chronology_distillate.md`](research/01_lsp_chronology_distillate.md) — LSP chronology, barriers to replacement, academic incremental compilers & `bLSP`
+  - [`research/02_code_as_dbms_and_datalog.md`](research/02_code_as_dbms_and_datalog.md) | [`research/02_code_as_dbms_distillate.md`](research/02_code_as_dbms_distillate.md) — Code-as-DBMS, Datalog/IVM (DBSP), and SQL vs MCP/CodeQL for AI agents
+  - [`research/03_refactoring_lenses_and_typed_holes.md`](research/03_refactoring_lenses_and_typed_holes.md) | [`research/03_refactoring_lenses_typed_holes_distillate.md`](research/03_refactoring_lenses_typed_holes_distillate.md) — Refactoring engines, OpenRewrite LST, Bidirectional Lenses, and Typed-Hole synthesis
+  - [`research/04_live_repl_dap_and_observability.md`](research/04_live_repl_dap_and_observability.md) | [`research/04_live_repl_dap_observability_distillate.md`](research/04_live_repl_dap_observability_distillate.md) — Live REPL/hot-reload, DAP limitations, Safepoint Bias, JFR/eBPF, and non-STW snapshots
