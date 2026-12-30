@@ -1727,9 +1727,133 @@ priv fn remap_overlays_multibyte(mut vm: runtime.gc.Vm, multibyte: bool) {
     vm.host[0].buf_overlays.insert(cur, move otree)
 }
 
+/// 1:1 GNU Emacs `textprop.c:verify_interval_modification` (insert case):
+/// captures `(insert-behind-hooks, insert-in-front-hooks)` around `pos` using `textget`
+/// (including `category`-inherited hook lists) before the buffer text changes.
+pub fn collect_interval_insert_hooks(
+    mut vm: runtime.gc.Vm,
+    cur: u32,
+    pos: u64,
+) -> (u64, u64) {
+    if vm.host[0].buf_intervals.is_empty() || vm.host[0].buf_intervals.get_view(cur) is .None {
+        return (runtime.value.V_NIL, runtime.value.V_NIL)
+    }
+    let ci = cur.to_u64()
+    let begv = vm.host[0].buffers.bufs[ci].begv_char
+    let zv = vm.host[0].buffers.bufs[ci].zv_char
+    let s_behind = match runtime.obarray.intern_soft_str(vm, "insert-behind-hooks") {
+        .Some(v) => v,
+        .None => runtime.value.V_NIL,
+    }
+    let s_front = match runtime.obarray.intern_soft_str(vm, "insert-in-front-hooks") {
+        .Some(v) => v,
+        .None => runtime.value.V_NIL,
+    }
+    if s_behind == runtime.value.V_NIL && s_front == runtime.value.V_NIL {
+        return (runtime.value.V_NIL, runtime.value.V_NIL)
+    }
+    let behind = runtime.value.V_NIL
+    let front = runtime.value.V_NIL
+    if vm.host[0].buf_intervals.get_view(cur) is .Some(tree) {
+        if pos > begv && s_behind != runtime.value.V_NIL {
+            behind = editor.intervals.get_text_property(vm, tree, pos - 1, s_behind)
+        }
+        if pos < zv && s_front != runtime.value.V_NIL {
+            front = editor.intervals.get_text_property(vm, tree, pos, s_front)
+        }
+    }
+    (behind, front)
+}
+
+priv fn call_interval_insert_hook_list(
+    mut vm: runtime.gc.Vm,
+    hooks: u64,
+    beg: u64,
+    end: u64,
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if hooks == runtime.value.V_NIL { return .None }
+    if !runtime.value.is_cons(hooks) {
+        let rm_err = vm.roots_stack.len()
+        vm.roots_stack.push(hooks)
+        let pred = match runtime.obarray.intern_str(mut vm, "listp") {
+            .Ok(s) => s,
+            .Err(_) => runtime.value.V_NIL,
+        }
+        let live_hooks = vm.roots_stack[rm_err]
+        let tail = match vm.alloc_cons(live_hooks, runtime.value.V_NIL) {
+            .Ok(c) => c,
+            .Err(_) => runtime.value.V_NIL,
+        }
+        vm.roots_stack[rm_err] = tail
+        let data = match vm.alloc_cons(pred, vm.roots_stack[rm_err]) {
+            .Ok(c) => c,
+            .Err(_) => live_hooks,
+        }
+        vm.roots_stack.truncate(rm_err)
+        return .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: data })
+    }
+    let rmark = vm.roots_stack.len()
+    let cur = hooks
+    let steps: u64 = 0
+    while runtime.value.is_cons(cur) && steps < 4096 {
+        steps += 1
+        vm.roots_stack.push(vm.car_fast(cur))
+        cur = vm.cdr_fast(cur)
+    }
+    let n = vm.roots_stack.len() - rmark
+    let args: [u64; 2] = [runtime.value.mk_fix(beg.to_i64()), runtime.value.mk_fix(end.to_i64())]
+    let err: Option<runtime.control.Control> = .None
+    for i in 0..n {
+        let f = vm.roots_stack[rmark + i]
+        match runtime.eval.funcall(mut vm, f, args) {
+            .Ok(_) => (),
+            other => {
+                err = .Some(other)
+                break
+            },
+        }
+    }
+    vm.roots_stack.truncate(rmark)
+    err
+}
+
+/// 1:1 GNU Emacs `textprop.c:report_interval_modification`:
+/// runs `insert-behind-hooks` then (if not `eq`) `insert-in-front-hooks` with `(beg end)`
+/// under `inhibit-modification-hooks = t`.
+pub fn report_interval_insert_hooks(
+    mut vm: runtime.gc.Vm,
+    behind: u64,
+    front: u64,
+    beg: u64,
+    end: u64,
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if behind == runtime.value.V_NIL && front == runtime.value.V_NIL {
+        return .None
+    }
+    core.host.ensure_sym_cache(mut vm)
+    let inh_sid = vm.host[0].sym_cache.inhibit_mod_hooks
+    if core.host.fast_sym_val_or_nil(vm, inh_sid) != runtime.value.V_NIL {
+        return .None
+    }
+    let mark = vm.specpdl.len()
+    if inh_sid != 0 {
+        runtime.eval.spec_bind_dyn(mut vm, inh_sid, runtime.value.V_T)
+    }
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(front)
+    let err = call_interval_insert_hook_list(mut vm, behind, beg, end)
+    let live_front = vm.roots_stack[rmark]
+    vm.roots_stack.truncate(rmark)
+    if err is .None && live_front != runtime.value.V_NIL && live_front != behind {
+        err = call_interval_insert_hook_list(mut vm, live_front, beg, end)
+    }
+    runtime.specpdl.specpdl_unwind_to(mut vm, mark.to_u32())
+    err
+}
+
 /// `do_buf_insert_bytes` wrapped in GNU Emacs change notification: `before-change-functions` and
-/// the overlay hooks run before the insertion, `after-change-functions` after it
-/// (`insdel.c` `signal_before_change` / `signal_after_change`).
+/// the overlay hooks run before the insertion, `after-change-functions` and interval insert hooks
+/// after it (`insdel.c` `signal_before_change` / `signal_after_change`).
 pub fn do_buf_insert_bytes_hooked(
     mut vm: runtime.gc.Vm,
     bs: [u8],
@@ -1740,29 +1864,44 @@ pub fn do_buf_insert_bytes_hooked(
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
     let hook_pt = vm.host[0].buffers.bufs[ci].pt_char
+    if core.host_editor_edit.verify_buf_writable(mut vm, cur, hook_pt, hook_pt) is .Some(sig) {
+        return sig
+    }
+    core.host.ensure_sym_cache(mut vm)
+    let inh_mod = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_mod_hooks) != runtime.value.V_NIL
+    let iv_hooks = if inh_mod {
+        (runtime.value.V_NIL, runtime.value.V_NIL)
+    } else {
+        collect_interval_insert_hooks(mut vm, cur, hook_pt)
+    }
+    let iv_rmark = vm.roots_stack.len()
+    let has_iv_hooks = iv_hooks.0 != runtime.value.V_NIL || iv_hooks.1 != runtime.value.V_NIL
+    if has_iv_hooks {
+        vm.roots_stack.push(iv_hooks.0)
+        vm.roots_stack.push(iv_hooks.1)
+    }
     match run_undoable_change(mut vm) {
         .Ok(_) => (),
-        other => return other,
+        other => { if has_iv_hooks { vm.roots_stack.truncate(iv_rmark) }; return other },
     }
     match run_first_change_hook(mut vm, cur) {
         .Ok(_) => (),
-        other => return other,
+        other => { if has_iv_hooks { vm.roots_stack.truncate(iv_rmark) }; return other },
     }
     let bc_args: [u64; 2] = [runtime.value.mk_fix(hook_pt.to_i64()), runtime.value.mk_fix(hook_pt.to_i64())]
     if core.host_editor_edit.run_change_hooks(mut vm, "before-change-functions", bc_args) is .Some(sig) {
+        if has_iv_hooks { vm.roots_stack.truncate(iv_rmark) }
         return sig
     }
     match do_buf_insert_bytes(mut vm, bs, before_markers, src_str_idx) {
         .Ok(_) => (),
-        other => return other,
+        other => { if has_iv_hooks { vm.roots_stack.truncate(iv_rmark) }; return other },
     }
     let new_pt = vm.host[0].buffers.bufs[ci].pt_char
-    let ac_args: [u64; 3] = [
-        runtime.value.mk_fix(hook_pt.to_i64()),
-        runtime.value.mk_fix(new_pt.to_i64()),
-        runtime.value.mk_fix(0),
-    ]
-    if core.host_editor_edit.run_change_hooks(mut vm, "after-change-functions", ac_args) is .Some(sig) {
+    let bh = if has_iv_hooks { vm.roots_stack[iv_rmark] } else { runtime.value.V_NIL }
+    let fh = if has_iv_hooks { vm.roots_stack[iv_rmark + 1] } else { runtime.value.V_NIL }
+    if has_iv_hooks { vm.roots_stack.truncate(iv_rmark) }
+    if core.host_editor_edit.run_after_change_with_insert_hooks(mut vm, hook_pt, new_pt, 0, bh, fh) is .Some(sig) {
         return sig
     }
     .Ok(runtime.value.V_NIL)
@@ -1779,29 +1918,44 @@ pub fn do_buf_insert_bytes_hooked_no_inherit(
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
     let hook_pt = vm.host[0].buffers.bufs[ci].pt_char
+    if core.host_editor_edit.verify_buf_writable(mut vm, cur, hook_pt, hook_pt) is .Some(sig) {
+        return sig
+    }
+    core.host.ensure_sym_cache(mut vm)
+    let inh_mod = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_mod_hooks) != runtime.value.V_NIL
+    let iv_hooks = if inh_mod {
+        (runtime.value.V_NIL, runtime.value.V_NIL)
+    } else {
+        collect_interval_insert_hooks(mut vm, cur, hook_pt)
+    }
+    let iv_rmark = vm.roots_stack.len()
+    let has_iv_hooks = iv_hooks.0 != runtime.value.V_NIL || iv_hooks.1 != runtime.value.V_NIL
+    if has_iv_hooks {
+        vm.roots_stack.push(iv_hooks.0)
+        vm.roots_stack.push(iv_hooks.1)
+    }
     match run_undoable_change(mut vm) {
         .Ok(_) => (),
-        other => return other,
+        other => { if has_iv_hooks { vm.roots_stack.truncate(iv_rmark) }; return other },
     }
     match run_first_change_hook(mut vm, cur) {
         .Ok(_) => (),
-        other => return other,
+        other => { if has_iv_hooks { vm.roots_stack.truncate(iv_rmark) }; return other },
     }
     let bc_args: [u64; 2] = [runtime.value.mk_fix(hook_pt.to_i64()), runtime.value.mk_fix(hook_pt.to_i64())]
     if core.host_editor_edit.run_change_hooks(mut vm, "before-change-functions", bc_args) is .Some(sig) {
+        if has_iv_hooks { vm.roots_stack.truncate(iv_rmark) }
         return sig
     }
     match do_buf_insert_bytes_no_inherit(mut vm, bs, before_markers) {
         .Ok(_) => (),
-        other => return other,
+        other => { if has_iv_hooks { vm.roots_stack.truncate(iv_rmark) }; return other },
     }
     let new_pt = vm.host[0].buffers.bufs[ci].pt_char
-    let ac_args: [u64; 3] = [
-        runtime.value.mk_fix(hook_pt.to_i64()),
-        runtime.value.mk_fix(new_pt.to_i64()),
-        runtime.value.mk_fix(0),
-    ]
-    if core.host_editor_edit.run_change_hooks(mut vm, "after-change-functions", ac_args) is .Some(sig) {
+    let bh = if has_iv_hooks { vm.roots_stack[iv_rmark] } else { runtime.value.V_NIL }
+    let fh = if has_iv_hooks { vm.roots_stack[iv_rmark + 1] } else { runtime.value.V_NIL }
+    if has_iv_hooks { vm.roots_stack.truncate(iv_rmark) }
+    if core.host_editor_edit.run_after_change_with_insert_hooks(mut vm, hook_pt, new_pt, 0, bh, fh) is .Some(sig) {
         return sig
     }
     .Ok(runtime.value.V_NIL)
@@ -1820,6 +1974,9 @@ pub fn do_buf_delete_region_hooked(
     let b0 = if start_char <= end_char { end_char } else { start_char }
     if a0 < vm.host[0].buffers.bufs[ci0].begv_char || b0 > vm.host[0].buffers.bufs[ci0].zv_char {
         return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.V_NIL }
+    }
+    if core.host_editor_edit.verify_buf_writable(mut vm, cur0, a0, b0) is .Some(sig) {
+        return sig
     }
     if undo_list_get(vm) != runtime.value.V_T {
         match run_undoable_change(mut vm) {
@@ -1904,17 +2061,14 @@ pub fn do_buf_insert_bytes(
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
     if bs.len() == 0 { return .Ok(runtime.value.V_NIL) }
-    core.host.ensure_sym_cache(mut vm)
-    let inhibit_ro = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_read_only) != runtime.value.V_NIL
-    let saved_ro = vm.host[0].buffers.bufs[ci].read_only
-    let var_ro = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.buffer_read_only) != runtime.value.V_NIL
-    if (saved_ro || var_ro) && !inhibit_ro {
-        return signal_err_msg(mut vm, "buffer-read-only", "Buffer is read-only")
+    let old_pt = vm.host[0].buffers.bufs[ci].pt_char
+    if core.host_editor_edit.verify_buf_writable(mut vm, cur, old_pt, old_pt) is .Some(sig) {
+        return sig
     }
-    if saved_ro && inhibit_ro {
+    let saved_ro = vm.host[0].buffers.bufs[ci].read_only
+    if saved_ro {
         vm.host[0].buffers.bufs[ci].read_only = false
     }
-    let old_pt = vm.host[0].buffers.bufs[ci].pt_char
     let old_chars = vm.host[0].buffers.gap_len_chars_at(ci)
     let was_modified = vm.host[0].buffers.bufs[ci].modified
     let res = if before_markers {
@@ -1922,7 +2076,7 @@ pub fn do_buf_insert_bytes(
     } else {
         vm.host[0].buffers.insert(bs)
     }
-    if saved_ro && inhibit_ro {
+    if saved_ro {
         vm.host[0].buffers.bufs[ci].read_only = true
     }
     match res {
@@ -1949,17 +2103,14 @@ pub fn do_buf_insert_bytes_no_inherit(
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
     if bs.len() == 0 { return .Ok(runtime.value.V_NIL) }
-    core.host.ensure_sym_cache(mut vm)
-    let inhibit_ro = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_read_only) != runtime.value.V_NIL
-    let saved_ro = vm.host[0].buffers.bufs[ci].read_only
-    let var_ro = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.buffer_read_only) != runtime.value.V_NIL
-    if (saved_ro || var_ro) && !inhibit_ro {
-        return signal_err_msg(mut vm, "buffer-read-only", "Buffer is read-only")
+    let old_pt = vm.host[0].buffers.bufs[ci].pt_char
+    if core.host_editor_edit.verify_buf_writable(mut vm, cur, old_pt, old_pt) is .Some(sig) {
+        return sig
     }
-    if saved_ro && inhibit_ro {
+    let saved_ro = vm.host[0].buffers.bufs[ci].read_only
+    if saved_ro {
         vm.host[0].buffers.bufs[ci].read_only = false
     }
-    let old_pt = vm.host[0].buffers.bufs[ci].pt_char
     let old_chars = vm.host[0].buffers.gap_len_chars_at(ci)
     let was_modified = vm.host[0].buffers.bufs[ci].modified
     let res = if before_markers {
@@ -1967,7 +2118,7 @@ pub fn do_buf_insert_bytes_no_inherit(
     } else {
         vm.host[0].buffers.insert(bs)
     }
-    if saved_ro && inhibit_ro {
+    if saved_ro {
         vm.host[0].buffers.bufs[ci].read_only = true
     }
     match res {
@@ -2009,17 +2160,14 @@ priv fn do_buf_insert_str_zero_clone(mut vm: runtime.gc.Vm, si: u64, before_mark
         let conv = core.host_editor_edit.convert_bytes_for_target(raw.view_of(), src_mb, buf_mb)
         return do_buf_insert_bytes(mut vm, conv.view_of(), before_markers, .Some(si.to_u32()))
     }
-    core.host.ensure_sym_cache(mut vm)
-    let inhibit_ro = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_read_only) != runtime.value.V_NIL
-    let saved_ro = vm.host[0].buffers.bufs[ci].read_only
-    let var_ro = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.buffer_read_only) != runtime.value.V_NIL
-    if (saved_ro || var_ro) && !inhibit_ro {
-        return signal_err_msg(mut vm, "buffer-read-only", "Buffer is read-only")
+    let old_pt = vm.host[0].buffers.bufs[ci].pt_char
+    if core.host_editor_edit.verify_buf_writable(mut vm, cur, old_pt, old_pt) is .Some(sig) {
+        return sig
     }
-    if saved_ro && inhibit_ro {
+    let saved_ro = vm.host[0].buffers.bufs[ci].read_only
+    if saved_ro {
         vm.host[0].buffers.bufs[ci].read_only = false
     }
-    let old_pt = vm.host[0].buffers.bufs[ci].pt_char
     let old_chars = vm.host[0].buffers.gap_len_chars_at(ci)
     let was_modified = vm.host[0].buffers.bufs[ci].modified
     vm.str_ensure_owned(si)
@@ -2030,7 +2178,7 @@ priv fn do_buf_insert_str_zero_clone(mut vm: runtime.gc.Vm, si: u64, before_mark
         vm.host[0].buffers.insert(raw.view_of())
     }
     vm.strings[si].bytes = move raw
-    if saved_ro && inhibit_ro {
+    if saved_ro {
         vm.host[0].buffers.bufs[ci].read_only = true
     }
     match res {
@@ -2058,13 +2206,10 @@ priv fn do_buf_delete_region(mut vm: runtime.gc.Vm, start_char: u64, end_char: u
         return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: runtime.value.V_NIL }
     }
     if a == b { return .Ok(runtime.value.V_NIL) }
-    core.host.ensure_sym_cache(mut vm)
-    let inhibit_ro = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_read_only) != runtime.value.V_NIL
-    let saved_ro = vm.host[0].buffers.bufs[ci].read_only
-    let var_ro = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.buffer_read_only) != runtime.value.V_NIL
-    if (saved_ro || var_ro) && !inhibit_ro {
-        return signal_err_msg(mut vm, "buffer-read-only", "Buffer is read-only")
+    if core.host_editor_edit.verify_buf_writable(mut vm, cur, a, b) is .Some(sig) {
+        return sig
     }
+    let saved_ro = vm.host[0].buffers.bufs[ci].read_only
     // `del_range_2`: the deleted text (with its properties) and the marker adjustments are recorded
     // before any position moves.
     let text_v = if undo_list_get(vm) != runtime.value.V_T {
@@ -2078,11 +2223,11 @@ priv fn do_buf_delete_region(mut vm: runtime.gc.Vm, start_char: u64, end_char: u
     if undo_record_delete(mut vm, a, b, text_v, true) is .Err(he) {
         return runtime.control.sig_of_heap_err(he)
     }
-    if saved_ro && inhibit_ro {
+    if saved_ro {
         vm.host[0].buffers.bufs[ci].read_only = false
     }
     let res = vm.host[0].buffers.delete_region(a, b)
-    if saved_ro && inhibit_ro {
+    if saved_ro {
         vm.host[0].buffers.bufs[ci].read_only = true
     }
     match res {
@@ -2999,10 +3144,12 @@ pub fn fast_insert_1(mut vm: runtime.gc.Vm, arg: u64) -> runtime.control.Control
             .Some(ovs) => !ovs.is_empty(),
             .None => false,
         }
+        let has_ivs = !vm.host[0].buf_intervals.is_empty() && vm.host[0].buf_intervals.get_view(cur) is .Some(_)
         let no_change_hooks = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_mod_hooks) != runtime.value.V_NIL
             || (core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.before_change_fns) == runtime.value.V_NIL
                 && core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.after_change_fns) == runtime.value.V_NIL
                 && !has_ovs
+                && !has_ivs
                 && vm.host[0].buffers.bufs[ti].modified)
         let needs_conv = src_mb != buf_mb && !text.unicode_props.is_all_ascii(vm.str_bytes_view(si))
         if no_change_hooks && !needs_conv {
@@ -3463,18 +3610,15 @@ priv fn subr_erase_buffer(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.contro
     if arg_len != 0 { return core.host.wrong_arity() }
     let cur = ensure_live_current_buf(mut vm)
     let ci = cur.to_u64()
-    let inhibit_ro = read_special_bool(vm, "inhibit-read-only", false)
-    let saved_ro = vm.host[0].buffers.bufs[ci].read_only
-    let var_ro = read_special_bool(vm, "buffer-read-only", false)
-    if (saved_ro || var_ro) && !inhibit_ro {
-        return signal_err_msg(mut vm, "buffer-read-only", "Buffer is read-only")
+    let z_full = vm.host[0].buffers.gap_len_chars_at(ci) + 1
+    if z_full <= 1 {
+        return .Ok(runtime.value.V_NIL)
+    }
+    if core.host_editor_edit.verify_buf_writable(mut vm, cur, 1, z_full) is .Some(sig) {
+        return sig
     }
     vm.host[0].buffers.widen()
-    let z = vm.host[0].buffers.bufs[ci].zv_char
-    if z > 1 {
-        return do_buf_delete_region_hooked(mut vm, 1, z)
-    }
-    .Ok(runtime.value.V_NIL)
+    do_buf_delete_region_hooked(mut vm, 1, z_full)
 }
 
 priv fn subr_goto_char(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control {
@@ -4715,6 +4859,9 @@ pub fn fast_put_text_property_4(
     let r0 = lo.to_u64()
     let r1 = hi.to_u64()
     if r0 >= r1 { return .Ok(runtime.value.V_NIL) }
+    if core.host_editor_edit.verify_buf_writable(mut vm, bid, r0, r1) is .Some(sig) {
+        return sig
+    }
     if undo_list_get(vm) != runtime.value.V_T {
         match undo_record_property_changes(mut vm, bid, r0, r1, [prop], [val]) {
             .Ok(_) => (),
@@ -4742,6 +4889,9 @@ priv fn subr_put_text_property(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u6
     if rng.0 >= rng.1 { return .Ok(runtime.value.V_NIL) }
     match target {
         .Buf(bid) => {
+            if core.host_editor_edit.verify_buf_writable(mut vm, bid, rng.0, rng.1) is .Some(sig) {
+                return sig
+            }
             match undo_record_property_changes(mut vm, bid, rng.0, rng.1, [prop], [val]) {
                 .Ok(_) => (),
                 sig => return sig,
@@ -4802,6 +4952,9 @@ priv fn subr_add_text_properties(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
     if pairs.0.is_empty() { return .Ok(runtime.value.V_NIL) }
     match target {
         .Buf(bid) => {
+            if core.host_editor_edit.verify_buf_writable(mut vm, bid, rng.0, rng.1) is .Some(sig) {
+                return sig
+            }
             match undo_record_property_changes(mut vm, bid, rng.0, rng.1, pairs.0.view_of(), pairs.1.view_of()) {
                 .Ok(_) => (),
                 sig => return sig,
@@ -4860,8 +5013,31 @@ priv fn subr_remove_text_properties(mut vm: runtime.gc.Vm, arg_base: u64, arg_le
     if keys.is_empty() { return .Ok(runtime.value.V_NIL) }
     match target {
         .Buf(bid) => {
-            if vm.host[0].buf_intervals.get_view(bid) is .None {
+            let any_present = match vm.host[0].buf_intervals.get_view(bid) {
+                .None => false,
+                .Some(view_tree) => {
+                    let found_any = false
+                    for i in 0..keys.len() {
+                        let p = rng.0
+                        while p < rng.1 {
+                            if editor.intervals.get_text_property(vm, view_tree, p, keys[i]) != runtime.value.V_NIL {
+                                found_any = true
+                                break
+                            }
+                            let nxt = editor.intervals.next_single_property_change(vm, view_tree, p, keys[i], rng.1) ?? rng.1
+                            if nxt <= p { break }
+                            p = nxt
+                        }
+                        if found_any { break }
+                    }
+                    found_any
+                },
+            }
+            if !any_present {
                 return .Ok(runtime.value.V_NIL)
+            }
+            if core.host_editor_edit.verify_buf_writable(mut vm, bid, rng.0, rng.1) is .Some(sig) {
+                return sig
             }
             let no_vals: Vec<u64> = Vec.new()
             match undo_record_property_changes(mut vm, bid, rng.0, rng.1, keys.view_of(), no_vals.view_of()) {
@@ -4937,6 +5113,9 @@ priv fn subr_set_text_properties(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: 
         .Buf(bid) => {
             if props == runtime.value.V_NIL && vm.host[0].buf_intervals.get_view(bid) is .None {
                 return .Ok(runtime.value.V_NIL)
+            }
+            if core.host_editor_edit.verify_buf_writable(mut vm, bid, rng.0, rng.1) is .Some(sig) {
+                return sig
             }
             // `set_properties` records every old property of the range and every new one.
             let keys: Vec<u64> = Vec.with_capacity(8)
@@ -6091,8 +6270,13 @@ pub fn fast_string_match(
         .Err(msg) => return signal_invalid_regexp(mut vm, msg),
     }
     let need_syn = vm.host[0].regex_cache.entries[slot].prog.uses_syntax
+    let need_cat = vm.host[0].regex_cache.entries[slot].prog.uses_category
     if need_syn {
         sync_active_syntax_table(mut vm)
+    }
+    if need_cat {
+        let cr = core.host_editor_edit.export_current_category_table_ranges(mut vm)
+        editor.regex.set_cat_table(mut vm.host[0].regex_cache, move cr, 0u64, 0u64)
     }
     vm.str_ensure_owned(si)
     let str_bytes = std.mem.take(mut vm.strings[si].bytes)
@@ -6128,6 +6312,9 @@ pub fn fast_string_match(
             mb,
             posix,
         )
+        if need_cat {
+            editor.regex.clear_cat_table(mut vm.host[0].regex_cache)
+        }
         if need_syn {
             vm.host[0].syntax_table = move stbl
         }
@@ -6163,6 +6350,9 @@ pub fn fast_string_match(
         mb,
         posix,
     )
+    if need_cat {
+        editor.regex.clear_cat_table(mut vm.host[0].regex_cache)
+    }
     if need_syn {
         vm.host[0].syntax_table = move stbl
     }
@@ -6591,6 +6781,11 @@ pub fn subr_re_search_impl(
     if !view.is_contiguous() {
         fill_gap_scratch(mut vm, ti, view)
     }
+    let need_cat = vm.host[0].regex_cache.entries[slot].prog.uses_category
+    if need_cat {
+        let cat_ranges = core.host_editor_edit.export_current_category_table_ranges(mut vm)
+        editor.regex.set_cat_table(mut vm.host[0].regex_cache, move cat_ranges, 0u64, 0u64)
+    }
     let sc = std.mem.replace(mut vm.host[0].regex_cache.scratch, editor.regex.vm_scratch_empty())
     let acc = if view.is_contiguous() {
         let span = view.contiguous_span()
@@ -6671,6 +6866,9 @@ pub fn subr_re_search_impl(
         }
     }
     vm.host[0].regex_cache.scratch = move sc
+    if need_cat {
+        editor.regex.clear_cat_table(mut vm.host[0].regex_cache)
+    }
     if err_msg_opt is .Some(emsg) {
         return signal_err_msg(mut vm, "error", emsg)
     }
@@ -6752,6 +6950,11 @@ pub fn subr_looking_at_impl(
     if !view.is_contiguous() {
         fill_gap_scratch(mut vm, ti, view)
     }
+    let need_cat = vm.host[0].regex_cache.entries[slot].prog.uses_category
+    if need_cat {
+        let cat_ranges = core.host_editor_edit.export_current_category_table_ranges(mut vm)
+        editor.regex.set_cat_table(mut vm.host[0].regex_cache, move cat_ranges, 0u64, 0u64)
+    }
     let sc = std.mem.replace(mut vm.host[0].regex_cache.scratch, editor.regex.vm_scratch_empty())
     let acc = if view.is_contiguous() {
         let span = view.contiguous_span()
@@ -6765,6 +6968,9 @@ pub fn subr_looking_at_impl(
         editor.regex.ExecLimits.default(), { => false }, buf_mb, posix, mut sc,
     )
     vm.host[0].regex_cache.scratch = move sc
+    if need_cat {
+        editor.regex.clear_cat_table(mut vm.host[0].regex_cache)
+    }
     let res = match look_res {
         .Ok(opt) => opt,
         .Err(msg) => return signal_err_msg(mut vm, "error", msg),
@@ -7074,6 +7280,9 @@ priv fn subr_replace_match(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
     let sub_cs = md_vecs.0[subexp]
     let sub_ce = md_vecs.1[subexp]
     let old_total_chars = vm.host[0].buffers.gap_len_chars_at(ci)
+    if core.host_editor_edit.verify_buf_writable(mut vm, cur, sub_cs, sub_ce) is .Some(sig) {
+        return sig
+    }
     // One change notification for the whole replacement (`replace.c`).
     let bc_args: [u64; 2] = [runtime.value.mk_fix(sub_cs.to_i64()), runtime.value.mk_fix(sub_ce.to_i64())]
     if core.host_editor_edit.run_change_hooks(mut vm, "before-change-functions", bc_args) is .Some(sig) {

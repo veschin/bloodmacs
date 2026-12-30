@@ -449,7 +449,29 @@ pub fn verify_buf_writable(
     end: u64,
 ) -> Option<runtime.control.Control> {
     let bi = bid.to_u64()
-    let buf_ro = vm.host[0].buffers.bufs[bi].read_only || read_special_bool(vm, "buffer-read-only", false)
+    let cur = vm.host[0].buffers.current_buf
+    let var_ro = if bid == cur {
+        read_special_bool(vm, "buffer-read-only", false)
+    } else {
+        let res_ro = false
+        if runtime.obarray.intern_soft_str(vm, "buffer-read-only") is .Some(rsv) {
+            if runtime.symbol.sym_id_of(rsv) is .Some(rsid) {
+                if vm.host[0].buffers.bufs[bi].locals_idx.lookup(rsid) is .Some(lj) {
+                    let lv = vm.host[0].buffers.bufs[bi].locals[lj.to_u64()].val
+                    res_ro = lv != runtime.value.V_NIL && lv != runtime.value.V_UNBOUND
+                } else if vm.host[0].buffers.default_value(rsid) is .Some(dv) {
+                    res_ro = dv != runtime.value.V_NIL && dv != runtime.value.V_UNBOUND
+                } else {
+                    let rsi = rsid.to_u64()
+                    if rsi < vm.syms.len() && (vm.syms[rsi].flags & runtime.symbol.SYM_BOUND) != 0 {
+                        res_ro = vm.syms[rsi].val != runtime.value.V_NIL
+                    }
+                }
+            }
+        }
+        res_ro
+    }
+    let buf_ro = vm.host[0].buffers.bufs[bi].read_only || var_ro
     let inh_val = read_special_val(vm, "inhibit-read-only")
     if inh_val != runtime.value.V_NIL && !runtime.value.is_cons(inh_val) {
         return .None
@@ -476,7 +498,24 @@ pub fn verify_buf_writable(
     match chk {
         .Ok => .None,
         .BufferReadOnly => .Some(signal_err_msg(mut vm, "buffer-read-only", "Buffer is read-only")),
-        .TextReadOnly(_) => .Some(signal_err_msg(mut vm, "text-read-only", "Text is read-only")),
+        .TextReadOnly(ro_val) => {
+            let sig_sid = runtime.symbol.SYM_ERROR
+            if runtime.obarray.intern_str(mut vm, "text-read-only") is .Ok(cv) {
+                if runtime.symbol.sym_id_of(cv) is .Some(csid) {
+                    sig_sid = csid
+                    ensure_error_condition(mut vm, csid)
+                }
+            }
+            let data = if core.host_editor.is_live_str(vm, ro_val) {
+                match vm.alloc_cons(ro_val, runtime.value.V_NIL) {
+                    .Ok(c) => c,
+                    .Err(_) => runtime.value.V_NIL,
+                }
+            } else {
+                runtime.value.V_NIL
+            }
+            .Some(.Signal { sym: sig_sid, data: data })
+        },
     }
 }
 
@@ -532,6 +571,306 @@ pub fn can_fast_edit_no_hooks(vm: runtime.gc.Vm) -> bool {
     true
 }
 
+priv const COMBINE_AC_LIST_VAR: str = "bloodmacs--combine-after-change-list"
+priv const COMBINE_AC_BUF_VAR: str = "bloodmacs--combine-after-change-buffer"
+priv const COMBINE_AC_BEHIND_VAR: str = "bloodmacs--combine-after-change-behind"
+priv const COMBINE_AC_FRONT_VAR: str = "bloodmacs--combine-after-change-front"
+
+priv fn internal_slot_get(vm: runtime.gc.Vm, name: str) -> u64 {
+    if runtime.obarray.intern_soft_str(vm, name) is .Some(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                return vm.syms[si].val
+            }
+        }
+    }
+    runtime.value.V_NIL
+}
+
+priv fn internal_slot_set(mut vm: runtime.gc.Vm, name: str, val: u64) {
+    if runtime.obarray.intern_str(mut vm, name) is .Ok(sv) {
+        if runtime.symbol.sym_id_of(sv) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() {
+                vm.syms[si].val = val
+                vm.syms[si].flags = vm.syms[si].flags | runtime.symbol.SYM_BOUND
+            }
+        }
+    }
+}
+
+/// Exact GNU Emacs `insdel.c:2396-2407`: `after-change-functions` may be deferred when
+/// `combine-after-change-calls` is non-nil, the buffer has no overlays, and
+/// `before-change-functions` is either `nil` or `(t syntax-ppss-flush-cache)` with nil default.
+priv fn can_defer_after_change(vm: runtime.gc.Vm) -> bool {
+    if !read_special_bool(vm, "combine-after-change-calls", false) {
+        return false
+    }
+    if has_buffer_overlays(vm) {
+        return false
+    }
+    let bc_val = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.before_change_fns)
+    if bc_val == runtime.value.V_NIL {
+        return true
+    }
+    if runtime.value.is_cons(bc_val) && vm.car_fast(bc_val) == runtime.value.V_T {
+        let bc_sid = vm.host[0].sym_cache.before_change_fns
+        let def_nil = if bc_sid != 0 && !vm.host.is_empty() {
+            match vm.host[0].buffers.default_value(bc_sid) {
+                .Some(dv) => dv == runtime.value.V_NIL || dv == runtime.value.V_UNBOUND,
+                .None => true,
+            }
+        } else {
+            true
+        }
+        if def_nil {
+            let tail = vm.cdr_fast(bc_val)
+            if runtime.value.is_cons(tail) && vm.cdr_fast(tail) == runtime.value.V_NIL {
+                let hd = vm.car_fast(tail)
+                if runtime.symbol.sym_id_of(hd) is .Some(sid) {
+                    let si = sid.to_u64()
+                    if si < vm.syms.len() && vm.sym_name_eq(si, "syntax-ppss-flush-cache") {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 1:1 GNU Emacs `insdel.c:Fcombine_after_change_execute` (`lines 2475-2560`):
+/// When called from Lisp (`combine-after-change-calls` unwind), stays deferred if an outer
+/// `combine-after-change-calls` still binds `combine-after-change-calls` non-nil.
+pub fn combine_after_change_execute(
+    mut vm: runtime.gc.Vm,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if read_special_bool(vm, "combine-after-change-calls", false) {
+        return .Ok(runtime.value.V_NIL)
+    }
+    combine_after_change_execute_force(mut vm)
+}
+
+/// Unconditionally flushes pending coalesced `after-change-functions` (and deferred interval
+/// insert hooks when `old_len == 0`) for `combine-after-change-buffer`.
+priv fn combine_after_change_execute_force(
+    mut vm: runtime.gc.Vm,
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let list_v = internal_slot_get(vm, COMBINE_AC_LIST_VAR)
+    if list_v == runtime.value.V_NIL {
+        internal_slot_set(mut vm, COMBINE_AC_BEHIND_VAR, runtime.value.V_NIL)
+        internal_slot_set(mut vm, COMBINE_AC_FRONT_VAR, runtime.value.V_NIL)
+        return .Ok(runtime.value.V_NIL)
+    }
+    let buf_v = internal_slot_get(vm, COMBINE_AC_BUF_VAR)
+    if !runtime.value.is_fix(buf_v) || vm.host.is_empty() {
+        internal_slot_set(mut vm, COMBINE_AC_LIST_VAR, runtime.value.V_NIL)
+        internal_slot_set(mut vm, COMBINE_AC_BEHIND_VAR, runtime.value.V_NIL)
+        internal_slot_set(mut vm, COMBINE_AC_FRONT_VAR, runtime.value.V_NIL)
+        return .Ok(runtime.value.V_NIL)
+    }
+    let target_bid = runtime.value.as_fix(buf_v).to_u32()
+    if !vm.host[0].buffers.is_alive(target_bid) {
+        internal_slot_set(mut vm, COMBINE_AC_LIST_VAR, runtime.value.V_NIL)
+        internal_slot_set(mut vm, COMBINE_AC_BEHIND_VAR, runtime.value.V_NIL)
+        internal_slot_set(mut vm, COMBINE_AC_FRONT_VAR, runtime.value.V_NIL)
+        return .Ok(runtime.value.V_NIL)
+    }
+    let saved_cur = vm.host[0].buffers.current_buf
+    if saved_cur != target_bid {
+        core.host_editor.switch_buffer_locals(mut vm, saved_cur, target_bid)
+        let _ = vm.host[0].buffers.set_buffer(target_bid)
+    }
+
+    let z_i = vm.host[0].buffers.gap_len_chars_at(target_bid.to_u64()).to_i64() + 1i64
+    let beg_i: i64 = z_i - 1i64
+    let end_i: i64 = z_i - 1i64
+    let change_i: i64 = 0i64
+
+    let tail = list_v
+    let steps: u64 = 0
+    while runtime.value.is_cons(tail) && steps < 1000000 {
+        steps += 1
+        let elt = vm.car_fast(tail)
+        tail = vm.cdr_fast(tail)
+        if !runtime.value.is_cons(elt) { continue }
+        let e0 = vm.car_fast(elt)
+        let r1 = vm.cdr_fast(elt)
+        if !runtime.value.is_cons(r1) { continue }
+        let e1 = vm.car_fast(r1)
+        let r2 = vm.cdr_fast(r1)
+        if !runtime.value.is_cons(r2) { continue }
+        let e2 = vm.car_fast(r2)
+        if !runtime.value.is_fix(e0) || !runtime.value.is_fix(e1) || !runtime.value.is_fix(e2) { continue }
+        let thisbeg = runtime.value.as_fix(e0)
+        let thisend = runtime.value.as_fix(e1)
+        let thischg = runtime.value.as_fix(e2)
+        change_i += thischg
+        if thisbeg < beg_i { beg_i = thisbeg }
+        if thisend < end_i { end_i = thisend }
+    }
+
+    let saved_behind = internal_slot_get(vm, COMBINE_AC_BEHIND_VAR)
+    let saved_front = internal_slot_get(vm, COMBINE_AC_FRONT_VAR)
+
+    // Clear pending list and deferred interval hooks BEFORE invoking hooks so errors cannot replay stale records.
+    internal_slot_set(mut vm, COMBINE_AC_LIST_VAR, runtime.value.V_NIL)
+    internal_slot_set(mut vm, COMBINE_AC_BEHIND_VAR, runtime.value.V_NIL)
+    internal_slot_set(mut vm, COMBINE_AC_FRONT_VAR, runtime.value.V_NIL)
+
+    let begpos = 1i64 + beg_i
+    let endpos = z_i - end_i
+    let old_len = endpos - begpos - change_i
+
+    let iv_rm = vm.roots_stack.len()
+    vm.roots_stack.push(saved_behind)
+    vm.roots_stack.push(saved_front)
+
+    let mark = vm.specpdl.len()
+    if runtime.obarray.intern_str(mut vm, "combine-after-change-calls") is .Ok(csym) {
+        if runtime.symbol.sym_id_of(csym) is .Some(csid) {
+            runtime.eval.spec_bind_dyn(mut vm, csid, runtime.value.V_NIL)
+        }
+    }
+    let ac_args: [u64; 3] = [
+        runtime.value.mk_fix(begpos),
+        runtime.value.mk_fix(endpos),
+        runtime.value.mk_fix(old_len),
+    ]
+    let hook_err = run_change_hooks(mut vm, "after-change-functions", ac_args)
+    let live_behind = vm.roots_stack[iv_rm]
+    let live_front = vm.roots_stack[iv_rm + 1]
+    vm.roots_stack.truncate(iv_rm)
+    if hook_err is .None && old_len == 0i64 && (live_behind != runtime.value.V_NIL || live_front != runtime.value.V_NIL) {
+        let bp = if begpos < 1i64 { 1u64 } else { begpos.to_u64() }
+        let ep = if endpos < bp.to_i64() { bp } else { endpos.to_u64() }
+        hook_err = core.host_editor.report_interval_insert_hooks(mut vm, live_behind, live_front, bp, ep)
+    }
+    runtime.specpdl.specpdl_unwind_to(mut vm, mark.to_u32())
+
+    if saved_cur != target_bid && saved_cur != editor.buffer.BUF_NONE && vm.host[0].buffers.is_alive(saved_cur) {
+        let now_cur = vm.host[0].buffers.current_buf
+        core.host_editor.switch_buffer_locals(mut vm, now_cur, saved_cur)
+        let _ = vm.host[0].buffers.set_buffer(saved_cur)
+    }
+    match hook_err {
+        .Some(sig) => sig,
+        .None => .Ok(runtime.value.V_NIL),
+    }
+}
+
+/// Runs `after-change-functions` followed by interval `insert-behind-hooks` / `insert-in-front-hooks`
+/// (`insdel.c:signal_after_change`), deferring BOTH when `combine-after-change-calls` is active.
+pub fn run_after_change_with_insert_hooks(
+    mut vm: runtime.gc.Vm,
+    beg: u64,
+    end: u64,
+    old_len: u64,
+    behind: u64,
+    front: u64,
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    core.host.ensure_sym_cache(mut vm)
+    let inh_sid = vm.host[0].sym_cache.inhibit_mod_hooks
+    if core.host.fast_sym_val_or_nil(vm, inh_sid) != runtime.value.V_NIL {
+        return .None
+    }
+    let has_iv = behind != runtime.value.V_NIL || front != runtime.value.V_NIL
+    if can_defer_after_change(vm) {
+        let ac_val = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.after_change_fns)
+        if ac_val == runtime.value.V_NIL
+            && !has_iv
+            && internal_slot_get(vm, COMBINE_AC_LIST_VAR) == runtime.value.V_NIL
+        {
+            return .None
+        }
+        if !vm.host.is_empty() {
+            let rm_iv = vm.roots_stack.len()
+            vm.roots_stack.push(behind)
+            vm.roots_stack.push(front)
+            let cur = vm.host[0].buffers.current_buf
+            let pending = internal_slot_get(vm, COMBINE_AC_LIST_VAR)
+            if pending != runtime.value.V_NIL {
+                let pbuf = internal_slot_get(vm, COMBINE_AC_BUF_VAR)
+                if !runtime.value.is_fix(pbuf) || runtime.value.as_fix(pbuf).to_u32() != cur {
+                    match combine_after_change_execute_force(mut vm) {
+                        .Ok(_) => (),
+                        other => { vm.roots_stack.truncate(rm_iv); return .Some(other) },
+                    }
+                }
+            }
+            let live_bh = vm.roots_stack[rm_iv]
+            let live_fh = vm.roots_stack[rm_iv + 1]
+            if old_len == 0 {
+                if live_bh != runtime.value.V_NIL {
+                    internal_slot_set(mut vm, COMBINE_AC_BEHIND_VAR, live_bh)
+                }
+                if live_fh != runtime.value.V_NIL {
+                    internal_slot_set(mut vm, COMBINE_AC_FRONT_VAR, live_fh)
+                }
+            }
+            let z_i = vm.host[0].buffers.gap_len_chars_at(cur.to_u64()).to_i64() + 1i64
+            let cp_i = beg.to_i64()
+            let ep_i = end.to_i64()
+            let ld_i = old_len.to_i64()
+            let li_i = ep_i - cp_i
+            let thisbeg = cp_i - 1i64
+            let thisend = z_i - (cp_i - ld_i + li_i)
+            let thischg = li_i - ld_i
+            let c2 = match vm.alloc_cons(runtime.value.mk_fix(thischg), runtime.value.V_NIL) {
+                .Ok(c) => c,
+                .Err(he) => { vm.roots_stack.truncate(rm_iv); return .Some(runtime.control.sig_of_heap_err(he)) },
+            }
+            let c_idx = vm.roots_stack.len()
+            vm.roots_stack.push(c2)
+            let c1 = match vm.alloc_cons(runtime.value.mk_fix(thisend), vm.roots_stack[c_idx]) {
+                .Ok(c) => c,
+                .Err(he) => { vm.roots_stack.truncate(rm_iv); return .Some(runtime.control.sig_of_heap_err(he)) },
+            }
+            vm.roots_stack[c_idx] = c1
+            let elt = match vm.alloc_cons(runtime.value.mk_fix(thisbeg), vm.roots_stack[c_idx]) {
+                .Ok(c) => c,
+                .Err(he) => { vm.roots_stack.truncate(rm_iv); return .Some(runtime.control.sig_of_heap_err(he)) },
+            }
+            vm.roots_stack[c_idx] = elt
+            let cur_pending = internal_slot_get(vm, COMBINE_AC_LIST_VAR)
+            let head = match vm.alloc_cons(vm.roots_stack[c_idx], cur_pending) {
+                .Ok(c) => c,
+                .Err(he) => { vm.roots_stack.truncate(rm_iv); return .Some(runtime.control.sig_of_heap_err(he)) },
+            }
+            vm.roots_stack.truncate(rm_iv)
+            internal_slot_set(mut vm, COMBINE_AC_LIST_VAR, head)
+            internal_slot_set(mut vm, COMBINE_AC_BUF_VAR, runtime.value.mk_fix(cur.to_i64()))
+            return .None
+        }
+    }
+    let rm_iv = vm.roots_stack.len()
+    if has_iv {
+        vm.roots_stack.push(behind)
+        vm.roots_stack.push(front)
+    }
+    let ac_args: [u64; 3] = [
+        runtime.value.mk_fix(beg.to_i64()),
+        runtime.value.mk_fix(end.to_i64()),
+        runtime.value.mk_fix(old_len.to_i64()),
+    ]
+    if run_change_hooks(mut vm, "after-change-functions", ac_args) is .Some(sig) {
+        if has_iv { vm.roots_stack.truncate(rm_iv) }
+        return .Some(sig)
+    }
+    if has_iv {
+        let live_bh = vm.roots_stack[rm_iv]
+        let live_fh = vm.roots_stack[rm_iv + 1]
+        vm.roots_stack.truncate(rm_iv)
+        if old_len == 0 {
+            if core.host_editor.report_interval_insert_hooks(mut vm, live_bh, live_fh, beg, end) is .Some(sig) {
+                return .Some(sig)
+            }
+        }
+    }
+    .None
+}
+
 pub fn run_change_hooks(
     mut vm: runtime.gc.Vm,
     var_name: str,
@@ -542,9 +881,10 @@ pub fn run_change_hooks(
     if core.host.fast_sym_val_or_nil(vm, inh_sid) != runtime.value.V_NIL {
         return .None
     }
+    let is_after = var_name == "after-change-functions"
     let hook_sid: u32 = if var_name == "before-change-functions" {
         vm.host[0].sym_cache.before_change_fns
-    } else if var_name == "after-change-functions" {
+    } else if is_after {
         vm.host[0].sym_cache.after_change_fns
     } else {
         0
@@ -553,6 +893,66 @@ pub fn run_change_hooks(
         core.host.fast_sym_val_or_nil(vm, hook_sid)
     } else {
         read_special_val(vm, var_name)
+    }
+    if is_after && args.len() >= 3 && can_defer_after_change(vm) {
+        if hook_val == runtime.value.V_NIL && internal_slot_get(vm, COMBINE_AC_LIST_VAR) == runtime.value.V_NIL {
+            return .None
+        }
+        if !vm.host.is_empty() {
+            let cur = vm.host[0].buffers.current_buf
+            let pending = internal_slot_get(vm, COMBINE_AC_LIST_VAR)
+            if pending != runtime.value.V_NIL {
+                let pbuf = internal_slot_get(vm, COMBINE_AC_BUF_VAR)
+                if !runtime.value.is_fix(pbuf) || runtime.value.as_fix(pbuf).to_u32() != cur {
+                    match combine_after_change_execute_force(mut vm) {
+                        .Ok(_) => (),
+                        other => return .Some(other),
+                    }
+                    pending = internal_slot_get(vm, COMBINE_AC_LIST_VAR)
+                }
+            }
+            let z_i = vm.host[0].buffers.gap_len_chars_at(cur.to_u64()).to_i64() + 1i64
+            let cp_i = if runtime.value.is_fix(args[0]) { runtime.value.as_fix(args[0]) } else { 1i64 }
+            let ep_i = if runtime.value.is_fix(args[1]) { runtime.value.as_fix(args[1]) } else { cp_i }
+            let ld_i = if runtime.value.is_fix(args[2]) { runtime.value.as_fix(args[2]) } else { 0i64 }
+            let li_i = ep_i - cp_i
+            let thisbeg = cp_i - 1i64
+            let thisend = z_i - (cp_i - ld_i + li_i)
+            let thischg = li_i - ld_i
+            let rmark = vm.roots_stack.len()
+            let c2 = match vm.alloc_cons(runtime.value.mk_fix(thischg), runtime.value.V_NIL) {
+                .Ok(c) => c,
+                .Err(he) => return .Some(runtime.control.sig_of_heap_err(he)),
+            }
+            vm.roots_stack.push(c2)
+            let c1 = match vm.alloc_cons(runtime.value.mk_fix(thisend), vm.roots_stack[rmark]) {
+                .Ok(c) => c,
+                .Err(he) => { vm.roots_stack.truncate(rmark); return .Some(runtime.control.sig_of_heap_err(he)) },
+            }
+            vm.roots_stack.truncate(rmark)
+            vm.roots_stack.push(c1)
+            let elt = match vm.alloc_cons(runtime.value.mk_fix(thisbeg), vm.roots_stack[rmark]) {
+                .Ok(c) => c,
+                .Err(he) => { vm.roots_stack.truncate(rmark); return .Some(runtime.control.sig_of_heap_err(he)) },
+            }
+            vm.roots_stack.truncate(rmark)
+            vm.roots_stack.push(elt)
+            let cur_pending = internal_slot_get(vm, COMBINE_AC_LIST_VAR)
+            let head = match vm.alloc_cons(vm.roots_stack[rmark], cur_pending) {
+                .Ok(c) => c,
+                .Err(he) => { vm.roots_stack.truncate(rmark); return .Some(runtime.control.sig_of_heap_err(he)) },
+            }
+            vm.roots_stack.truncate(rmark)
+            internal_slot_set(mut vm, COMBINE_AC_LIST_VAR, head)
+            internal_slot_set(mut vm, COMBINE_AC_BUF_VAR, runtime.value.mk_fix(cur.to_i64()))
+            return .None
+        }
+    }
+    if is_after && internal_slot_get(vm, COMBINE_AC_LIST_VAR) != runtime.value.V_NIL {
+        match combine_after_change_execute_force(mut vm) {
+            .Ok(_) => (),
+            other => return .Some(other),
+        }
     }
     if hook_val == runtime.value.V_NIL && !has_buffer_overlays(vm) {
         return .None
@@ -897,7 +1297,17 @@ priv fn insert_buf_bytes_ext_hooked(
     if verify_buf_writable(mut vm, cur, hook_pt, hook_pt) is .Some(sig) {
         return sig
     }
+    core.host.ensure_sym_cache(mut vm)
+    let inh_mod = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_mod_hooks) != runtime.value.V_NIL
+    let iv_hooks = if inh_mod {
+        (runtime.value.V_NIL, runtime.value.V_NIL)
+    } else {
+        core.host_editor.collect_interval_insert_hooks(mut vm, cur, hook_pt)
+    }
     let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(iv_hooks.0)
+    vm.roots_stack.push(iv_hooks.1)
+    let runs_rmark = vm.roots_stack.len()
     for r in 0..runs.len() {
         vm.roots_stack.push(runs[r].plist)
     }
@@ -924,23 +1334,20 @@ priv fn insert_buf_bytes_ext_hooked(
             rooted_runs.push(runtime.pool.StrPropRun {
                 beg: runs[r].beg,
                 end: runs[r].end,
-                plist: vm.roots_stack[rmark + r],
+                plist: vm.roots_stack[runs_rmark + r],
             })
         }
         insert_buf_bytes_ext(mut vm, bs, before_markers, inherit, rooted_runs.view_of())
     }
+    let bh = vm.roots_stack[rmark]
+    let fh = vm.roots_stack[rmark + 1]
     vm.roots_stack.truncate(rmark)
     match ins_res {
         .Ok(_) => (),
         other => return other,
     }
     let new_pt = vm.host[0].buffers.bufs[ci2].pt_char
-    let ac_args: [u64; 3] = [
-        runtime.value.mk_fix(ins_pt.to_i64()),
-        runtime.value.mk_fix(new_pt.to_i64()),
-        runtime.value.mk_fix(0),
-    ]
-    if run_change_hooks(mut vm, "after-change-functions", ac_args) is .Some(sig) {
+    if run_after_change_with_insert_hooks(mut vm, ins_pt, new_pt, 0, bh, fh) is .Some(sig) {
         return sig
     }
     .Ok(runtime.value.V_NIL)
@@ -1848,6 +2255,9 @@ pub fn do_replace_range_atomic(
     let ti = vm.host[0].buffers.text_buf_id(cur).to_u64()
     let del_chars = if to > from { to - from } else { 0 }
     if del_chars == 0 && ins_chars == 0 { return .Ok(runtime.value.V_NIL) }
+    if verify_buf_writable(mut vm, cur, from, to) is .Some(sig) {
+        return sig
+    }
 
     let from_byte = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(from)
     let to_byte = vm.host[0].buffers.bufs[ti].gap.charpos_to_bytepos(to)
@@ -4111,6 +4521,69 @@ priv fn is_category_set(vm: runtime.gc.Vm, v: u64) -> bool {
         .BoolVectorArena { len, nb, .. } => len == 128 && nb >= 16u32,
         _ => false,
     }
+}
+
+priv fn cat_set_masks(vm: runtime.gc.Vm, cs_v: u64) -> (u64, u64) {
+    if !runtime.value.is_veclike(cs_v) { return (0u64, 0u64) }
+    let vi = runtime.value.as_idx(cs_v)
+    if vi >= vm.veclikes.len() { return (0u64, 0u64) }
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    match vm.veclikes[vi] {
+        .BoolVector { len, bytes } => {
+            if len != 128 || bytes.len() < 16 { return (0u64, 0u64) }
+            for i in 0..8u64 {
+                lo = lo | (bytes[i].to_u64() << (i << 3))
+                hi = hi | (bytes[i + 8u64].to_u64() << (i << 3))
+            }
+        },
+        .BoolVectorArena { len, off, nb } => {
+            if len != 128 || nb < 16u32 { return (0u64, 0u64) }
+            let base = off.to_u64()
+            for i in 0..8u64 {
+                lo = lo | (vm.dump_bv_arena[base + i].to_u64() << (i << 3))
+                hi = hi | (vm.dump_bv_arena[base + i + 8u64].to_u64() << (i << 3))
+            }
+        },
+        _ => return (0u64, 0u64),
+    }
+    (lo, hi)
+}
+
+/// Exports the active buffer's live `category-table` (including `parent` chain and dynamic
+/// `modify-category-entry` overrides) as sorted non-overlapping `editor.regex.CatRange` spans
+/// so `\cX` / `\CX` regex matching reflects live category tables without exposing `Vm` to `editor.regex`.
+pub fn export_current_category_table_ranges(mut vm: runtime.gc.Vm) -> Vec<editor.regex.CatRange> {
+    let out: Vec<editor.regex.CatRange> = Vec.with_capacity(64)
+    let ct = match current_category_table(mut vm) {
+        .Ok(t) => t,
+        .Err(_) => return out,
+    }
+    let max_ch = runtime.tables.MAX_CHAR.to_u64()
+    let ch: u64 = 0u64
+    while ch <= max_ch {
+        let span = char_table_ref_and_end(vm, ct, ch, max_ch)
+        let masks = cat_set_masks(vm, span.0)
+        if masks.0 != 0u64 || masks.1 != 0u64 {
+            let n = out.len()
+            if n > 0
+                && out[n - 1].hi.to_u64() + 1u64 == ch
+                && out[n - 1].mask_lo == masks.0
+                && out[n - 1].mask_hi == masks.1
+            {
+                out[n - 1].hi = span.1.to_u32()
+            } else {
+                out.push(editor.regex.CatRange {
+                    lo: ch.to_u32(),
+                    hi: span.1.to_u32(),
+                    mask_lo: masks.0,
+                    mask_hi: masks.1,
+                })
+            }
+        }
+        ch = span.1 + 1u64
+    }
+    out
 }
 
 priv fn cat_set_get_bit(vm: runtime.gc.Vm, cs_v: u64, cat: u64) -> bool {
