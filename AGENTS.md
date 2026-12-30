@@ -55,26 +55,41 @@ Every session in this repository — design, research, triage, or implementation
 
 ---
 
-## 1. Scalable Module Pipeline (PoC -> Scale Recipe)
+## 1. V2 Task Execution Protocol (`todo.py`, Roles & Parallel Batches)
 
-Every C-module task (`emacs/src/X.c`) executes this exact repeatable pipeline (never skip a step):
-1. **Inventory & Scenarios:** run `python3 scripts/judge.py surface` + `python3 scripts/defun_diff.py --task NN --list-missing`, read the real oracle tests `emacs/test/src/X-tests.el`, and verify bad-path + blind-spot scenarios in `scenarios/`.
-2. **Live Wiring:** implement primitives inside `core/` (`runtime/`, `host*.blood`, GC-rooted `HostState`) — zero orphan packages or directories.
-3. **Live Binary Verification (Frozen Judge):** run `python3 scripts/judge.py dev-loop --task NN` (sequential `nice -n 19` build + targeted judge), then `python3 scripts/judge.py verify-freeze` + `python3 scripts/judge.py run --task NN --strict` (automatically enforced by `todo.py done NN` via task `verify:` commands). Never weaken frozen judge scripts (`docs/contracts/judge_manifest.json`) without explicit owner approval.
-4. **Honest Benchmark Gate:** run `bench_gate` (`<= 0.80x` vs byte-compiled GNU Emacs 32.0.50, `RSS <= C`). Once cleared with passing tests + review, **stop micro-tuning** and move on.
-5. **Zero-Trust Independent Review & Ledger:** fresh reviewer checks all 6 Zero-Trust assertions (live link, real oracle, honest perf, 100% requirements/bad paths, `todo.py validate` = 0, whole-class sweep); record 2 distinct clean passes + `accept` review + `done` via `todo.py`; merge `--no-ff` into `main` and push `origin`.
+Every fresh session starts here (single source of truth: `00_index.md`, `TODO.md`, `tasks/NN-*.toml`, `docs/arch/*.yaml`, `ledger.jsonl`, `card.json`):
+
+1. **Empty-Session Discovery (FIRST command every session):**
+   ```sh
+   TODO="python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root /home/veschin/work/bloodmacs"
+   $TODO validate && $TODO audit-links && $TODO next
+   ```
+   Read `00_index.md`, `card.json`, and the unlocked `tasks/NN-*.toml` files reported by `todo.py next`.
+2. **Roles (`owner_tier`) & Parallel Batches (`parallel_batch`):**
+   - Each task in `tasks/NN-*.toml` declares `owner_tier` (`architect-neon` vs `worker`) and `parallel_batch` (`W1-B1`, `W1-B2`, `gate`, ...).
+   - Tasks unlocked together by `todo.py next` own **100% disjoint files** (mechanically enforced by `todo.py validate`).
+   - `owner_tier = "worker"` tasks may be authored in parallel by subagents/workers on disjoint files/branches (**workers NEVER run `blood build/check/test`**).
+   - `owner_tier = "architect-neon"` tasks (core architectural seams + ALL `retro` / `wave_exit` gates + ALL sequential builds, reviews, and merges) are owned by the coordinator/architect.
+3. **Strict Per-Task Lifecycle (`rdd` BP-06 — never skip a step):**
+   - **Start:** `git checkout -b task/NN-slug` and `$TODO start NN "<owner>, <scope>, <next check>"`.
+   - **Implement:** wire directly into live `core/` / `cli/` (zero orphan modules, zero `compat/` shims, obey `docs/arch/*.yaml`).
+   - **Verify (sequential, `nice -n 19`):** build release binary, run every `[fitness]` (`guard` + `target`), `[[fail_cases]]`, and `verify` command (`check_arch_yaml.py`, `poc_h1..h5`, `real_ux_audit.py --strict`, `bench_gate`).
+   - **Review & Close:** run 6-point Zero-Trust review, record **two distinct consecutive clean passes** (`$TODO pass NN "clean: ..."` x2), `$TODO review NN "accept: ..."`, and `$TODO done NN "<cmd> | <observed result> | <limits>"` (auto-runs all `fitness` + `verify` commands). Confirm `$TODO validate` and `$TODO audit-links` exit `0`.
+   - **Merge:** stage explicit files (NEVER blind `git add -A`), commit, `git checkout main`, `git merge --no-ff task/NN-slug`, delete task branch, `git push origin main`.
+4. **Canonical `.bdmp` Rebuild Rule:** whenever regenerating `artifacts/tools/bloodmacs.bdmp`, ALWAYS use the exact `loadup.el` + `.elc` + `subdirs.el` command in `00_index.md` (`13 MiB`, `25` `load-path` dirs, `subr-bc = t`). Never dump uncompiled `.el`-only or 7-dir `load-path`.
 
 ---
 
-## 2. Wave Acceptance Criteria (`WAVE-EXIT`) & Mandatory `RETRO`
+## 2. V2 Wave Roadmap (`W0..W3`), Blocking `RETRO` & `WAVE-EXIT` Gates
 
-No wave advances until its blocking `WAVE-EXIT` task passes and is demonstrated to the owner. Every 2–3 implementation tasks MUST stop at a blocking `RETRO` task in `TODO.md` auditing both **business/course alignment** and **technical/Zero-Trust integrity**.
+No wave advances until its blocking `WAVE-EXIT` passes the **5-axis non-compensatory Pareto gate** (`scripts/audit/measure_delta.py gate`) with **0 regressions** and `scripts/audit/check_arch_yaml.py --wave WN --report` exits `0`. Every 2–3 implementation tasks stop at a blocking `RETRO` task auditing business/course alignment and Zero-Trust technical integrity. Every critical architectural pivot requires a verified representative PoC BEFORE implementation.
 
-| Wave | Scope (`emacs/src/*.c`) | Mandatory `WAVE-EXIT` Acceptance Criteria |
-|---|---|---|
-| **Core Checkpoint** | `927 DEFUN` (`45` C-files, `35` suites) | `emacs/lisp/loadup.el` loads **108/108** with 0 errors; `bloodmacs.bdmp <= 20 MiB` and cold start `<= 20 ms`; **100%** Core `emacs/test/src/*-tests.el` PASS; `emacs/test/lisp/emacs-lisp/*-tests.el` (1,161 ERT) PASS unmodified; honest `bench_gate < 1.0x`, `RSS <= C` |
-| **TUI Checkpoint** | `+369 DEFUN` (`1,296` total, `14` C-files, `8` suites) | **100%** TUI `emacs/test/src/*-tests.el` PASS; autonomous `cli/tty_app.blood` stub removed and replaced by live `-nw` command-loop over `Vm`; unmodified `startup.el`, `package.el`, `use-package.el`, `straight.el` PASS; internal unmodified Doom `-nw` (`bin/doom sync/doctor/-nw`, subprocess `bench_gate < 1.0x`) PASS |
-| **UI Checkpoint** | `+220 DEFUN` (`1,516` total, `14` C-files, `6` suites) | Real Linux `pgtk` (Wayland/X11) + `xfaces`/`font` + `image`; real `comp.c` + `treesit.c` + `--daemon`/`emacsclient`; full `emacs/test/` corpus (6,914 ERT) PASS; PGO/LTO budgets green |
+| Wave | Status | Scope (Modules `M1..M8`) | Mandatory `WAVE-EXIT` Acceptance Criteria |
+|---|---|---|---|
+| **W0** | **DONE** (`01..08`, `snapshot_w0.json`) | Archive v1, YAML contracts (`M1..M8`), fail-loud stub purge, 100% `HostState` GC roots, `461/461` ERT, `-Q -nw` 1:1 (`111 ms`), zero-move `GapSliceView` (`0.124x`), `cli/ <= 600 LOC` | `measure_delta.py gate baseline_b0.json snapshot_w0.json` = `PASS`, `461/461` ERT, `0` shadowed/duplicate subrs, `100%` GC roots, `3/3` `poc_h4`, `6/6` `real_ux_audit`, `0` GUI stdout leak |
+| **W1** | **ACTIVE** (`09..16`, Batches `W1-B1` & `W1-B2`) | **Core Behavior & Clean Boundaries:** `M7` unified `Poll`+`TimerHeap` (`0.0 Hz` idle, `just-this-one`), `M1` delete `eval_spill_loop` + `L1 12/12`, `M2/M3` `L3 14/14` + `c_hooks 8/8`, `M4` single `recursive-edit` + step-wise `C-g` + `0` interactive mismatches (`poc_h5 4/4`), `M5/M6` pure redisplay (`0` I/O) + `L5 8/8` | `snapshot_w1.json` vs `snapshot_w0.json` = `PASS` (`0` regressions), `poc_h3 = 40/40`, `idle_wakeups <= 1.0 Hz`, `c_hooks = 8/8`, `interactive_form_mismatches = 0`, `poc_h5 = 4/4`, `ERT = 461/461`, all `W1` YAML rules `PASS`, `bench_gate <= 0.80x` |
+| **W2** | **PLANNED** (sliced at `16 WAVE-EXIT W1`) | **Real Display & Honest GUI:** `M6` universal incremental `DisplayList` (replacing VT100 grid), `M8b` clean GTK3/Pango/Cairo/Fontconfig C-bridge (`0` raw `GdkEvent` offsets, HiDPI `2x`, `GtkIMContext`, live fonts/sizing), close `126` arities / `39` stubs / `9+48` defvars / triaged diff-fuzz, deferred `>1,500 LOC` file splits | `0` raw `GdkEvent` memcpy offsets, `0` active arity/stub lies, live GUI fonts/sizing/HiDPI 1:1 with Emacs, `0` GUI stdout leak, `0` regressions on 5-axis gate |
+| **W3** | **PLANNED** (sliced at `WAVE-EXIT W2`) | **Real Multi-File `.eln` & Daily Contour:** fix `magit` (47 files) batch-byte-compile macros (`9/47 -> 47/47`), optimize native `.eln` execution (`1.79x -> <= 0.80x` vs Oracle `libgccjit`), full real-world workflow audit without hacks | `magit` 47/47 `.elc` + `.eln` compile, load, and runtime faster than Oracle with 1:1 parity; full real daily workflow passes without hacks |
 
 ---
 
