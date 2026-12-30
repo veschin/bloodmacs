@@ -144,10 +144,24 @@ def main() -> int:
     print(f"\n[Perf Cliff L3: 500KB mid-edit + 60x re-search-forward] ORA={ora_ms:.2f}ms BM={bm_ms:.2f}ms ({ratio}x)")
 
     if len(sys.argv) > 1:
-        out_p = pathlib.Path(sys.argv[1])
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(summary, indent=2))
-        print(f"Wrote layered report to {out_p}")
+        import argparse
+        ap = argparse.ArgumentParser(add_help=False)
+        ap.add_argument("out", nargs="?")
+        ap.add_argument("--min-pass", type=int, default=0)
+        ap.add_argument("--require-gap-ratio-le", type=float, default=None)
+        ns, _ = ap.parse_known_args(sys.argv[1:])
+        if ns.out:
+            out_p = pathlib.Path(ns.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(summary, indent=2))
+            print(f"Wrote layered report to {out_p}")
+        total_passed = sum(v["passed"] for v in summary["layers"].values())
+        if ns.min_pass and total_passed < ns.min_pass:
+            print(f"FAIL: layered invariants {total_passed} < required {ns.min_pass}", file=sys.stderr)
+            return 2
+        if ns.require_gap_ratio_le is not None and (ratio < 0 or ratio > ns.require_gap_ratio_le):
+            print(f"FAIL: gap-search ratio {ratio}x > required {ns.require_gap_ratio_le}x", file=sys.stderr)
+            return 2
     return 0
 
 
