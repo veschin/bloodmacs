@@ -6,11 +6,9 @@
    - [TODO.md](TODO.md) (generated from atomic `tasks/*.toml`), [card.json](card.json), `docs/arch/*.yaml` (9 executable V2 module contracts `SYSTEM + M1..M8`), and `docs/contracts/`.
 2. **Current Wave & Parallel Execution Map:**
    - **Wave `W0` (`01..08`):** DONE & closed (`artifacts/audit/snapshot_w0.json`).
-   - **Wave `W1` (`09..16`):** DONE & closed (`artifacts/audit/snapshot_w1.json`: `461/461` ERT, `40/40` layered invariants, `0.0 Hz` idle, `8/8` `c_hooks`, `0` interactive mismatches, `0.123x` L3 gap cliff, `4/4` `poc_h5`, `3/3` `poc_h4`, `6/6` `real_ux_audit`, `5` diff-fuzz, `bench_gate 46%`).
-   - **Wave `W2` (`17..24`, ACTIVE NOW):**
-     - **Parallel Batch `W2-B1` (0 overlapping files, all unlocked):** `17` (`M6` viewport-only incremental `DisplayList`, `architect-neon`), `18` (`M8b` clean official GTK3/Pango/Cairo/Wayland bridge, `architect-neon`), `19` (Surface Part 1: `diff-fuzz 5 -> 0`, non-destructive string `nreverse`, OS/libs stubs, `worker`) -> blocking **`20 RETRO-W2-1`** (`architect-neon`).
-     - **Parallel Batch `W2-B2` (0 overlapping files, unlocked after `G20`):** `21` (Surface Part 2: `126` arities -> `0`, `9` unbound defvars -> `0`, `worker`), `22` (`M5+M6+M8` `DisplayList` backend polish, per-face font metrics, UI/PGTK/comp stubs, `architect-neon`) -> blocking **`23 RETRO-W2-2`** -> **`24 WAVE-EXIT W2`** (`architect-neon`).
-   - **Deferred to `W3` (DO NOT schedule in `W2`):** `magit` 47/47 batch-byte-compile macros & `.eln` runtime speedup (`1.79x -> <= 0.80x`), mechanical `>1,500 LOC` file splitting (`*_file_loc_cap`).
+   - **Wave `W1` (`09..16`):** DONE & closed (`artifacts/audit/snapshot_w1.json`).
+   - **Wave `W2` (`17..24`):** DONE & closed (`artifacts/audit/snapshot_w2.json`: `W1->W2` & `B0->W2` Pareto PASS, `0` hard regressions; `461/461` ERT, `40/40` layered invariants, `0` `subr_arity_mismatches`, `0` `defvar_unbound`, `4` `active_trivial_stubs`, `0` raw `GdkEvent` memcpy offsets, `0` whole-buffer redisplay copies, `0.94-9.99 ms` on 28.75 MiB JSON, `0.46-0.64 ms` on 6.52 MiB 1-line JSON, `0.0 Hz` idle, `0.123x` L3 gap cliff, `4/4` `poc_h5`, `3/3` `poc_h4`, `6/6` `real_ux_audit` headless Xvfb, `1` diff-fuzz, `bench_gate 46%`, RSS `93,464 / 122,696 KiB`).
+   - **Wave `W3` (NEXT — ready to slice):** real multi-file `magit` (47 files) batch-byte-compile macros (`9/47 -> 47/47`), native `.eln` execution speedup (`1.79x -> <= 0.80x` vs Oracle `libgccjit`), `--strict-all` `bench_gate` (`66/66 < 1.0x`), and real daily workflow audit without hacks. (Mechanical `>1,500 LOC` file splitting remains deferred until owner confirms.)
 3. **Immutable Baselines, Archives & Frozen Oracles:**
    - Archive branch: `archive/v1-pre-redesign` (`d136ad1`); protected P4+ skills (NEVER touch): `.agents/skills/bloodmacs-vector-author`, `.agents/skills/bloodmacs-design-contribute`.
    - Baselines: `artifacts/audit/baseline_b0.json`, `artifacts/audit/snapshot_w0.json`.
