@@ -5,11 +5,12 @@
    - [TZ.md](TZ.md) (`FR-01..12`, `NFR-01..10`, plus `2026-12-30` V2 redesign revision).
    - [TODO.md](TODO.md) (generated from atomic `tasks/*.toml`), [card.json](card.json), `docs/arch/*.yaml` (9 executable V2 module contracts `SYSTEM + M1..M8`), and `docs/contracts/`.
 2. **Current Wave & Parallel Execution Map:**
-   - **Wave `W0` (`01..08`):** DONE & closed (`artifacts/audit/snapshot_w0.json`: `461/461` ERT, `0.124x` gap search, `100%` HostState GC roots, `0` shadowed stubs/duplicates, `3/3` `-Q -nw` `111ms`, `6/6` `real_ux_audit`, `0` GUI stdout leak).
-   - **Wave `W1` (`09..16`, READY NOW):** 6 hardened architectural PoCs (`W1A-HARD`, `W1B-HARD`, `W1C`, `W2A-HARD`, `W2B-HARD`, `W3A`) are complete and verified. Each task in `tasks/09..16-*.toml` declares `owner_tier` (`architect-neon` vs `worker`) and `parallel_batch`:
-     - **Parallel Batch `W1-B1` (0 overlapping files, all unlocked):** `09` (`M7`, `architect-neon`), `10` (`M1`, `worker`), `12` (`M2+M3`, `worker`) -> blocking **`11 RETRO-W1-1`** (`architect-neon`).
-     - **Parallel Batch `W1-B2` (0 overlapping files, unlocked after `G11`):** `13` (`M4`, `architect-neon`), `15` (`M5+M6`, `architect-neon`) -> blocking **`14 RETRO-W1-2`** -> **`16 WAVE-EXIT W1`** (`architect-neon`).
-   - **Deferred to `W2`/`W3` (DO NOT schedule in `W1`):** pure `>1,500 LOC` file splitting (`W2`), `DisplayList` (`M6` `W2`), clean GTK3/Pango/Cairo C-bridge (`M8b` `W2`), `126` arities / `39` stubs / `9+48` defvars (`W2`), `magit` batch-byte-compile macros & `.eln` runtime speedup (`W3`).
+   - **Wave `W0` (`01..08`):** DONE & closed (`artifacts/audit/snapshot_w0.json`).
+   - **Wave `W1` (`09..16`):** DONE & closed (`artifacts/audit/snapshot_w1.json`: `461/461` ERT, `40/40` layered invariants, `0.0 Hz` idle, `8/8` `c_hooks`, `0` interactive mismatches, `0.123x` L3 gap cliff, `4/4` `poc_h5`, `3/3` `poc_h4`, `6/6` `real_ux_audit`, `5` diff-fuzz, `bench_gate 46%`).
+   - **Wave `W2` (`17..24`, ACTIVE NOW):**
+     - **Parallel Batch `W2-B1` (0 overlapping files, all unlocked):** `17` (`M6` viewport-only incremental `DisplayList`, `architect-neon`), `18` (`M8b` clean official GTK3/Pango/Cairo/Wayland bridge, `architect-neon`), `19` (Surface Part 1: `diff-fuzz 5 -> 0`, non-destructive string `nreverse`, OS/libs stubs, `worker`) -> blocking **`20 RETRO-W2-1`** (`architect-neon`).
+     - **Parallel Batch `W2-B2` (0 overlapping files, unlocked after `G20`):** `21` (Surface Part 2: `126` arities -> `0`, `9` unbound defvars -> `0`, `worker`), `22` (`M5+M6+M8` `DisplayList` backend polish, per-face font metrics, UI/PGTK/comp stubs, `architect-neon`) -> blocking **`23 RETRO-W2-2`** -> **`24 WAVE-EXIT W2`** (`architect-neon`).
+   - **Deferred to `W3` (DO NOT schedule in `W2`):** `magit` 47/47 batch-byte-compile macros & `.eln` runtime speedup (`1.79x -> <= 0.80x`), mechanical `>1,500 LOC` file splitting (`*_file_loc_cap`).
 3. **Immutable Baselines, Archives & Frozen Oracles:**
    - Archive branch: `archive/v1-pre-redesign` (`d136ad1`); protected P4+ skills (NEVER touch): `.agents/skills/bloodmacs-vector-author`, `.agents/skills/bloodmacs-design-contribute`.
    - Baselines: `artifacts/audit/baseline_b0.json`, `artifacts/audit/snapshot_w0.json`.
