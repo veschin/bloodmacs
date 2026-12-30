@@ -781,6 +781,7 @@ priv fn forw_comment_impl(
 }
 
 /// Checks if byte at `pos` is preceded by an odd number of escape/charquote characters.
+@inline(always)
 priv fn is_escaped_at(
     buf: [u8],
     pos: u64,
@@ -788,6 +789,16 @@ priv fn is_escaped_at(
     runs: [SyntaxPropRun],
     override_tables: [SyntaxTable],
 ) -> bool {
+    if pos == 0 { return false }
+    if runs.len() == 0 {
+        let pb = buf[pos - 1]
+        if pb < 128u8 {
+            let pcls = entry_class(tbl.ascii[pb.to_u64()])
+            if pcls != SYNTAX_ESCAPE && pcls != SYNTAX_CHAR_QUOTE {
+                return false
+            }
+        }
+    }
     let escapes: u64 = 0
     let p = pos
     while p > 0 {
@@ -1444,6 +1455,111 @@ pub fn parse_partial_sexp(
 // `back_comment`, `forward-comment`, `scan-lists`, `scan-sexps`, `scan_words`
 // =========================================================================
 
+/// Compact 40-byte `Copy` checkpoint of `ParsePartialSexpState` for O(N) `back_comment_impl`
+/// lossage scans (eliminates O(N^2) rescanning from byte 0 on multi-megabyte buffers containing
+/// comment starters like `//` inside string literals, matching `syntax.c:935-954` semantics 1:1).
+@derive(Copy)
+priv struct PpssCommentCk {
+    pub pos: u64
+    pub com_str_start: u64
+    pub in_comment: i64
+    pub in_string: u32
+    pub prev_syntax: u32
+    pub comment_style: u8
+    pub after_quote: bool
+}
+
+priv fn ck_from_state(st: ParsePartialSexpState) -> PpssCommentCk {
+    let cs: u64 = match st.comment_or_string_start {
+        .Some(v) => v,
+        .None => std.u64.MAX,
+    }
+    let ins: u32 = match st.in_string {
+        .Some(d) => d,
+        .None => std.u32.MAX,
+    }
+    PpssCommentCk {
+        pos: st.location,
+        com_str_start: cs,
+        in_comment: st.in_comment,
+        in_string: ins,
+        prev_syntax: st.prev_syntax,
+        comment_style: st.comment_style,
+        after_quote: st.after_quote,
+    }
+}
+
+priv fn ck_load_into_state(ck: PpssCommentCk, mut st: ParsePartialSexpState) {
+    st.reset()
+    st.location = ck.pos
+    st.in_comment = ck.in_comment
+    st.comment_style = ck.comment_style
+    st.prev_syntax = ck.prev_syntax
+    st.after_quote = ck.after_quote
+    st.in_string = if ck.in_string == std.u32.MAX { .None } else { .Some(ck.in_string) }
+    st.comment_or_string_start = if ck.com_str_start == std.u64.MAX { .None } else { .Some(ck.com_str_start) }
+}
+
+priv fn ppss_eval_from_stop_cached(
+    buf: [u8],
+    stop: u64,
+    target: u64,
+    tbl: SyntaxTable,
+    runs: [SyntaxPropRun],
+    override_tables: [SyntaxTable],
+    opts: PpssOpts,
+    mut cks: Vec<PpssCommentCk>,
+    mut state: ParsePartialSexpState,
+) {
+    if target <= stop + 8192u64 && cks.is_empty() {
+        state.reset()
+        parse_partial_sexp_props(buf, stop, target, tbl, runs, override_tables, opts, mut state)
+        return
+    }
+    if cks.is_empty() {
+        state.reset()
+        state.location = stop
+        let est = ((target - stop) >> 9) + 2
+        if est > 64 { cks.reserve(est) }
+        cks.push(ck_from_state(state))
+    }
+    let last_idx = cks.len() - 1
+    if cks[last_idx].pos < target {
+        ck_load_into_state(cks[last_idx], mut state)
+        let cur_p = cks[last_idx].pos
+        while cur_p < target {
+            let step_end = if target - cur_p > 512u64 { cur_p + 512u64 } else { target }
+            if step_end < target {
+                let snap: u64 = 0
+                while step_end < target && snap < 4u64 && (buf[step_end] & 192u8) == 128u8 {
+                    step_end += 1
+                    snap += 1
+                }
+            }
+            parse_partial_sexp_props(buf, cur_p, step_end, tbl, runs, override_tables, opts, mut state)
+            if state.location <= cur_p { break }
+            cur_p = state.location
+            cks.push(ck_from_state(state))
+        }
+    }
+    // Binary search largest checkpoint `<= target`
+    let lo: u64 = 0
+    let hi = cks.len()
+    while lo + 1 < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if cks[mid].pos <= target {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let ck = cks[lo]
+    ck_load_into_state(ck, mut state)
+    if ck.pos < target {
+        parse_partial_sexp_props(buf, ck.pos, target, tbl, runs, override_tables, opts, mut state)
+    }
+}
+
 /// Exact 1:1 port of `emacs/src/syntax.c:back_comment`.
 /// `comment_end` is the byte offset of the START of the comment closer (e.g. `*` in `*/`, or `\n`).
 /// Returns `.Some(comment_start_pos)` if a matching comment starter is found at or after `stop`, else `.None`.
@@ -1457,6 +1573,7 @@ priv fn back_comment_impl(
     runs: [SyntaxPropRun],
     override_tables: [SyntaxTable],
     comment_end_can_be_escaped: bool,
+    mut cks: Vec<PpssCommentCk>,
 ) -> Option<u64> {
     let string_style: i64 = -1
     let string_lossage: bool = false
@@ -1519,6 +1636,15 @@ priv fn back_comment_impl(
             continue
         } else {
             code
+        }
+
+        if eff_code != SYNTAX_STRING
+            && eff_code != SYNTAX_GENERIC_STRING
+            && eff_code != SYNTAX_GENERIC_COMMENT
+            && eff_code != SYNTAX_COMMENT
+            && eff_code != SYNTAX_END_COMMENT
+        {
+            continue
         }
 
         if (comment_end_can_be_escaped || eff_code != SYNTAX_END_COMMENT)
@@ -1595,8 +1721,12 @@ priv fn back_comment_impl(
     let guard: u64 = 0
     while scan_start < comment_end && guard < 1024 {
         guard += 1
-        state.reset()
-        parse_partial_sexp_props(buf, scan_start, comment_end, tbl, runs, override_tables, opts, mut state)
+        if scan_start == stop {
+            ppss_eval_from_stop_cached(buf, stop, comment_end, tbl, runs, override_tables, opts, mut cks, mut state)
+        } else {
+            state.reset()
+            parse_partial_sexp_props(buf, scan_start, comment_end, tbl, runs, override_tables, opts, mut state)
+        }
         let want_in = if comnested { 1i64 } else { -1i64 }
         if state.in_comment == want_in && state.comment_style == comstyle {
             return state.comment_or_string_start
@@ -1630,6 +1760,7 @@ pub fn forward_comment_props(
     let blen = buf.len()
     let pos = if from0 > blen { blen } else { from0 }
     let count = count0
+    let comment_cks: Vec<PpssCommentCk> = Vec.new()
 
     while count > 0 {
         let comstyle: u8 = 0
@@ -1730,7 +1861,7 @@ pub fn forward_comment_props(
             } else if code == SYNTAX_END_COMMENT {
                 let can_match = !quoted || !comment_end_can_be_escaped
                 let found: Option<u64> = if can_match {
-                    back_comment_impl(buf, cur_pos, 0, comnested, comstyle, tbl, runs, override_tables, comment_end_can_be_escaped)
+                    back_comment_impl(buf, cur_pos, 0, comnested, comstyle, tbl, runs, override_tables, comment_end_can_be_escaped, mut comment_cks)
                 } else {
                     .None
                 }
@@ -1990,6 +2121,7 @@ pub fn scan_lists_props(
 
     // Backward scan (`count < 0`, 1:1 `syntax.c:2866-3043`)
     let rem = -count
+    let comment_cks: Vec<PpssCommentCk> = Vec.new()
     while rem > 0 {
         let found_one: bool = false
         while pos > 0 {
@@ -2098,7 +2230,7 @@ pub fn scan_lists_props(
             }
             if cls == SYNTAX_END_COMMENT {
                 if ignore_comments {
-                    if back_comment_impl(buf, pos, 0, comnested, comstyle, tbl, runs, override_tables, comment_end_can_be_escaped) is .Some(cs) {
+                    if back_comment_impl(buf, pos, 0, comnested, comstyle, tbl, runs, override_tables, comment_end_can_be_escaped, mut comment_cks) is .Some(cs) {
                         pos = cs
                     }
                 }
@@ -2260,6 +2392,7 @@ pub fn scan_words_props(
     let blen = buf.len()
     let pos = if from0 > blen { blen } else { from0 }
     let count = count0
+    let comment_cks: Vec<PpssCommentCk> = Vec.new()
     while count > 0 {
         while true {
             if pos >= blen { return .None }
