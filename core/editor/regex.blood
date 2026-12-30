@@ -103,6 +103,14 @@ pub struct CharSetData {
     pub case_fold: bool
 }
 
+@derive(Copy, Eq, Show)
+pub struct CatRange {
+    pub lo: u32
+    pub hi: u32
+    pub mask_lo: u64
+    pub mask_hi: u64
+}
+
 pub struct RegexProg {
     pub code: Vec<Inst>
     pub charsets: Vec<CharSetData>
@@ -117,6 +125,7 @@ pub struct RegexProg {
     pub anchored_buf_beg: bool
     pub anchored_buf_end: bool
     pub uses_syntax: bool
+    pub uses_category: bool
     pub prefix_byte: Option<u8>
     pub req_byte: Option<u8>
     pub literal_ascii: Vec<u8>
@@ -1590,24 +1599,27 @@ pub fn compile_regex_opts(pattern: [u8], case_fold: bool, pat_multibyte: bool) -
 
     let meta = build_fastmap(c.code, c.charsets, c.repeats, case_fold)
 
-    // Detect whether any instruction queries the active buffer syntax table.
+    // Detect whether any instruction queries the active buffer syntax or category table.
     let uses_syntax = false
+    let uses_category = false
     for i in 0..clen {
         match c.code[i].op {
             .WordBound | .NotWordBound | .WordBeg | .WordEnd | .SymBeg | .SymEnd
             | .WordChar | .NotWordChar | .SyntaxChar | .NotSyntaxChar => {
                 uses_syntax = true
-                break
+            },
+            .CategoryChar | .NotCategoryChar => {
+                uses_category = true
             },
             .CharSet | .PossessiveCharSetStar => {
                 let csi = c.code[i].a.to_u64()
                 if csi < c.charsets.len() && (c.charsets[csi].posix_mask & (POSIX_WORD | POSIX_SPACE | POSIX_PUNCT)) != 0 {
                     uses_syntax = true
-                    break
                 }
             },
             _ => (),
         }
+        if uses_syntax && uses_category { break }
     }
 
     // Compute `anchored_buf_end` & `end_fastmap` (256-byte set of valid final bytes before `\'`).
@@ -1859,6 +1871,7 @@ pub fn compile_regex_opts(pattern: [u8], case_fold: bool, pat_multibyte: bool) -
         anchored_buf_beg: meta.3,
         anchored_buf_end: anchored_buf_end,
         uses_syntax: uses_syntax,
+        uses_category: uses_category,
         prefix_byte: meta.4,
         req_byte: req_byte,
         literal_ascii: literal_ascii,
@@ -1967,6 +1980,10 @@ priv struct VmScratch {
     pub memo_max_off: u64
     pub memo_table: Vec<Vec<u64>>
     pub steps: u64
+    pub cat_active: bool
+    pub cat_ranges: Vec<CatRange>
+    pub cat_def_lo: u64
+    pub cat_def_hi: u64
 }
 
 pub fn vm_scratch_empty() -> VmScratch {
@@ -1985,7 +2002,37 @@ pub fn vm_scratch_empty() -> VmScratch {
         memo_max_off: 0,
         memo_table: Vec.new(),
         steps: 0,
+        cat_active: false,
+        cat_ranges: Vec.new(),
+        cat_def_lo: 0,
+        cat_def_hi: 0,
     }
+}
+
+priv fn vm_char_has_category(vm: VmScratch, cp: u32, cat: u8) -> bool {
+    if !vm.cat_active {
+        return char_has_category(cp, cat)
+    }
+    if cat >= 128u8 {
+        return false
+    }
+    let bit_hi = cat >= 64u8
+    let shift: u64 = if bit_hi { (cat - 64u8).to_u64() } else { cat.to_u64() }
+    let mask = 1u64 << shift
+    let lo: u64 = 0
+    let hi: u64 = vm.cat_ranges.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let r = vm.cat_ranges[mid]
+        if cp < r.lo {
+            hi = mid
+        } else if cp > r.hi {
+            lo = mid + 1
+        } else {
+            return if bit_hi { (r.mask_hi & mask) != 0 } else { (r.mask_lo & mask) != 0 }
+        }
+    }
+    if bit_hi { (vm.cat_def_hi & mask) != 0 } else { (vm.cat_def_lo & mask) != 0 }
 }
 
 priv fn vm_scratch_prepare(mut vm: VmScratch, num_groups: u64, num_loops: u64, num_repeats: u64) {
@@ -2398,7 +2445,7 @@ priv fn vm_exec_at(
                     if pos < end_bound {
                         let dec = decode_char_mode(buf, pos, tgt_mb)
                         let step = if dec.1 > 0 { dec.1 } else { 1 }
-                        if pos + step <= end_bound && char_has_category(dec.0, ins.a.to_u8()) {
+                        if pos + step <= end_bound && vm_char_has_category(vm, dec.0, ins.a.to_u8()) {
                             pos += step
                             pc += 1
                         } else {
@@ -2412,7 +2459,7 @@ priv fn vm_exec_at(
                     if pos < end_bound {
                         let dec = decode_char_mode(buf, pos, tgt_mb)
                         let step = if dec.1 > 0 { dec.1 } else { 1 }
-                        if pos + step <= end_bound && !char_has_category(dec.0, ins.a.to_u8()) {
+                        if pos + step <= end_bound && !vm_char_has_category(vm, dec.0, ins.a.to_u8()) {
                             pos += step
                             pc += 1
                         } else {
@@ -3284,6 +3331,7 @@ priv fn empty_prog() -> RegexProg {
         anchored_buf_beg: false,
         anchored_buf_end: false,
         uses_syntax: false,
+        uses_category: false,
         prefix_byte: .None,
         req_byte: .None,
         literal_ascii: Vec.new(),
@@ -3292,6 +3340,18 @@ priv fn empty_prog() -> RegexProg {
         end_fastmap: Vec.new(),
         has_end_fastmap: false,
     }
+}
+
+pub fn set_cat_table(mut cache: RegexCache, move ranges: Vec<CatRange>, def_lo: u64, def_hi: u64) {
+    cache.scratch.cat_ranges = move ranges
+    cache.scratch.cat_def_lo = def_lo
+    cache.scratch.cat_def_hi = def_hi
+    cache.scratch.cat_active = true
+}
+
+pub fn clear_cat_table(mut cache: RegexCache) {
+    cache.scratch.cat_active = false
+    cache.scratch.cat_ranges.clear()
 }
 
 pub fn RegexCache.new() -> RegexCache {
