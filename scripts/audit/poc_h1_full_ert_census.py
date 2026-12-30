@@ -36,10 +36,30 @@ def bucket_of(rel: str) -> str:
 
 
 def main() -> int:
-    out_path = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path("/tmp/full_ert_census.json")
-    timeout_s = float(sys.argv[2]) if len(sys.argv) > 2 else 8.0
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("out_pos", nargs="?", help="Optional output JSON path")
+    ap.add_argument("timeout_pos", nargs="?", type=float, help="Optional per-file timeout seconds")
+    ap.add_argument("--out", help="Output JSON path")
+    ap.add_argument("--timeout", type=float, default=None, help="Per-file timeout seconds")
+    ap.add_argument("--only", help="Comma-separated basenames or relative paths to filter")
+    ap.add_argument("--require-all-pass", action="store_true", help="Exit 2 if any oracle-clean file diverges")
+    ap.add_argument("--require-min-parity", type=int, default=0, help="Exit 2 if bm_exact_parity_files < N")
+    ns = ap.parse_args()
+
+    out_path = pathlib.Path(ns.out or ns.out_pos or "/tmp/full_ert_census.json")
+    timeout_s = ns.timeout if ns.timeout is not None else (ns.timeout_pos if ns.timeout_pos is not None else 8.0)
 
     all_files = sorted(EMACS_TEST.rglob("*-tests.el"))
+    if ns.only:
+        wanted = {x.strip() for x in ns.only.split(",") if x.strip()}
+        all_files = [
+            f for f in all_files
+            if f.name in wanted or str(f.relative_to(EMACS_TEST)) in wanted
+        ]
+        if not all_files:
+            print(f"No matching test files for --only={ns.only}", file=sys.stderr)
+            return 2
     t0 = time.monotonic()
 
     by_bucket: dict[str, dict[str, int]] = collections.defaultdict(
@@ -122,7 +142,21 @@ def main() -> int:
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2))
-    print(f"DONE: wrote full 498-file census to {out_path}", flush=True)
+    print(
+        f"DONE: scanned={len(all_files)} ora_pass={report['oracle_clean_pass_files']} "
+        f"bm_exact={report['bm_exact_parity_files']} divergent={report['bm_divergent_files']} -> {out_path}",
+        flush=True,
+    )
+    if ns.require_all_pass and report["bm_divergent_files"] > 0:
+        for d in divergences:
+            print(f"  DIVERGENT: {d['file']} ({d['root_sig']})", file=sys.stderr)
+        return 2
+    if ns.require_min_parity and report["bm_exact_parity_files"] < ns.require_min_parity:
+        print(
+            f"FAIL: bm_exact_parity_files={report['bm_exact_parity_files']} < {ns.require_min_parity}",
+            file=sys.stderr,
+        )
+        return 2
     return 0
 
 
