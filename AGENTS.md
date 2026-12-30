@@ -48,6 +48,10 @@ Every session in this repository — design, research, triage, or implementation
 6. **Adversarial Review & Decisive Execution:**
    - Challenge every hypothesis (both the owner's and your own) with concrete failure modes, edge cases, and hidden costs before endorsing it — and pair every real critique with a concrete path to solve it rather than passive pessimism.
    - Once design and domain truth are verified, cut waste with factual justification, ship genuinely unblocked value without unnecessary ceremony, hold downstream leaves until core contracts lock, and verify every result with live runnable checks.
+7. **Owner Communication Contract (Architect & Product Owner — Zero Code Dump):**
+   - The owner operates strictly as **System Architect & Product Owner**: the owner does **NOT** read source code and does **NOT** write code, and sets high-level architectural, modular, and product goals.
+   - NEVER clutter replies to the owner with low-level code snippets, internal function/struct/variable names, C/Blood implementation trivia, or file-splitting refactoring details unless explicitly asked.
+   - Always communicate in **architectural and product terms**: module boundaries, clear inputs and outputs, data/control flow diagrams, observable behavior, user-facing capabilities, and measured metrics.
 
 ---
 
