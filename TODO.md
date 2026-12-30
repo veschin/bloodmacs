@@ -24,7 +24,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Re-evaluation criterion 1 (Semantics & UX): 460/460 Oracle-clean ERT PASS, 0 live -Q -nw divergences, gui_fd1_stdout_leak_bytes = 0, real_ux_audit = 6/6, HostState GC rooting = 100%, 0 shadowed duplicates. (`TZ.md` FR-01, FR-02, FR-03, FR-04, FR-05, FR-06, FR-07, FR-08, FR-09, FR-10, FR-11, FR-12, NFR-01, NFR-02, NFR-03, NFR-04, NFR-05, NFR-06, NFR-07, NFR-08, NFR-09, NFR-10).
 ## Stage W1
 
-- [ ] 09 M7: Unified Poll + TimerHeap event loop (0.0 Hz idle), input priority, and just-this-one isolation -- `tasks/09-m7-unified-poll-zero-idle-just-this-one.toml` -- G08 -> G09 -- inline fail_cases
+- [x] 09 M7: Unified Poll + TimerHeap event loop (0.0 Hz idle), input priority, and just-this-one isolation -- `tasks/09-m7-unified-poll-zero-idle-just-this-one.toml` -- G08 -> G09 -- inline fail_cases
   Bad paths: Idle -nw terminal session wakes 20 times per second polling stdin with 50 ms timeout; accept-process-output with JUST-THIS-ONE drains output from another ready subprocess (`TZ.md` FR-05, FR-07, NFR-03, NFR-04).
 - [x] 10 M1: Delete eval_spill_loop and close all 4 remaining L1 runtime invariants (L1 12/12) -- `tasks/10-m1-remove-eval-spill-loop-and-l1-invariants.toml` -- G08 -> G10 -- inline fail_cases
   Bad paths: eval_spill_loop remains in core/runtime/eval.blood or deep recursion crashes under ulimit -s 8192; quit-flag leaks into unwind-protect cleanup, defvar inside lexical let fails to signal, char-table lacks #^[ syntax, or format %S leaks text properties (`TZ.md` FR-01, FR-02, NFR-01, NFR-03).
