@@ -3047,6 +3047,58 @@ int32_t bm_abi_tty_get_size(int32_t fd, uint16_t *out_cols, uint16_t *out_rows) 
     return -1;
 }
 
+static int bm_sigwinch_pipe[2] = { -1, -1 };
+
+static void bm_sigwinch_handler(int sig) {
+    int saved_errno = errno;
+    (void)sig;
+    if (bm_sigwinch_pipe[1] >= 0) {
+        char b = 'w';
+        ssize_t n = write(bm_sigwinch_pipe[1], &b, 1);
+        (void)n;
+    }
+    errno = saved_errno;
+}
+
+int32_t bm_abi_sigwinch_fd(void) {
+    if (bm_sigwinch_pipe[0] >= 0) {
+        return bm_sigwinch_pipe[0];
+    }
+    if (pipe2(bm_sigwinch_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+        bm_sigwinch_pipe[0] = -1;
+        bm_sigwinch_pipe[1] = -1;
+        return -1;
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = bm_sigwinch_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    if (sigaction(SIGWINCH, &sa, NULL) != 0) {
+        close(bm_sigwinch_pipe[0]);
+        close(bm_sigwinch_pipe[1]);
+        bm_sigwinch_pipe[0] = -1;
+        bm_sigwinch_pipe[1] = -1;
+        return -1;
+    }
+    return bm_sigwinch_pipe[0];
+}
+
+int32_t bm_abi_sigwinch_drain(void) {
+    if (bm_sigwinch_pipe[0] < 0) return 0;
+    char buf[64];
+    int32_t total = 0;
+    for (;;) {
+        ssize_t n = read(bm_sigwinch_pipe[0], buf, sizeof(buf));
+        if (n > 0) {
+            total += (int32_t)n;
+        } else {
+            break;
+        }
+    }
+    return total;
+}
+
 /* =========================================================================
  * System `libz.so.1` inflate fast path (1:1 with GNU Emacs `decompress.c`)
  * ========================================================================= */

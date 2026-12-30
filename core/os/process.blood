@@ -2414,3 +2414,427 @@ pub fn running_child_pgrp_abi(
     }
     .Some(0)
 }
+
+// ============================================================================
+// Unified Host `std.sys.Poll` + `TimerHeap` + `Waker` Multiplexer (M7)
+// ============================================================================
+
+/// Reserved poll tokens for the live host event loop (`-nw`, `accept-process-output`, `sleep-for`).
+pub const MUX_TOK_STDIN: u64 = 1u64
+pub const MUX_TOK_INOTIFY: u64 = 2u64
+pub const MUX_TOK_WAKER: u64 = 3u64
+pub const MUX_TOK_SIGWINCH: u64 = 4u64
+pub const MUX_TOK_PROC_BASE: u64 = 16u64
+
+/// Encodes a unique process poll token combining monotonic `proc_id` (upper 32 bits) and
+/// table slot `idx` (lower 32 bits offset by `MUX_TOK_PROC_BASE`) so FD-number reuse across
+/// closed/reopened pipes always triggers re-registration.
+pub fn encode_proc_mux_token(proc_id: u32, idx: u64) -> u64 {
+    (proc_id.to_u64() << 32) | ((MUX_TOK_PROC_BASE + idx) & 0xFFFFFFFFu64)
+}
+
+/// Extracts the process slot index from a `HostPollMux` process token, or `.None` for non-process tokens.
+pub fn decode_proc_mux_idx(token_raw: u64) -> Option<u64> {
+    let low = token_raw & 0xFFFFFFFFu64
+    if low >= MUX_TOK_PROC_BASE {
+        .Some(low - MUX_TOK_PROC_BASE)
+    } else {
+        .None
+    }
+}
+
+priv fn is_eperm_poll_err(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Denied => true,
+        .Other { code } => code == std.os.EPERM,
+        _ => false,
+    }
+}
+
+priv fn is_vanished_fd_err(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .NotFound | .Invalid => true,
+        .Other { code } => code == std.os.EBADF || code == std.os.ENOENT,
+        _ => false,
+    }
+}
+
+priv fn interest_for_rw(want_write: bool) -> std.sys.Interest {
+    if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+}
+
+/// Dynamic, zero-allocation-per-wait OS event multiplexer over `std.sys.Poller` + `PollTimerWheel`.
+///
+/// - Tracks active FD registrations and diffs dynamically on `commit_sync` (0 syscalls when steady).
+/// - Tolerates `EBADF`/`ENOENT` on vanished/closed foreign FDs (treated as kernel auto-removed).
+/// - Tolerates `EPERM` on regular-file / `/dev/null` FDs (surfaced immediately as readable).
+/// - Computes exact blocking wait timeout from `timers` (`std.sys.TimerHeap`) -> **0.0 Hz idle**.
+pub struct HostPollMux {
+    poller: std.sys.Poller
+    open: bool
+    watched_fds: Vec<i32>
+    watched_toks: Vec<u64>
+    watched_w: Vec<bool>
+    desired_fds: Vec<i32>
+    desired_toks: Vec<u64>
+    desired_w: Vec<bool>
+    eperm_fds: Vec<i32>
+    eperm_toks: Vec<u64>
+    eperm_w: Vec<bool>
+    pub events: Vec<std.sys.PollEvent>
+    pub timers: os_layer.timers.PollTimerWheel
+}
+
+/// Opens a new `HostPollMux` backed by `std.sys.Poll.open()` and `std.sys.TimerHeap`.
+pub fn HostPollMux.open() -> HostPollMux needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    HostPollMux {
+        poller: move poller,
+        open: true,
+        watched_fds: Vec.with_capacity(16),
+        watched_toks: Vec.with_capacity(16),
+        watched_w: Vec.with_capacity(16),
+        desired_fds: Vec.with_capacity(16),
+        desired_toks: Vec.with_capacity(16),
+        desired_w: Vec.with_capacity(16),
+        eperm_fds: Vec.with_capacity(4),
+        eperm_toks: Vec.with_capacity(4),
+        eperm_w: Vec.with_capacity(4),
+        events: Vec.with_capacity(std.sys.POLL_BATCH),
+        timers: os_layer.timers.PollTimerWheel.new(),
+    }
+}
+
+/// Attaches a linear cross-thread `std.sys.Waker` (`MUX_TOK_WAKER`) to this multiplexer.
+/// Caller MUST consume it via `std.sys.Waker.release(move w)` on ALL exit paths.
+pub fn HostPollMux.waker(mut m: HostPollMux) -> std.sys.Waker fails { std.sys.IoError } {
+    m.poller.waker(std.sys.Token { raw: MUX_TOK_WAKER })?
+}
+
+/// Starts a fresh desired-FD set before `want_fd(...)` + `commit_sync()`.
+pub fn HostPollMux.begin_sync(mut m: HostPollMux) {
+    m.desired_fds.clear()
+    m.desired_toks.clear()
+    m.desired_w.clear()
+}
+
+/// Declares that `fd` should be watched with `token_raw` and optional writable readiness.
+/// Deduplicates repeated FDs within a sync pass (merging writable interest).
+pub fn HostPollMux.want_fd(mut m: HostPollMux, fd: i32, token_raw: u64, writable: bool) {
+    if fd < 0 {
+        return
+    }
+    for i in 0..m.desired_fds.len() {
+        if m.desired_fds[i] == fd {
+            if writable {
+                m.desired_w[i] = true
+            }
+            return
+        }
+    }
+    m.desired_fds.push(fd)
+    m.desired_toks.push(token_raw)
+    m.desired_w.push(writable)
+}
+
+/// Commits the desired FD set to the kernel `Poller`, deregistering vanished FDs (tolerating
+/// `EBADF`/`ENOENT` as kernel auto-removed) and registering/modifying changed FDs.
+pub fn HostPollMux.commit_sync(mut m: HostPollMux) needs { std.sys.Poll } {
+    if !m.open {
+        return
+    }
+    // Zero-alloc, zero-syscall steady-state fast path when the FD/token/interest set is unchanged.
+    if m.eperm_fds.is_empty() && m.watched_fds.len() == m.desired_fds.len() {
+        let identical = true
+        for i in 0..m.desired_fds.len() {
+            if m.watched_fds[i] != m.desired_fds[i]
+                || m.watched_toks[i] != m.desired_toks[i]
+                || m.watched_w[i] != m.desired_w[i]
+            {
+                identical = false
+                break
+            }
+        }
+        if identical {
+            return
+        }
+    }
+    m.eperm_fds.clear()
+    m.eperm_toks.clear()
+    m.eperm_w.clear()
+
+    // 1. Deregister any previously watched FD no longer in `desired_fds`.
+    for wi in 0..m.watched_fds.len() {
+        let old_fd = m.watched_fds[wi]
+        let still_wanted = false
+        for di in 0..m.desired_fds.len() {
+            if m.desired_fds[di] == old_fd {
+                still_wanted = true
+                break
+            }
+        }
+        if !still_wanted {
+            match try std.sys.Poll.deregister(mut m.poller, old_fd) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    // Kernel auto-removes closed FDs from epoll (`EBADF`/`ENOENT`); ignore gracefully.
+                    let _ = is_vanished_fd_err(e)
+                },
+            }
+        }
+    }
+
+    // 2. Register new FDs or modify changed token/interest, rebuilding `watched_*` in place.
+    let next_fds: Vec<i32> = Vec.with_capacity(m.desired_fds.len())
+    let next_toks: Vec<u64> = Vec.with_capacity(m.desired_fds.len())
+    let next_w: Vec<bool> = Vec.with_capacity(m.desired_fds.len())
+
+    for di in 0..m.desired_fds.len() {
+        let fd = m.desired_fds[di]
+        let tok_raw = m.desired_toks[di]
+        let want_w = m.desired_w[di]
+        let tok = std.sys.Token { raw: tok_raw }
+        let interest = interest_for_rw(want_w)
+
+        let found = false
+        let same = false
+        for wi in 0..m.watched_fds.len() {
+            if m.watched_fds[wi] == fd {
+                found = true
+                same = m.watched_toks[wi] == tok_raw && m.watched_w[wi] == want_w
+                break
+            }
+        }
+
+        if found && same {
+            next_fds.push(fd)
+            next_toks.push(tok_raw)
+            next_w.push(want_w)
+            continue
+        }
+
+        if found {
+            match try std.sys.Poll.modify(mut m.poller, fd, tok, interest) {
+                .Ok(_) => {
+                    next_fds.push(fd)
+                    next_toks.push(tok_raw)
+                    next_w.push(want_w)
+                },
+                .Err(_) => {
+                    // FD may have been closed and reused by the kernel -> re-register cleanly.
+                    match try std.sys.Poll.register(mut m.poller, fd, tok, interest) {
+                        .Ok(_) => {
+                            next_fds.push(fd)
+                            next_toks.push(tok_raw)
+                            next_w.push(want_w)
+                        },
+                        .Err(re) => {
+                            if is_eperm_poll_err(re) {
+                                m.eperm_fds.push(fd)
+                                m.eperm_toks.push(tok_raw)
+                                m.eperm_w.push(want_w)
+                            }
+                        },
+                    }
+                },
+            }
+        } else {
+            match try std.sys.Poll.register(mut m.poller, fd, tok, interest) {
+                .Ok(_) => {
+                    next_fds.push(fd)
+                    next_toks.push(tok_raw)
+                    next_w.push(want_w)
+                },
+                .Err(re) => {
+                    if is_eperm_poll_err(re) {
+                        // Regular file / `/dev/null` on Linux epoll -> surface as immediately ready.
+                        m.eperm_fds.push(fd)
+                        m.eperm_toks.push(tok_raw)
+                        m.eperm_w.push(want_w)
+                    } else if re.kind is .Exists {
+                        match try std.sys.Poll.modify(mut m.poller, fd, tok, interest) {
+                            .Ok(_) => {
+                                next_fds.push(fd)
+                                next_toks.push(tok_raw)
+                                next_w.push(want_w)
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    m.watched_fds = move next_fds
+    m.watched_toks = move next_toks
+    m.watched_w = move next_w
+}
+
+/// Blocks in `std.sys.Poll.wait` until a registered FD becomes ready, a signal interrupts,
+/// or the earliest deadline on `m.timers` (`std.sys.TimerHeap`) expires.
+/// When no timer is armed and no `EPERM` fallback FD exists, waits with `.None` (**0.0 Hz idle**).
+pub fn HostPollMux.wait(mut m: HostPollMux, now: u64) -> u64 needs { std.sys.Poll } {
+    m.events.clear()
+    if !m.open {
+        return 0u64
+    }
+    if !m.eperm_fds.is_empty() {
+        for i in 0..m.eperm_fds.len() {
+            m.events.push(std.sys.PollEvent {
+                token: std.sys.Token { raw: m.eperm_toks[i] },
+                readable: true,
+                writable: m.eperm_w[i],
+                hangup: false,
+                error: false,
+            })
+        }
+        return m.events.len()
+    }
+    let timeout_ns = m.timers.next_timeout_ns(now)
+    match try std.sys.Poll.wait(mut m.poller, mut m.events, timeout_ns) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+}
+
+/// Returns `true` if the last `wait()` ended early due to a signal (`EINTR`).
+pub fn HostPollMux.was_interrupted(m: HostPollMux) -> bool {
+    m.open && m.poller.was_interrupted()
+}
+
+/// Closes the underlying `Poller` (idempotent, 0 FD leaks).
+pub fn HostPollMux.close(mut m: HostPollMux) needs { std.sys.Poll } {
+    if m.open {
+        let _ = try { std.sys.Poll.close(mut m.poller)?; true } catch { std.sys.IoError { .. } => false }
+        m.open = false
+    }
+    m.watched_fds.clear()
+    m.watched_toks.clear()
+    m.watched_w.clear()
+    m.desired_fds.clear()
+    m.desired_toks.clear()
+    m.desired_w.clear()
+    m.eperm_fds.clear()
+    m.eperm_toks.clear()
+    m.eperm_w.clear()
+    m.events.clear()
+}
+
+/// Target-isolated `accept_process_output` on `ProcessTable`:
+/// when `just_this_one` is `true` and `target_id` is `.Some(tid)`, waits on a dedicated
+/// target-only `std.sys.Poller` so ready non-target process FDs NEVER cross-bleed or busy-spin
+/// level-triggered epoll!
+pub fn ProcessTable.accept_process_output_isolated(
+    mut tbl: ProcessTable,
+    target_id: Option<u64>,
+    timeout_ns: Option<u64>,
+    just_this_one: bool,
+    run_timers: bool,
+    mut timers: os_layer.timers.TimerQueue,
+    on_filter: (u64, [u8]) -> Result<(), str>,
+    on_sentinel: (u64, str) -> Result<(), str>,
+    on_timer: (u64, u64) -> Result<(), str>
+) -> bool needs { std.sys.Poll, std.sys.ProcSys, std.os.Libc, std.sys.Net, std.sys.Unix } {
+    if !just_this_one || (target_id is .None) {
+        return tbl.accept_process_output_with(
+            target_id,
+            timeout_ns,
+            mut timers,
+            on_filter,
+            on_sentinel,
+            on_timer
+        )
+    }
+    let .Some(tid) = target_id else {
+        return false
+    }
+    let start = std.perf.now_ns()
+    let mux = match try HostPollMux.open() {
+        .Ok(m) => m,
+        .Err(_) => return false,
+    }
+    defer mux.close()
+
+    let polled_once = false
+    loop {
+        let now = std.perf.now_ns()
+        if run_timers {
+            let _ = timers.dispatch_due(now, on_timer)
+        }
+        // Reap any children that have already exited (1:1 Emacs `status_notify`).
+        let _ = tbl.reap_children_with(on_filter, on_sentinel)
+        let .Some(slot) = tbl.id_to_slot.lookup(tid) else {
+            return false
+        }
+        if !tbl.procs[slot].alive && tbl.procs[slot].stdout_fd < 0 && tbl.procs[slot].stderr_fd < 0 {
+            return false
+        }
+        let user_rem: Option<u64> = match timeout_ns {
+            .None => .None,
+            .Some(lim) => {
+                let elapsed = if now >= start { now - start } else { 0u64 }
+                if lim == 0u64 {
+                    if polled_once { return false }
+                    .Some(0u64)
+                } else if elapsed >= lim {
+                    if !polled_once { .Some(0u64) } else { return false }
+                } else {
+                    .Some(lim - elapsed)
+                }
+            },
+        }
+        mux.timers.clear_all_standard()
+        if user_rem is .Some(ur) {
+            mux.timers.arm(os_layer.timers.SLOT_USER_TIMEOUT, .Some(os_layer.timers.deadline_from_delta_ns(now, ur)))
+        }
+        if run_timers {
+            if timers.next_deadline_ns(now) is .Some(tr) {
+                mux.timers.arm(os_layer.timers.SLOT_LISP_WALL_TIMER, .Some(os_layer.timers.deadline_from_delta_ns(now, tr)))
+            }
+        }
+        let out_fd = tbl.procs[slot].stdout_fd
+        let err_fd = tbl.procs[slot].stderr_fd
+        if (tbl.procs[slot].kind is .Real) && tbl.procs[slot].pid > 0 && out_fd < 0 && err_fd < 0 {
+            mux.timers.arm(os_layer.timers.SLOT_REAP_POLL, .Some(os_layer.timers.deadline_from_delta_ns(now, 2_000_000u64)))
+        }
+        mux.begin_sync()
+        if out_fd >= 0 {
+            mux.want_fd(out_fd, (slot << 2) | ROLE_STDOUT, tbl.procs[slot].status is .Connect)
+        }
+        if err_fd >= 0 {
+            mux.want_fd(err_fd, (slot << 2) | ROLE_STDERR, false)
+        }
+        mux.commit_sync()
+
+        let n_ready = mux.wait(now)
+        polled_once = true
+        if n_ready == 0 {
+            continue
+        }
+        let got_target = false
+        for ei in 0..n_ready {
+            if ei >= mux.events.len() { break }
+            let ev = mux.events[ei]
+            let role = ev.token.raw & 3u64
+            if role == ROLE_STDERR {
+                let res = drain_slot_readable(mut tbl, slot, true, on_filter)
+                if res.0 { got_target = true }
+            } else {
+                let res = drain_slot_readable(mut tbl, slot, false, on_filter)
+                if res.0 { got_target = true }
+                if res.1 || ev.error {
+                    let _ = tbl.reap_children_with(on_filter, on_sentinel)
+                }
+            }
+        }
+        if got_target {
+            let _ = tbl.reap_children_with(on_filter, on_sentinel)
+            return true
+        }
+    }
+}

@@ -9645,22 +9645,439 @@ priv fn pump_one_process(
     .Ok(false)
 }
 
-priv fn has_pending_lisp_timers(vm: runtime.gc.Vm) -> bool {
-    if runtime.obarray.intern_soft_str(vm, "timer-list") is .Some(tl_sym) {
-        if runtime.obarray.symbol_value(vm, tl_sym) is .Ok(v) {
-            return runtime.value.is_cons(v)
+priv fn timer_vec_time_secs_os(vm: runtime.gc.Vm, tmr: u64) -> Option<(bool, f64)> {
+    if !runtime.value.is_veclike(tmr) { return .None }
+    let tvi = runtime.value.as_idx(tmr)
+    if tvi >= vm.veclikes.len() { return .None }
+    match vm.veclikes[tvi] {
+        .Vector(elems) => {
+            if elems.len() >= 9
+                && runtime.value.is_fix(elems[1])
+                && runtime.value.is_fix(elems[2])
+                && runtime.value.is_fix(elems[3])
+            {
+                let triggered = elems[0] != runtime.value.V_NIL
+                let hi = runtime.value.as_fix(elems[1]).to_f64()
+                let lo = runtime.value.as_fix(elems[2]).to_f64()
+                let us = runtime.value.as_fix(elems[3]).to_f64()
+                let ps = if runtime.value.is_fix(elems[8]) { runtime.value.as_fix(elems[8]).to_f64() } else { 0.0 }
+                .Some((triggered, hi * 65536.0 + lo + us * 1e-6 + ps * 1e-12))
+            } else {
+                .None
+            }
+        },
+        .VectorArena { off: _va_off, len: _va_len } => {
+            let elems = vm.dump_vl_arena.view_of()[_va_off.to_u64().._va_off.to_u64() + _va_len.to_u64()]
+            if elems.len() >= 9
+                && runtime.value.is_fix(elems[1])
+                && runtime.value.is_fix(elems[2])
+                && runtime.value.is_fix(elems[3])
+            {
+                let triggered = elems[0] != runtime.value.V_NIL
+                let hi = runtime.value.as_fix(elems[1]).to_f64()
+                let lo = runtime.value.as_fix(elems[2]).to_f64()
+                let us = runtime.value.as_fix(elems[3]).to_f64()
+                let ps = if runtime.value.is_fix(elems[8]) { runtime.value.as_fix(elems[8]).to_f64() } else { 0.0 }
+                .Some((triggered, hi * 65536.0 + lo + us * 1e-6 + ps * 1e-12))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Computes the earliest untriggered wall-clock and/or idle Lisp timer deadlines and arms them
+/// on `wheel` (`std.sys.TimerHeap`). When no untriggered timer exists, clears the slots so
+/// `HostPollMux.wait` blocks with `.None` (**0.0 Hz idle wakeups**).
+pub fn arm_lisp_timers_on_wheel(
+    vm: runtime.gc.Vm,
+    mut wheel: os_layer.timers.PollTimerWheel,
+    now_mono: u64,
+    include_wall: bool,
+    include_idle: bool
+) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let wall_due: Option<u64> = .None
+    if include_wall {
+        if runtime.obarray.intern_soft_str(vm, "timer-list") is .Some(tl_sym) {
+            if runtime.obarray.symbol_value(vm, tl_sym) is .Ok(tl) {
+                let best_wall_secs: Option<f64> = .None
+                let cur = tl
+                let guard: u32 = 0
+                while runtime.value.is_cons(cur) && guard < 256 {
+                    let tmr = vm.car_fast(cur)
+                    if timer_vec_time_secs_os(vm, tmr) is .Some(info) {
+                        if !info.0 {
+                            best_wall_secs = match best_wall_secs {
+                                .None => .Some(info.1),
+                                .Some(prev) => if info.1 < prev { .Some(info.1) } else { .Some(prev) },
+                            }
+                        }
+                    }
+                    cur = vm.cdr_fast(cur)
+                    guard += 1
+                }
+                if best_wall_secs is .Some(target_wall) {
+                    let now_wall = now_wall_secs_f64()
+                    let delta_ns = if target_wall <= now_wall {
+                        0u64
+                    } else {
+                        os_layer.timers.secs_to_ns(target_wall - now_wall)
+                    }
+                    wall_due = .Some(os_layer.timers.deadline_from_delta_ns(now_mono, delta_ns))
+                }
+            }
         }
     }
-    false
+    wheel.arm(os_layer.timers.SLOT_LISP_WALL_TIMER, wall_due)
+
+    let idle_due: Option<u64> = .None
+    if include_idle && !vm.host.is_empty() && vm.host[0].live_disp.idle_start_ns > 0 {
+        let idle_start = vm.host[0].live_disp.idle_start_ns
+        if runtime.obarray.intern_soft_str(vm, "timer-idle-list") is .Some(til_sym) {
+            if runtime.obarray.symbol_value(vm, til_sym) is .Ok(til) {
+                let best_idle_secs: Option<f64> = .None
+                let cur = til
+                let guard: u32 = 0
+                while runtime.value.is_cons(cur) && guard < 256 {
+                    let tmr = vm.car_fast(cur)
+                    if timer_vec_time_secs_os(vm, tmr) is .Some(info) {
+                        if !info.0 {
+                            best_idle_secs = match best_idle_secs {
+                                .None => .Some(info.1),
+                                .Some(prev) => if info.1 < prev { .Some(info.1) } else { .Some(prev) },
+                            }
+                        }
+                    }
+                    cur = vm.cdr_fast(cur)
+                    guard += 1
+                }
+                if best_idle_secs is .Some(delay_secs) {
+                    let delay_ns = os_layer.timers.secs_to_ns(delay_secs)
+                    idle_due = .Some(os_layer.timers.deadline_from_delta_ns(idle_start, delay_ns))
+                }
+            }
+        }
+    }
+    wheel.arm(os_layer.timers.SLOT_LISP_IDLE_TIMER, idle_due)
+}
+
+/// Checks whether `vm.host[0].processes[idx]` has a pollable FD, returning `(pollable, fd, want_writable)`.
+/// Respects `filter == t` and `status == "stop"` so paused processes never busy-spin level-triggered epoll.
+priv fn is_process_pollable(vm: runtime.gc.Vm, idx: u64) -> (bool, i32, bool) {
+    if vm.host.is_empty() || idx >= vm.host[0].processes.len() {
+        return (false, -1i32, false)
+    }
+    let rfd = vm.host[0].processes[idx].pipe_read_fd
+    if rfd < 0 {
+        return (false, -1i32, false)
+    }
+    let st = vm.host[0].processes[idx].status.clone()
+    if st == "stop" || st == "exit" || st == "signal" || st == "closed" || st == "failed" {
+        return (false, -1i32, false)
+    }
+    let ptype = vm.host[0].processes[idx].proc_type.clone()
+    if ptype == "network" && st == "connect" {
+        return (true, rfd, true)
+    }
+    if ptype == "network" && st == "listen" {
+        return (true, rfd, false)
+    }
+    if vm.host[0].processes[idx].filter == runtime.value.V_T {
+        return (false, -1i32, false)
+    }
+    (true, rfd, false)
+}
+
+/// Bounded non-blocking drain of at most `max_chunks` 16 KiB chunks from process `idx` so noisy
+/// subprocess pipe floods cannot starve live user keystrokes or other processes.
+priv fn pump_one_process_bounded(
+    mut vm: runtime.gc.Vm,
+    idx: u64,
+    max_chunks: u32
+) -> Result<bool, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let any_got = false
+    let chunks: u32 = 0
+    while chunks < max_chunks {
+        if vm.host.is_empty() || idx >= vm.host[0].processes.len() { break }
+        let got = pump_one_process(mut vm, idx, 0)?
+        if got {
+            any_got = true
+            chunks += 1
+            continue
+        }
+        break
+    }
+    .Ok(any_got)
+}
+
+/// Non-blocking `status_notify` sweep (1:1 `emacs/src/process.c:5599, 7914`):
+/// checks every live OS subprocess with `waitpid(WNOHANG)` and, ONLY for children whose OS
+/// process has ALREADY exited, drains remaining pipe bytes before firing their sentinel with
+/// the exact reaped exit status. Still-running sibling processes are NEVER touched (preserving
+/// `just-this-one` isolation).
+/// Returns `(any_notified, target_got_output)` where `target_got_output` is `true` iff output
+/// bytes were drained for `target_handle` (or any process when `target_handle == V_NIL`).
+priv fn status_notify_exited_children(
+    mut vm: runtime.gc.Vm,
+    target_handle: u64
+) -> Result<(bool, bool), runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if vm.host.is_empty() { return .Ok((false, false)) }
+    let any_notified = false
+    let target_got_output = false
+    let np = vm.host[0].processes.len()
+    for i in 0..np {
+        if i >= vm.host[0].processes.len() { break }
+        let ospid = vm.host[0].processes[i].os_pid
+        if ospid <= 0 { continue }
+        let st = vm.host[0].processes[i].status.clone()
+        if st != "run" { continue }
+        let wkind: i32 = 0
+        let wcode: i32 = 0
+        let wrc = abi.bridge.AbiBridge.waitpid_proc(ospid, 0, mut wkind, mut wcode)
+        if wrc == 1 {
+            any_notified = true
+            let pid_i = vm.host[0].processes[i].id
+            let handle_i = vm.host[0].processes[i].handle
+            let is_target = target_handle == runtime.value.V_NIL || handle_i == target_handle
+            // Clear `os_pid` immediately so re-entrant filters never re-reap a reaped PID!
+            vm.host[0].processes[i].os_pid = 0
+            // Drain any remaining buffered pipe bytes directly before closing FDs & firing sentinel
+            // (preserving exact `wkind`/`wcode` for `process-exit-status` and sentinel message).
+            let rbuf: [u8; 16384] = [0; 16384]
+            let drain_chunks: u32 = 0
+            while drain_chunks < 64u32 {
+                if i >= vm.host[0].processes.len() || vm.host[0].processes[i].id != pid_i { break }
+                if vm.host[0].processes[i].filter == runtime.value.V_T { break }
+                let rfd = vm.host[0].processes[i].pipe_read_fd
+                if rfd < 0 { break }
+                let eof_d: i32 = 0
+                let n = abi.bridge.AbiBridge.poll_read_fd(rfd, 0i32, mut rbuf, mut eof_d)
+                if n > 0 {
+                    if is_target {
+                        target_got_output = true
+                    }
+                    let n_u = n.to_u64()
+                    let lim = if n_u <= 16384 { n_u } else { 16384 }
+                    match deliver_process_bytes(mut vm, i, rbuf[0..lim]) {
+                        .Ok(_) => (),
+                        other => {
+                            if i < vm.host[0].processes.len() && vm.host[0].processes[i].id == pid_i {
+                                close_process_fds_only(mut vm, i)
+                                vm.host[0].processes[i].exit_code = wcode
+                                vm.host[0].processes[i].status = if wkind == 1 { "signal" } else { "exit" }
+                            }
+                            return .Err(other)
+                        },
+                    }
+                    drain_chunks += 1
+                    continue
+                }
+                break
+            }
+            if i < vm.host[0].processes.len() && vm.host[0].processes[i].id == pid_i {
+                // Drain attached stderr pipe process to EOF before firing main process sentinel.
+                let ep2 = vm.host[0].processes[i].stderr_proc_id
+                if ep2 != 0 {
+                    for j in 0..vm.host[0].processes.len() {
+                        if vm.host[0].processes[j].id == ep2 && j != i {
+                            match pump_one_process_bounded(mut vm, j, 32u32) {
+                                .Ok(_) => (),
+                                .Err(other) => {
+                                    if i < vm.host[0].processes.len() && vm.host[0].processes[i].id == pid_i {
+                                        close_process_fds_only(mut vm, i)
+                                        vm.host[0].processes[i].exit_code = wcode
+                                        vm.host[0].processes[i].status = if wkind == 1 { "signal" } else { "exit" }
+                                    }
+                                    return .Err(other)
+                                },
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            if i < vm.host[0].processes.len() && vm.host[0].processes[i].id == pid_i {
+                close_process_fds_only(mut vm, i)
+                vm.host[0].processes[i].exit_code = wcode
+                vm.host[0].processes[i].status = if wkind == 1 { "signal" } else { "exit" }
+                match fire_process_sentinel(mut vm, i) {
+                    .Ok(_) => (),
+                    other => return .Err(other),
+                }
+            }
+        }
+    }
+    .Ok((any_notified, target_got_output))
+}
+
+/// Registers all currently pollable processes and `inotify_ifd` onto `mux`.
+/// Returns `true` if any live OS process has closed its read FD (`pipe_read_fd < 0 && os_pid > 0`)
+/// and therefore needs a short reap-check slot until `waitpid` observes its exit.
+priv fn register_all_host_fds_on_mux(
+    vm: runtime.gc.Vm,
+    mut mux: os_layer.process.HostPollMux,
+    include_stdin: bool
+) -> bool {
+    mux.begin_sync()
+    if include_stdin {
+        mux.want_fd(0i32, os_layer.process.MUX_TOK_STDIN, false)
+    }
+    let needs_reap_poll = false
+    if !vm.host.is_empty() {
+        if vm.host[0].inotify_ifd >= 0 {
+            mux.want_fd(vm.host[0].inotify_ifd, os_layer.process.MUX_TOK_INOTIFY, false)
+        }
+        if vm.host[0].coop_active_mask != 0 {
+            needs_reap_poll = true
+        }
+        let np = vm.host[0].processes.len()
+        for i in 0..np {
+            let pinfo = is_process_pollable(vm, i)
+            if pinfo.0 {
+                let tok = os_layer.process.encode_proc_mux_token(vm.host[0].processes[i].id, i)
+                mux.want_fd(pinfo.1, tok, pinfo.2)
+            } else if vm.host[0].processes[i].os_pid > 0
+                && (vm.host[0].processes[i].pipe_read_fd < 0
+                    || vm.host[0].processes[i].filter == runtime.value.V_T)
+                && vm.host[0].processes[i].status == "run"
+            {
+                needs_reap_poll = true
+            }
+        }
+    }
+    needs_reap_poll
+}
+
+/// Synchronizes the interactive `-nw` `HostPollMux` with FD `0` (stdin), `inotify_ifd`, all live
+/// pollable subprocess/socket FDs, and exact wall-clock + idle Lisp timer deadlines on `TimerHeap`.
+/// When no untriggered timers or reap-pending processes exist, arms no timer -> **0.0 Hz idle**.
+pub fn sync_nw_poll_mux(
+    vm: runtime.gc.Vm,
+    mut mux: os_layer.process.HostPollMux,
+    now_mono: u64,
+    winch_fd: i32
+) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge, std.sys.Poll } {
+    let needs_reap = register_all_host_fds_on_mux(vm, mut mux, true)
+    if winch_fd >= 0 {
+        mux.want_fd(winch_fd, os_layer.process.MUX_TOK_SIGWINCH, false)
+    }
+    mux.commit_sync()
+    mux.timers.clear_all_standard()
+    arm_lisp_timers_on_wheel(vm, mut mux.timers, now_mono, true, true)
+    if needs_reap {
+        mux.timers.arm(
+            os_layer.timers.SLOT_REAP_POLL,
+            .Some(os_layer.timers.deadline_from_delta_ns(now_mono, 5_000_000u64))
+        )
+    }
+}
+
+/// Non-blocking bounded sweep of inotify, exited children (`status_notify`), and pollable processes
+/// (`max_chunks_per_proc` chunks per process so live stdin input always takes priority over pipe floods).
+pub fn poll_processes_bounded_nonblock(
+    mut vm: runtime.gc.Vm,
+    max_chunks_per_proc: u32
+) -> Result<bool, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    match core.host_libs_ext.yield_from_io(mut vm) {
+        .Ok(_) => (),
+        other => return .Err(other),
+    }
+    let any_event = false
+    if !vm.host.is_empty() && vm.host[0].inotify_ifd >= 0 {
+        if core.host_os_ext.poll_and_dispatch_inotify(mut vm, 0i32)? > 0 {
+            any_event = true
+        }
+    }
+    let sn_nb = status_notify_exited_children(mut vm, runtime.value.V_NIL)?
+    if sn_nb.0 || sn_nb.1 {
+        any_event = true
+    }
+    if !vm.host.is_empty() {
+        let np = vm.host[0].processes.len()
+        for i in 0..np {
+            if i >= vm.host[0].processes.len() { break }
+            let pinfo = is_process_pollable(vm, i)
+            if pinfo.0 {
+                if pump_one_process_bounded(mut vm, i, max_chunks_per_proc)? {
+                    any_event = true
+                }
+            }
+        }
+    }
+    match core.host_libs_ext.yield_from_io(mut vm) {
+        .Ok(_) => (),
+        other => return .Err(other),
+    }
+    .Ok(any_event)
 }
 
 /// Polls all active processes, due Lisp timers, inotify watches, and cooperative threads
-/// for up to `timeout_ms` milliseconds (`wait_reading_process_output` for `accept-process-output`, `sit-for`, `sleep-for`).
+/// for up to `timeout_ms` milliseconds using blocking `std.sys.Poll` + `std.sys.TimerHeap`
+/// (zero busy-sleep polling; 1:1 `wait_reading_process_output`).
 pub fn poll_processes_for_ms(
     mut vm: runtime.gc.Vm,
     timeout_ms: i32
 ) -> Result<bool, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    let remaining = if timeout_ms > 0 { timeout_ms } else { 0i32 }
+    if timeout_ms <= 0 {
+        match core.host_libs_ext.yield_from_io(mut vm) {
+            .Ok(_) => (),
+            other => return .Err(other),
+        }
+        let _ = core.host_ui.run_due_lisp_timers(mut vm)?
+        let any_out = false
+        if !vm.host.is_empty() && vm.host[0].inotify_ifd >= 0 {
+            if core.host_os_ext.poll_and_dispatch_inotify(mut vm, 0i32)? > 0 {
+                any_out = true
+            }
+        }
+        let sn_fast = status_notify_exited_children(mut vm, runtime.value.V_NIL)?
+        if sn_fast.1 {
+            any_out = true
+        }
+        if !vm.host.is_empty() {
+            let np = vm.host[0].processes.len()
+            for i in 0..np {
+                if i >= vm.host[0].processes.len() { break }
+                let pinfo = is_process_pollable(vm, i)
+                if pinfo.0 {
+                    if pump_one_process_bounded(mut vm, i, 4u32)? {
+                        any_out = true
+                    }
+                }
+            }
+        }
+        let _ = core.host_ui.run_due_lisp_timers(mut vm)?
+        match core.host_libs_ext.yield_from_io(mut vm) {
+            .Ok(_) => (),
+            other => return .Err(other),
+        }
+        return .Ok(any_out)
+    }
+
+    let deadline_ns = os_layer.timers.deadline_from_delta_ns(
+        os_layer.timers.now_ns(),
+        timeout_ms.to_u64() * 1_000_000u64
+    )
+    provide { std.sys.Poll.Live } {
+        poll_processes_until_poll(mut vm, timeout_ms, deadline_ns)
+    }
+}
+
+priv fn poll_processes_until_poll(
+    mut vm: runtime.gc.Vm,
+    timeout_ms: i32,
+    deadline_ns: u64
+) -> Result<bool, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge, std.sys.Poll } {
+    let mux = match try os_layer.process.HostPollMux.open() {
+        .Ok(m) => m,
+        .Err(_) => {
+            abi.bridge.AbiBridge.sleep_ms(timeout_ms)
+            return .Ok(false)
+        },
+    }
+    defer mux.close()
+
     while true {
         match core.host_libs_ext.yield_from_io(mut vm) {
             .Ok(_) => (),
@@ -9673,25 +10090,24 @@ pub fn poll_processes_for_ms(
                 any_out = true
             }
         }
-        let any_active = false
+        let sn_poll = status_notify_exited_children(mut vm, runtime.value.V_NIL)?
+        if sn_poll.1 {
+            any_out = true
+        }
         if !vm.host.is_empty() {
             let np = vm.host[0].processes.len()
             for i in 0..np {
                 if i >= vm.host[0].processes.len() { break }
-                let st = vm.host[0].processes[i].status.clone()
-                let flt = vm.host[0].processes[i].filter
-                if (vm.host[0].processes[i].pipe_read_fd >= 0 || vm.host[0].processes[i].os_pid > 0)
-                    && st != "stop" && st != "exit" && st != "signal" && st != "closed" && st != "failed"
-                    && flt != runtime.value.V_T
-                {
-                    any_active = true
-                    if pump_one_process(mut vm, i, 0)? {
+                let pinfo = is_process_pollable(vm, i)
+                if pinfo.0 {
+                    if pump_one_process_bounded(mut vm, i, 4u32)? {
                         any_out = true
                     }
                 }
             }
         }
-        if any_out || remaining <= 0 {
+        let now = os_layer.timers.now_ns()
+        if any_out || now >= deadline_ns {
             let _ = core.host_ui.run_due_lisp_timers(mut vm)?
             match core.host_libs_ext.yield_from_io(mut vm) {
                 .Ok(_) => (),
@@ -9699,39 +10115,26 @@ pub fn poll_processes_for_ms(
             }
             return .Ok(any_out)
         }
-        let has_tmr_or_inotify = has_pending_lisp_timers(vm)
-            || (!vm.host.is_empty() && vm.host[0].inotify_ifd >= 0)
-        let step = if any_active {
-            if remaining > 10 { 10i32 } else { remaining }
-        } else if has_tmr_or_inotify {
-            if remaining > 20 { 20i32 } else { remaining }
-        } else {
-            remaining
+
+        let needs_reap = register_all_host_fds_on_mux(vm, mut mux, false)
+        mux.commit_sync()
+        mux.timers.clear_all_standard()
+        arm_lisp_timers_on_wheel(vm, mut mux.timers, now, true, false)
+        mux.timers.arm(os_layer.timers.SLOT_USER_TIMEOUT, .Some(deadline_ns))
+        if needs_reap {
+            mux.timers.arm(
+                os_layer.timers.SLOT_REAP_POLL,
+                .Some(os_layer.timers.deadline_from_delta_ns(now, 5_000_000u64))
+            )
         }
-        if !any_active && !vm.host.is_empty() && vm.host[0].inotify_ifd >= 0 {
-            let t0_ns = os_layer.timers.now_ns()
-            if core.host_os_ext.poll_and_dispatch_inotify(mut vm, step)? > 0 {
-                let _ = core.host_ui.run_due_lisp_timers(mut vm)?
-                match core.host_libs_ext.yield_from_io(mut vm) {
-                    .Ok(_) => (),
-                    other => return .Err(other),
-                }
-                return .Ok(true)
-            }
-            let elapsed_ms = ((os_layer.timers.now_ns() - t0_ns) / 1_000_000u64).to_i32()
-            let dec = if elapsed_ms > 0 { elapsed_ms } else { step }
-            remaining -= dec
-        } else {
-            abi.bridge.AbiBridge.sleep_ms(step)
-            remaining -= step
-        }
+        let _ = mux.wait(now)
     }
     .Ok(false)
 }
 
 /// Sleeps for the FULL `timeout_ms` wall-clock duration while continuously pumping all active
 /// processes, network servers/clients, Lisp timers, inotify watches, and cooperative threads
-/// (1:1 GNU Emacs `sleep-for` / `sit-for` `wait_reading_process_output` without early return on I/O).
+/// via blocking `std.sys.Poll` + `std.sys.TimerHeap` (zero busy-sleep polling).
 pub fn sleep_processes_for_ms(
     mut vm: runtime.gc.Vm,
     timeout_ms: i32
@@ -9740,7 +10143,29 @@ pub fn sleep_processes_for_ms(
         let _ = poll_processes_for_ms(mut vm, 0i32)?
         return .Ok(())
     }
-    let deadline_ns = os_layer.timers.now_ns() + (timeout_ms.to_u64() * 1_000_000u64)
+    let deadline_ns = os_layer.timers.deadline_from_delta_ns(
+        os_layer.timers.now_ns(),
+        timeout_ms.to_u64() * 1_000_000u64
+    )
+    provide { std.sys.Poll.Live } {
+        sleep_processes_until_poll(mut vm, timeout_ms, deadline_ns)
+    }
+}
+
+priv fn sleep_processes_until_poll(
+    mut vm: runtime.gc.Vm,
+    timeout_ms: i32,
+    deadline_ns: u64
+) -> Result<(), runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge, std.sys.Poll } {
+    let mux = match try os_layer.process.HostPollMux.open() {
+        .Ok(m) => m,
+        .Err(_) => {
+            abi.bridge.AbiBridge.sleep_ms(timeout_ms)
+            return .Ok(())
+        },
+    }
+    defer mux.close()
+
     while true {
         match core.host_libs_ext.yield_from_io(mut vm) {
             .Ok(_) => (),
@@ -9753,19 +10178,17 @@ pub fn sleep_processes_for_ms(
                 any_out = true
             }
         }
-        let any_active = false
+        let sn_slp = status_notify_exited_children(mut vm, runtime.value.V_NIL)?
+        if sn_slp.1 {
+            any_out = true
+        }
         if !vm.host.is_empty() {
             let np = vm.host[0].processes.len()
             for i in 0..np {
                 if i >= vm.host[0].processes.len() { break }
-                let st = vm.host[0].processes[i].status.clone()
-                let flt = vm.host[0].processes[i].filter
-                if (vm.host[0].processes[i].pipe_read_fd >= 0 || vm.host[0].processes[i].os_pid > 0)
-                    && st != "stop" && st != "exit" && st != "signal" && st != "closed" && st != "failed"
-                    && flt != runtime.value.V_T
-                {
-                    any_active = true
-                    if pump_one_process(mut vm, i, 0)? {
+                let pinfo = is_process_pollable(vm, i)
+                if pinfo.0 {
+                    if pump_one_process_bounded(mut vm, i, 4u32)? {
                         any_out = true
                     }
                 }
@@ -9783,55 +10206,63 @@ pub fn sleep_processes_for_ms(
         if any_out {
             continue
         }
-        let rem_ns = deadline_ns - now
-        let rem_ms = ((rem_ns + 999_999u64) / 1_000_000u64).to_i32()
-        let has_tmr_or_inotify = has_pending_lisp_timers(vm)
-            || (!vm.host.is_empty() && vm.host[0].inotify_ifd >= 0)
-        let step = if any_active {
-            if rem_ms > 5 { 5i32 } else { rem_ms }
-        } else if has_tmr_or_inotify {
-            if rem_ms > 10 { 10i32 } else { rem_ms }
-        } else {
-            if rem_ms > 20 { 20i32 } else { rem_ms }
+        let needs_reap = register_all_host_fds_on_mux(vm, mut mux, false)
+        mux.commit_sync()
+        mux.timers.clear_all_standard()
+        arm_lisp_timers_on_wheel(vm, mut mux.timers, now, true, false)
+        mux.timers.arm(os_layer.timers.SLOT_USER_TIMEOUT, .Some(deadline_ns))
+        if needs_reap {
+            mux.timers.arm(
+                os_layer.timers.SLOT_REAP_POLL,
+                .Some(os_layer.timers.deadline_from_delta_ns(now, 5_000_000u64))
+            )
         }
-        if step > 0 {
-            abi.bridge.AbiBridge.sleep_ms(step)
-        }
+        let _ = mux.wait(now)
     }
     .Ok(())
 }
 
-priv fn extract_timeout_ms(vm: runtime.gc.Vm, sec_v: u64, msec_v: u64, default_ms: i32) -> Result<i32, runtime.control.Control> {
+priv fn extract_timeout_ns(
+    vm: runtime.gc.Vm,
+    sec_v: u64,
+    msec_v: u64,
+    default_ns: u64
+) -> Result<u64, runtime.control.Control> {
     if sec_v == runtime.value.V_NIL && msec_v == runtime.value.V_NIL {
-        return .Ok(default_ms)
+        return .Ok(default_ns)
     }
-    let total_ms: f64 = 0.0
+    let total_secs: f64 = 0.0
     if sec_v != runtime.value.V_NIL {
         if runtime.value.is_fix(sec_v) {
-            total_ms += runtime.value.as_fix(sec_v).to_f64() * 1000.0
+            total_secs += runtime.value.as_fix(sec_v).to_f64()
         } else if runtime.value.is_float(sec_v) {
             let f = match vm.float_val(sec_v) { .Ok(x) => x, .Err(_) => 0.0 }
-            total_ms += f * 1000.0
+            total_secs += f
         } else {
             return .Err(core.host.wrong_type(sec_v))
         }
     }
     if msec_v != runtime.value.V_NIL {
         if runtime.value.is_fix(msec_v) {
-            total_ms += runtime.value.as_fix(msec_v).to_f64()
+            total_secs += runtime.value.as_fix(msec_v).to_f64() * 0.001
         } else if runtime.value.is_float(msec_v) {
             let f = match vm.float_val(msec_v) { .Ok(x) => x, .Err(_) => 0.0 }
-            total_ms += f
+            total_secs += f * 0.001
         } else {
             return .Err(core.host.wrong_type(msec_v))
         }
     }
-    if total_ms <= 0.0 { return .Ok(0) }
-    if total_ms > 60000.0 { return .Ok(60000) }
-    .Ok(total_ms.to_i32())
+    if total_secs <= 0.0 { return .Ok(0u64) }
+    if total_secs > 3600.0 { return .Ok(3_600_000_000_000u64) }
+    .Ok(os_layer.timers.secs_to_ns(total_secs))
 }
 
 // 937: (accept-process-output &optional PROCESS SECONDS MILLISECS JUST-THIS-ONE)
+// 1:1 GNU Emacs 32.0.50 `emacs/src/process.c:4913-5013` & `wait_reading_process_output`:
+// - `JUST-THIS-ONE = nil` (or `PROCESS = nil`): poll all live processes & run due timers.
+// - `JUST-THIS-ONE = non-nil, non-integer` (`t`): isolate `PROCESS` (never read/spin on other
+//   running processes), run due timers, and still run `status_notify` for exited children.
+// - `JUST-THIS-ONE = integer`: isolate `PROCESS`, inhibit timers, still run `status_notify`.
 priv fn subr_accept_process_output(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
@@ -9841,12 +10272,14 @@ priv fn subr_accept_process_output(
     let proc_v = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
     let sec_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
     let msec_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
+    let just_v = if arg_len >= 4 { vm.arg_stack[arg_base + 3] } else { runtime.value.V_NIL }
 
     if proc_v == runtime.value.V_NIL {
-        let tms = match extract_timeout_ms(vm, sec_v, msec_v, 20) {
-            .Ok(m) => m,
+        let tns = match extract_timeout_ns(vm, sec_v, msec_v, 20_000_000u64) {
+            .Ok(ns) => ns,
             .Err(sig) => return sig,
         }
+        let tms = ((tns + 999_999u64) / 1_000_000u64).to_i32()
         return match poll_processes_for_ms(mut vm, tms) {
             .Ok(got) => .Ok(core.host.bool_val(got)),
             .Err(sig) => sig,
@@ -9860,80 +10293,194 @@ priv fn subr_accept_process_output(
         return .Ok(runtime.value.V_NIL)
     }
     let explicit_to = sec_v != runtime.value.V_NIL || msec_v != runtime.value.V_NIL
-    let tms = match extract_timeout_ms(vm, sec_v, msec_v, 5000) {
-        .Ok(m) => m,
+    let tns = match extract_timeout_ns(vm, sec_v, msec_v, 5_000_000_000u64) {
+        .Ok(ns) => ns,
         .Err(sig) => return sig,
     }
-    // Wait until output arrives, process exits/closes, or timeout expires.
-    let rem = tms
+    // 1:1 `process.c:5009-5010`: 0 = all procs + timers, 1 = just this proc + timers, -1 = just this proc, no timers
+    let just_wait_proc: i32 = if just_v == runtime.value.V_NIL {
+        0i32
+    } else if runtime.value.is_fix(just_v) {
+        -1i32
+    } else {
+        1i32
+    }
+    let run_timers = just_wait_proc >= 0
+    let start_ns = os_layer.timers.now_ns()
+    let deadline_ns = os_layer.timers.deadline_from_delta_ns(start_ns, tns)
+
+    provide { std.sys.Poll.Live } {
+        accept_process_output_poll(mut vm, proc_v, explicit_to, tns, deadline_ns, just_wait_proc, run_timers)
+    }
+}
+
+priv fn accept_process_output_poll(
+    mut vm: runtime.gc.Vm,
+    proc_v: u64,
+    explicit_to: bool,
+    tns: u64,
+    deadline_ns: u64,
+    just_wait_proc: i32,
+    run_timers: bool
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge, std.sys.Poll } {
+    let mux = match try os_layer.process.HostPollMux.open() {
+        .Ok(m) => m,
+        .Err(_) => return .Ok(runtime.value.V_NIL),
+    }
+    defer mux.close()
+
+    let polled_once = false
     while true {
         match core.host_libs_ext.yield_from_io(mut vm) {
             .Ok(_) => (),
             other => return other,
         }
-        match core.host_ui.run_due_lisp_timers(mut vm) {
-            .Ok(_) => (),
+        if run_timers {
+            match core.host_ui.run_due_lisp_timers(mut vm) {
+                .Ok(_) => (),
+                .Err(sig) => return sig,
+            }
+        }
+        // 1:1 `process.c:5599`: notify exited children (draining only already-exited children,
+        // never touching still-running sibling processes!).
+        match status_notify_exited_children(mut vm, proc_v) {
+            .Ok(sn) => {
+                if sn.1 {
+                    return .Ok(runtime.value.V_T)
+                }
+            },
             .Err(sig) => return sig,
         }
+
         let .Some(cur_idx) = find_proc_idx(vm, proc_v) else {
             return .Ok(runtime.value.V_NIL)
         }
         let st = vm.host[0].processes[cur_idx].status.clone()
         let rfd = vm.host[0].processes[cur_idx].pipe_read_fd
         let ospid = vm.host[0].processes[cur_idx].os_pid
-        if rfd < 0 && ospid <= 0 && (st == "exit" || st == "signal" || st == "closed" || st != "run" && st != "open" && st != "connect" && st != "listen" && st != "stop") {
+        if rfd < 0 && ospid <= 0
+            && (st == "exit" || st == "signal" || st == "closed" || st == "failed"
+                || (st != "run" && st != "open" && st != "connect" && st != "listen" && st != "stop"))
+        {
             return .Ok(runtime.value.V_NIL)
         }
-        if vm.host[0].processes[cur_idx].filter == runtime.value.V_T || st == "stop" {
-            let _ = match pump_one_process(mut vm, cur_idx, if explicit_to { rem } else { 0 }) {
+
+        let target_paused = vm.host[0].processes[cur_idx].filter == runtime.value.V_T || st == "stop"
+        if target_paused && !explicit_to {
+            return .Ok(runtime.value.V_NIL)
+        }
+
+        // 1. Check target process non-blockingly first.
+        if !target_paused {
+            let got_now = match pump_one_process(mut vm, cur_idx, 0) {
                 .Ok(g) => g,
                 .Err(sig) => return sig,
             }
-            return .Ok(runtime.value.V_NIL)
+            if got_now {
+                match status_notify_exited_children(mut vm, proc_v) {
+                    .Ok(_) => (),
+                    .Err(sig) => return sig,
+                }
+                return .Ok(runtime.value.V_T)
+            }
         }
-        // 1:1 GNU Emacs `process.c:wait_reading_process_output`: also poll other live network
-        // servers/clients nonblockingly so in-process echo servers accept and respond while waiting!
-        let n_procs = vm.host[0].processes.len()
-        for pi in 0..n_procs {
-            if pi >= vm.host[0].processes.len() { break }
-            if pi == cur_idx { continue }
-            if vm.host[0].processes[pi].proc_type == "network" {
-                let pst = vm.host[0].processes[pi].status.clone()
-                if pst == "listen" || pst == "open" || pst == "connect" {
-                    let _ = match pump_one_process(mut vm, pi, 0) {
+
+        // 2. When `just_wait_proc == 0`, also pump other pollable processes & inotify non-blockingly.
+        if just_wait_proc == 0 {
+            if !vm.host.is_empty() && vm.host[0].inotify_ifd >= 0 {
+                match core.host_os_ext.poll_and_dispatch_inotify(mut vm, 0i32) {
+                    .Ok(_) => (),
+                    .Err(sig) => return sig,
+                }
+            }
+            let n_procs = vm.host[0].processes.len()
+            for pi in 0..n_procs {
+                if pi >= vm.host[0].processes.len() { break }
+                if vm.host[0].processes[pi].handle == proc_v { continue }
+                let pinfo = is_process_pollable(vm, pi)
+                if pinfo.0 {
+                    match pump_one_process_bounded(mut vm, pi, 4u32) {
                         .Ok(_) => (),
                         .Err(sig) => return sig,
                     }
                 }
             }
         }
+
+        // Re-validate target process after callbacks/filters.
         let .Some(cur_idx2) = find_proc_idx(vm, proc_v) else {
             return .Ok(runtime.value.V_NIL)
         }
-        let max_step = if has_pending_lisp_timers(vm) { 10i32 } else { 20i32 }
-        let step = if rem > max_step { max_step } else { rem }
-        let got = match pump_one_process(mut vm, cur_idx2, step) {
-            .Ok(g) => g,
-            .Err(sig) => return sig,
-        }
-        if got {
-            return .Ok(runtime.value.V_T)
-        }
-        let .Some(after_idx) = find_proc_idx(vm, proc_v) else {
-            return .Ok(runtime.value.V_NIL)
-        }
-        let st_after = vm.host[0].processes[after_idx].status.clone()
-        if vm.host[0].processes[after_idx].pipe_read_fd < 0
-            && vm.host[0].processes[after_idx].os_pid <= 0
+        let st_after = vm.host[0].processes[cur_idx2].status.clone()
+        if vm.host[0].processes[cur_idx2].pipe_read_fd < 0
+            && vm.host[0].processes[cur_idx2].os_pid <= 0
             && (st_after == "exit" || st_after == "signal" || st_after == "closed" || st_after == "failed")
         {
             return .Ok(runtime.value.V_NIL)
         }
-        rem -= step
-        if rem <= 0 {
-            let _ = core.host_ui.run_due_lisp_timers(mut vm)
-            break
+
+        let now = os_layer.timers.now_ns()
+        if (tns == 0u64 && polled_once) || (tns > 0u64 && now >= deadline_ns) {
+            if run_timers {
+                let _ = core.host_ui.run_due_lisp_timers(mut vm)
+            }
+            if status_notify_exited_children(mut vm, proc_v) is .Ok(sn_end) && sn_end.1 {
+                return .Ok(runtime.value.V_T)
+            }
+            return .Ok(runtime.value.V_NIL)
         }
+
+        // 3. Synchronize `HostPollMux`:
+        //    - `just_wait_proc != 0`: ONLY target process FD (and its attached stderr FD) —
+        //      zero cross-bleed and zero level-triggered epoll busy-spin on ready siblings!
+        //    - `just_wait_proc == 0`: target + all other pollable processes + inotify!
+        let needs_reap = false
+        if just_wait_proc != 0 {
+            mux.begin_sync()
+            let tinfo = is_process_pollable(vm, cur_idx2)
+            if tinfo.0 {
+                let ttok = os_layer.process.encode_proc_mux_token(vm.host[0].processes[cur_idx2].id, cur_idx2)
+                mux.want_fd(tinfo.1, ttok, tinfo.2)
+            } else if vm.host[0].processes[cur_idx2].os_pid > 0
+                && (vm.host[0].processes[cur_idx2].pipe_read_fd < 0
+                    || vm.host[0].processes[cur_idx2].filter == runtime.value.V_T)
+                && vm.host[0].processes[cur_idx2].status == "run"
+            {
+                needs_reap = true
+            }
+            let err_pid = vm.host[0].processes[cur_idx2].stderr_proc_id
+            if err_pid != 0 {
+                for j in 0..vm.host[0].processes.len() {
+                    if vm.host[0].processes[j].id == err_pid && j != cur_idx2 {
+                        let einfo = is_process_pollable(vm, j)
+                        if einfo.0 {
+                            let etok = os_layer.process.encode_proc_mux_token(vm.host[0].processes[j].id, j)
+                            mux.want_fd(einfo.1, etok, einfo.2)
+                        }
+                        break
+                    }
+                }
+            }
+            if vm.host[0].coop_active_mask != 0 {
+                needs_reap = true
+            }
+        } else {
+            needs_reap = register_all_host_fds_on_mux(vm, mut mux, false)
+        }
+        mux.commit_sync()
+
+        mux.timers.clear_all_standard()
+        arm_lisp_timers_on_wheel(vm, mut mux.timers, now, run_timers, false)
+        mux.timers.arm(os_layer.timers.SLOT_USER_TIMEOUT, .Some(deadline_ns))
+        if needs_reap {
+            mux.timers.arm(
+                os_layer.timers.SLOT_REAP_POLL,
+                .Some(os_layer.timers.deadline_from_delta_ns(now, 5_000_000u64))
+            )
+        }
+
+        let _ = mux.wait(now)
+        polled_once = true
     }
     .Ok(runtime.value.V_NIL)
 }

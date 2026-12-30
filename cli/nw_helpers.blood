@@ -4,6 +4,15 @@ priv fn run_nw_loop(
     mut vm: runtime.gc.Vm,
     initial_echo: str,
 ) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge } {
+    provide { std.sys.Poll.Live } {
+        run_nw_loop_poll(mut vm, initial_echo)
+    }
+}
+
+priv fn run_nw_loop_poll(
+    mut vm: runtime.gc.Vm,
+    initial_echo: str,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge, std.sys.Poll } {
     let echo_msg = initial_echo.clone()
     let rbuf: [u8; 256] = [0; 256]
     let filtered_buf: Vec<u8> = Vec.with_capacity(64)
@@ -11,6 +20,20 @@ priv fn run_nw_loop(
     let last_sel_win: u32 = vm.host[0].frame.windows.selected_window
     let last_win_bufs: Vec<u64> = snapshot_window_buffers(vm)
     let did_tty_term_init = false
+
+    // Persistent `std.sys.Poll` + `std.sys.TimerHeap` + linear `Waker` multiplexer across the
+    // entire `-nw` session -> 0.0 Hz idle wakeups with immediate wakeup on input, timers, and I/O.
+    let mux = match try os_layer.process.HostPollMux.open() {
+        .Ok(m) => m,
+        .Err(_) => return 1u8,
+    }
+    defer mux.close()
+    let waker = match try mux.waker() {
+        .Ok(w) => w,
+        .Err(_) => return 1u8,
+    }
+    defer std.sys.Waker.release(move waker)
+    let winch_fd = abi.bridge.AbiBridge.sigwinch_fd()
 
     while true {
         // Keep buffered batch stdio empty so `(message ...)` never accumulates RAM
@@ -66,55 +89,89 @@ priv fn run_nw_loop(
             core.host_ui.mark_idle_start(mut vm)
         }
         while !unread_events_nonempty(vm) {
-            // Check wall-clock + idle timers & async subprocesses while idle
-            let _ = core.host_ui.run_due_lisp_timers(mut vm)
-            sync_current_buf_to_selected_window(mut vm)
-            let _ = core.host_os.poll_processes_for_ms(mut vm, 0i32)
-
-            let eof_flag: i32 = 0
-            let nread = abi.bridge.AbiBridge.poll_read_fd(0i32, 50i32, mut rbuf, mut eof_flag)
-            if nread > 0 {
-                let nr_u = nread.to_u64()
-                let focus_res = extract_tty_focus_events(rbuf[0..nr_u], mut filtered_buf)
-                if focus_res.0 {
-                    if run_focus_hooks(mut vm, focus_res.1) is .Some(code) { return code }
-                    if !focus_res.2 {
-                        if run_pre_redisplay_hooks(mut vm) is .Some(code) { return code }
-                        if !render_vm_frame(mut vm, echo_msg) {
-                            return 0
-                        }
-                        continue
+            // 1. Fire any due wall-clock or idle Lisp timers before sleeping
+            let timers_ran: u64 = match core.host_ui.run_due_lisp_timers(mut vm) {
+                .Ok(n) => n,
+                .Err(ctrl) => {
+                    match ctrl {
+                        .Exit(code) => return code,
+                        _ => {
+                            runtime.eval.clear_signal_state(mut vm)
+                            0u64
+                        },
                     }
-                }
-                tty_evs.clear()
-                if focus_res.0 {
-                    let _ = ui.tty.decode_tty_bytes_raw(filtered_buf.view_of(), mut tty_evs)
-                } else {
-                    let _ = ui.tty.decode_tty_bytes_raw(rbuf[0..nr_u], mut tty_evs)
-                }
-                if !tty_evs.is_empty() {
-                    core.host_ui.clear_idle_state(mut vm)
-                    let lisp_evs: Vec<u64> = Vec.with_capacity(tty_evs.len())
-                    for k in 0..tty_evs.len() {
-                        lisp_evs.push(core.host_ui.tty_code_to_lisp_event(mut vm, tty_evs[k]))
-                    }
-                    core.host_ui.push_unread_events_front(mut vm, lisp_evs.view_of(), 0)
-                    break
-                }
+                },
             }
-            if eof_flag != 0 {
-                got_eof = true
+            sync_current_buf_to_selected_window(mut vm)
+            if unread_events_nonempty(vm) {
                 break
             }
-            // Handle SIGWINCH resize immediately even while idle!
-            let (ic, ir) = query_tty_size()
-            if ic != vm.host[0].frame.cols || ir != vm.host[0].frame.rows {
-                core.host_redisplay.resize_tty_session(mut vm, ic, ir)
-                vm.host[0].frame.resize(ic, ir)
-                if run_hook_with_frame_arg(mut vm, "window-size-change-functions") is .Some(code) { return code }
+
+            // 2. INPUT PRIORITY: check stdin non-blockingly BEFORE touching any subprocess pipe
+            //    so live user keystrokes always win over continuous pipe floods.
+            match try_drain_nw_stdin(mut vm, mut rbuf, mut filtered_buf, mut tty_evs, echo_msg) {
+                .Queued => break,
+                .Eof => { got_eof = true; break },
+                .Exit { code } => return code,
+                .None => (),
+            }
+
+            // 3. Reap exited children & drain bounded subprocess/inotify output (max 4 chunks/proc)
+            let proc_got: bool = match core.host_os.poll_processes_bounded_nonblock(mut vm, 4u32) {
+                .Ok(b) => b,
+                .Err(ctrl) => {
+                    match ctrl {
+                        .Exit(code) => return code,
+                        _ => {
+                            runtime.eval.clear_signal_state(mut vm)
+                            false
+                        },
+                    }
+                },
+            }
+            sync_current_buf_to_selected_window(mut vm)
+            if unread_events_nonempty(vm) {
+                break
+            }
+
+            if timers_ran > 0 || proc_got {
+                if handle_nw_resize_if_changed(mut vm, echo_msg) is .Some(code) { return code }
                 if run_pre_redisplay_hooks(mut vm) is .Some(code) { return code }
                 if !render_vm_frame(mut vm, echo_msg) {
                     return 0
+                }
+                // Re-loop immediately so stdin is checked again before any further process reads.
+                continue
+            }
+
+            // 4. Sync `HostPollMux` (FD 0 + SIGWINCH self-pipe + inotify + live pollable processes) and arm exact
+            //    `TimerHeap` deadlines. With no pending timers, timeout is `.None` -> 0.0 Hz idle!
+            let now_mono = os_layer.timers.now_ns()
+            core.host_os.sync_nw_poll_mux(vm, mut mux, now_mono, winch_fd)
+
+            // 5. Block in `epoll_pwait2` until stdin, SIGWINCH, timer, process FD, or inotify arrives.
+            let n_ready = mux.wait(now_mono)
+
+            // 6. Drain SIGWINCH self-pipe & check terminal size change immediately on wakeup.
+            if winch_fd >= 0 {
+                let _ = abi.bridge.AbiBridge.sigwinch_drain()
+            }
+            if handle_nw_resize_if_changed(mut vm, echo_msg) is .Some(code) { return code }
+
+            // 7. INPUT PRIORITY ON WAKEUP: process `MUX_TOK_STDIN` first if ready in this batch.
+            let stdin_ready = false
+            for ei in 0..n_ready {
+                if ei < mux.events.len() && mux.events[ei].token.raw == os_layer.process.MUX_TOK_STDIN {
+                    stdin_ready = true
+                    break
+                }
+            }
+            if stdin_ready {
+                match try_drain_nw_stdin(mut vm, mut rbuf, mut filtered_buf, mut tty_evs, echo_msg) {
+                    .Queued => break,
+                    .Eof => { got_eof = true; break },
+                    .Exit { code } => return code,
+                    .None => (),
                 }
             }
         }
