@@ -62,7 +62,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
 
 - [x] 25 Real batch-byte-compile (magit 47/47 via unmodified bytecomp.el, delete broken native bypass) -- `tasks/25-real-batch-byte-compile-magit-47.toml` -- G24 -> G25 -- inline fail_cases
   Bad paths: Native batch-byte-compile bypass intercepts -f batch-byte-compile and fails on define-minor-mode/defclass/pcase macros (9/47 magit); batch-byte-compile fails to return non-zero on a file with a real syntax error (`TZ.md` FR-01, FR-02, NFR-01, NFR-05, NFR-10).
-- [ ] 26 Native .eln Engine: fix recursive fiber-nesting crash, direct intra-unit calls, and <=0.80x vs Oracle libgccjit -- `tasks/26-native-eln-recursion-and-speedup.toml` -- G24 -> G26 -- inline fail_cases
+- [x] 26 Native .eln Engine: fix recursive fiber-nesting crash, direct intra-unit calls, and <=0.80x vs Oracle libgccjit -- `tasks/26-native-eln-recursion-and-speedup.toml` -- G24 -> G26 -- inline fail_cases
   Bad paths: Recursive .eln function (bm-fib 28) crashes with 'Native fiber nesting exceeded limit'; Redefining a native-compiled function via fset/advice is ignored by direct intra-unit calls (`TZ.md` FR-02, NFR-01, NFR-03).
 - [x] 27 bench_gate --strict-all (61/66 -> 66/66 < 1.0x) and close final diff-fuzz divergence (1 -> 0) -- `tasks/27-bench-gate-strict-all-and-diff-fuzz-zero.toml` -- G24 -> G27 -- inline fail_cases
   Bad paths: Any of the 66 bench_gate workloads is >= 1.0x vs Oracle GNU Emacs 32.0.50; graft_intervals_into_buffer leaves adjacent identical-plist nodes unmerged (diff-fuzz iter 464) (`TZ.md` FR-01, FR-03, FR-05, NFR-01, NFR-03).

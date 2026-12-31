@@ -3732,13 +3732,15 @@ uint64_t bm_abi_jit_enter_fiber(
         return 5ULL; /* JIT_RC_NO_FIBER */
     }
     if (!bm_jit_fibers[slot].stack_mem) {
-        void *sm = mmap(NULL, BM_JIT_FIBER_STACK, PROT_READ | PROT_WRITE,
+        size_t guard_sz = 4096ULL;
+        void *sm = mmap(NULL, guard_sz + BM_JIT_FIBER_STACK, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (sm == MAP_FAILED) {
             ctx->fiber_slot = UINT64_MAX;
             return 5ULL;
         }
-        bm_jit_fibers[slot].stack_mem = (uint8_t *)sm;
+        (void)mprotect(sm, guard_sz, PROT_NONE);
+        bm_jit_fibers[slot].stack_mem = (uint8_t *)sm + guard_sz;
     }
     bm_jit_fibers[slot].in_use = 1;
     bm_jit_fibers[slot].active_ctx = ctx;

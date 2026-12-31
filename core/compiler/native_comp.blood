@@ -15,7 +15,7 @@ namespace compiler.native_comp
 //   Lisp `u64` values, making GC rooting and cons compaction 100% leak-free by construction.
 // - Direct LIMPLE -> x86-64 AOT codegen: `compile_ctxt_to_eln_bytes` lowers each `comp-func`
 //   directly to relocatable x86-64 machine code serialized via `compiler.aot_cache` (`"BMAOT001"`)
-//   inside deterministic `"BMELN002"` `.eln` files (sorted by `c_name`, `'entry` block first then
+//   inside deterministic `"BMELN003"` `.eln` files (sorted by `c_name`, `'entry` block first then
 //   lexicographical, zero runtime pointers baked into `.text` -> bit-exact `comp-tests-bootstrap`).
 // - Execution runs true x86-64 machine code on the Dual-Mapped W^X bump-slab + re-entrant
 //   `BmJitFiber` (`AbiBridge.jit_enter_fiber` / `jit_resume_fiber`) with 3-instruction
@@ -1904,6 +1904,8 @@ priv fn emit_inline_specbind_rax_sym(
     emit_mov32_rm_sib1(mut a, RCX, R15, R8, layout.off_flags.to_i32())
     emit_test32_ri(mut a, RCX, SYM_FLAG_VARBIND_FORBID)
     let j_slow1 = emit_jcc_near_fwd(mut a, CC_NE)
+    emit_cmp_ri8(mut a, RAX, 16) // V_UNBOUND requires clearing SYM_BOUND on slow path
+    let j_slow_ub = emit_jcc_near_fwd(mut a, CC_E)
     emit_mov_rm(mut a, R9, R12, CTX_SPECPDL_LEN)
     emit_cmp_rm(mut a, R9, R12, CTX_SPECPDL_CAP)
     let j_slow2 = emit_jcc_near_fwd(mut a, CC_AE)
@@ -1930,6 +1932,7 @@ priv fn emit_inline_specbind_rax_sym(
     let j_done = emit_jmp_near_fwd(mut a)
 
     patch_near_here(mut a, j_slow1)
+    patch_near_here(mut a, j_slow_ub)
     patch_near_here(mut a, j_slow2)
     emit_mov_mr(mut a, R12, CTX_RET_VAL, RAX)
     emit_grow_stack_check(mut a, 1u32)
@@ -2310,7 +2313,7 @@ priv fn emit_dyn_entry_wrapper(
 }
 
 // =========================================================================
-// Binary Serialization Helpers (Deterministic Little-Endian `"BMELN002"`)
+// Binary Serialization Helpers (Deterministic Little-Endian `"BMELN003"`)
 // =========================================================================
 
 @overflow(wrap)
@@ -3077,6 +3080,16 @@ priv fn emit_single_func_x64(
 
     // ---- Function Prologue ----
     // Input: rax = nargs, [rbx - nargs*8 .. rbx) = args
+    // 0. Quit-flag check (honors C-g in deep/caught recursion without polling loops)
+    emit_test8_mi(mut a, R12, CTX_FLAGS, 2u8)
+    let j_no_quit = emit_jcc_near_fwd(mut a, CC_E)
+    a.b(0x50u8) // push rax (preserve nargs across host check)
+    emit_sync_sp(mut a)
+    emit_mov32_mi(mut a, R12, CTX_HOST_OP, NC_HOST_GC_OR_QUIT)
+    emit_call_host_tramp(mut a)
+    a.b(0x58u8) // pop rax
+    patch_near_here(mut a, j_no_quit)
+
     // 1. Recursion depth guard
     emit_inc16_m(mut a, R12, CTX_JIT_DEPTH)
     emit_movzx16_rm(mut a, RCX, R12, CTX_JIT_DEPTH)
@@ -3826,7 +3839,7 @@ pub fn load_eln_unit(
         let cl = aot_unit.funcs[fi].code_len
         let de = func_meta[fi].dyn_entry_off
         let lsi = func_meta[fi].lisp_sym_idx
-        if de != 0u32 && (de < co || de >= co + cl) {
+        if de != 0u32 && (de < co || de.to_u64() >= co.to_u64() + cl.to_u64()) {
             return .Err("corrupt eln dyn_entry_off")
         }
         if lsi >= 0 && lsi.to_u64() >= nsyms {
@@ -4478,76 +4491,82 @@ priv fn exec_native_func(
             }
         } else if hop == NC_HOST_VARREF_SYM {
             let s_idx = harg0.to_u64()
-            let v_sid: u32 = if s_idx < vm.host[0].native_comp.units[ui].sym_ids.len() {
-                vm.host[0].native_comp.units[ui].sym_ids[s_idx]
+            if s_idx >= vm.host[0].native_comp.units[ui].sym_ids.len() {
+                host_ctrl = .Some(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
             } else {
-                0u32
-            }
-            let arg_base = vm.arg_stack.len()
-            vm.arg_stack.push(runtime.symbol.sym_val_of(v_sid))
-            vm.bc_stack_top = cur_sp
-            vm.bc_stack = move stack
-            let cres = runtime.eval.eval_builtin(mut vm, runtime.symbol.SYM_SYMBOL_VALUE, arg_base, 1)
-            vm.arg_stack.truncate(arg_base)
-            stack = std.mem.take(mut vm.bc_stack)
-            match cres {
-                .Ok(rv) => { ctx.ret_val = rv },
-                other => { host_ctrl = .Some(other) },
+                let v_sid = vm.host[0].native_comp.units[ui].sym_ids[s_idx]
+                let arg_base = vm.arg_stack.len()
+                vm.arg_stack.push(runtime.symbol.sym_val_of(v_sid))
+                vm.bc_stack_top = cur_sp
+                vm.bc_stack = move stack
+                let cres = runtime.eval.eval_builtin(mut vm, runtime.symbol.SYM_SYMBOL_VALUE, arg_base, 1)
+                vm.arg_stack.truncate(arg_base)
+                stack = std.mem.take(mut vm.bc_stack)
+                match cres {
+                    .Ok(rv) => { ctx.ret_val = rv },
+                    other => { host_ctrl = .Some(other) },
+                }
             }
         } else if hop == NC_HOST_SET_SYM {
             vec_cache_val = runtime.value.V_UNBOUND
             vec_cache_ptr = 0u64
             vec_cache_len = 0u64
             let s_idx = harg0.to_u64()
-            let v_sid: u32 = if s_idx < vm.host[0].native_comp.units[ui].sym_ids.len() {
-                vm.host[0].native_comp.units[ui].sym_ids[s_idx]
-            } else {
-                0u32
-            }
             let val = stack[cur_sp - 1]
             ctx.sp = cur_sp - 1
-            vm.bc_stack_top = cur_sp - 1
-            vm.bc_stack = move stack
-            let cres = runtime.eval.set_dynamic_var(mut vm, v_sid, val)
-            stack = std.mem.take(mut vm.bc_stack)
-            match cres {
-                .Ok(rv) => { ctx.ret_val = rv },
-                other => { host_ctrl = .Some(other) },
+            if s_idx >= vm.host[0].native_comp.units[ui].sym_ids.len() {
+                host_ctrl = .Some(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
+            } else {
+                let v_sid = vm.host[0].native_comp.units[ui].sym_ids[s_idx]
+                vm.bc_stack_top = cur_sp - 1
+                vm.bc_stack = move stack
+                let cres = runtime.eval.set_dynamic_var(mut vm, v_sid, val)
+                stack = std.mem.take(mut vm.bc_stack)
+                match cres {
+                    .Ok(rv) => { ctx.ret_val = rv },
+                    other => { host_ctrl = .Some(other) },
+                }
             }
         } else if hop == NC_HOST_SPECBIND_SYM {
             vec_cache_val = runtime.value.V_UNBOUND
             vec_cache_ptr = 0u64
             vec_cache_len = 0u64
             let s_idx = harg0.to_u64()
-            let v_sid: u32 = if s_idx < vm.host[0].native_comp.units[ui].sym_ids.len() {
-                vm.host[0].native_comp.units[ui].sym_ids[s_idx]
-            } else {
-                0u32
-            }
             let val = stack[cur_sp - 1]
             ctx.sp = cur_sp - 1
-            materialize_nc_specpdl(mut unwinds, mut synced_spec_len, vm.specpdl.len())
-            let sm = vm.specpdl.len().to_u32()
-            vm.bc_stack_top = cur_sp - 1
-            vm.bc_stack = move stack
-            runtime.eval.spec_bind_dyn(mut vm, v_sid, val)
-            stack = std.mem.take(mut vm.bc_stack)
-            unwinds.push(NcUnwind {
-                kind: UW_SPECBIND,
-                spec_mark: sm,
-                root_idx: 0,
-                buf_id: 0,
-                exc_marker_id: 0,
-                exc_saved_buf: 0,
-                res_buf: 0,
-                res_beg_marker: 0,
-                res_end_marker: 0,
-                res_labeled_stamp: 0,
-                res_was_widened: false,
-            })
-            synced_spec_len = vm.specpdl.len()
-            if specpdl_spare < 256 { specpdl_spare = specpdl_spare * 2 }
-            ctx.ret_val = runtime.value.V_NIL
+            if s_idx >= vm.host[0].native_comp.units[ui].sym_ids.len() {
+                host_ctrl = .Some(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
+            } else {
+                let v_sid = vm.host[0].native_comp.units[ui].sym_ids[s_idx]
+                materialize_nc_specpdl(mut unwinds, mut synced_spec_len, vm.specpdl.len())
+                let sm = vm.specpdl.len().to_u32()
+                vm.bc_stack_top = cur_sp - 1
+                vm.bc_stack = move stack
+                let berr = runtime.eval.spec_bind_dyn_checked(mut vm, v_sid, val)
+                stack = std.mem.take(mut vm.bc_stack)
+                if berr is .Some(sig) {
+                    host_ctrl = .Some(sig)
+                } else {
+                    if vm.specpdl.len() > sm.to_u64() {
+                        unwinds.push(NcUnwind {
+                            kind: UW_SPECBIND,
+                            spec_mark: sm,
+                            root_idx: 0,
+                            buf_id: 0,
+                            exc_marker_id: 0,
+                            exc_saved_buf: 0,
+                            res_buf: 0,
+                            res_beg_marker: 0,
+                            res_end_marker: 0,
+                            res_labeled_stamp: 0,
+                            res_was_widened: false,
+                        })
+                        synced_spec_len = vm.specpdl.len()
+                    }
+                    if specpdl_spare < 256 { specpdl_spare = specpdl_spare * 2 }
+                    ctx.ret_val = runtime.value.V_NIL
+                }
+            }
         } else if hop == NC_HOST_UNBIND_COUNT {
             vec_cache_val = runtime.value.V_UNBOUND
             vec_cache_ptr = 0u64
@@ -4787,22 +4806,28 @@ priv fn exec_native_func(
                 match runtime.subr_data.unwrap_sym_id(vm, a0) {
                     .Some(sid) => {
                         let sm = vm.specpdl.len().to_u32()
-                        runtime.eval.spec_bind_dyn(mut vm, sid, a1)
-                        unwinds.push(NcUnwind {
-                            kind: UW_SPECBIND,
-                            spec_mark: sm,
-                            root_idx: 0,
-                            buf_id: 0,
-                            exc_marker_id: 0,
-                            exc_saved_buf: 0,
-                            res_buf: 0,
-                            res_beg_marker: 0,
-                            res_end_marker: 0,
-                            res_labeled_stamp: 0,
-                            res_was_widened: false,
-                        })
-                        synced_spec_len = vm.specpdl.len()
-                        .Ok(runtime.value.V_NIL)
+                        match runtime.eval.spec_bind_dyn_checked(mut vm, sid, a1) {
+                            .Some(sig) => sig,
+                            .None => {
+                                if vm.specpdl.len() > sm.to_u64() {
+                                    unwinds.push(NcUnwind {
+                                        kind: UW_SPECBIND,
+                                        spec_mark: sm,
+                                        root_idx: 0,
+                                        buf_id: 0,
+                                        exc_marker_id: 0,
+                                        exc_saved_buf: 0,
+                                        res_buf: 0,
+                                        res_beg_marker: 0,
+                                        res_end_marker: 0,
+                                        res_labeled_stamp: 0,
+                                        res_was_widened: false,
+                                    })
+                                    synced_spec_len = vm.specpdl.len()
+                                }
+                                .Ok(runtime.value.V_NIL)
+                            },
+                        }
                     },
                     .None => .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a0 },
                 }
@@ -5040,6 +5065,9 @@ priv fn exec_native_func(
         // Refresh `consts_buf` ONLY if GC relocated values or unit load is still populating `data_vec`;
         // refresh `consts_buf[0..nfuncs]` if `fset` modified any function cell.
         let cur_cu = vm.root_get(.Stack, cu_root_idx)
+        if load_on {
+            load_on = native_comp_unit_load_ongoing(vm, cur_cu)
+        }
         if load_on || vm.gc_epoch != last_gc_epoch {
             populate_consts_buf(vm, cur_cu, cu_id, def_len, load_on, mut consts_buf)
             last_gc_epoch = vm.gc_epoch
