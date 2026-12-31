@@ -1,0 +1,304 @@
+namespace os_layer.scheduler
+
+/// Background task lifecycle phases stored in `BgTaskEntry.phase`.
+pub const TASK_IDLE: u8 = 0u8
+pub const TASK_RUNNING: u8 = 1u8
+pub const TASK_DONE: u8 = 2u8
+pub const TASK_CANCELLED: u8 = 3u8
+pub const TASK_STALE: u8 = 4u8
+
+/// Default cap matching physical cores to avoid SMT contention on memory/SIMD/I/O work.
+pub const DEFAULT_PHYSICAL_WORKERS: u64 = 8u64
+
+/// Maximum number of task entries retained before finished slots are reused (FIFO by ID).
+pub const MAX_TASK_HISTORY: u64 = 256u64
+
+/// Single background task record tracked for mode-line progress and `*Tasks*` inspection.
+pub struct BgTaskEntry {
+    pub id: u64
+    pub label: str
+    pub phase: u8
+    pub pct: u8
+    pub started_ns: u64
+    pub finished_ns: u64
+    pub buf_id: u32
+    pub snap_rev: u64
+}
+
+/// Pure-Blood non-blocking background task registry with COW buffer-revision commit guard
+/// and cross-thread wake signaling flag (no dependency on `runtime.gc.Vm`).
+pub struct TaskRegistry {
+    pub tasks: Vec<BgTaskEntry>
+    pub next_id: u64
+    pub active_count: u64
+    pub cancel_epoch: u64
+    pub waker_pending: bool
+    pub committed_count: u64
+    pub stale_discarded: u64
+}
+
+priv fn find_task_index(r: TaskRegistry, id: u64) -> Option<u64> {
+    let n = r.tasks.len()
+    for i in 0..n {
+        if r.tasks[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn task_phase_name(phase: u8) -> str {
+    if phase == TASK_IDLE {
+        "idle"
+    } else if phase == TASK_RUNNING {
+        "running"
+    } else if phase == TASK_DONE {
+        "done"
+    } else if phase == TASK_CANCELLED {
+        "cancelled"
+    } else if phase == TASK_STALE {
+        "stale"
+    } else {
+        "unknown"
+    }
+}
+
+/// Returns the default worker pool width clamped to `[1, DEFAULT_PHYSICAL_WORKERS]`.
+pub fn default_pool_width() -> u64 needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width()
+    if w == 0u64 {
+        1u64
+    } else if w > DEFAULT_PHYSICAL_WORKERS {
+        DEFAULT_PHYSICAL_WORKERS
+    } else {
+        w
+    }
+}
+
+/// Constructs an empty task registry with monotonic IDs starting at `1`.
+pub fn TaskRegistry.new() -> TaskRegistry {
+    TaskRegistry {
+        tasks: Vec.new(),
+        next_id: 1u64,
+        active_count: 0u64,
+        cancel_epoch: 0u64,
+        waker_pending: false,
+        committed_count: 0u64,
+        stale_discarded: 0u64,
+    }
+}
+
+/// Registers a new running background task bound to `(buf_id, snap_rev)` and returns its ID.
+/// Reuses the oldest non-running slot once history reaches `MAX_TASK_HISTORY` so active tasks
+/// are never evicted.
+pub fn TaskRegistry.submit(
+    mut r: TaskRegistry,
+    label: str,
+    buf_id: u32,
+    snap_rev: u64,
+    now_ns: u64,
+) -> u64 {
+    let id = r.next_id
+    r.next_id += 1u64
+    r.active_count += 1u64
+
+    if r.tasks.len() >= MAX_TASK_HISTORY {
+        let found = false
+        let evict_idx: u64 = 0u64
+        let oldest_id: u64 = std.u64.MAX
+        let n = r.tasks.len()
+        for i in 0..n {
+            if r.tasks[i].phase != TASK_RUNNING && r.tasks[i].id < oldest_id {
+                oldest_id = r.tasks[i].id
+                evict_idx = i
+                found = true
+            }
+        }
+        if found {
+            r.tasks[evict_idx].id = id
+            r.tasks[evict_idx].label = label.clone()
+            r.tasks[evict_idx].phase = TASK_RUNNING
+            r.tasks[evict_idx].pct = 0u8
+            r.tasks[evict_idx].started_ns = now_ns
+            r.tasks[evict_idx].finished_ns = 0u64
+            r.tasks[evict_idx].buf_id = buf_id
+            r.tasks[evict_idx].snap_rev = snap_rev
+            return id
+        }
+    }
+
+    r.tasks.push(BgTaskEntry {
+        id,
+        label: label.clone(),
+        phase: TASK_RUNNING,
+        pct: 0u8,
+        started_ns: now_ns,
+        finished_ns: 0u64,
+        buf_id,
+        snap_rev,
+    })
+    id
+}
+
+/// Updates completion percentage for a running task, clamping `pct` to `0..=100`.
+pub fn TaskRegistry.update_progress(mut r: TaskRegistry, id: u64, pct: u8) {
+    let clamped: u8 = if pct > 100u8 { 100u8 } else { pct }
+    if find_task_index(r, id) is .Some(idx) {
+        if r.tasks[idx].phase == TASK_RUNNING {
+            r.tasks[idx].pct = clamped
+        }
+    }
+}
+
+/// Marks a task finished, arms `waker_pending`, and validates its immutable COW `snap_rev`
+/// against `cur_buf_rev`. Matching revisions transition to `TASK_DONE` and return `true`;
+/// stale revisions transition to `TASK_STALE`, increment `stale_discarded`, and return `false`.
+pub fn TaskRegistry.mark_done_and_commit(
+    mut r: TaskRegistry,
+    id: u64,
+    cur_buf_rev: u64,
+    now_ns: u64,
+) -> bool {
+    r.waker_pending = true
+    let .Some(idx) = find_task_index(r, id) else { return false }
+    if r.tasks[idx].phase != TASK_RUNNING {
+        return false
+    }
+    r.tasks[idx].finished_ns = now_ns
+    if r.active_count > 0u64 {
+        r.active_count -= 1u64
+    }
+    if r.tasks[idx].snap_rev == cur_buf_rev {
+        r.tasks[idx].phase = TASK_DONE
+        r.tasks[idx].pct = 100u8
+        r.committed_count += 1u64
+        true
+    } else {
+        r.tasks[idx].phase = TASK_STALE
+        r.stale_discarded += 1u64
+        false
+    }
+}
+
+/// Cancels a single running task, arms `waker_pending`, and bumps `cancel_epoch`.
+/// Returns `true` if the task transitioned from `TASK_RUNNING` to `TASK_CANCELLED`.
+pub fn TaskRegistry.cancel_task(mut r: TaskRegistry, id: u64, now_ns: u64) -> bool {
+    let .Some(idx) = find_task_index(r, id) else { return false }
+    if r.tasks[idx].phase != TASK_RUNNING {
+        return false
+    }
+    r.tasks[idx].phase = TASK_CANCELLED
+    r.tasks[idx].finished_ns = now_ns
+    if r.active_count > 0u64 {
+        r.active_count -= 1u64
+    }
+    r.waker_pending = true
+    r.cancel_epoch += 1u64
+    true
+}
+
+/// Cancels all running tasks (e.g. on `C-g`), arms `waker_pending`, bumps `cancel_epoch`,
+/// and returns the number of tasks cancelled.
+pub fn TaskRegistry.cancel_all(mut r: TaskRegistry, now_ns: u64) -> u64 {
+    let cancelled: u64 = 0u64
+    let n = r.tasks.len()
+    for i in 0..n {
+        if r.tasks[i].phase == TASK_RUNNING {
+            r.tasks[i].phase = TASK_CANCELLED
+            r.tasks[i].finished_ns = now_ns
+            if r.active_count > 0u64 {
+                r.active_count -= 1u64
+            }
+            cancelled += 1u64
+        }
+    }
+    r.waker_pending = true
+    r.cancel_epoch += 1u64
+    cancelled
+}
+
+/// Clears the pending wake flag after the UI event loop drains completed/cancelled tasks.
+pub fn TaskRegistry.drain_wake(mut r: TaskRegistry) {
+    r.waker_pending = false
+}
+
+/// Returns the number of currently running background tasks.
+pub fn TaskRegistry.active_len(r: TaskRegistry) -> u64 {
+    r.active_count
+}
+
+/// Returns the current phase of task `id` if still present in the registry.
+pub fn TaskRegistry.task_phase(r: TaskRegistry, id: u64) -> Option<u8> {
+    if find_task_index(r, id) is .Some(idx) {
+        .Some(r.tasks[idx].phase)
+    } else {
+        .None
+    }
+}
+
+/// Returns the captured COW `snap_rev` of task `id` if still present in the registry.
+pub fn TaskRegistry.task_snap_rev(r: TaskRegistry, id: u64) -> Option<u64> {
+    if find_task_index(r, id) is .Some(idx) {
+        .Some(r.tasks[idx].snap_rev)
+    } else {
+        .None
+    }
+}
+
+/// Formats the compact Emacs-style mode-line indicator for active background tasks.
+/// Returns `""` when idle, `"[⟳ 1 · N%]"` for a single task with progress `> 0`,
+/// and `"[⟳ N]"` otherwise.
+pub fn TaskRegistry.format_mode_line(r: TaskRegistry) -> str {
+    if r.active_count == 0u64 {
+        return ""
+    }
+    if r.active_count == 1u64 {
+        let n = r.tasks.len()
+        for i in 0..n {
+            if r.tasks[i].phase == TASK_RUNNING {
+                let pct = r.tasks[i].pct
+                if pct > 0u8 {
+                    let out = "[⟳ 1 · "
+                    std.text.push_u64(mut out, pct.to_u64())
+                    out.push("%]")
+                    return out
+                }
+                return "[⟳ 1]"
+            }
+        }
+    }
+    let out = "[⟳ "
+    std.text.push_u64(mut out, r.active_count)
+    out.push("]")
+    out
+}
+
+/// Formats a tabular snapshot suitable for display inside the `*Tasks*` buffer.
+pub fn TaskRegistry.format_tasks_table(r: TaskRegistry, now_ns: u64) -> str {
+    let out = "ID\tStatus\tProgress\tElapsed(ms)\tLabel\n"
+    let n = r.tasks.len()
+    for i in 0..n {
+        let id = r.tasks[i].id
+        let phase = r.tasks[i].phase
+        let pct = r.tasks[i].pct
+        let started_ns = r.tasks[i].started_ns
+        let finished_ns = r.tasks[i].finished_ns
+        let end_ns = if phase == TASK_RUNNING {
+            if now_ns >= started_ns { now_ns } else { started_ns }
+        } else {
+            if finished_ns >= started_ns { finished_ns } else { started_ns }
+        }
+        let elapsed_ms = (end_ns - started_ns) / 1_000_000u64
+        std.text.push_u64(mut out, id)
+        out.push("\t")
+        out.push(task_phase_name(phase))
+        out.push("\t")
+        std.text.push_u64(mut out, pct.to_u64())
+        out.push("%\t")
+        std.text.push_u64(mut out, elapsed_ms)
+        out.push("\t")
+        out.push(r.tasks[i].label)
+        out.push("\n")
+    }
+    out
+}

@@ -70,13 +70,13 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Never slice speculative engine rewrites before the D4.1 profiling report and PoC-X/PoC-Y confirm exact bottlenecks and thread-safety seams. (`TZ.md` FR-06, FR-09, NFR-01, NFR-03, NFR-07, NFR-08, NFR-09, NFR-10).
 ## Stage D4-2
 
-- [ ] 28 D4.2: Formally verified 8-core scheduler, COW revision registry, and pkg/verify TLA+ gate -- `tasks/28-d4-2-verified-scheduler-pool-and-task-registry.toml` -- G27 -> G28 -- inline fail_cases
+- [x] 28 D4.2: Formally verified 8-core scheduler, COW revision registry, and pkg/verify TLA+ gate -- `tasks/28-d4-2-verified-scheduler-pool-and-task-registry.toml` -- G27 -> G28 -- inline fail_cases
   Bad paths: Lost wakeup, stale COW snapshot overwrite, or leaked active task counter slips into scheduler transitions (`TZ.md` FR-05, FR-06, FR-07, NFR-01, NFR-03, NFR-05, NFR-09, NFR-10).
-- [ ] 29 D4.2: Zero-alloc 8ms preemption safe-points in bytecode VM, evaluator, and OSR-JIT (PoC-X) -- `tasks/29-d4-2-8ms-elisp-and-jit-preemption-safepoints.toml` -- G27 -> G29 -- inline fail_cases
+- [x] 29 D4.2: Zero-alloc 8ms preemption safe-points in bytecode VM, evaluator, and OSR-JIT (PoC-X) -- `tasks/29-d4-2-8ms-elisp-and-jit-preemption-safepoints.toml` -- G27 -> G29 -- inline fail_cases
   Bad paths: Live C-g during an interpreted or OSR-JIT loop is ignored or corrupts specpdl/save-excursion/match-data (`TZ.md` FR-01, FR-02, FR-06, NFR-01, NFR-03, NFR-05).
-- [ ] 30 D4.2: Emacs-style [⟳ N] mode-line indicator, *Tasks* buffer, TTY typeahead ring, and 8ms Wayland pump -- `tasks/30-d4-2-progress-indicator-tasks-buffer-and-8ms-ui-pump.toml` -- G27 -> G30 -- inline fail_cases
+- [x] 30 D4.2: Emacs-style [⟳ N] mode-line indicator, *Tasks* buffer, TTY typeahead ring, and 8ms Wayland pump -- `tasks/30-d4-2-progress-indicator-tasks-buffer-and-8ms-ui-pump.toml` -- G27 -> G30 -- inline fail_cases
   Bad paths: Progress micro-pump leaks ANSI bytes to FD 1 in GUI mode or drops user keystrokes typed during a long command (`TZ.md` FR-06, FR-12, NFR-01, NFR-05, NFR-10).
-- [ ] 31 WAVE-EXIT D4.2 + RETRO: Integrate scheduler, 8ms preemption, pkg/verify CI, and progress UI -- `tasks/31-wave-exit-d4-2-scheduler-preemption-gate.toml` -- G28, G29, G30 -> G31 -- `scenarios/v4-d4-2-scheduler-preemption-gate.feature`
+- [x] 31 WAVE-EXIT D4.2 + RETRO: Integrate scheduler, 8ms preemption, pkg/verify CI, and progress UI -- `tasks/31-wave-exit-d4-2-scheduler-preemption-gate.toml` -- G28, G29, G30 -> G31 -- `scenarios/v4-d4-2-scheduler-preemption-gate.feature`
   Bad paths: Sequential release build ONLY (BLOOD_JOBS=4 BLOOD_THREADS=4 nice -n 19); verify hot loop overhead < 2% and live PTY C-g aborts in < 20 ms. (`TZ.md` FR-01, FR-02, FR-05, FR-06, FR-07, FR-12, NFR-01, NFR-03, NFR-05, NFR-09, NFR-10).
 ## Stage D4-3
 

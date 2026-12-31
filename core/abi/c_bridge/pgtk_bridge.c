@@ -45,7 +45,7 @@
 
 #define BM_PGTK_MAX_FRAMES     64
 #define BM_PGTK_EV_QUEUE_CAP   256
-#define BM_PGTK_PING_THROTTLE_MS 50
+#define BM_PGTK_PING_THROTTLE_MS 8
 
 typedef struct {
     int32_t kind;

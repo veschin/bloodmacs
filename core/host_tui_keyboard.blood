@@ -4231,7 +4231,31 @@ priv fn try_drain_nw_stdin_live(
     echo_msg: str,
 ) -> LiveStdinStep needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let eof_flag: i32 = 0
-    let nread = abi.bridge.AbiBridge.poll_read_fd(0i32, 0i32, mut rbuf, mut eof_flag)
+    let nread: i32 = 0
+    // Drain any non-quit raw bytes buffered during preemption safe-points FIRST.
+    let ta_pos = vm.host[0].live_disp.tty_typeahead_pos
+    let ta_len = vm.host[0].live_disp.tty_typeahead.len()
+    if ta_pos < ta_len {
+        let rem = ta_len - ta_pos
+        let take: u64 = if rem > 256u64 { 256u64 } else { rem }
+        for k in 0..take {
+            rbuf[k] = vm.host[0].live_disp.tty_typeahead[ta_pos + k]
+        }
+        let new_pos = ta_pos + take
+        if new_pos >= ta_len {
+            vm.host[0].live_disp.tty_typeahead.clear()
+            vm.host[0].live_disp.tty_typeahead_pos = 0u64
+        } else {
+            vm.host[0].live_disp.tty_typeahead_pos = new_pos
+        }
+        nread = take.to_i32()
+    } else {
+        if ta_len > 0u64 || ta_pos > 0u64 {
+            vm.host[0].live_disp.tty_typeahead.clear()
+            vm.host[0].live_disp.tty_typeahead_pos = 0u64
+        }
+        nread = abi.bridge.AbiBridge.poll_read_fd(0i32, 0i32, mut rbuf, mut eof_flag)
+    }
     if nread > 0 {
         let nr_u = nread.to_u64()
         let focus_res = extract_tty_focus_events_live(rbuf[0..nr_u], mut filtered_buf)
@@ -6853,4 +6877,88 @@ priv fn subr_self_insert_command(
         }
     }
     .Ok(runtime.value.V_NIL)
+}
+
+priv const PREEMPT_INTERVAL_NS: u64 = 8_000_000u64
+priv const PREEMPT_TYPEAHEAD_CAP: u64 = 256u64
+
+/// 0-alloc, 0-Lisp preemption micro-pump invoked at bytecode/eval safe-points.
+/// Strictly NEVER triggers GC, hooks, timers, or Lisp calls (safe while `vm.bc_stack` is taken).
+/// Latches `SYM_QUIT_FLAG = V_T` on `C-g` even when `inhibit-quit` is non-nil; preserves all
+/// non-quit TTY stdin bytes in the pre-allocated `live_disp.tty_typeahead` ring; repaints only
+/// the lightweight progress badge when background tasks are active.
+@inline(never)
+pub fn preempt_micro_pump_slow(
+    mut vm: runtime.gc.Vm,
+) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    if vm.host.is_empty() { return }
+    let mode = vm.host[0].live_disp.mode
+    if mode == core.host.LIVE_DISP_NONE || vm.host[0].live_disp.depth != 0u32 {
+        return
+    }
+    if (get_sym_opt(vm, "noninteractive") ?? runtime.value.V_NIL) != runtime.value.V_NIL {
+        return
+    }
+
+    let now = os_layer.timers.now_ns()
+    let last = vm.host[0].live_disp.preempt_last_ns
+    if last != 0u64 && now >= last && (now - last) < PREEMPT_INTERVAL_NS {
+        return
+    }
+    vm.host[0].live_disp.preempt_last_ns = now
+    vm.host[0].live_disp.preempt_ticks += 1u32
+
+    let quit_seen = false
+    if mode == core.host.LIVE_DISP_TTY {
+        if (get_sym_opt(vm, "internal--pgtk-active") ?? runtime.value.V_NIL) != runtime.value.V_NIL {
+            return
+        }
+        let ta_len = vm.host[0].live_disp.tty_typeahead.len()
+        let avail: u64 = if ta_len < PREEMPT_TYPEAHEAD_CAP {
+            PREEMPT_TYPEAHEAD_CAP - ta_len
+        } else {
+            0u64
+        }
+        // Only drain up to 64 bytes when at least 64 bytes remain in the pre-allocated 256B ring
+        // so zero heap allocations and zero dropped user keystrokes can occur.
+        if avail >= 64u64 {
+            let rbuf: [u8; 64] = [0; 64]
+            let eof_flag: i32 = 0
+            let nread = abi.bridge.AbiBridge.poll_read_fd(0i32, 0i32, mut rbuf, mut eof_flag)
+            if nread > 0 {
+                let qcode = get_sym_fix(vm, SYM_QUIT_CHAR, 7)
+                let qbyte: u8 = if qcode >= 0 && qcode <= 255 { qcode.to_u8() } else { 7u8 }
+                let nr_u = nread.to_u64()
+                for k in 0..nr_u {
+                    let b = rbuf[k]
+                    if b == qbyte {
+                        quit_seen = true
+                    } else {
+                        vm.host[0].live_disp.tty_typeahead.push(b)
+                    }
+                }
+            }
+        }
+    } else if mode == core.host.LIVE_DISP_GUI {
+        if abi.bridge.AbiBridge.pgtk_maybe_pump() != 0i32 {
+            quit_seen = true
+        }
+    } else {
+        return
+    }
+
+    if quit_seen {
+        // Always latch `quit-flag` even when `inhibit-quit` is non-nil (GNU Emacs semantics).
+        let qf = runtime.symbol.SYM_QUIT_FLAG.to_u64()
+        if qf < vm.syms.len() {
+            vm.syms[qf].val = runtime.value.V_T
+            vm.syms[qf].flags = vm.syms[qf].flags | runtime.symbol.SYM_BOUND
+        }
+    }
+
+    if vm.host[0].tasks.active_len() > 0u64
+        && (get_sym_opt(vm, "inhibit-redisplay") ?? runtime.value.V_NIL) == runtime.value.V_NIL
+    {
+        core.host_redisplay.paint_progress_strip_only(mut vm)
+    }
 }
