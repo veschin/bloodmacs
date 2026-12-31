@@ -164,6 +164,10 @@ def parse_blood_registrations_and_stubs() -> dict[str, Any]:
     )
     fn_call_re = re.compile(r"^([a-zA-Z0-9_.]+)\s*\(")
 
+    # GNU Emacs 32 primitives that genuinely return a constant nil/t by specification
+    # (`callint.c` `interactive` -> nil; `subr.el` `ignore` -> nil, `json-available-p` -> t).
+    genuine_trivial_by_spec = frozenset({"ignore", "interactive", "json-available-p"})
+
     active_stubs = []
     shadowed_stubs = []
     seen_sids: set[int] = set()
@@ -207,6 +211,8 @@ def parse_blood_registrations_and_stubs() -> dict[str, Any]:
                     continue
                 seen_sids.add(sid)
                 names = sorted(id_to_names[sid])
+                if names and all(n in genuine_trivial_by_spec for n in names):
+                    continue
                 is_active = any(active_by_name[n]["subr_id"] == sid for n in names)
                 rec = {
                     "subr_id": sid,
