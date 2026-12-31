@@ -66,5 +66,43 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
 
 - [x] 26 D4.1: Permanent real-workload profiler, official elisp-benchmarks suite, and UI-stall/Peak-RAM baseline -- `tasks/26-d4-real-workload-profiler-and-baseline.toml` -- G25 -> G26 -- inline fail_cases
   Bad paths: Profiler gate fails to catch a regression in latency, Peak RSS, or interactive UI stall (> 16 ms); Child Peak RSS is inflated by parent Python fork HWM inheritance (false identical RSS across tiny and large children); A benchmark passes with wrong/truncated output or skips checksum parity vs Oracle GNU Emacs 32.0.50 (`TZ.md` FR-06, FR-09, NFR-01, NFR-03, NFR-07, NFR-08, NFR-09, NFR-10).
-- [ ] 27 WAVE-EXIT D4.1: Review real-workload profile + PoC-X/PoC-Y and slice prioritized D4.2..D4.5 tasks -- `tasks/27-wave-exit-d4-1-profile-review-and-slice.toml` -- G26 -> G27 -- `scenarios/v4-d4-1-real-profiler-gate.feature`
+- [x] 27 WAVE-EXIT D4.1: Review real-workload profile + PoC-X/PoC-Y and slice prioritized D4.2..D4.5 tasks -- `tasks/27-wave-exit-d4-1-profile-review-and-slice.toml` -- G26 -> G27 -- `scenarios/v4-d4-1-real-profiler-gate.feature`
   Bad paths: Never slice speculative engine rewrites before the D4.1 profiling report and PoC-X/PoC-Y confirm exact bottlenecks and thread-safety seams. (`TZ.md` FR-06, FR-09, NFR-01, NFR-03, NFR-07, NFR-08, NFR-09, NFR-10).
+## Stage D4-2
+
+- [ ] 28 D4.2: Formally verified 8-core scheduler, COW revision registry, and pkg/verify TLA+ gate -- `tasks/28-d4-2-verified-scheduler-pool-and-task-registry.toml` -- G27 -> G28 -- inline fail_cases
+  Bad paths: Lost wakeup, stale COW snapshot overwrite, or leaked active task counter slips into scheduler transitions (`TZ.md` FR-05, FR-06, FR-07, NFR-01, NFR-03, NFR-05, NFR-09, NFR-10).
+- [ ] 29 D4.2: Zero-alloc 8ms preemption safe-points in bytecode VM, evaluator, and OSR-JIT (PoC-X) -- `tasks/29-d4-2-8ms-elisp-and-jit-preemption-safepoints.toml` -- G27 -> G29 -- inline fail_cases
+  Bad paths: Live C-g during an interpreted or OSR-JIT loop is ignored or corrupts specpdl/save-excursion/match-data (`TZ.md` FR-01, FR-02, FR-06, NFR-01, NFR-03, NFR-05).
+- [ ] 30 D4.2: Emacs-style [⟳ N] mode-line indicator, *Tasks* buffer, TTY typeahead ring, and 8ms Wayland pump -- `tasks/30-d4-2-progress-indicator-tasks-buffer-and-8ms-ui-pump.toml` -- G27 -> G30 -- inline fail_cases
+  Bad paths: Progress micro-pump leaks ANSI bytes to FD 1 in GUI mode or drops user keystrokes typed during a long command (`TZ.md` FR-06, FR-12, NFR-01, NFR-05, NFR-10).
+- [ ] 31 WAVE-EXIT D4.2 + RETRO: Integrate scheduler, 8ms preemption, pkg/verify CI, and progress UI -- `tasks/31-wave-exit-d4-2-scheduler-preemption-gate.toml` -- G28, G29, G30 -> G31 -- `scenarios/v4-d4-2-scheduler-preemption-gate.feature`
+  Bad paths: Sequential release build ONLY (BLOOD_JOBS=4 BLOOD_THREADS=4 nice -n 19); verify hot loop overhead < 2% and live PTY C-g aborts in < 20 ms. (`TZ.md` FR-01, FR-02, FR-05, FR-06, FR-07, FR-12, NFR-01, NFR-03, NFR-05, NFR-09, NFR-10).
+## Stage D4-3
+
+- [ ] 32 D4.3: Auto-GC in hot loops, Cons slab hysteresis fix, and zero-copy Unix LF file loading -- `tasks/32-d4-3-auto-gc-loop-hygiene-and-zero-copy-file-open.toml` -- G31 -> G32 -- inline fail_cases
+  Bad paths: Auto-GC fails to fire during tight allocating loops or 50 MiB Unix file open still copies buffer 5x (`TZ.md` FR-01, FR-03, FR-05, NFR-01, NFR-03, NFR-05).
+- [ ] 33 D4.3: Lazy AVX-512 (u8x64) structural tape + SoA JSON/LSP engine with transparent Elisp facade -- `tasks/33-d4-3-lazy-avx512-soa-json-lsp-engine.toml` -- G31 -> G33 -- inline fail_cases
+  Bad paths: Lazy JSON facade breaks puthash/maphash/equal semantics or still allocates > 65 MiB on 10 MiB LSP JSON (`TZ.md` FR-01, FR-09, FR-10, NFR-01, NFR-03, NFR-05).
+- [ ] 34 D4.3: Fast bignum arithmetic (pidigits), closures (map-closure), and records/structs (dhrystone, pack-unpack) -- `tasks/34-d4-3-bignum-closure-and-record-vm-hotspots.toml` -- G31 -> G34 -- inline fail_cases
+  Bad paths: pidigits still times out or dhrystone/map-closure/pack-unpack remain slower than Oracle Emacs 32 (`TZ.md` FR-01, FR-02, NFR-01, NFR-03).
+- [ ] 35 WAVE-EXIT D4.3 + RETRO: Verify Auto-GC RAM fix, lazy AVX-512 JSON/LSP, and 14/14 elisp-benchmarks < 1.0x -- `tasks/35-wave-exit-d4-3-memory-json-vm-gate.toml` -- G32, G33, G34 -> G35 -- `scenarios/v4-d4-3-memory-json-vm-gate.feature`
+  Bad paths: Conduct explicit RETRO checking live bdoom -nw peak RAM and startup latency before proceeding to Wave D4.4. (`TZ.md` FR-01, FR-02, FR-03, FR-05, FR-09, FR-10, NFR-01, NFR-03, NFR-05, NFR-09, NFR-10).
+## Stage D4-4
+
+- [ ] 36 D4.4: AVX-512 (u8x64) structural line/heading/UTF-8 index over 2-segment gap buffer with 8-core rebuild -- `tasks/36-d4-4-avx512-structural-buffer-line-heading-index.toml` -- G35 -> G36 -- inline fail_cases
+  Bad paths: Buffer edit leaves stale line/heading index or moves the gap on scan (`TZ.md` FR-03, NFR-01, NFR-03, NFR-05).
+- [ ] 37 D4.4: AVX-512 search acceleration and O(N^2) overlay/interval elimination for instant 250k-line z m -- `tasks/37-d4-4-avx512-search-and-fast-overlay-interval-zm-folding.toml` -- G35 -> G37 -- inline fail_cases
+  Bad paths: 250k-line org-overview (z m) still exhibits O(N^2) multi-second freeze (`TZ.md` FR-03, FR-04, FR-06, NFR-01, NFR-03).
+- [ ] 38 WAVE-EXIT D4.4 + RETRO: Verify AVX-512 buffer engine, instant 250k-line z m, and zero regressions -- `tasks/38-wave-exit-d4-4-avx512-buffer-zm-gate.toml` -- G36, G37 -> G38 -- `scenarios/v4-d4-4-avx512-buffer-zm-gate.feature`
+  Bad paths: Verify zero regression on L3 500 KiB gap cliff and 28.75 MiB JSON viewport redisplay. (`TZ.md` FR-03, FR-04, FR-06, NFR-01, NFR-03, NFR-09, NFR-10).
+## Stage D4-5
+
+- [ ] 39 D4.5: Close all 9 PoC-Y C-bridge thread-safety blockers (JIT slab, child env, dlopen, SQLite, SIGPIPE) -- `tasks/39-d4-5-c-bridge-thread-safety-poc-y-blockers.toml` -- G38 -> G39 -- inline fail_cases
+  Bad paths: Concurrent 8-thread Vm execution triggers data race or crash in JIT slab, child env, dlopen, or SQLite bridge (`TZ.md` FR-05, FR-07, FR-10, NFR-01, NFR-05).
+- [ ] 40 D4.5: 8-core in-process compilation (.elc/.eln) and autoload scanning over shared read-only .bdmp -- `tasks/40-d4-5-8core-inprocess-shared-bdmp-compile-and-autoloads.toml` -- G38 -> G40 -- inline fail_cases
+  Bad paths: Parallel compilation produces non-deterministic or divergent .elc/loaddefs output or collides on temp files (`TZ.md` FR-02, FR-08, FR-09, NFR-01, NFR-03).
+- [ ] 41 D4.5: Built-in Zero-Fork Git fast path (rev-parse/symbolic-ref) and parallel file walk accelerator -- `tasks/41-d4-5-zero-fork-git-and-parallel-file-walk.toml` -- G38 -> G41 -- inline fail_cases
+  Bad paths: Zero-fork Git fast path returns wrong SHA-1 on packed-refs/detached HEAD or mishandles worktrees/GIT_DIR (`TZ.md` FR-05, FR-07, FR-09, NFR-01, NFR-03).
+- [ ] 42 WAVE-EXIT D4 FINAL: Full next-gen verification, snapshot_d4 Pareto gate, live bdoom sync A/B, and README sync -- `tasks/42-wave-exit-d4-final-nextgen-gate.toml` -- G39, G40, G41 -> G42 -- `scenarios/v4-d4-5-final-d4-gate.feature`
+  Bad paths: Zero hand-written slogans; every number in README.md and final report MUST come directly from d4_profile_final.json, snapshot_d4.json, and parity_report.sh. (`TZ.md` FR-01, FR-02, FR-03, FR-04, FR-05, FR-06, FR-07, FR-08, FR-09, FR-10, FR-11, FR-12, NFR-01, NFR-02, NFR-03, NFR-04, NFR-05, NFR-06, NFR-07, NFR-08, NFR-09, NFR-10).
