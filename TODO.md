@@ -22,13 +22,13 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Every sliced development task in Stage 4 MUST map directly to a verified architectural or contract gap in full_diff_ledger.json (zero speculative tasks). (`TZ.md` FR-01, FR-02, FR-03, FR-04, FR-05, FR-06, FR-07, FR-08, FR-09, FR-10, FR-11, FR-12, NFR-01, NFR-02, NFR-03, NFR-04, NFR-05, NFR-06, NFR-07, NFR-08, NFR-09, NFR-10).
 ## Stage D1
 
-- [ ] 08 C1: Live --batch PTY streaming, posix_spawn+Poll call-process, and CP-09 getenv-internal -- `tasks/08-d1-c1-batch-streaming-callproc-cp09.toml` -- G07 -> G08 -- inline fail_cases
+- [x] 08 C1: Live --batch PTY streaming, posix_spawn+Poll call-process, and CP-09 getenv-internal -- `tasks/08-d1-c1-batch-streaming-callproc-cp09.toml` -- G07 -> G08 -- inline fail_cases
   Bad paths: Batch stdout buffers until CLI arg completion (0.0 ms PTY spread); getenv-internal returns nil instead of t for negative custom ENV entries (`TZ.md` FR-05, FR-07, FR-09, NFR-01, NFR-03, NFR-05).
-- [ ] 09 C3: Window/frame geometry parity (window-text-height, set-frame-width, minibuf PTY contents, window errors) -- `tasks/09-d1-c3-window-frame-minibuf-geometry.toml` -- G07 -> G09 -- inline fail_cases
+- [x] 09 C3: Window/frame geometry parity (window-text-height, set-frame-width, minibuf PTY contents, window errors) -- `tasks/09-d1-c3-window-frame-minibuf-geometry.toml` -- G07 -> G09 -- inline fail_cases
   Bad paths: window-text-height returns 22 instead of Oracle 23 on default batch/TTY frame; set-frame-width on TTY root frame fails to signal 'Cannot set width of tty root frame' (`TZ.md` FR-06, NFR-01, NFR-03, NFR-05).
-- [ ] 10 C4: Folding ellipsis, invisible+display overlays, org-modern, line-number gutter, and XD-09/KM-03 cursor parity -- `tasks/10-d1-c4-folding-ellipsis-display-and-cursor.toml` -- G07 -> G10 -- inline fail_cases
+- [x] 10 C4: Folding ellipsis, invisible+display overlays, org-modern, line-number gutter, and XD-09/KM-03 cursor parity -- `tasks/10-d1-c4-folding-ellipsis-display-and-cursor.toml` -- G07 -> G10 -- inline fail_cases
   Bad paths: Minibuffer with expanded multi-line or hook-updated after-string places cursor on wrong (row, col) (XD-09/KM-03); Custom string ellipsis in buffer-invisibility-spec or display prop on invisible overlay collapses to hardcoded '...' (`TZ.md` FR-06, NFR-01, NFR-03, NFR-05).
-- [ ] 11 RETRO-D1-1: Sequential release build & Zero-Trust audit of D1-B1 (Tasks 08, 09, 10) -- `tasks/11-retro-d1-1-audit-batch-b1.toml` -- G08, G09, G10 -> G11 -- inline fail_cases
+- [x] 11 RETRO-D1-1: Sequential release build & Zero-Trust audit of D1-B1 (Tasks 08, 09, 10) -- `tasks/11-retro-d1-1-audit-batch-b1.toml` -- G08, G09, G10 -> G11 -- inline fail_cases
   Bad paths: Verify zero FD 1 GUI leak after batch streaming changes, zero regression in 28.75 MiB JSON redisplay latency, and exact cursor parity on XD-09/KM-03. (`TZ.md` FR-05, FR-06, FR-07, FR-09, NFR-01, NFR-03, NFR-09, NFR-10).
 - [ ] 12 C2: Vertico file completion (completion-regexp-list in dired/fileio), file-attributes-lessp, and file-system-info -- `tasks/12-d1-c2-vertico-file-completion-dired-fileio.toml` -- G11 -> G12 -- inline fail_cases
   Bad paths: file-name-all-completions and read-file-name-internal ignore completion-regexp-list (breaks Vertico + Orderless C-x C-f); file-system-info returns nil instead of (TOTAL FREE AVAIL) or file-attributes-lessp signals wrong-type-argument (`TZ.md` FR-05, FR-06, FR-09, NFR-01, NFR-03).

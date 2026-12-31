@@ -2974,21 +2974,34 @@ priv fn has_ov_boundary_str_at(ov_spans: [OvSpan], char_pos: u64) -> bool {
     false
 }
 
-/// Exact 1:1 GNU Emacs `xdisp.c:invisible_p` / `TEXT_PROP_MEANS_INVISIBLE`:
-/// returns `0` (visible), `1` (invisible, no ellipsis), or `2` (invisible with `"..."` ellipsis).
-priv fn invis_code_for_val(vm: runtime.gc.Vm, propval: u64, spec: u64) -> u8 {
-    if propval == runtime.value.V_NIL || spec == runtime.value.V_NIL { return 0u8 }
-    if spec == runtime.value.V_T { return 1u8 }
-    if !runtime.value.is_cons(spec) { return 0u8 }
+/// Matches `propval` against `buffer-invisibility-spec`:
+/// returns `(code, ellipsis_str)` where `code` is `0` (visible), `1` (invisible, no ellipsis),
+/// or `2` (invisible with ellipsis), and `ellipsis_str` is the custom string from `(ATOM . STRING)`
+/// when present (otherwise `V_NIL`, letting `display-table` slot 4 or `"..."` apply).
+priv fn invis_match_for_val(vm: runtime.gc.Vm, propval: u64, spec: u64) -> (u8, u64) {
+    if propval == runtime.value.V_NIL || spec == runtime.value.V_NIL {
+        return (0u8, runtime.value.V_NIL)
+    }
+    if spec == runtime.value.V_T {
+        return (1u8, runtime.value.V_NIL)
+    }
+    if !runtime.value.is_cons(spec) {
+        return (0u8, runtime.value.V_NIL)
+    }
 
     let tail = spec
     let guard: u32 = 0
     while runtime.value.is_cons(tail) && guard < 512 {
         let tem = vm.car_fast(tail)
         if propval == tem {
-            return 1u8
+            return (1u8, runtime.value.V_NIL)
         } else if runtime.value.is_cons(tem) && propval == vm.car_fast(tem) {
-            return if vm.cdr_fast(tem) != runtime.value.V_NIL { 2u8 } else { 1u8 }
+            let cdr_v = vm.cdr_fast(tem)
+            if cdr_v == runtime.value.V_NIL {
+                return (1u8, runtime.value.V_NIL)
+            }
+            let ell_v = if runtime.value.is_str(cdr_v) { cdr_v } else { runtime.value.V_NIL }
+            return (2u8, ell_v)
         }
         tail = vm.cdr_fast(tail)
         guard += 1
@@ -3004,9 +3017,14 @@ priv fn invis_code_for_val(vm: runtime.gc.Vm, propval: u64, spec: u64) -> u8 {
             while runtime.value.is_cons(st) && sg < 512 {
                 let tem = vm.car_fast(st)
                 if pelt == tem {
-                    return 1u8
+                    return (1u8, runtime.value.V_NIL)
                 } else if runtime.value.is_cons(tem) && pelt == vm.car_fast(tem) {
-                    return if vm.cdr_fast(tem) != runtime.value.V_NIL { 2u8 } else { 1u8 }
+                    let cdr_v = vm.cdr_fast(tem)
+                    if cdr_v == runtime.value.V_NIL {
+                        return (1u8, runtime.value.V_NIL)
+                    }
+                    let ell_v = if runtime.value.is_str(cdr_v) { cdr_v } else { runtime.value.V_NIL }
+                    return (2u8, ell_v)
                 }
                 st = vm.cdr_fast(st)
                 sg += 1
@@ -3015,7 +3033,125 @@ priv fn invis_code_for_val(vm: runtime.gc.Vm, propval: u64, spec: u64) -> u8 {
             pg += 1
         }
     }
-    0u8
+    (0u8, runtime.value.V_NIL)
+}
+
+/// Extracts slot 4 (`selective-display`) from `buffer-display-table` (falling back to
+/// `standard-display-table`) when it is a `Vector` of glyph codes. Returns `V_NIL` otherwise.
+priv fn display_table_invis_vec(vm: runtime.gc.Vm, bid: u32, cur_b: u32) -> u64 {
+    let dt = buf_or_global_var(vm, "buffer-display-table", bid, cur_b)
+    if dt == runtime.value.V_NIL {
+        dt = buf_or_global_var(vm, "standard-display-table", bid, cur_b)
+    }
+    if !runtime.value.is_veclike(dt) { return runtime.value.V_NIL }
+    let dvi = runtime.value.as_idx(dt)
+    if dvi >= vm.veclikes.len() { return runtime.value.V_NIL }
+    let cid_opt: Option<u32> = match vm.veclikes[dvi] {
+        .CharTable(cid) => .Some(cid),
+        _ => .None,
+    }
+    let .Some(cid) = cid_opt else { return runtime.value.V_NIL }
+    let ci = cid.to_u64()
+    if ci >= vm.char_tables.len() { return runtime.value.V_NIL }
+    if vm.char_tables[ci].extras.len() <= 4 { return runtime.value.V_NIL }
+    let slot4 = vm.char_tables[ci].extras[4]
+    if !runtime.value.is_veclike(slot4) { return runtime.value.V_NIL }
+    let svi = runtime.value.as_idx(slot4)
+    if svi >= vm.veclikes.len() { return runtime.value.V_NIL }
+    if runtime.pool.veclike_kind(vm.veclikes[svi]) == .Vector {
+        slot4
+    } else {
+        runtime.value.V_NIL
+    }
+}
+
+/// Emits ellipsis glyphs for a hidden span:
+/// 1. `buffer-display-table` / `standard-display-table` slot 4 (`selective-display` vector),
+/// 2. custom string from `(SYMBOL . STRING)` in `buffer-invisibility-spec`,
+/// 3. default `"..."`.
+priv fn emit_ellipsis_glyphs(
+    vm: runtime.gc.Vm,
+    syms: XdispSyms,
+    geom: SpaceGeom,
+    mut eng: DisplayEngine,
+    left: u16,
+    top: u16,
+    w: u16,
+    text_rows: u16,
+    tab_w: u16,
+    truncate_lines: bool,
+    use_truecolor: bool,
+    cur_style: FaceStyle,
+    def_style: FaceStyle,
+    mut cache: Vec<(u64, FaceStyle)>,
+    dt_invis_vec: u64,
+    invis_ellipsis_str: u64,
+    mut row: u16,
+    mut col: u16,
+    mut skipping: bool,
+) {
+    if row >= text_rows || skipping { return }
+    if dt_invis_vec != runtime.value.V_NIL && runtime.value.is_veclike(dt_invis_vec) {
+        let vi = runtime.value.as_idx(dt_invis_vec)
+        if vi < vm.veclikes.len() && runtime.pool.veclike_kind(vm.veclikes[vi]) == .Vector {
+            let elems = vm.vl_slice(vi)
+            let cols_u = eng.desired.cols.to_u64()
+            let left_u = left.to_u64()
+            let def_blank = GlyphCell { ch: 32u32, fg: def_style.fg, bg: def_style.bg, attrs: def_style.attrs, width: 1 }
+            for i in 0..elems.len() {
+                if row >= text_rows || skipping { return }
+                let g = elems[i]
+                let cp: u32 = if runtime.value.is_fix(g) {
+                    (runtime.value.as_fix(g) & 4194303i64).to_u32()
+                } else if runtime.value.is_cons(g) && runtime.value.is_fix(vm.car_fast(g)) {
+                    (runtime.value.as_fix(vm.car_fast(g)) & 4194303i64).to_u32()
+                } else {
+                    0u32
+                }
+                if cp != 0u32 {
+                    let gw = char_display_width(cp)
+                    if gw == 2 {
+                        if w == 1 {
+                            emit_styled_narrow(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, 63u32, cur_style, def_style)
+                        } else {
+                            if col + 2 > w {
+                                if truncate_lines {
+                                    put_trunc_marker_styled(mut eng.desired, left, top, w, row, col, def_style)
+                                    skipping = true
+                                    return
+                                }
+                                let row_base = (top.to_u64() + row.to_u64()) * cols_u + left_u
+                                clear_row_tail_styled(mut eng.desired, row_base, col, w, def_blank)
+                                row += 1
+                                col = 0
+                                if row >= text_rows { return }
+                            }
+                            eng.desired.set_cell(left + col, top + row, GlyphCell {
+                                ch: cp, fg: cur_style.fg, bg: cur_style.bg, attrs: cur_style.attrs, width: 2,
+                            })
+                            eng.desired.set_cell(left + col + 1, top + row, GlyphCell.continuation(cur_style.fg, cur_style.bg, cur_style.attrs))
+                            col += 2
+                        }
+                    } else if gw > 0 {
+                        emit_styled_narrow(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, cp, cur_style, def_style)
+                    }
+                }
+            }
+            return
+        }
+    }
+    if runtime.value.is_str(invis_ellipsis_str) {
+        let dummy_cur = CursorTrack { x: 0, y: 0, found: true }
+        emit_lisp_string(
+            vm, syms, geom, mut eng, left, top, w, text_rows, tab_w, truncate_lines,
+            use_truecolor, cur_style, def_style, mut cache, invis_ellipsis_str, false, 0u16,
+            false, mut dummy_cur, mut row, mut col, mut skipping, 0,
+        )
+        return
+    }
+    emit_styled_narrow(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, 46u32, cur_style, def_style)
+    emit_styled_narrow(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, 46u32, cur_style, def_style)
+    emit_styled_narrow(mut eng.desired, left, top, w, text_rows, truncate_lines, mut row, mut col, mut skipping, 46u32, cur_style, def_style)
 }
 
 /// Looks up `line-prefix` or `wrap-prefix` at `char_pos` (overlay -> interval text-property -> buffer/global fallback).
@@ -3419,18 +3555,16 @@ priv fn emit_overlay_boundary_strings(
     }
 
     // 3. Zero-width overlays `[char_pos, char_pos)` with `after-string`:
-    //    Cursor defaults to BEFORE `after-string` unless `after-string` sets a `cursor` property!
+    //    1:1 GNU Emacs `xdisp.c:set_cursor_from_row`: unless `after-string` carries an explicit
+    //    `cursor` text property, cursor sits AFTER the `after-string` (on the following buffer
+    //    char or at EOB after the string, matching XD-09 and KM-03).
     if row >= text_rows || skipping || syms.s_after_str == runtime.value.V_UNBOUND { return }
-    let zw_pre_col = col
-    let zw_pre_row = row
-    let had_zw_after = false
     for i in 0..ov_spans.len() {
         if row >= text_rows || skipping { break }
         let ov = ov_spans[i]
         if (ov.flags & OVF_AFTER) != 0 && ov.start == char_pos && ov.end == char_pos {
             let astr = editor.intervals.plist_get(vm, ov.props, syms.s_after_str)
             if runtime.value.is_str(astr) {
-                had_zw_after = true
                 emit_lisp_string(
                     vm, syms, geom, mut eng, left, top, w, text_rows, tab_w, truncate_lines,
                     use_truecolor, def_style, def_style, mut cache, astr, true, 0u16,
@@ -3438,12 +3572,6 @@ priv fn emit_overlay_boundary_strings(
                 )
             }
         }
-    }
-    if at_pt && had_zw_after && !cur_track.found {
-        cur_track.found = true
-        let cx_rel: u16 = if zw_pre_col < w { zw_pre_col } else if w > 0 { w - 1 } else { 0 }
-        cur_track.x = left + cx_rel
-        cur_track.y = top + zw_pre_row
     }
 }
 
@@ -4058,18 +4186,33 @@ pub fn layout_window_xdisp(
                     eng.ln_cache = move ln_cache
                     dln_start_line = dln_res.0
                     dln_pt_line = dln_res.1
-                    let total_lines = dln_res.2
+                    // 1:1 GNU Emacs `xdisp.c:25656-25687`: gutter width is sized from the largest
+                    // displayed line number in the viewport, not the entire buffer line count.
+                    let _ = dln_res.2
+                    let cur_abs = buf_or_global_var(vm, "display-line-numbers-current-absolute", req.bid, req.cur_b) != runtime.value.V_NIL
+                    let vis_rows_off: u64 = if text_rows > 0u16 { (text_rows - 1u16).to_u64() } else { 0u64 }
+                    let max_lnum: u64 = if dln_mode == 2u8 && !cur_abs {
+                        if text_rows > 1u16 { (text_rows - 1u16).to_u64() } else { 1u64 }
+                    } else {
+                        let end_ln = dln_start_line + vis_rows_off
+                        if dln_mode == 2u8 && dln_pt_line > end_ln { dln_pt_line } else { end_ln }
+                    }
+                    let safe_max_ln = if max_lnum < 1u64 { 1u64 } else { max_lnum }
                     let digits: u16 = 1u16
-                    let tmp_n = total_lines
+                    let tmp_n = safe_max_ln
                     while tmp_n >= 10 {
                         tmp_n = tmp_n / 10
                         digits += 1
                     }
-                    let min_w: u16 = 2u16
+                    let min_w: u16 = 1u16
                     let dw_v = buf_or_global_var(vm, "display-line-numbers-width", req.bid, req.cur_b)
                     if runtime.value.is_fix(dw_v) {
                         let dwn = runtime.value.as_fix(dw_v)
-                        if dwn >= 1 && dwn <= 12 { min_w = dwn.to_u16() }
+                        let lim_w: i64 = if text_w > 7u16 { (text_w - 7u16).to_i64() } else { 1i64 }
+                        if dwn >= 1 {
+                            let clipped = if dwn > lim_w { lim_w } else { dwn }
+                            min_w = clipped.to_u16()
+                        }
                     }
                     let eff_d = if digits > min_w { digits } else { min_w }
                     let want_gw = eff_d + 2u16
@@ -4205,6 +4348,11 @@ pub fn layout_window_xdisp(
         )
     }
     let invis_spec = buf_or_global_var(vm, "buffer-invisibility-spec", req.bid, req.cur_b)
+    let dt_invis_vec = if invis_spec != runtime.value.V_NIL {
+        display_table_invis_vec(vm, req.bid, req.cur_b)
+    } else {
+        runtime.value.V_NIL
+    }
 
     let cols_u = m_cols.to_u64()
     let tleft_u = text_left.to_u64()
@@ -4226,6 +4374,7 @@ pub fn layout_window_xdisp(
     let cur_disp = runtime.value.V_NIL
     let cur_disp_end: u64 = 0
     let cur_invis_code: u8 = 0u8
+    let cur_invis_ell = runtime.value.V_NIL
 
     while pos < n && row < text_rows {
         if skipping {
@@ -4264,6 +4413,7 @@ pub fn layout_window_xdisp(
             in_invis_ellipsis = false
             cur_disp = runtime.value.V_NIL
             cur_invis_code = 0u8
+            cur_invis_ell = runtime.value.V_NIL
             run_end_char = 0
             continue
         }
@@ -4299,7 +4449,9 @@ pub fn layout_window_xdisp(
             let st = FaceStyle.empty()
             cur_disp = runtime.value.V_NIL
             cur_disp_end = run_end_char
+            let cur_disp_from_ov = false
             let inv_val = runtime.value.V_NIL
+            let inv_from_ov = false
 
             for oi in 0..ov_spans.len() {
                 let ov = ov_spans[oi]
@@ -4324,10 +4476,15 @@ pub fn layout_window_xdisp(
                         if rep != runtime.value.V_NIL {
                             cur_disp = rep
                             cur_disp_end = ov.end
+                            cur_disp_from_ov = true
                         }
                     }
                     if inv_val == runtime.value.V_NIL && (ov.flags & OVF_INVIS) != 0 && syms.s_invisible != runtime.value.V_UNBOUND {
-                        inv_val = editor.intervals.plist_get(vm, ov.props, syms.s_invisible)
+                        let oiv = editor.intervals.plist_get(vm, ov.props, syms.s_invisible)
+                        if oiv != runtime.value.V_NIL {
+                            inv_val = oiv
+                            inv_from_ov = true
+                        }
                     }
                 }
             }
@@ -4365,10 +4522,20 @@ pub fn layout_window_xdisp(
                 }
             }
             cur_style = merge_face_style(st, def_style)
-            cur_invis_code = if invis_spec != runtime.value.V_NIL && inv_val != runtime.value.V_NIL {
-                invis_code_for_val(vm, inv_val, invis_spec)
+            let inv_match = if invis_spec != runtime.value.V_NIL && inv_val != runtime.value.V_NIL {
+                invis_match_for_val(vm, inv_val, invis_spec)
             } else {
-                0u8
+                (0u8, runtime.value.V_NIL)
+            }
+            cur_invis_code = inv_match.0
+            cur_invis_ell = inv_match.1
+            // 1:1 GNU Emacs `xdisp.c:1018-1019` (`handle_display_prop` precedes `handle_invisible_prop`):
+            // A replacing `display` on an overlay beats `invisible` (e.g. Doom `hideshow` `[2 lines]`),
+            // and a replacing `display` text property beats a text-property `invisible` (e.g. `org-modern`).
+            // An `invisible` overlay still hides underlying text-property `display` inside a fold.
+            if cur_disp != runtime.value.V_NIL && (cur_disp_from_ov || (!in_invis && !inv_from_ov)) {
+                cur_invis_code = 0u8
+                cur_invis_ell = runtime.value.V_NIL
             }
         }
 
@@ -4453,9 +4620,11 @@ pub fn layout_window_xdisp(
             }
             if cur_invis_code == 2u8 && !in_invis_ellipsis {
                 in_invis_ellipsis = true
-                emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 46u32, cur_style, def_style)
-                emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 46u32, cur_style, def_style)
-                emit_styled_narrow(mut eng.desired, text_left, text_top, text_w, text_rows, truncate_lines, mut row, mut col, mut skipping, 46u32, cur_style, def_style)
+                emit_ellipsis_glyphs(
+                    vm, syms, geom, mut eng, text_left, text_top, text_w, text_rows, tw, truncate_lines,
+                    use_truecolor, cur_style, def_style, mut cache, dt_invis_vec, cur_invis_ell,
+                    mut row, mut col, mut skipping,
+                )
             }
             let saw_nl = false
             let moved_invis = false
