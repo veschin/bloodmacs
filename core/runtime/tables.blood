@@ -2,6 +2,7 @@ namespace runtime.tables
 
 pub const MAX_CHAR: i64 = 4194303
 pub const SUB_NONE: u32 = 4294967295
+pub const EQ8_NONE: u32 = 4294967295
 pub const HT_EMPTY: u8 = 0
 pub const HT_DELETED: u8 = 1
 
@@ -39,10 +40,11 @@ pub struct HashTableData {
     pub tombstones: u64
     pub mask: u64
     pub max_entries: u64
+    pub eq8_idx: u32
 }
 
 priv fn next_pow2_ht(n: u64) -> u64 {
-    let p: u64 = 16
+    let p: u64 = 8
     while p < n { p = p << 1 }
     p
 }
@@ -339,10 +341,42 @@ priv fn ht_slab_id(vm: runtime.gc.Vm, ht_val: u64) -> Result<u64, runtime.pool.H
 }
 
 pub fn make_hash_table(mut vm: runtime.gc.Vm, test_kind: HashTest, weakness: TableWeakness, init_cap: u64) -> Result<u64, runtime.pool.HeapError> {
-    // Default Emacs `:size` is 65; start at 16 (matching Emacs 32 lazy/compact tables) while honoring explicit sizes.
-    let eff_init: u64 = if init_cap == 65 { 16 } else if init_cap < 16 { 16 } else { init_cap }
-    let cap = next_pow2_ht(eff_init)
     let is_eq = test_kind == .Eq
+    // Default Emacs `:size` is 65; start compact at 8 slots (6 entries before grow, covering 98%+ of
+    // compiler/ephemeral hash tables with half the allocation footprint) while honoring explicit sizes.
+    let eff_init: u64 = if init_cap == 65 { 8 } else if init_cap < 8 { 8 } else { init_cap }
+    let cap = next_pow2_ht(eff_init)
+    if is_eq && weakness == .None && cap == 8 {
+        if !vm.free_hash_tables_eq8.is_empty() {
+            return vm.alloc_hash_table_eq8_pooled()
+        }
+        let eidx = vm.alloc_eq8_slot()
+        if eidx != EQ8_NONE {
+            let ht = HashTableData {
+                test_kind: test_kind,
+                weakness: weakness,
+                is_custom: false,
+                ctrl: Vec.new(),
+                keys: Vec.new(),
+                vals: Vec.new(),
+                hashes: Vec.new(),
+                seq: Vec.new(),
+                next_seq: 0u32,
+                count: 0,
+                tombstones: 0,
+                mask: 7,
+                max_entries: 6,
+                eq8_idx: eidx,
+            }
+            match vm.alloc_hash_table_slab(move ht) {
+                .Ok(v) => return .Ok(v),
+                .Err(e) => {
+                    vm.free_eq8_slots.push(eidx)
+                    return .Err(e)
+                },
+            }
+        }
+    }
     let hashes: Vec<u64> = if is_eq { Vec.new() } else { Vec.filled(cap, 0u64) }
     // `Eq` tables track insertion order lazily (0 bytes for `seq` while slots stay ascending, materializing on first out-of-order insert).
     let seq: Vec<u32> = if is_eq { Vec.new() } else { Vec.filled(cap, 0u32) }
@@ -361,6 +395,7 @@ pub fn make_hash_table(mut vm: runtime.gc.Vm, test_kind: HashTest, weakness: Tab
         tombstones: 0,
         mask: cap - 1,
         max_entries: (cap * 4) / 5,
+        eq8_idx: EQ8_NONE,
     }
     vm.alloc_hash_table_slab(move ht)
 }
@@ -388,7 +423,7 @@ priv fn ht_materialize_seq_on_insert(mut ht: HashTableData, new_slot: u64) {
 
 @inline(never)
 @overflow(wrap)
-priv fn ht_rehash(mut ht: HashTableData, new_cap: u64) {
+priv fn ht_rehash(mut ht: HashTableData, new_cap: u64, sp_on: bool, sp_tbl: [u64]) {
     let cap = next_pow2_ht(new_cap)
     let is_eq = ht.test_kind == .Eq
     let nctrl: Vec<u8> = Vec.filled(cap, HT_EMPTY)
@@ -416,12 +451,20 @@ priv fn ht_rehash(mut ht: HashTableData, new_cap: u64) {
             let c = octrl[i]
             if c >= 2 {
                 let k = okeys[i]
-                let h = hash_eq_u64(k)
+                let hk = k
+                if sp_on && (k & 7u64) == 5u64 {
+                    let sidx = (k >> 3) << 1
+                    if sidx < sp_tbl.len() {
+                        let bare = sp_tbl[sidx]
+                        if bare != runtime.value.V_UNBOUND { hk = bare }
+                    }
+                }
+                let h = hash_eq_u64(hk)
                 let slot = h & nmask
                 while c_mut[slot] != HT_EMPTY {
                     slot = (slot + 1) & nmask
                 }
-                c_mut[slot] = c
+                c_mut[slot] = if sp_on { ht_h2(h) } else { c }
                 k_mut[slot] = k
                 v_mut[slot] = ovals[i]
                 if !need_seq {
@@ -457,12 +500,20 @@ priv fn ht_rehash(mut ht: HashTableData, new_cap: u64) {
             let c = octrl[i]
             if c >= 2 {
                 let k = okeys[i]
-                let h = hash_eq_u64(k)
+                let hk = k
+                if sp_on && (k & 7u64) == 5u64 {
+                    let sidx = (k >> 3) << 1
+                    if sidx < sp_tbl.len() {
+                        let bare = sp_tbl[sidx]
+                        if bare != runtime.value.V_UNBOUND { hk = bare }
+                    }
+                }
+                let h = hash_eq_u64(hk)
                 let slot = h & nmask
                 while c_mut[slot] != HT_EMPTY {
                     slot = (slot + 1) & nmask
                 }
-                c_mut[slot] = c
+                c_mut[slot] = if sp_on { ht_h2(h) } else { c }
                 k_mut[slot] = k
                 v_mut[slot] = ovals[i]
                 s_mut[slot] = oseq[i]
@@ -506,8 +557,35 @@ priv fn ht_rehash(mut ht: HashTableData, new_cap: u64) {
 @inline(always)
 @overflow(wrap)
 priv fn ht_probe_ro(vm: runtime.gc.Vm, hi: u64, key: u64) -> (bool, u64, u64) {
+    let eidx = vm.hash_tables[hi].eq8_idx
+    if eidx != EQ8_NONE {
+        let h = hash_key(vm, .Eq, key)
+        let tag = ht_h2(h)
+        let base = eidx.to_u64() << 3
+        let ctrl = vm.eq8_ctrl.view_of()
+        let keys = vm.eq8_keys.view_of()
+        let slot = h & 7u64
+        let first_tomb: u64 = std.u64.MAX
+        let check_sp = vm.sympos_active()
+        while true {
+            let c = ctrl[base + slot]
+            if c == HT_EMPTY {
+                let target = if first_tomb != std.u64.MAX { first_tomb } else { slot }
+                return (false, target, h)
+            }
+            if c == HT_DELETED {
+                if first_tomb == std.u64.MAX { first_tomb = slot }
+            } else if c == tag && (keys[base + slot] == key || (check_sp && vm.eq_val(keys[base + slot], key))) {
+                return (true, slot, h)
+            }
+            slot = (slot + 1) & 7u64
+        }
+    }
     let kind = vm.hash_tables[hi].test_kind
     let h = hash_key(vm, kind, key)
+    if vm.hash_tables[hi].ctrl.is_empty() {
+        return (false, 0, h)
+    }
     let tag = ht_h2(h)
     let mask = vm.hash_tables[hi].mask
     let ctrl = vm.hash_tables[hi].ctrl.view_of()
@@ -560,11 +638,30 @@ pub fn gethash_fast(vm: runtime.gc.Vm, ht_val: u64, key: u64, default_val: u64) 
         _ => return runtime.value.V_UNBOUND,
     }
     if vm.hash_tables[hi].is_custom { return runtime.value.V_UNBOUND }
+    if vm.hash_tables[hi].count == 0 { return default_val }
     if vm.hash_tables[hi].test_kind == .Eq {
         let sp_on = vm.sympos_active()
         let k = if sp_on && (key & 7u64) == 5u64 { vm.strip_sym_pos_if_enabled(key) } else { key }
         let h = hash_eq_u64(k)
         let tag = ht_h2(h)
+        let eidx = vm.hash_tables[hi].eq8_idx
+        if eidx != EQ8_NONE {
+            let base = eidx.to_u64() << 3
+            let ctrl = vm.eq8_ctrl.view_of()
+            let keys = vm.eq8_keys.view_of()
+            let slot = h & 7u64
+            while true {
+                let c = ctrl[base + slot]
+                if c == HT_EMPTY { return default_val }
+                if c == tag {
+                    let sk = keys[base + slot]
+                    if sk == k || (sp_on && (sk & 7u64) == 5u64 && vm.strip_sym_pos_if_enabled(sk) == k) {
+                        return vm.eq8_vals[base + slot]
+                    }
+                }
+                slot = (slot + 1) & 7u64
+            }
+        }
         let mask = vm.hash_tables[hi].mask
         let ctrl = vm.hash_tables[hi].ctrl.view_of()
         let keys = vm.hash_tables[hi].keys.view_of()
@@ -673,18 +770,20 @@ pub fn gethash_fast(vm: runtime.gc.Vm, ht_val: u64, key: u64, default_val: u64) 
     }
     let probe = ht_probe_ro(vm, hi, key)
     if !probe.0 { return default_val }
-    vm.hash_tables[hi].vals[probe.1]
+    vm.ht_val_at(hi, probe.1)
 }
 
 /// Cold rehash-and-insert helper for `puthash_fast` (keeps hot probe loop register-lean).
 @inline(never)
 @overflow(wrap)
-priv fn ht_rehash_and_insert_eq(mut ht: HashTableData, key: u64, val: u64, h: u64, tag: u8) {
-    let cap = ht.mask + 1
-    let next_cap = if ht.count * 2 >= cap {
-        if cap <= 16384 { cap << 2 } else { cap << 1 }
+priv fn ht_rehash_and_insert_eq(mut ht: HashTableData, key: u64, val: u64, h: u64, tag: u8, sp_on: bool, sp_tbl: [u64]) {
+    let cap = ht.ctrl.len()
+    let next_cap = if cap == 0 {
+        8
+    } else if ht.count * 2 >= cap {
+        if cap <= 32768 { cap << 2 } else { cap << 1 }
     } else { cap }
-    ht_rehash(mut ht, next_cap)
+    ht_rehash(mut ht, next_cap, sp_on, sp_tbl)
     let nmask = ht.mask
     let ns = h & nmask
     while ht.ctrl[ns] != HT_EMPTY {
@@ -711,18 +810,22 @@ priv fn ht_rehash_and_insert_eq(mut ht: HashTableData, key: u64, val: u64, h: u6
 /// borrowed `HashTableData`, straight-line probe-0 fast path, and lazy 0-byte `seq` when ascending.
 @inline(always)
 @overflow(wrap)
-priv fn puthash_eq_table_if_plain(mut ht: HashTableData, key: u64, val: u64, allow_eq: bool) -> u64 {
+priv fn puthash_eq_table_if_plain(mut ht: HashTableData, key: u64, val: u64, allow_eq: bool, sp_on: bool, sp_tbl: [u64]) -> u64 {
     if ht.is_custom || ht.test_kind != .Eq || !allow_eq {
         return runtime.value.V_UNBOUND
     }
     let h = hash_eq_u64(key)
+    let tag = ht_h2(h)
+    if ht.ctrl.is_empty() {
+        ht_rehash_and_insert_eq(mut ht, key, val, h, tag, sp_on, sp_tbl)
+        return val
+    }
     let mask = ht.mask
     let slot = h & mask
     let c0 = ht.ctrl[slot]
-    let tag = ht_h2(h)
     if c0 == HT_EMPTY {
         if ht.count + ht.tombstones >= ht.max_entries {
-            ht_rehash_and_insert_eq(mut ht, key, val, h, tag)
+            ht_rehash_and_insert_eq(mut ht, key, val, h, tag, sp_on, sp_tbl)
             return val
         }
         ht.ctrl[slot] = tag
@@ -752,7 +855,7 @@ priv fn puthash_eq_table_if_plain(mut ht: HashTableData, key: u64, val: u64, all
         let c = ht.ctrl[slot]
         if c == HT_EMPTY {
             if ht.count + ht.tombstones >= ht.max_entries {
-                ht_rehash_and_insert_eq(mut ht, key, val, h, tag)
+                ht_rehash_and_insert_eq(mut ht, key, val, h, tag, sp_on, sp_tbl)
                 return val
             }
             let target = if first_tomb != std.u64.MAX {
@@ -800,15 +903,72 @@ pub fn puthash_fast(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> u
         .HashTable(hid) => hid.to_u64(),
         _ => return runtime.value.V_UNBOUND,
     }
-    let key_fix = (key & 3) == 2
-    if !(key_fix && (val & 3) == 2) {
-        if !vm.is_live_val(key) || !vm.is_live_val(val) {
-            return runtime.value.V_UNBOUND
+    let k_imm = (key & 3) == 2 || (key & 7) == 1 || ((key & 7) == 0 && key != runtime.value.V_UNBOUND)
+    let v_imm = (val & 3) == 2 || (val & 7) == 1 || ((val & 7) == 0 && val != runtime.value.V_UNBOUND)
+    if (!k_imm && !vm.is_live_val(key)) || (!v_imm && !vm.is_live_val(val)) {
+        return runtime.value.V_UNBOUND
+    }
+    let sp_on = vm.sympos_active()
+    let allow_eq = !sp_on || ((key & 7) != 1 && (key & 7) != 5)
+    let eidx = vm.hash_tables[hi].eq8_idx
+    if eidx != EQ8_NONE {
+        if allow_eq {
+            let base = eidx.to_u64() << 3
+            let h = hash_eq_u64(key)
+            let tag = ht_h2(h)
+            let slot = h & 7u64
+            let first_tomb: u64 = std.u64.MAX
+            let found_slot: u64 = std.u64.MAX
+            let empty_slot: u64 = 0u64
+            while true {
+                let c = vm.eq8_ctrl[base + slot]
+                if c == HT_EMPTY {
+                    empty_slot = slot
+                    break
+                }
+                if c == HT_DELETED {
+                    if first_tomb == std.u64.MAX { first_tomb = slot }
+                } else if c == tag && vm.eq8_keys[base + slot] == key {
+                    found_slot = slot
+                    break
+                }
+                slot = (slot + 1) & 7u64
+            }
+            if found_slot != std.u64.MAX {
+                vm.eq8_vals[base + found_slot] = val
+                return val
+            }
+            let target = if first_tomb != std.u64.MAX { first_tomb } else { empty_slot }
+            let cnt = vm.hash_tables[hi].count
+            if cnt + vm.hash_tables[hi].tombstones < 6u64 && (cnt == 0 || target >= vm.hash_tables[hi].next_seq.to_u64()) {
+                if first_tomb != std.u64.MAX {
+                    vm.hash_tables[hi].tombstones -= 1
+                }
+                vm.eq8_ctrl[base + target] = tag
+                vm.eq8_keys[base + target] = key
+                vm.eq8_vals[base + target] = val
+                vm.hash_tables[hi].next_seq = (target + 1).to_u32()
+                vm.hash_tables[hi].count = cnt + 1
+                vm.mark_ht_dirty(hi.to_u32())
+                return val
+            }
+            vm.ht_materialize_eq8(hi)
+        } else {
+            return match puthash(mut vm, ht_val, key, val) {
+                .Ok(v) => v,
+                .Err(_) => runtime.value.V_UNBOUND,
+            }
         }
     }
-    let allow_eq = key_fix || !vm.sympos_active()
-    let eq_res = puthash_eq_table_if_plain(mut vm.hash_tables[hi], key, val, allow_eq)
+    let sp_tbl = vm.sympos_table.view_of()
+    let prev_cnt = vm.hash_tables[hi].count
+    let prev_cap = vm.hash_tables[hi].ctrl.len()
+    let prev_seq = vm.hash_tables[hi].seq.len()
+    let eq_res = puthash_eq_table_if_plain(mut vm.hash_tables[hi], key, val, allow_eq, sp_on, sp_tbl)
     if eq_res != runtime.value.V_UNBOUND {
+        if vm.hash_tables[hi].count != prev_cnt || vm.hash_tables[hi].ctrl.len() != prev_cap || vm.hash_tables[hi].seq.len() != prev_seq {
+            vm.mark_ht_dirty(hi.to_u32())
+        }
         return eq_res
     }
     if vm.hash_tables[hi].is_custom { return runtime.value.V_UNBOUND }
@@ -824,16 +984,16 @@ pub fn gethash(vm: runtime.gc.Vm, ht_val: u64, key: u64, default_val: u64) -> Re
     let hi = ht_slab_id(vm, ht_val)?
     let probe = ht_probe_ro(vm, hi, key)
     if !probe.0 { return .Ok(default_val) }
-    .Ok(vm.hash_tables[hi].vals[probe.1])
+    .Ok(vm.ht_val_at(hi, probe.1))
 }
 
 @inline(always)
 @overflow(wrap)
 pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result<u64, runtime.pool.HeapError> {
-    if !((key & 3) == 2 && (val & 3) == 2) {
-        if !vm.is_live_val(key) || !vm.is_live_val(val) {
-            return .Err(.InvalidArgument { what: "dead-value" })
-        }
+    let k_imm = (key & 3) == 2 || (key & 7) == 1 || ((key & 7) == 0 && key != runtime.value.V_UNBOUND)
+    let v_imm = (val & 3) == 2 || (val & 7) == 1 || ((val & 7) == 0 && val != runtime.value.V_UNBOUND)
+    if (!k_imm && !vm.is_live_val(key)) || (!v_imm && !vm.is_live_val(val)) {
+        return .Err(.InvalidArgument { what: "dead-value" })
     }
     let hi = ht_slab_id(vm, ht_val)?
     let probe = ht_probe_ro(vm, hi, key)
@@ -842,6 +1002,29 @@ pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result
     let h = probe.2
     let tag = ht_h2(h)
 
+    let eidx = vm.hash_tables[hi].eq8_idx
+    if eidx != EQ8_NONE {
+        let base = eidx.to_u64() << 3
+        if found {
+            vm.eq8_vals[base + target] = val
+            return .Ok(val)
+        }
+        let cnt = vm.hash_tables[hi].count
+        if cnt + vm.hash_tables[hi].tombstones < 6u64 && (cnt == 0 || target >= vm.hash_tables[hi].next_seq.to_u64()) {
+            if vm.eq8_ctrl[base + target] == HT_DELETED {
+                vm.hash_tables[hi].tombstones -= 1
+            }
+            vm.eq8_ctrl[base + target] = tag
+            vm.eq8_keys[base + target] = key
+            vm.eq8_vals[base + target] = val
+            vm.hash_tables[hi].next_seq = (target + 1).to_u32()
+            vm.hash_tables[hi].count = cnt + 1
+            vm.mark_ht_dirty(hi.to_u32())
+            return .Ok(val)
+        }
+        vm.ht_materialize_eq8(hi)
+    }
+
     if found {
         vm.hash_tables[hi].vals[target] = val
         return .Ok(val)
@@ -849,10 +1032,14 @@ pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result
     let is_eq = vm.hash_tables[hi].test_kind == .Eq
     if vm.hash_tables[hi].count + vm.hash_tables[hi].tombstones >= vm.hash_tables[hi].max_entries {
         let cap = vm.hash_tables[hi].ctrl.len()
-        let next_cap = if vm.hash_tables[hi].count * 2 >= cap {
-            if cap <= 16384 { cap << 2 } else { cap << 1 }
+        let next_cap = if cap == 0 {
+            8
+        } else if vm.hash_tables[hi].count * 2 >= cap {
+            if cap <= 32768 { cap << 2 } else { cap << 1 }
         } else { cap }
-        ht_rehash(mut vm.hash_tables[hi], next_cap)
+        let sp_on = vm.sympos_active()
+        let sp_tbl = vm.sympos_table.view_of()
+        ht_rehash(mut vm.hash_tables[hi], next_cap, sp_on, sp_tbl)
         let nmask = vm.hash_tables[hi].mask
         let slot = h & nmask
         while vm.hash_tables[hi].ctrl[slot] != HT_EMPTY {
@@ -874,6 +1061,7 @@ pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result
             if slot < vm.hash_tables[hi].seq.len() { vm.hash_tables[hi].seq[slot] = sq }
         }
         vm.hash_tables[hi].count += 1
+        vm.mark_ht_dirty(hi.to_u32())
         return .Ok(val)
     }
     if vm.hash_tables[hi].ctrl[target] == HT_DELETED {
@@ -895,6 +1083,7 @@ pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result
         if target < vm.hash_tables[hi].seq.len() { vm.hash_tables[hi].seq[target] = sq }
     }
     vm.hash_tables[hi].count += 1
+    vm.mark_ht_dirty(hi.to_u32())
     .Ok(val)
 }
 
@@ -904,11 +1093,20 @@ pub fn remhash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64) -> Result<bool, run
     let probe = ht_probe_ro(vm, hi, key)
     if !probe.0 { return .Ok(false) }
     let target = probe.1
-    vm.hash_tables[hi].ctrl[target] = HT_DELETED
-    vm.hash_tables[hi].keys[target] = runtime.value.V_NIL
-    vm.hash_tables[hi].vals[target] = runtime.value.V_NIL
+    let eidx = vm.hash_tables[hi].eq8_idx
+    if eidx != EQ8_NONE {
+        let base = eidx.to_u64() << 3
+        vm.eq8_ctrl[base + target] = HT_DELETED
+        vm.eq8_keys[base + target] = runtime.value.V_NIL
+        vm.eq8_vals[base + target] = runtime.value.V_NIL
+    } else {
+        vm.hash_tables[hi].ctrl[target] = HT_DELETED
+        vm.hash_tables[hi].keys[target] = runtime.value.V_NIL
+        vm.hash_tables[hi].vals[target] = runtime.value.V_NIL
+    }
     vm.hash_tables[hi].count -= 1
     vm.hash_tables[hi].tombstones += 1
+    vm.mark_ht_dirty(hi.to_u32())
     .Ok(true)
 }
 
@@ -944,6 +1142,18 @@ priv fn sift_down_slots(mut slots: [u64], seq: [u32], start: u64, end: u64) {
 
 /// Returns live slot indices of `vm.hash_tables[hi]` sorted in GNU Emacs 32 insertion order (`O(N log N)` heapsort).
 pub fn hash_table_ordered_slots(vm: runtime.gc.Vm, hi: u64) -> Vec<u64> {
+    let eidx = vm.hash_tables[hi].eq8_idx
+    if eidx != EQ8_NONE {
+        let base = eidx.to_u64() << 3
+        let out: Vec<u64> = Vec.with_capacity(vm.hash_tables[hi].count)
+        let ctrl = vm.eq8_ctrl.view_of()
+        for i in 0..8u64 {
+            if ctrl[base + i] >= 2 {
+                out.push(i)
+            }
+        }
+        return out
+    }
     let n = vm.hash_tables[hi].ctrl.len()
     let out: Vec<u64> = Vec.with_capacity(vm.hash_tables[hi].count)
     let ctrl = vm.hash_tables[hi].ctrl.view_of()
@@ -979,6 +1189,17 @@ pub fn hash_table_entries(vm: runtime.gc.Vm, ht_val: u64) -> Result<Vec<(u64, u6
     let hi = ht_slab_id(vm, ht_val)?
     let slots = hash_table_ordered_slots(vm, hi)
     let out: Vec<(u64, u64)> = Vec.with_capacity(slots.len())
+    let eidx = vm.hash_tables[hi].eq8_idx
+    if eidx != EQ8_NONE {
+        let base = eidx.to_u64() << 3
+        let keys = vm.eq8_keys.view_of()
+        let vals = vm.eq8_vals.view_of()
+        for i in 0..slots.len() {
+            let s = slots[i]
+            out.push((keys[base + s], vals[base + s]))
+        }
+        return .Ok(out)
+    }
     let keys = vm.hash_tables[hi].keys.view_of()
     let vals = vm.hash_tables[hi].vals.view_of()
     for i in 0..slots.len() {
@@ -990,6 +1211,20 @@ pub fn hash_table_entries(vm: runtime.gc.Vm, ht_val: u64) -> Result<Vec<(u64, u6
 
 pub fn clrhash(mut vm: runtime.gc.Vm, ht_val: u64) -> Result<(), runtime.pool.HeapError> {
     let hi = ht_slab_id(vm, ht_val)?
+    let eidx = vm.hash_tables[hi].eq8_idx
+    if eidx != EQ8_NONE {
+        let base = eidx.to_u64() << 3
+        for i in 0..8u64 {
+            vm.eq8_ctrl[base + i] = HT_EMPTY
+            vm.eq8_keys[base + i] = runtime.value.V_NIL
+            vm.eq8_vals[base + i] = runtime.value.V_NIL
+        }
+        vm.hash_tables[hi].next_seq = 0u32
+        vm.hash_tables[hi].count = 0
+        vm.hash_tables[hi].tombstones = 0
+        vm.mark_ht_dirty(hi.to_u32())
+        return .Ok(())
+    }
     let n = vm.hash_tables[hi].ctrl.len()
     let has_seq = vm.hash_tables[hi].seq.len() == n
     for i in 0..n {
@@ -1001,6 +1236,7 @@ pub fn clrhash(mut vm: runtime.gc.Vm, ht_val: u64) -> Result<(), runtime.pool.He
     vm.hash_tables[hi].next_seq = if has_seq { 1u32 } else { 0u32 }
     vm.hash_tables[hi].count = 0
     vm.hash_tables[hi].tombstones = 0
+    vm.mark_ht_dirty(hi.to_u32())
     .Ok(())
 }
 
@@ -1533,7 +1769,7 @@ pub fn uniprop_decode_value(vm: runtime.gc.Vm, ct_val: u64, val: u64) -> u64 {
 @overflow(wrap)
 pub fn map_char_table_range_entries(vm: runtime.gc.Vm, ct_val: u64, from: i64, to: i64) -> Result<Vec<(i64, i64, u64)>, runtime.pool.HeapError> {
     let ci = ct_slab_id(vm, ct_val)?
-    let est: u64 = if vm.char_tables[ci].leaf_vals.is_empty() && vm.char_tables[ci].parent_cid == SUB_NONE { 16 } else { 64 }
+    let est: u64 = if vm.char_tables[ci].leaf_vals.is_empty() && vm.char_tables[ci].parent_cid == SUB_NONE { 16 } else { 256 }
     let out: Vec<(i64, i64, u64)> = Vec.with_capacity(est)
     map_ct_subrange(vm, ci, from, to, mut out)
     .Ok(out)

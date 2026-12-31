@@ -158,6 +158,7 @@ pub struct BufferTable {
     pub markers: editor.marker.MarkerPool
     pub default_locals: Vec<LocalBinding>
     pub default_locals_idx: Map<u32, u32>
+    pub default_locals_fast: Vec<u32>
     pub indirect_count: u32
     pub auto_local_syms: Vec<u32>
     pub auto_local_def_idx: Vec<u32>
@@ -169,6 +170,10 @@ pub struct BufferTable {
     pub spare_gap_buf: Vec<u8>
     /// Stack of live `save-excursion` points (zero MarkerPool alloc/free on the common path).
     pub excursion_stack: Vec<LazyExcursion>
+    /// Single-slot cached full-buffer byte snapshot for O(1) `read`/`read-positioning-symbols` streams.
+    pub reader_snap_buf: Vec<u8>
+    pub reader_snap_ti: u32
+    pub reader_snap_tick: i64
 }
 
 /// Creates a `BufferTable` initialized with the default `"*scratch*"` buffer (matching GNU Emacs).
@@ -181,6 +186,7 @@ pub fn BufferTable.new() -> BufferTable {
         markers: editor.marker.MarkerPool.new(),
         default_locals: Vec.new(),
         default_locals_idx: Map.new(),
+        default_locals_fast: Vec.new(),
         indirect_count: 0,
         auto_local_syms: Vec.new(),
         auto_local_def_idx: Vec.new(),
@@ -189,6 +195,9 @@ pub fn BufferTable.new() -> BufferTable {
         labeled_stamp: 0,
         spare_gap_buf: Vec.new(),
         excursion_stack: Vec.new(),
+        reader_snap_buf: Vec.new(),
+        reader_snap_ti: BUF_NONE,
+        reader_snap_tick: 0,
     }
     let id = t.get_buffer_create("*scratch*")
     t.current_buf = id
@@ -205,6 +214,7 @@ pub fn BufferTable.empty() -> BufferTable {
         markers: editor.marker.MarkerPool.new(),
         default_locals: Vec.new(),
         default_locals_idx: Map.new(),
+        default_locals_fast: Vec.new(),
         indirect_count: 0,
         auto_local_syms: Vec.new(),
         auto_local_def_idx: Vec.new(),
@@ -213,6 +223,9 @@ pub fn BufferTable.empty() -> BufferTable {
         labeled_stamp: 0,
         spare_gap_buf: Vec.new(),
         excursion_stack: Vec.new(),
+        reader_snap_buf: Vec.new(),
+        reader_snap_ti: BUF_NONE,
+        reader_snap_tick: 0,
     }
 }
 
@@ -1118,9 +1131,160 @@ pub fn BufferTable.buffer_substring(table: BufferTable, start_char: u64, end_cha
 
 /// Convenience wrapper returning an owned `Vec<u8>` of the substring in `[start_char, end_char)`.
 pub fn BufferTable.buffer_substring_vec(table: BufferTable, start_char: u64, end_char: u64) -> Result<Vec<u8>, BufferError> {
-    let out = std.bytes.Bytes.new()
-    table.buffer_substring(start_char, end_char, mut out)?
+    if !has_live_current(table) {
+        return .Err(.NoBuffer)
+    }
+    let ci = table.current_buf.to_u64()
+    let ti = table.text_buf_id(table.current_buf).to_u64()
+    let a = if start_char <= end_char { start_char } else { end_char }
+    let b = if start_char <= end_char { end_char } else { start_char }
+    let begv = table.bufs[ci].begv_char
+    let zv = table.bufs[ci].zv_char
+    if a < begv || a > zv {
+        return .Err(.ArgsOutOfRange { pos: a, min: begv, max: zv })
+    }
+    if b < begv || b > zv {
+        return .Err(.ArgsOutOfRange { pos: b, min: begv, max: zv })
+    }
+    if a == b {
+        return .Ok(Vec.new())
+    }
+    let b_from = if a == begv {
+        table.bufs[ci].begv_byte
+    } else if a == table.bufs[ci].pt_char {
+        table.bufs[ci].pt_byte
+    } else {
+        table.bufs[ti].gap.charpos_to_bytepos(a)
+    }
+    let b_to = if b == zv {
+        table.bufs[ci].zv_byte
+    } else if b == table.bufs[ci].pt_char {
+        table.bufs[ci].pt_byte
+    } else {
+        table.bufs[ti].gap.charpos_to_bytepos(b)
+    }
+    let out = std.bytes.Bytes.with_capacity(if b_to > b_from { b_to - b_from } else { 0 })
+    table.bufs[ti].gap.copy_range(b_from, b_to, mut out)
     .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Takes (or builds once per `(text_buf_id, modtick)`) a contiguous snapshot of the current buffer
+/// along with byte bounds `(b_from, b_to)` for `[start_char, end_char)` so sequential `read` calls
+/// execute in O(N) total instead of O(N^2) copies. Caller restores via `reader_put_snap`.
+pub fn BufferTable.reader_take_snap(
+    mut table: BufferTable,
+    start_char: u64,
+    end_char: u64,
+) -> (Vec<u8>, u64, u64, u32, i64) {
+    if !has_live_current(table) {
+        return (Vec.new(), 0, 0, BUF_NONE, 0)
+    }
+    let ci = table.current_buf.to_u64()
+    let ti_u32 = table.text_buf_id(table.current_buf)
+    let ti = ti_u32.to_u64()
+    let begv = table.bufs[ci].begv_char
+    let zv = table.bufs[ci].zv_char
+    let a = if start_char < begv { begv } else if start_char > zv { zv } else { start_char }
+    let b = if end_char < begv { begv } else if end_char > zv { zv } else { end_char }
+    if a >= b {
+        return (Vec.new(), 0, 0, BUF_NONE, 0)
+    }
+    let b_from = if a == begv {
+        table.bufs[ci].begv_byte
+    } else if a == table.bufs[ci].pt_char {
+        table.bufs[ci].pt_byte
+    } else {
+        table.bufs[ti].gap.charpos_to_bytepos_cached(a)
+    }
+    let b_to = if b == zv {
+        table.bufs[ci].zv_byte
+    } else if b == table.bufs[ci].pt_char {
+        table.bufs[ci].pt_byte
+    } else {
+        table.bufs[ti].gap.charpos_to_bytepos_cached(b)
+    }
+    let tick = table.bufs[ti].chars_modiff
+    let total = table.bufs[ti].gap.len_bytes()
+    if total < 4096 {
+        let len = if b_to > b_from { b_to - b_from } else { 0 }
+        let out_s = std.bytes.Bytes.with_capacity(len)
+        table.bufs[ti].gap.copy_range(b_from, b_to, mut out_s)
+        return (std.bytes.Bytes.into_vec(move out_s), 0, len, BUF_NONE, 0)
+    }
+    if table.reader_snap_ti == ti_u32 && table.reader_snap_tick == tick && table.reader_snap_buf.len() == total {
+        let snap = std.mem.take(mut table.reader_snap_buf)
+        table.reader_snap_ti = BUF_NONE
+        return (move snap, b_from, b_to, ti_u32, tick)
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    table.bufs[ti].gap.copy_range(0, total, mut out)
+    (std.bytes.Bytes.into_vec(move out), b_from, b_to, ti_u32, tick)
+}
+
+/// Restores a snapshot returned by `reader_take_snap` if still valid, replacing any stale prior snapshot.
+pub fn BufferTable.reader_put_snap(mut table: BufferTable, move snap: Vec<u8>, ti_u32: u32, tick: i64) {
+    if ti_u32 == BUF_NONE || snap.is_empty() { return }
+    let ti = ti_u32.to_u64()
+    if ti < table.bufs.len() && table.bufs[ti].alive && table.bufs[ti].chars_modiff == tick {
+        table.reader_snap_buf = move snap
+        table.reader_snap_ti = ti_u32
+        table.reader_snap_tick = tick
+    }
+}
+
+/// Zero-allocation whitespace and `;` comment skipper over `[start_char, end_char)` in the current buffer.
+/// Returns the number of characters skipped (matching `skip_ws_comments_in_slice_chars` 1:1).
+@overflow(wrap)
+pub fn BufferTable.skip_ws_comments_chars(mut table: BufferTable, start_char: u64, end_char: u64) -> Option<u64> {
+    if !has_live_current(table) { return .None }
+    let ci = table.current_buf.to_u64()
+    let ti = table.text_buf_id(table.current_buf).to_u64()
+    let begv = table.bufs[ci].begv_char
+    let zv = table.bufs[ci].zv_char
+    if start_char < begv || start_char > zv || end_char < begv || end_char > zv { return .None }
+    if start_char >= end_char { return .Some(0) }
+    let b_from = if start_char == begv {
+        table.bufs[ci].begv_byte
+    } else if start_char == table.bufs[ci].pt_char {
+        table.bufs[ci].pt_byte
+    } else {
+        table.bufs[ti].gap.charpos_to_bytepos_cached(start_char)
+    }
+    let b_to = if end_char == zv {
+        table.bufs[ci].zv_byte
+    } else if end_char == table.bufs[ci].pt_char {
+        table.bufs[ci].pt_byte
+    } else {
+        table.bufs[ti].gap.charpos_to_bytepos_cached(end_char)
+    }
+    let bp = b_from
+    let chars: u64 = 0
+    while bp < b_to {
+        let b = table.bufs[ti].gap.byte_at(bp)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 {
+            bp += 1
+            chars += 1
+            continue
+        }
+        if b == 59u8 {
+            let mb = table.bufs[ti].gap.multibyte
+            while bp < b_to {
+                let cb = table.bufs[ti].gap.byte_at(bp)
+                if cb == 10u8 { break }
+                if !mb || (cb & 0xC0u8) != 0x80u8 {
+                    chars += 1
+                }
+                bp += 1
+            }
+            if bp < b_to && table.bufs[ti].gap.byte_at(bp) == 10u8 {
+                bp += 1
+                chars += 1
+            }
+            continue
+        }
+        break
+    }
+    .Some(chars)
 }
 
 // =========================================================================
@@ -1755,6 +1919,14 @@ priv fn is_auto_local(table: BufferTable, sym_id: u32) -> bool {
 /// Returns the default (global) value of `sym_id` if registered via `setq_default` / `set_var` (O(1)!).
 @inline(always)
 pub fn BufferTable.default_value(table: BufferTable, sym_id: u32) -> Option<u64> {
+    let si = sym_id.to_u64()
+    if si < table.default_locals_fast.len() {
+        let slot = table.default_locals_fast[si]
+        if slot != 0u32 {
+            return .Some(table.default_locals[(slot - 1u32).to_u64()].val)
+        }
+        return .None
+    }
     if table.default_locals_idx.lookup(sym_id) is .Some(idx) {
         return .Some(table.default_locals[idx.to_u64()].val)
     }
@@ -1763,13 +1935,26 @@ pub fn BufferTable.default_value(table: BufferTable, sym_id: u32) -> Option<u64>
 
 /// Sets the default (global) value of `sym_id` (1:1 with GNU Emacs `setq-default`, O(1)!).
 pub fn BufferTable.setq_default(mut table: BufferTable, sym_id: u32, val: u64) {
-    if table.default_locals_idx.lookup(sym_id) is .Some(idx) {
+    let si = sym_id.to_u64()
+    if si < table.default_locals_fast.len() {
+        let slot = table.default_locals_fast[si]
+        if slot != 0u32 {
+            table.default_locals[(slot - 1u32).to_u64()].val = val
+            return
+        }
+    } else if table.default_locals_idx.lookup(sym_id) is .Some(idx) {
         table.default_locals[idx.to_u64()].val = val
         return
     }
     let idx = table.default_locals.len().to_u32()
     table.default_locals.push(LocalBinding { sym_id: sym_id, val: val })
     table.default_locals_idx.insert(sym_id, idx)
+    if si < 262144u64 {
+        while table.default_locals_fast.len() <= si {
+            table.default_locals_fast.push(0u32)
+        }
+        table.default_locals_fast[si] = idx + 1u32
+    }
     for k in 0..table.auto_local_syms.len() {
         if table.auto_local_syms[k] == sym_id {
             table.auto_local_def_idx[k] = idx
