@@ -3002,6 +3002,11 @@ int32_t bm_abi_apply_resource_limits(int64_t max_mem_mib, int64_t max_cpu_sec) {
             }
         }
     }
+#ifdef __GLIBC__
+    /* Grow brk heap in 4 MiB chunks so Linux Transparent Huge Pages back
+     * large VM slabs with 2 MiB pages instead of 4 KiB minor page faults. */
+    (void)mallopt(M_TOP_PAD, 4 * 1024 * 1024);
+#endif
     return rc;
 }
 
@@ -3313,9 +3318,29 @@ typedef struct {
     void *blood_sp;                   /* 232 */
     uint64_t host_nonlocal;           /* 240 */
     uint64_t fiber_slot;              /* 248 */
+    const uint64_t *sympos_ptr;       /* 256 */
+    uint64_t sympos_len;              /* 264 */
+    uint64_t ope_val;                 /* 272 */
+    const uint8_t *vl_ptr;            /* 280 */
+    uint64_t vl_len;                  /* 288 */
+    const uint64_t *disp_ptr;         /* 296 */
+    uint64_t disp_len;                /* 304 */
+    uint64_t *ht_ptr;                 /* 312 */
+    uint64_t ht_len;                  /* 320 */
+    uint64_t ht_dirty_hi;             /* 328 */
 } BmJitCtx;
 
-_Static_assert(sizeof(BmJitCtx) == 256, "BmJitCtx size mismatch");
+_Static_assert(sizeof(BmJitCtx) == 336, "BmJitCtx size mismatch");
+_Static_assert(offsetof(BmJitCtx, sympos_ptr) == 256, "BmJitCtx.sympos_ptr offset mismatch");
+_Static_assert(offsetof(BmJitCtx, sympos_len) == 264, "BmJitCtx.sympos_len offset mismatch");
+_Static_assert(offsetof(BmJitCtx, ope_val) == 272, "BmJitCtx.ope_val offset mismatch");
+_Static_assert(offsetof(BmJitCtx, vl_ptr) == 280, "BmJitCtx.vl_ptr offset mismatch");
+_Static_assert(offsetof(BmJitCtx, vl_len) == 288, "BmJitCtx.vl_len offset mismatch");
+_Static_assert(offsetof(BmJitCtx, disp_ptr) == 296, "BmJitCtx.disp_ptr offset mismatch");
+_Static_assert(offsetof(BmJitCtx, disp_len) == 304, "BmJitCtx.disp_len offset mismatch");
+_Static_assert(offsetof(BmJitCtx, ht_ptr) == 312, "BmJitCtx.ht_ptr offset mismatch");
+_Static_assert(offsetof(BmJitCtx, ht_len) == 320, "BmJitCtx.ht_len offset mismatch");
+_Static_assert(offsetof(BmJitCtx, ht_dirty_hi) == 328, "BmJitCtx.ht_dirty_hi offset mismatch");
 _Static_assert(offsetof(BmJitCtx, host_trampoline) == 152, "BmJitCtx.host_trampoline offset mismatch");
 _Static_assert(offsetof(BmJitCtx, specpdl_ptr) == 160, "BmJitCtx.specpdl_ptr offset mismatch");
 _Static_assert(offsetof(BmJitCtx, specpdl_len) == 168, "BmJitCtx.specpdl_len offset mismatch");
@@ -3826,6 +3851,33 @@ void bm_abi_jit_abort_fiber(uint64_t slot) {
     }
 }
 
+uint64_t bm_abi_u64_slice_ptr(const uint64_t *p) {
+    return (uint64_t)(uintptr_t)p;
+}
+
+uint64_t bm_abi_u32_slice_ptr(const uint32_t *p) {
+    return (uint64_t)(uintptr_t)p;
+}
+
+uint64_t bm_abi_u8_slice_ptr(const uint8_t *p) {
+    return (uint64_t)(uintptr_t)p;
+}
+
+void bm_abi_ht_sync_slot(
+    const uint8_t *ctrl,
+    const uint64_t *keys,
+    const uint64_t *vals,
+    const uint32_t *seq,
+    uint64_t seq_nonempty,
+    uint64_t *ht_jit,
+    uint64_t base
+) {
+    ht_jit[base]     = (uint64_t)(uintptr_t)ctrl;
+    ht_jit[base + 1] = (uint64_t)(uintptr_t)keys;
+    ht_jit[base + 2] = (uint64_t)(uintptr_t)vals;
+    ht_jit[base + 3] = seq_nonempty ? (uint64_t)(uintptr_t)seq : 0ULL;
+}
+
 uint64_t bm_abi_jit_exec(
     uint64_t entry_ptr,
     BmJitCtx *ctx,
@@ -3924,6 +3976,45 @@ uint64_t bm_abi_jit_exec_specpdl(
     ctx->specpdl_cap = specpdl_cap;
     typedef uint64_t (*jit_fn_t)(BmJitCtx *);
     return ((jit_fn_t)(uintptr_t)entry_ptr)(ctx);
+}
+
+uint64_t bm_abi_jit_exec_specpdl_fast(
+    uint64_t entry_ptr,
+    BmJitCtx *ctx,
+    uint64_t *stack,
+    uint64_t *consts,
+    uint64_t const_base,
+    uint8_t *cons,
+    uint64_t cons_len,
+    uint8_t *syms,
+    uint64_t syms_len,
+    const uint64_t *cons_free_bits,
+    uint64_t cons_free_bits_len,
+    uint8_t *specpdl,
+    uint64_t specpdl_live_len,
+    uint64_t specpdl_avail_cap,
+    uint8_t *overflow_buf,
+    uint64_t entry_stride
+) {
+    ctx->stack = stack;
+    ctx->consts = consts + const_base;
+    ctx->consts_base_ptr = (uint64_t)(uintptr_t)consts;
+    ctx->cons = cons;
+    ctx->cons_len = cons_len;
+    ctx->syms = syms;
+    ctx->syms_len = syms_len;
+    ctx->cons_free_bits = (cons_free_bits_len > 0) ? cons_free_bits : NULL;
+    ctx->cons_free_bits_len = cons_free_bits_len;
+    ctx->specpdl_ptr = specpdl;
+    ctx->specpdl_cap = specpdl_avail_cap;
+    typedef uint64_t (*jit_fn_t)(BmJitCtx *);
+    uint64_t rc = ((jit_fn_t)(uintptr_t)entry_ptr)(ctx);
+    if (ctx->specpdl_len > specpdl_live_len) {
+        uint64_t extra = ctx->specpdl_len - specpdl_live_len;
+        if (extra > 32ULL) extra = 32ULL;
+        memcpy(overflow_buf, specpdl + specpdl_live_len * entry_stride, extra * entry_stride);
+    }
+    return rc;
 }
 
 uint64_t bm_abi_jit_exec_fast_cons(

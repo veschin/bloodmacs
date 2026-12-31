@@ -10,7 +10,8 @@ pub const DEFAULT_MAX_STEPS: u64 = 10000000
 pub const DEFAULT_MAX_STACK: u64 = 65536
 pub const MAX_DUP_COUNT: u32 = 65535
 pub const MAX_PAREN_DEPTH: u32 = 256
-pub const LRU_CACHE_SLOTS: u64 = 32
+pub const LRU_CACHE_SLOTS: u64 = 256
+priv const REGEX_INDEX_MASK: u64 = 511
 priv const NO_LOOP_POS: u64 = 18446744073709551615
 priv const RAW_BYTE_BASE: u32 = 4194048
 priv const RAW_BYTE_MIN: u32 = 4194176
@@ -3364,6 +3365,7 @@ pub struct RegexCacheEntry {
     pub pat_id: u64
     pub pat_epoch: u64
     pub pat_str_epoch: u64
+    pub pat_hash: u64
     pub stamp: u64
     pub pattern: Vec<u8>
     pub prog: RegexProg
@@ -3371,6 +3373,9 @@ pub struct RegexCacheEntry {
 
 pub struct RegexCache {
     pub entries: Vec<RegexCacheEntry>
+    pub id_index: Vec<u16>
+    pub pat_index: Vec<u16>
+    pub used_count: u64
     pub clock: u64
     pub last_slot: u64
     pub prev_slot: u64
@@ -3455,6 +3460,7 @@ pub fn RegexCache.new() -> RegexCache {
             pat_id: runtime.value.V_UNBOUND,
             pat_epoch: 0,
             pat_str_epoch: std.u64.MAX,
+            pat_hash: 0,
             stamp: 0,
             pattern: Vec.new(),
             prog: empty_prog(),
@@ -3462,6 +3468,9 @@ pub fn RegexCache.new() -> RegexCache {
     }
     RegexCache {
         entries: entries,
+        id_index: Vec.filled(REGEX_INDEX_MASK + 1, 0xFFFFu16),
+        pat_index: Vec.filled(REGEX_INDEX_MASK + 1, 0xFFFFu16),
+        used_count: 0,
         clock: 0,
         last_slot: 0,
         prev_slot: 1,
@@ -3473,6 +3482,27 @@ pub fn RegexCache.new() -> RegexCache {
         cat_cache_gc_epoch: std.u64.MAX,
         scratch: vm_scratch_empty(),
     }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn regex_id_bucket(pat_id: u64, case_fold: bool, pat_mb: bool) -> u64 {
+    let h = (pat_id ^ (pat_id >> 17)) * 11400714819323198485u64
+    let f = (if case_fold { 1u64 } else { 0u64 }) | (if pat_mb { 2u64 } else { 0u64 })
+    ((h >> 50) ^ (f * 131u64)) & REGEX_INDEX_MASK
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn regex_pat_hash(pattern: [u8], case_fold: bool, pat_mb: bool) -> u64 {
+    let h: u64 = 14695981039346656037u64
+        ^ (if case_fold { 0x55555555u64 } else { 0u64 })
+        ^ (if pat_mb { 0xAAAAAAAAu64 } else { 0u64 })
+    let n = pattern.len()
+    for i in 0..n {
+        h = (h ^ pattern[i].to_u64()) * 1099511628211u64
+    }
+    h ^ (n << 32)
 }
 
 priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
@@ -3541,7 +3571,25 @@ pub fn RegexCache.lookup_by_id(
         cache.last_slot = s1
         return .Some(s1)
     }
-    for i in 0..n {
+    let ib = regex_id_bucket(pat_id, case_fold, pat_mb)
+    let hint = cache.id_index[ib].to_u64()
+    if hint < n && cache.entries[hint].used
+        && cache.entries[hint].pat_id == pat_id
+        && cache.entries[hint].pat_epoch == pat_epoch
+        && cache.entries[hint].pat_str_epoch == se
+        && cache.entries[hint].case_fold == case_fold
+        && cache.entries[hint].pat_mb == pat_mb
+    {
+        cache.clock += 1
+        cache.entries[hint].stamp = cache.clock
+        if hint != cache.last_slot {
+            cache.prev_slot = cache.last_slot
+            cache.last_slot = hint
+        }
+        return .Some(hint)
+    }
+    let lim = cache.used_count
+    for i in 0..lim {
         if cache.entries[i].used
             && cache.entries[i].pat_id == pat_id
             && cache.entries[i].pat_epoch == pat_epoch
@@ -3551,6 +3599,7 @@ pub fn RegexCache.lookup_by_id(
         {
             cache.clock += 1
             cache.entries[i].stamp = cache.clock
+            cache.id_index[ib] = i.to_u16()
             if i != cache.last_slot {
                 cache.prev_slot = cache.last_slot
                 cache.last_slot = i
@@ -3561,7 +3610,7 @@ pub fn RegexCache.lookup_by_id(
     .None
 }
 
-/// O(1) `(pat_id, pat_epoch, case_fold, pat_mb)` fast-hit lookup with byte-comparison fallback.
+/// O(1) `(pat_id, pat_epoch, case_fold, pat_mb)` fast-hit lookup with hash-indexed byte fallback.
 pub fn RegexCache.get_or_compile_id(
     mut cache: RegexCache,
     pat_id: u64,
@@ -3585,6 +3634,7 @@ pub fn RegexCache.get_or_compile_id(
             cache.entries[s0].pat_id = pat_id
             cache.entries[s0].pat_epoch = pat_epoch
             cache.entries[s0].pat_str_epoch = se
+            cache.id_index[regex_id_bucket(pat_id, case_fold, pat_mb)] = s0.to_u16()
         }
         return .Ok(s0)
     }
@@ -3598,41 +3648,74 @@ pub fn RegexCache.get_or_compile_id(
             cache.entries[s1].pat_id = pat_id
             cache.entries[s1].pat_epoch = pat_epoch
             cache.entries[s1].pat_str_epoch = se
+            cache.id_index[regex_id_bucket(pat_id, case_fold, pat_mb)] = s1.to_u16()
         }
         cache.prev_slot = s0
         cache.last_slot = s1
         return .Ok(s1)
     }
+    let ph = regex_pat_hash(pattern, case_fold, pat_mb)
+    let pb = (ph ^ (ph >> 19)) & REGEX_INDEX_MASK
+    let phint = cache.pat_index[pb].to_u64()
+    if phint < n && cache.entries[phint].used
+        && cache.entries[phint].pat_hash == ph
+        && cache.entries[phint].case_fold == case_fold
+        && cache.entries[phint].pat_mb == pat_mb
+        && bytes_eq(cache.entries[phint].pattern, pattern)
+    {
+        cache.clock += 1
+        cache.entries[phint].stamp = cache.clock
+        if pat_id != runtime.value.V_UNBOUND {
+            cache.entries[phint].pat_id = pat_id
+            cache.entries[phint].pat_epoch = pat_epoch
+            cache.entries[phint].pat_str_epoch = se
+            cache.id_index[regex_id_bucket(pat_id, case_fold, pat_mb)] = phint.to_u16()
+        }
+        if phint != cache.last_slot {
+            cache.prev_slot = cache.last_slot
+            cache.last_slot = phint
+        }
+        return .Ok(phint)
+    }
+    let lim = cache.used_count
     let victim: u64 = 0
     let oldest_stamp: u64 = std.u64.MAX
-    let found_free: bool = false
-    for i in 0..n {
+    for i in 0..lim {
         if cache.entries[i].used {
-            if cache.entries[i].case_fold == case_fold
+            if cache.entries[i].pat_hash == ph
+                && cache.entries[i].case_fold == case_fold
                 && cache.entries[i].pat_mb == pat_mb
                 && bytes_eq(cache.entries[i].pattern, pattern)
             {
                 cache.clock += 1
                 cache.entries[i].stamp = cache.clock
-                cache.entries[i].pat_id = pat_id
-                cache.entries[i].pat_epoch = pat_epoch
-                cache.entries[i].pat_str_epoch = se
+                cache.pat_index[pb] = i.to_u16()
+                if pat_id != runtime.value.V_UNBOUND {
+                    cache.entries[i].pat_id = pat_id
+                    cache.entries[i].pat_epoch = pat_epoch
+                    cache.entries[i].pat_str_epoch = se
+                    cache.id_index[regex_id_bucket(pat_id, case_fold, pat_mb)] = i.to_u16()
+                }
                 if i != cache.last_slot {
                     cache.prev_slot = cache.last_slot
                     cache.last_slot = i
                 }
                 return .Ok(i)
             }
-            if !found_free && cache.entries[i].stamp < oldest_stamp {
+            if lim >= n && cache.entries[i].stamp < oldest_stamp {
                 oldest_stamp = cache.entries[i].stamp
                 victim = i
             }
-        } else if !found_free {
-            found_free = true
-            victim = i
         }
     }
+    let grow_used = lim < n
+    if grow_used {
+        victim = lim
+    }
     let prog = compile_regex_opts(pattern, case_fold, pat_mb)?
+    if grow_used {
+        cache.used_count = lim + 1
+    }
     let pat_copy: Vec<u8> = Vec.with_capacity(pattern.len())
     for i in 0..pattern.len() { pat_copy.push(pattern[i]) }
     cache.clock += 1
@@ -3643,9 +3726,14 @@ pub fn RegexCache.get_or_compile_id(
         pat_id: pat_id,
         pat_epoch: pat_epoch,
         pat_str_epoch: se,
+        pat_hash: ph,
         stamp: cache.clock,
         pattern: pat_copy,
         prog: prog,
+    }
+    cache.pat_index[pb] = victim.to_u16()
+    if pat_id != runtime.value.V_UNBOUND {
+        cache.id_index[regex_id_bucket(pat_id, case_fold, pat_mb)] = victim.to_u16()
     }
     if victim != cache.last_slot {
         cache.prev_slot = cache.last_slot
