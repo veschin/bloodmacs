@@ -7,13 +7,12 @@
 2. **Archived Releases & Current V3 Wave Map (`A0..A3`):**
    - **V1 Archive:** immutable branch `archive/v1-pre-redesign` (`d136ad1`).
    - **V2 Archive (`W0..W3`, `31/31` tasks closed):** immutable branch `archive/v2-w0-w3` (`1174b7f`), frozen non-regression baseline `artifacts/audit/snapshot_w3.json` (`461/461` ERT, `40/40` invariants, `0/500` diff-fuzz, `0` stubs/arities/unbound, `66/66` `bench_gate --strict-all` at `42%` geomean, `6/6` `poc_h6`, `6/6` `real_ux_audit`).
-   - **V3 Wave `A0` (`01..09`, ACTIVE):**
-     - Parallel Batch `A0-B1`: `01` behavior-first live pain stands & traces (`bdoom sync`, Vertico, `z m`), `02` permanent 3-track differential audit engine (`summary-first` slicer + batch/stream/PTY-cursor judge + `Evidence v2`), `03` confirmed `bdoom sync` + `PoC B` fixes (live `--batch` streaming, `posix_spawn` + `poll()` `call-process`, `CP-09` `getenv-internal`)
-     - `04` `RETRO-A0-1`
-     - Parallel Batch `A0-B2`: `05` confirmed `PoC C` minibuffer overlay cursor parity (`XD-09` + `KM-03`), `06` Wave-0 14-file manifest & fleet orchestrator (`52` batch/stream + `14` PTY slices)
-     - Batch `A0-B3`: `07` run Wave-0 parallel `Gemini Helium (Low)` fleet + sequential 3-track judge -> `artifacts/audit/wave0_defect_ledger.json`
-     - `08` `RETRO-A0-2` -> `09` `WAVE-EXIT A0` (`snapshot_a0.json` Pareto gate vs `snapshot_w3.json` + data-driven Wave `A1` slice)
-   - **V3 Waves `A1..A3` (rolling):** `A1` whole-class Wave-0 defect closure (real Vertico, `z m`, hot-core gaps) -> `A2` Wave-1 fleet (`+22` files / `45` slices -> `36/80`) -> `A3` Wave-2 fleet (`+44` files / `75` slices -> `80/80` = `100%` active Linux C core).
+   - **V3 Wave `A0` (`01..07`, DONE):** 100% 4-layer reverse engineering (`180` files, `463,613` LOC, `204` slices, `2,003` FPs, `1,677` contracts, `94.5%` effective runnable parity, `72` actionable gaps clustered into `11` orthogonal classes `C1..C11` in [reference-architecture-emacs32.md](docs/audits/reference-architecture-emacs32.md) and [bloodmacs-architecture-and-fp-diff.md](docs/audits/bloodmacs-architecture-and-fp-diff.md)).
+   - **V3 Remediation Waves `D1..D3` (`08..25`, ACTIVE — 100% disjoint parallel worker batches, every task verified directly via `./artifacts/tools/bloodmacs`):**
+     - **Wave `D1` (P0 User Pain — `08..13`):** Parallel Batch `D1-B1` (`08` C1 streaming/`call-process`/`CP-09`, `09` C3 window/frame/minibuf geometry, `10` C4 folding ellipsis/`display`/`XD-09`+`KM-03` cursor) -> `11` `RETRO-D1-1` -> Batch `D1-B2` (`12` C2 Vertico `completion-regexp-list` in `dired`/`fileio` + `file-system-info`) -> `13` `WAVE-EXIT D1`.
+     - **Wave `D2` (P1 Core/Text/Input/Faces — `14..20`):** Parallel Batch `D2-B1` (`14` C5 `doom doctor` `(listp :all)` + M1 runtime/obarray, `15` C6a intervals/markers/category, `16` C7 `callint`/keyboard/menu) -> `17` `RETRO-D2-1` -> Parallel Batch `D2-B2` (`18` C6b coding/charset/`daemon-initialized`, `19` C8 `frame-face-hash-table`/dispnew/images) -> `20` `WAVE-EXIT D2`.
+     - **Wave `D3` (P2 Printer/Validation/GTK3-M8/ABI — `21..25`):** Parallel Batch `D3-B1` (`21` C9 `#<process NAME>`/`#<frame NAME>` printer, `22` C10 process/json/sound/module validation, `23` C11 PGTK guards + GTK3-Oracle M8 calibration + `emacsclient` gate) -> `24` `RETRO-D3-1` -> `25` `WAVE-EXIT D3` (full 180-file re-audit + README sync).
+   - **Post-Parity Wave `D4`:** off-main-thread concurrency evaluation beyond GNU Emacs's single-thread ceiling.
 3. **Immutable Baselines, Archives & Frozen Oracles:**
    - Archives: `archive/v1-pre-redesign` (`d136ad1`), `archive/v2-w0-w3` (`1174b7f`); protected P4+ skills (NEVER touch): `.agents/skills/bloodmacs-vector-author`, `.agents/skills/bloodmacs-design-contribute`.
    - Baselines: `artifacts/audit/baseline_b0.json`, `artifacts/audit/snapshot_w0.json` .. `snapshot_w3.json`.
