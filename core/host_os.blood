@@ -782,7 +782,31 @@ priv fn plist_get_eq(vm: runtime.gc.Vm, plist: u64, key: u64) -> u64 {
     runtime.value.V_NIL
 }
 
-priv fn lookup_env_in_list(vm: runtime.gc.Vm, list: u64, var_name: str) -> Option<str> {
+/// Flushes buffered batch `stdout_buf`/`stderr_buf` directly to OS FD 1/2 when running
+/// in `--batch` (`noninteractive` non-nil) and NEVER when a PGTK GUI frame is active
+/// (`internal--pgtk-active` non-nil — strict zero-GUI-stdout-leak invariant).
+pub fn flush_batch_stdio(mut vm: runtime.gc.Vm) needs { abi.bridge.AbiBridge } {
+    if !vm.capture_stdio { return }
+    if vm.stdout_buf.is_empty() && vm.stderr_buf.is_empty() { return }
+    if get_var_val(vm, "noninteractive") == runtime.value.V_NIL { return }
+    if get_var_val(vm, "internal--pgtk-active") != runtime.value.V_NIL { return }
+    if !vm.stdout_buf.is_empty() {
+        let _ = abi.bridge.AbiBridge.write_fd(1i32, vm.stdout_buf.view_of())
+        vm.stdout_buf.clear()
+    }
+    if !vm.stderr_buf.is_empty() {
+        let _ = abi.bridge.AbiBridge.write_fd(2i32, vm.stderr_buf.view_of())
+        vm.stderr_buf.clear()
+    }
+}
+
+priv enum EnvLookup {
+    Value { val: str }
+    Unset
+    Missing
+}
+
+priv fn lookup_env_entry_in_list(vm: runtime.gc.Vm, list: u64, var_name: str) -> EnvLookup {
     let vlen = var_name.len()
     let slow = list
     let fast = list
@@ -792,22 +816,29 @@ priv fn lookup_env_in_list(vm: runtime.gc.Vm, list: u64, var_name: str) -> Optio
         if core.host.extract_str(vm, item) is .Some(entry) {
             let elen = entry.len()
             if elen == vlen && entry == var_name {
-                // Bare "NAME" entry in process-environment explicitly unsets NAME.
-                return .None
+                // Bare "NAME" entry without '=' is a negative entry (explicitly unsets NAME).
+                return .Unset
             }
             if elen > vlen && entry.byte(vlen) == '=' && entry.starts_with(var_name) {
                 let tail: view str = entry[vlen + 1..elen]
-                return .Some(tail.to_owned())
+                return .Value { val: tail.to_owned() }
             }
         }
         fast = vm.cdr_fast(fast)
         step += 1
         if (step & 1) == 0 && runtime.value.is_cons(slow) {
             slow = vm.cdr_fast(slow)
-            if fast == slow { return .None }
+            if fast == slow { return .Missing }
         }
     }
-    .None
+    .Missing
+}
+
+priv fn lookup_env_in_list(vm: runtime.gc.Vm, list: u64, var_name: str) -> Option<str> {
+    match lookup_env_entry_in_list(vm, list, var_name) {
+        .Value { val } => .Some(val),
+        .Unset | .Missing => .None,
+    }
 }
 
 priv fn lookup_process_env(vm: runtime.gc.Vm, var_name: str) -> Option<str> {
@@ -1548,6 +1579,7 @@ priv fn subr_insert_file_contents(
     literally: bool
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 1 || arg_len > 5 { return core.host.wrong_arity() }
+    flush_batch_stdio(mut vm)
     let fname_v = vm.arg_stack[arg_base]
     let fname = match extract_filename_os(mut vm, fname_v) { .Ok(s) => s, .Err(c) => return c }
     let visit_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
@@ -2145,6 +2177,7 @@ priv fn subr_write_region(
     arg_len: u64
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 3 || arg_len > 7 { return core.host.wrong_arity() }
+    flush_batch_stdio(mut vm)
     let start_v = vm.arg_stack[arg_base]
     let end_v = vm.arg_stack[arg_base + 1]
     let fname_v = vm.arg_stack[arg_base + 2]
@@ -3743,6 +3776,11 @@ priv fn subr_file_executable_p(
 // =========================================================================
 
 // 840: (getenv-internal VARIABLE &optional ENV)
+// 1:1 GNU Emacs `callproc.c:Fgetenv_internal`:
+// - When ENV is a cons list, search ENV instead of `process-environment`, returning `t`
+//   on encountering a negative entry (a bare variable name with no '=').
+// - Otherwise search `process-environment` (negative entry returns `nil`), falling back
+//   to `initial-environment` only for "DISPLAY" when absent from `process-environment`.
 priv fn subr_getenv_internal(
     mut vm: runtime.gc.Vm,
     arg_base: u64,
@@ -3751,14 +3789,27 @@ priv fn subr_getenv_internal(
     if arg_len < 1 || arg_len > 2 { return core.host.wrong_arity() }
     let var_v = vm.arg_stack[arg_base]
     let .Some(vname) = core.host.extract_str(vm, var_v) else { return core.host.wrong_type(var_v) }
-    let env_list = if arg_len >= 2 && vm.arg_stack[arg_base + 1] != runtime.value.V_NIL {
-        vm.arg_stack[arg_base + 1]
-    } else {
-        get_var_val(vm, "process-environment")
+    if arg_len >= 2 && runtime.value.is_cons(vm.arg_stack[arg_base + 1]) {
+        let env_list = vm.arg_stack[arg_base + 1]
+        return match lookup_env_entry_in_list(vm, env_list, vname) {
+            .Value { val } => core.host.alloc_str_ctrl(mut vm, val),
+            .Unset => .Ok(runtime.value.V_T),
+            .Missing => .Ok(runtime.value.V_NIL),
+        }
     }
-    match lookup_env_in_list(vm, env_list, vname) {
-        .Some(val) => core.host.alloc_str_ctrl(mut vm, val),
-        .None => .Ok(runtime.value.V_NIL),
+    match lookup_env_entry_in_list(vm, get_var_val(vm, "process-environment"), vname) {
+        .Value { val } => core.host.alloc_str_ctrl(mut vm, val),
+        .Unset => .Ok(runtime.value.V_NIL),
+        .Missing => {
+            if vname == "DISPLAY" {
+                match lookup_env_entry_in_list(vm, get_var_val(vm, "initial-environment"), vname) {
+                    .Value { val } => core.host.alloc_str_ctrl(mut vm, val),
+                    .Unset | .Missing => .Ok(runtime.value.V_NIL),
+                }
+            } else {
+                .Ok(runtime.value.V_NIL)
+            }
+        },
     }
 }
 
@@ -8336,12 +8387,7 @@ priv fn insert_proc_bytes_into_current_buf(mut vm: runtime.gc.Vm, raw: [u8]) {
 }
 
 priv fn write_proc_raw_dest(mut vm: runtime.gc.Vm, dest: u64, data: [u8]) needs { std.sys.Fs } {
-    if dest == runtime.value.V_NIL || data.is_empty() { return }
-    if dest == runtime.value.V_T {
-        core.host.ensure_host(mut vm)
-        insert_proc_bytes_into_current_buf(mut vm, data)
-        return
-    }
+    if dest == runtime.value.V_NIL { return }
     if runtime.value.is_cons(dest) {
         if is_sym_named(vm, vm.car_fast(dest), ":file") {
             let rest = vm.cdr_fast(dest)
@@ -8352,6 +8398,12 @@ priv fn write_proc_raw_dest(mut vm: runtime.gc.Vm, dest: u64, data: [u8]) needs 
                 }
             }
         }
+        return
+    }
+    if data.is_empty() { return }
+    if dest == runtime.value.V_T {
+        core.host.ensure_host(mut vm)
+        insert_proc_bytes_into_current_buf(mut vm, data)
         return
     }
     if core.host.is_vl_kind(vm, dest, .Buffer) {
@@ -8387,7 +8439,9 @@ priv fn route_call_process_raw(mut vm: runtime.gc.Vm, dest: u64, stdout_b: [u8],
         let err_d = if runtime.value.is_cons(tail) { vm.car_fast(tail) } else { tail }
         write_proc_raw_dest(mut vm, out_d, stdout_b)
         if err_d == runtime.value.V_T {
-            write_proc_raw_dest(mut vm, out_d, stderr_b)
+            if !stderr_b.is_empty() {
+                write_proc_raw_dest(mut vm, out_d, stderr_b)
+            }
         } else if core.host.extract_str(vm, err_d) is .Some(epath) {
             let exp = expand_path(vm, epath)
             let _wrote = try { std.sys.Fs.write(exp, stderr_b.to_vec())?; true } catch { std.sys.IoError { .. } => false }
@@ -8397,7 +8451,9 @@ priv fn route_call_process_raw(mut vm: runtime.gc.Vm, dest: u64, stdout_b: [u8],
         return
     }
     write_proc_raw_dest(mut vm, dest, stdout_b)
-    write_proc_raw_dest(mut vm, dest, stderr_b)
+    if !stderr_b.is_empty() {
+        write_proc_raw_dest(mut vm, dest, stderr_b)
+    }
 }
 
 priv fn classify_callproc_dest(vm: runtime.gc.Vm, dest: u64) -> (i32, i32) {
@@ -8413,8 +8469,8 @@ priv fn classify_callproc_dest(vm: runtime.gc.Vm, dest: u64) -> (i32, i32) {
         let om: i32 = if out_d == runtime.value.V_NIL { 0i32 } else { 1i32 }
         let em: i32 = if err_d == runtime.value.V_NIL {
             0i32
-        } else if err_d == runtime.value.V_T && om == 1i32 {
-            1i32
+        } else if err_d == runtime.value.V_T {
+            if om == 1i32 { 1i32 } else { 0i32 }
         } else {
             2i32
         }
@@ -8523,6 +8579,164 @@ priv fn sync_child_env(mut vm: runtime.gc.Vm) needs { abi.bridge.AbiBridge } {
     vm.host[0].child_env_epoch = vm.mut_epoch
 }
 
+priv fn collect_child_env_vec(mut vm: runtime.gc.Vm) -> Option<Vec<str>> {
+    core.host.ensure_sym_cache(mut vm)
+    let pe = core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.process_environment)
+    if !runtime.value.is_cons(pe) {
+        return .None
+    }
+    // 1:1 GNU Emacs `callproc.c:child_setup`: walk `process-environment` front-to-back;
+    // first occurrence of each key wins; bare `"NAME"` (no `=`) unsets that key.
+    let seen: Set<str> = Set.new()
+    let envp: Vec<str> = Vec.with_capacity(64)
+    envp.reserve(64)
+    let cur = pe
+    let steps: u32 = 0
+    while runtime.value.is_cons(cur) && steps < 2048 {
+        let entry_v = vm.car_fast(cur)
+        if core.host.extract_str(vm, entry_v) is .Some(s) {
+            let bs: [u8] = s
+            let n = bs.len()
+            let eq_b: u8 = '='
+            let eq_pos = std.bytes.find_byte(bs, 0, n, eq_b)
+            if eq_pos > 0 && std.bytes.find_byte(bs, 0, n, 0u8) == n {
+                let key_sl: view str = s[0..eq_pos]
+                let key_s = key_sl.to_owned()
+                if seen.insert(move key_s) && eq_pos < n {
+                    envp.push(s.clone())
+                }
+            }
+        }
+        cur = vm.cdr_fast(cur)
+        steps += 1
+    }
+    .Some(envp)
+}
+
+priv fn drain_callproc_pipes_poll(
+    in_fd_init: i32,
+    out_fd_init: i32,
+    err_fd_init: i32,
+    in_slice: [u8],
+    mut out_acc: Vec<u8>,
+    mut err_acc: Vec<u8>,
+) needs { abi.bridge.AbiBridge, std.sys.Poll } {
+    let in_fd = in_fd_init
+    let out_fd = out_fd_init
+    let err_fd = err_fd_init
+    let in_off: u64 = 0
+    if in_fd >= 0 && in_slice.is_empty() {
+        let _ = abi.bridge.AbiBridge.close_fd(in_fd)
+        in_fd = -1
+    }
+    let chunk: Vec<u8> = if out_fd >= 0 || err_fd >= 0 { Vec.filled(65536, 0u8) } else { Vec.new() }
+
+    // Fast path: 0 active FDs.
+    if in_fd < 0 && out_fd < 0 && err_fd < 0 {
+        return
+    }
+
+    // Fast path: 1 active readable FD (single-stream capture -> direct blocking poll_read_fd, zero epoll setup).
+    if in_fd < 0 && ((out_fd >= 0 && err_fd < 0) || (out_fd < 0 && err_fd >= 0)) {
+        let fd = if out_fd >= 0 { out_fd } else { err_fd }
+        let is_out = out_fd >= 0
+        while fd >= 0 {
+            let eof: i32 = 0
+            let n = abi.bridge.AbiBridge.poll_read_fd(fd, 100i32, mut chunk.view_of_mut(), mut eof)
+            if n > 0 {
+                let nu = n.to_u64()
+                if is_out {
+                    out_acc.reserve(nu)
+                    for k in 0..nu { out_acc.push(chunk[k]) }
+                } else {
+                    err_acc.reserve(nu)
+                    for k in 0..nu { err_acc.push(chunk[k]) }
+                }
+            }
+            if eof != 0 {
+                let _ = abi.bridge.AbiBridge.close_fd(fd)
+                fd = -1
+            }
+        }
+        return
+    }
+
+    // Multi-pipe path (stdout + stderr and/or stdin): event-driven std.sys.Poll (zero busy-sleep spin!).
+    match try std.sys.Poll.open() {
+        .Ok(poller) => {
+            if in_fd >= 0 { let _ = try std.sys.Poll.register(mut poller, in_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable)) }
+            if out_fd >= 0 { let _ = try std.sys.Poll.register(mut poller, out_fd, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable)) }
+            if err_fd >= 0 { let _ = try std.sys.Poll.register(mut poller, err_fd, std.sys.Token { raw: 3u64 }, std.sys.Interest.of(.Readable)) }
+            let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+            while in_fd >= 0 || out_fd >= 0 || err_fd >= 0 {
+                evs.clear()
+                let _ = try std.sys.Poll.wait(mut poller, mut evs, .Some(50_000_000u64))
+                if in_fd >= 0 {
+                    let rem = in_slice.len() - in_off
+                    let step = if rem > 65536 { 65536 } else { rem }
+                    let w = abi.bridge.AbiBridge.write_fd_nb(in_fd, in_slice[in_off..(in_off + step)])
+                    if w > 0 {
+                        in_off += w.to_u64()
+                        if in_off >= in_slice.len() {
+                            let _ = try std.sys.Poll.deregister(mut poller, in_fd)
+                            let _ = abi.bridge.AbiBridge.close_fd(in_fd)
+                            in_fd = -1
+                        }
+                    } else if w < 0 {
+                        let _ = try std.sys.Poll.deregister(mut poller, in_fd)
+                        let _ = abi.bridge.AbiBridge.close_fd(in_fd)
+                        in_fd = -1
+                    }
+                }
+                if out_fd >= 0 {
+                    let keep_out = true
+                    while keep_out && out_fd >= 0 {
+                        let eof: i32 = 0
+                        let n = abi.bridge.AbiBridge.poll_read_fd(out_fd, 0i32, mut chunk.view_of_mut(), mut eof)
+                        if n > 0 {
+                            let nu = n.to_u64()
+                            out_acc.reserve(nu)
+                            for k in 0..nu { out_acc.push(chunk[k]) }
+                        } else {
+                            keep_out = false
+                        }
+                        if eof != 0 {
+                            let _ = try std.sys.Poll.deregister(mut poller, out_fd)
+                            let _ = abi.bridge.AbiBridge.close_fd(out_fd)
+                            out_fd = -1
+                        }
+                    }
+                }
+                if err_fd >= 0 {
+                    let keep_err = true
+                    while keep_err && err_fd >= 0 {
+                        let eof: i32 = 0
+                        let n = abi.bridge.AbiBridge.poll_read_fd(err_fd, 0i32, mut chunk.view_of_mut(), mut eof)
+                        if n > 0 {
+                            let nu = n.to_u64()
+                            err_acc.reserve(nu)
+                            for k in 0..nu { err_acc.push(chunk[k]) }
+                        } else {
+                            keep_err = false
+                        }
+                        if eof != 0 {
+                            let _ = try std.sys.Poll.deregister(mut poller, err_fd)
+                            let _ = abi.bridge.AbiBridge.close_fd(err_fd)
+                            err_fd = -1
+                        }
+                    }
+                }
+            }
+            let _ = try std.sys.Poll.close(mut poller)
+        },
+        .Err(_) => {
+            if in_fd >= 0 { let _ = abi.bridge.AbiBridge.close_fd(in_fd) }
+            if out_fd >= 0 { let _ = abi.bridge.AbiBridge.close_fd(out_fd) }
+            if err_fd >= 0 { let _ = abi.bridge.AbiBridge.close_fd(err_fd) }
+        },
+    }
+}
+
 priv fn run_callproc_io(
     mut vm: runtime.gc.Vm,
     prog: str,
@@ -8531,17 +8745,11 @@ priv fn run_callproc_io(
     stdin_bytes_opt: Option<[u8]>,
     dest: u64,
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    // 1:1 POSIX/Emacs: flush pending `--batch` stdout/stderr before spawning a subprocess
+    // so progress output arrives before external commands execute (zero GUI stdout leak).
+    flush_batch_stdio(mut vm)
+
     let resolved_prog = resolve_callproc_prog(vm, prog)
-    let blob: Vec<u8> = Vec.with_capacity(resolved_prog.len() + args.len() * 16 + 8)
-    let p_bs: [u8] = resolved_prog
-    for k in 0..p_bs.len() { blob.push(p_bs[k]) }
-    blob.push(0u8)
-    for i in 0..args.len() {
-        let a_bs: [u8] = args[i]
-        for k in 0..a_bs.len() { blob.push(a_bs[k]) }
-        blob.push(0u8)
-    }
-    let argc = (args.len() + 1).to_i32()
     // 1:1 GNU Emacs `callproc.c:Fcall_process`: signal `file-missing` ("Setting current directory")
     // if `default-directory` does not exist or is not a directory.
     let raw_dd_v = get_var_val(vm, "default-directory")
@@ -8568,14 +8776,31 @@ priv fn run_callproc_io(
             .Err(e) => return sig_io_err(mut vm, "Setting current directory", raw_dd, e),
         }
     }
-    let cwd_bs: [u8] = cwd
 
     let is_async_zero = runtime.value.is_fix(dest) && runtime.value.as_fix(dest) == 0
     let modes = classify_callproc_dest(vm, dest)
-    let stdin_mode: i32 = if infile_opt is .Some(_) {
-        1i32
-    } else if stdin_bytes_opt is .Some(_) {
+    let out_mode: i32 = if is_async_zero {
+        if stdin_bytes_opt is .Some(_) { 0i32 } else { -1i32 }
+    } else {
+        modes.0
+    }
+    let err_mode: i32 = if is_async_zero { 0i32 } else { modes.1 }
+
+    let blob: Vec<u8> = Vec.with_capacity(resolved_prog.len() + args.len() * 16 + 8)
+    let p_bs: [u8] = resolved_prog
+    for k in 0..p_bs.len() { blob.push(p_bs[k]) }
+    blob.push(0u8)
+    for i in 0..args.len() {
+        let a_bs: [u8] = args[i]
+        for k in 0..a_bs.len() { blob.push(a_bs[k]) }
+        blob.push(0u8)
+    }
+    let argc = (args.len() + 1).to_i32()
+    let cwd_bs: [u8] = cwd
+    let stdin_mode: i32 = if stdin_bytes_opt is .Some(_) {
         2i32
+    } else if infile_opt is .Some(_) {
+        1i32
     } else {
         0i32
     }
@@ -8584,7 +8809,6 @@ priv fn run_callproc_io(
         .None => "",
     }
     let infile_bs: [u8] = infile_s
-
     let pid: i32 = 0
     let in_fd: i32 = -1
     let out_fd: i32 = -1
@@ -8596,8 +8820,8 @@ priv fn run_callproc_io(
         cwd_bs,
         infile_bs,
         stdin_mode,
-        if is_async_zero && stdin_mode != 2i32 { -1i32 } else { modes.0 },
-        if is_async_zero && stdin_mode != 2i32 { 0i32 } else { modes.1 },
+        out_mode,
+        err_mode,
         mut pid,
         mut in_fd,
         mut out_fd,
@@ -8613,92 +8837,29 @@ priv fn run_callproc_io(
         let sym = if ce == 2 { runtime.symbol.SYM_FILE_MISSING } else { runtime.symbol.SYM_FILE_ERROR }
         return sig_file_err(mut vm, sym, "Searching for program", prog)
     }
-    if is_async_zero && pid == 0 {
+    if is_async_zero && stdin_bytes_opt is .None {
         return .Ok(runtime.value.V_NIL)
     }
 
     let in_slice: [u8] = stdin_bytes_opt ?? b""
-    let in_off: u64 = 0
-    if in_fd >= 0 && in_slice.is_empty() {
-        let _ = abi.bridge.AbiBridge.close_fd(in_fd)
-        in_fd = -1
-    }
-
     let out_acc: Vec<u8> = Vec.new()
     let err_acc: Vec<u8> = Vec.new()
-    let chunk: Vec<u8> = if out_fd >= 0 || err_fd >= 0 { Vec.filled(65536, 0u8) } else { Vec.new() }
-
-    while in_fd >= 0 || out_fd >= 0 || err_fd >= 0 {
-        let made_progress = false
-        if in_fd >= 0 {
-            let rem = in_slice.len() - in_off
-            let step = if rem > 65536 { 65536 } else { rem }
-            let w = abi.bridge.AbiBridge.write_fd_nb(in_fd, in_slice[in_off..(in_off + step)])
-            if w > 0 {
-                in_off += w.to_u64()
-                made_progress = true
-                if in_off >= in_slice.len() {
-                    let _ = abi.bridge.AbiBridge.close_fd(in_fd)
-                    in_fd = -1
-                }
-            } else if w < 0 {
-                let _ = abi.bridge.AbiBridge.close_fd(in_fd)
-                in_fd = -1
-                made_progress = true
-            }
-        }
-        if out_fd >= 0 {
-            let eof: i32 = 0
-            let tms: i32 = if in_fd >= 0 || err_fd >= 0 { 0i32 } else { 50i32 }
-            let n = abi.bridge.AbiBridge.poll_read_fd(out_fd, tms, mut chunk.view_of_mut(), mut eof)
-            if n > 0 {
-                let nu = n.to_u64()
-                out_acc.reserve(nu)
-                for k in 0..nu { out_acc.push(chunk[k]) }
-                made_progress = true
-            }
-            if eof != 0 {
-                let _ = abi.bridge.AbiBridge.close_fd(out_fd)
-                out_fd = -1
-                made_progress = true
-            }
-        }
-        if err_fd >= 0 {
-            let eof: i32 = 0
-            let tms: i32 = if in_fd >= 0 || out_fd >= 0 { 0i32 } else { 50i32 }
-            let n = abi.bridge.AbiBridge.poll_read_fd(err_fd, tms, mut chunk.view_of_mut(), mut eof)
-            if n > 0 {
-                let nu = n.to_u64()
-                err_acc.reserve(nu)
-                for k in 0..nu { err_acc.push(chunk[k]) }
-                made_progress = true
-            }
-            if eof != 0 {
-                let _ = abi.bridge.AbiBridge.close_fd(err_fd)
-                err_fd = -1
-                made_progress = true
-            }
-        }
-        if !made_progress && (in_fd >= 0 || (out_fd >= 0 && err_fd >= 0)) {
-            abi.bridge.AbiBridge.sleep_ms(1)
-        }
+    provide { std.sys.Poll.Live } {
+        drain_callproc_pipes_poll(in_fd, out_fd, err_fd, in_slice, mut out_acc, mut err_acc)
     }
 
+    let w_kind: i32 = 0
+    let w_code: i32 = 0
+    let _ = abi.bridge.AbiBridge.waitpid_proc(pid, 1i32, mut w_kind, mut w_code)
     if is_async_zero {
         return .Ok(runtime.value.V_NIL)
     }
-
-    let wkind: i32 = 0
-    let wcode: i32 = 0
-    let wrc = abi.bridge.AbiBridge.waitpid_proc(pid, 1, mut wkind, mut wcode)
     route_call_process_raw(mut vm, dest, out_acc.view_of(), err_acc.view_of())
-    if wrc > 0 && wkind == 1 {
-        return core.host.alloc_str_ctrl(mut vm, posix_signal_name(wcode))
+    if w_kind == 2i32 {
+        let sn = posix_signal_name(w_code)
+        return core.host.alloc_str_ctrl(mut vm, sn)
     }
-    if wrc > 0 {
-        return .Ok(runtime.value.mk_fix(wcode.to_i64()))
-    }
-    .Ok(runtime.value.mk_fix(0))
+    .Ok(runtime.value.mk_fix(w_code.to_i64()))
 }
 
 // 922/924: (call-process PROGRAM &optional INFILE DESTINATION DISPLAY &rest ARGS)
@@ -10194,6 +10355,7 @@ pub fn poll_processes_for_ms(
     mut vm: runtime.gc.Vm,
     timeout_ms: i32
 ) -> Result<bool, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    flush_batch_stdio(mut vm)
     if timeout_ms <= 0 {
         flush_all_process_write_queues_bg(mut vm)
         match core.host_libs_ext.yield_from_io(mut vm) {
@@ -10316,6 +10478,7 @@ pub fn sleep_processes_for_ms(
     mut vm: runtime.gc.Vm,
     timeout_ms: i32
 ) -> Result<(), runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    flush_batch_stdio(mut vm)
     if timeout_ms <= 0 {
         let _ = poll_processes_for_ms(mut vm, 0i32)?
         return .Ok(())
@@ -10447,6 +10610,7 @@ priv fn subr_accept_process_output(
     arg_len: u64
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len > 4 { return core.host.wrong_arity() }
+    flush_batch_stdio(mut vm)
     let proc_v = if arg_len >= 1 { vm.arg_stack[arg_base] } else { runtime.value.V_NIL }
     let sec_v = if arg_len >= 2 { vm.arg_stack[arg_base + 1] } else { runtime.value.V_NIL }
     let msec_v = if arg_len >= 3 { vm.arg_stack[arg_base + 2] } else { runtime.value.V_NIL }
@@ -11316,6 +11480,7 @@ priv fn subr_make_process(
     arg_len: u64
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if (arg_len & 1) != 0 { return core.host.wrong_arity() }
+    flush_batch_stdio(mut vm)
     let name: str = "process"
     let buf_v = runtime.value.V_NIL
     let filter_v = runtime.value.V_NIL
@@ -11430,6 +11595,7 @@ priv fn subr_start_process(
     arg_len: u64
 ) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len < 3 { return core.host.wrong_arity() }
+    flush_batch_stdio(mut vm)
     let name_v = vm.arg_stack[arg_base]
     let .Some(name) = core.host.extract_str(vm, name_v) else { return core.host.wrong_type(name_v) }
     let buf_v = vm.arg_stack[arg_base + 1]

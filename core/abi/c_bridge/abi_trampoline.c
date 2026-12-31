@@ -2794,39 +2794,6 @@ int32_t bm_abi_spawn_callproc(
         err_mode = 0;
     }
 
-    /* Fast path: synchronous /dev/null spawn via posix_spawn (uses vfork on Linux glibc ->
-     * zero page-table copy of 100 MiB parent, 4-5x faster than fork() for call-process). */
-    if (!async_detach && stdin_mode == 0 && out_mode == 0 && err_mode == 0) {
-        extern char **environ;
-        posix_spawn_file_actions_t fa;
-        if ((g_child_env_len == 0 || g_child_envp != NULL) && posix_spawn_file_actions_init(&fa) == 0) {
-            int fa_rc = 0;
-            fa_rc |= posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-            fa_rc |= posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-            fa_rc |= posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-            if (ccwd && ccwd[0] != '\0') {
-                fa_rc |= posix_spawn_file_actions_addchdir_np(&fa, ccwd);
-            }
-            if (fa_rc == 0) {
-                pid_t spid = 0;
-                char **envp = (g_child_env_len > 0 && g_child_envp != NULL) ? g_child_envp : environ;
-                int prc = posix_spawnp(&spid, argv[0], &fa, NULL, argv, envp);
-                posix_spawn_file_actions_destroy(&fa);
-                if (prc == 0) {
-                    if (out_pid) *out_pid = (int32_t)spid;
-                    if (out_stdin_fd) *out_stdin_fd = -1;
-                    if (out_stdout_fd) *out_stdout_fd = -1;
-                    if (out_stderr_fd) *out_stderr_fd = -1;
-                    rc = 0;
-                    goto cp_cleanup;
-                }
-                rc = -(10000 + prc);
-                goto cp_cleanup;
-            }
-            posix_spawn_file_actions_destroy(&fa);
-        }
-    }
-
     if (stdin_mode == 1) {
         char in_stack[1024];
         char *cin = (infile_len + 1 <= sizeof(in_stack)) ? in_stack : (char *)malloc(infile_len + 1);
@@ -2845,10 +2812,6 @@ int32_t bm_abi_spawn_callproc(
         (void)bm_abi_set_nonblock(in_pipe[1]);
     }
 
-    if (stdin_mode == 0 || out_mode == 0 || err_mode == 0) {
-        null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
-        if (null_fd < 0) { rc = -errno; goto cp_cleanup; }
-    }
     if (out_mode == 1) {
         if (pipe2(out_pipe, O_CLOEXEC) != 0) { rc = -errno; goto cp_cleanup; }
         (void)bm_abi_set_nonblock(out_pipe[0]);
@@ -2856,6 +2819,83 @@ int32_t bm_abi_spawn_callproc(
     if (err_mode == 2) {
         if (pipe2(err_pipe, O_CLOEXEC) != 0) { rc = -errno; goto cp_cleanup; }
         (void)bm_abi_set_nonblock(err_pipe[0]);
+    }
+
+    /* Fast path: ALL synchronous call-process modes (including stdout/stderr/stdin pipe
+     * capture!) run via posix_spawnp (vfork on Linux glibc -> zero page-table copy of
+     * ~100 MiB parent, 4-5x faster than fork() for bdoom sync's 196 git invocations). */
+    if (!async_detach && (g_child_env_len == 0 || g_child_envp != NULL)) {
+        extern char **environ;
+        posix_spawn_file_actions_t fa;
+        posix_spawnattr_t attr;
+        if (posix_spawn_file_actions_init(&fa) == 0) {
+            int attr_ok = (posix_spawnattr_init(&attr) == 0);
+            int fa_rc = 0;
+            if (attr_ok) {
+                sigset_t sigdef;
+                sigemptyset(&sigdef);
+                sigaddset(&sigdef, SIGPIPE);
+                sigaddset(&sigdef, SIGINT);
+                sigaddset(&sigdef, SIGQUIT);
+                sigaddset(&sigdef, SIGTERM);
+                fa_rc |= posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+                fa_rc |= posix_spawnattr_setsigdefault(&attr, &sigdef);
+            }
+            if (stdin_mode == 1) {
+                fa_rc |= posix_spawn_file_actions_adddup2(&fa, infd, STDIN_FILENO);
+            } else if (stdin_mode == 2) {
+                fa_rc |= posix_spawn_file_actions_adddup2(&fa, in_pipe[0], STDIN_FILENO);
+            } else {
+                fa_rc |= posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+            }
+            if (out_mode == 1) {
+                fa_rc |= posix_spawn_file_actions_adddup2(&fa, out_pipe[1], STDOUT_FILENO);
+            } else {
+                fa_rc |= posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+            }
+            if (err_mode == 2) {
+                fa_rc |= posix_spawn_file_actions_adddup2(&fa, err_pipe[1], STDERR_FILENO);
+            } else if (err_mode == 1) {
+                if (out_mode == 1) {
+                    fa_rc |= posix_spawn_file_actions_adddup2(&fa, out_pipe[1], STDERR_FILENO);
+                } else {
+                    fa_rc |= posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+                }
+            } else {
+                fa_rc |= posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+            }
+            if (ccwd && ccwd[0] != '\0') {
+                fa_rc |= posix_spawn_file_actions_addchdir_np(&fa, ccwd);
+            }
+            if (fa_rc == 0) {
+                pid_t spid = 0;
+                char **envp = (g_child_env_len > 0 && g_child_envp != NULL) ? g_child_envp : environ;
+                int prc = posix_spawnp(&spid, argv[0], &fa, attr_ok ? &attr : NULL, argv, envp);
+                posix_spawn_file_actions_destroy(&fa);
+                if (attr_ok) posix_spawnattr_destroy(&attr);
+                if (prc == 0) {
+                    if (infd >= 0) { close(infd); infd = -1; }
+                    if (in_pipe[0] >= 0) { close(in_pipe[0]); in_pipe[0] = -1; }
+                    if (out_pipe[1] >= 0) { close(out_pipe[1]); out_pipe[1] = -1; }
+                    if (err_pipe[1] >= 0) { close(err_pipe[1]); err_pipe[1] = -1; }
+                    if (out_pid) *out_pid = (int32_t)spid;
+                    if (out_stdin_fd) { *out_stdin_fd = in_pipe[1]; in_pipe[1] = -1; }
+                    if (out_stdout_fd) { *out_stdout_fd = out_pipe[0]; out_pipe[0] = -1; }
+                    if (out_stderr_fd) { *out_stderr_fd = err_pipe[0]; err_pipe[0] = -1; }
+                    rc = 0;
+                    goto cp_cleanup;
+                }
+                rc = -(10000 + prc);
+                goto cp_cleanup;
+            }
+            posix_spawn_file_actions_destroy(&fa);
+            if (attr_ok) posix_spawnattr_destroy(&attr);
+        }
+    }
+
+    if (stdin_mode == 0 || out_mode == 0 || err_mode == 0) {
+        null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (null_fd < 0) { rc = -errno; goto cp_cleanup; }
     }
     if (pipe2(exec_pipe, O_CLOEXEC) != 0) { rc = -errno; goto cp_cleanup; }
 
