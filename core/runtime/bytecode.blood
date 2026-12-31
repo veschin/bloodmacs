@@ -754,7 +754,7 @@ priv fn decode_bytecode_scratch(
         } else if op == OP_SAVE_WINDOW_EXCURSION {
             qop = QOP_BUFFER_OP
             arg = op.to_u32()
-        } else if (op >= OP_POINT && op <= OP_END_OF_LINE && op != 107 && op != 115)
+        } else if (op >= OP_POINT && op <= OP_END_OF_LINE && op != OP_INSERT && op != 107 && op != 115)
             || op == OP_SET_MARKER || op == OP_MATCH_BEGINNING || op == OP_MATCH_END
         {
             qop = QOP_BUFFER_OP
@@ -829,6 +829,9 @@ priv fn decode_bytecode_scratch(
             qop = QOP_CONCATN
             arg = raw[pos].to_u32()
             pos += 1
+        } else if op == OP_INSERT {
+            qop = QOP_INSERTN
+            arg = 1
         } else if op == OP_INSERTN {
             if pos >= n { return .Err(.TruncatedOperand { op: op, offset: off }) }
             qop = QOP_INSERTN
@@ -1914,7 +1917,7 @@ priv fn validate_bytecode_only_scratch(
         } else if op == OP_SAVE_WINDOW_EXCURSION {
             qop = QOP_BUFFER_OP
             arg = op.to_u32()
-        } else if (op >= OP_POINT && op <= OP_END_OF_LINE && op != 107 && op != 115)
+        } else if (op >= OP_POINT && op <= OP_END_OF_LINE && op != OP_INSERT && op != 107 && op != 115)
             || op == OP_SET_MARKER || op == OP_MATCH_BEGINNING || op == OP_MATCH_END
         {
             qop = QOP_BUFFER_OP
@@ -1989,6 +1992,9 @@ priv fn validate_bytecode_only_scratch(
             qop = QOP_CONCATN
             arg = raw[pos].to_u32()
             pos += 1
+        } else if op == OP_INSERT {
+            qop = QOP_INSERTN
+            arg = 1
         } else if op == OP_INSERTN {
             if pos >= n { return .Err(.TruncatedOperand { op: op, offset: off }) }
             qop = QOP_INSERTN
@@ -7348,6 +7354,39 @@ priv fn return_unwind_slow(
     (false, .Some(.Ok(ret_val)))
 }
 
+/// Fast sound check: returns `true` iff `form` is guaranteed NOT to be a macro call in `env_v`.
+@overflow(wrap)
+priv fn is_definitely_non_macro(vm: runtime.gc.Vm, form: u64, env_v: u64) -> bool {
+    if !runtime.value.is_cons(form) { return true }
+    let head0 = vm.car_fast(form)
+    if env_v != runtime.value.V_NIL {
+        if !runtime.value.is_cons(env_v) { return false }
+        let ecur = env_v
+        let esteps: u32 = 0
+        while runtime.value.is_cons(ecur) && esteps < 64 {
+            let ec = vm.cons_cell_fast(ecur)
+            if runtime.value.is_cons(ec.car) {
+                let ent = vm.cons_cell_fast(ec.car)
+                if ent.car == head0 || (vm.has_sympos && vm.eq_val(ent.car, head0)) {
+                    return ent.cdr == runtime.value.V_NIL
+                }
+            }
+            ecur = ec.cdr
+            esteps += 1
+        }
+        if ecur != runtime.value.V_NIL { return false }
+    }
+    let head = if vm.has_sympos { vm.strip_sym_pos_if_enabled(head0) } else { head0 }
+    let .Some(hsid) = runtime.symbol.sym_id_of(head) else { return true }
+    let hsi = hsid.to_u64()
+    if hsi >= vm.syms.len() { return true }
+    let hfl = vm.syms[hsi].flags
+    if (hfl & runtime.symbol.SYM_FBOUND) == 0 { return true }
+    if (hfl & runtime.symbol.SYM_MACRO) != 0 { return false }
+    let hfn = vm.syms[hsi].func
+    !runtime.value.is_cons(hfn) && !runtime.value.is_sym(hfn) && hfn != runtime.value.V_NIL && hfn != runtime.value.V_T
+}
+
 /// In-place `macroexpand-1` (`500`) expander dispatch directly inside `exec_bytecode_loop_inner`!
 /// Eliminates `call_slow_path` -> `subr_macroexpand_1` -> `apply_fun_fast` -> 2nd `BcCache` re-entry
 /// for lexical bytecode macro expanders (`dolist`, `when`, `push`, backquote, `cl-*`, `gv-*`, `pcase`).
@@ -7426,20 +7465,37 @@ priv fn try_inline_macroexpand1(
             return 1
         }
         let def = vm.syms[hsi].func
+        let alias_hops: u32 = 0
+        let eff_fl = hfl
+        while runtime.value.is_sym(def) && alias_hops < 8 {
+            let asid_opt = runtime.symbol.sym_id_of(def)
+            if asid_opt is .Some(asid) {
+                let asi = asid.to_u64()
+                if asi < vm.syms.len() && (vm.syms[asi].flags & runtime.symbol.SYM_FBOUND) != 0 {
+                    eff_fl = vm.syms[asi].flags
+                    def = vm.syms[asi].func
+                    alias_hops += 1
+                } else {
+                    return 0
+                }
+            } else {
+                return 0
+            }
+        }
         if runtime.value.is_cons(def) {
             let dc = vm.cons_cell_fast(def)
             if dc.car == st.sym_macro {
                 expander = dc.cdr
             } else if dc.car == st.sym_autoload {
                 return 0
-            } else if (hfl & runtime.symbol.SYM_MACRO) != 0 {
+            } else if (eff_fl & runtime.symbol.SYM_MACRO) != 0 {
                 expander = def
             } else {
                 stack[ret_slot] = form
                 sp = ret_slot + 1
                 return 1
             }
-        } else if (hfl & runtime.symbol.SYM_MACRO) != 0 {
+        } else if (eff_fl & runtime.symbol.SYM_MACRO) != 0 {
             expander = def
         } else if runtime.value.is_sym(def) || def == runtime.value.V_NIL || def == runtime.value.V_T {
             return 0
@@ -7903,25 +7959,84 @@ priv fn try_start_inline_map(
     true
 }
 
-/// Step an active in-place `mapcar`/`mapc` frame from the hot `do_ret` path (`stack` detached).
+/// Step an active in-place `mapcar`/`mapc`/`macroexpand` frame from the hot `do_ret` path (`stack` detached).
 @inline(never)
 @overflow(wrap)
 priv fn step_inline_map_ret(
     mut vm: runtime.gc.Vm,
     mut cache: BcCache,
+    mut insns: Vec<u64>,
     mut consts: Vec<u64>,
     mut stack: Vec<u64>,
     mut st: BcLoopState,
-    frames: Vec<BcCallFrame>,
+    mut frames: Vec<BcCallFrame>,
     ret_val: u64,
     mut pc: u64,
     mut end_pc: u64,
     mut cbase: u64,
     mut sp: u64,
-) -> Option<runtime.control.Control> {
+) -> Option<runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let top_idx = st.map_stack.len() - 1
     let ms = st.map_stack[top_idx]
     let rs = ms.ret_slot.to_u64()
+    if ms.callee_mi == 0xFFFFFFFFu32 {
+        let _ = try st.map_stack.pop()
+        frames[st.fp - 1].ret_pc = frames[st.fp - 1].ret_pc & 0xBFFFFFFFu32
+        let orig_form_m = stack[rs]
+        let env_m = stack[rs + 1]
+        let out_m = ret_val
+        if ret_val != orig_form_m && !is_definitely_non_macro(vm, ret_val, env_m) {
+            stack[rs + 2] = ret_val
+            vm.bc_stack_top = rs + 3
+            vm.bc_stack = move stack
+            cache.insns = move insns
+            cache.consts = move consts
+            st.frames = move frames
+            let prev_gc_m = vm.gc_epoch
+            let prev_mut_m = vm.mut_epoch
+            let ab_m = vm.arg_stack.len()
+            vm.arg_stack.push(ret_val)
+            vm.arg_stack.push(env_m)
+            vm.bc_active_depth += 1
+            let lent_cm = std.mem.replace(mut cache, BcCache.empty())
+            vm.bc_caches.push(move lent_cm)
+            let mres = runtime.eval.eval_builtin(mut vm, 501, ab_m, 2)
+            cache = match try vm.bc_caches.pop() {
+                .Ok(cb) => cb,
+                .Err(_) => BcCache.new(),
+            }
+            if vm.bc_active_depth > 0 { vm.bc_active_depth -= 1 }
+            vm.arg_stack.truncate(ab_m)
+            sync_bc_epochs_after_call(mut cache, mut st, vm, prev_gc_m, prev_mut_m)
+            insns = std.mem.take(mut cache.insns)
+            consts = std.mem.take(mut cache.consts)
+            frames = std.mem.take(mut st.frames)
+            stack = std.mem.take(mut vm.bc_stack)
+            st.bc_cap = stack.len(); st.jit_stack_len = std.u64.MAX
+            match mres {
+                .Ok(v) => { out_m = v },
+                other => return .Some(other),
+            }
+        }
+        stack[rs] = out_m
+        sp = rs + 1
+        st.fp -= 1
+        let fr = frames[st.fp]
+        st.cur_meta_idx = fr.meta_idx
+        pc = (fr.ret_pc & 0x1FFFFFFFu32).to_u64()
+        end_pc = fr.end_pc.to_u64()
+        cbase = fr.cbase.to_u64()
+        st.base_sp = fr.base_sp.to_u64()
+        st.cur_ret_slot = fr.ret_slot.to_u64()
+        if st.has_unwinds {
+            let fu = st.frame_unwinds[st.fp]
+            st.cur_unwind_base = fu.unwind_base.to_u64()
+            st.cur_handler_base = fu.handler_base.to_u64()
+            st.cur_spec_mark = fu.spec_mark
+            st.cur_handler_mark = fu.handler_mark
+        }
+        return .None
+    }
     if ms.is_mapcar {
         let mcell = vm.alloc_cons_fast(ret_val, runtime.value.V_NIL)
         if mcell == runtime.value.V_UNBOUND {
@@ -8007,7 +8122,7 @@ priv fn step_inline_map_ret(
     .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: mcur })
 }
 
-/// Step an active in-place `mapcar`/`mapc` frame from `return_unwind_slow` (`vm.bc_stack` attached).
+/// Step an active in-place `mapcar`/`mapc`/`macroexpand` frame from `return_unwind_slow` (`vm.bc_stack` attached).
 @inline(never)
 @overflow(wrap)
 priv fn step_inline_map_ret_vm(
@@ -8019,10 +8134,58 @@ priv fn step_inline_map_ret_vm(
     mut end_pc: u64,
     mut cbase: u64,
     mut sp: u64,
-) -> (bool, Option<runtime.control.Control>) {
+) -> (bool, Option<runtime.control.Control>) needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     let top_idx = st.map_stack.len() - 1
     let ms = st.map_stack[top_idx]
     let rs = ms.ret_slot.to_u64()
+    if ms.callee_mi == 0xFFFFFFFFu32 {
+        let _ = try st.map_stack.pop()
+        st.frames[st.fp - 1].ret_pc = st.frames[st.fp - 1].ret_pc & 0xBFFFFFFFu32
+        let orig_form_m = vm.bc_stack[rs]
+        let env_m = vm.bc_stack[rs + 1]
+        let out_m = ret_val
+        if ret_val != orig_form_m && !is_definitely_non_macro(vm, ret_val, env_m) {
+            vm.bc_stack[rs + 2] = ret_val
+            vm.bc_stack_top = rs + 3
+            let prev_gc_m = vm.gc_epoch
+            let prev_mut_m = vm.mut_epoch
+            let ab_m = vm.arg_stack.len()
+            vm.arg_stack.push(ret_val)
+            vm.arg_stack.push(env_m)
+            vm.bc_active_depth += 1
+            let lent_cm = std.mem.replace(mut cache, BcCache.empty())
+            vm.bc_caches.push(move lent_cm)
+            let mres = runtime.eval.eval_builtin(mut vm, 501, ab_m, 2)
+            cache = match try vm.bc_caches.pop() {
+                .Ok(cb) => cb,
+                .Err(_) => BcCache.new(),
+            }
+            if vm.bc_active_depth > 0 { vm.bc_active_depth -= 1 }
+            vm.arg_stack.truncate(ab_m)
+            sync_bc_epochs_after_call(mut cache, mut st, vm, prev_gc_m, prev_mut_m)
+            st.bc_cap = vm.bc_stack.len()
+            match mres {
+                .Ok(v) => { out_m = v },
+                other => return (true, .Some(other)),
+            }
+        }
+        vm.bc_stack[rs] = out_m
+        sp = rs + 1
+        st.fp -= 1
+        let fr = st.frames[st.fp]
+        let fu = st.frame_unwinds[st.fp]
+        st.cur_meta_idx = fr.meta_idx
+        pc = (fr.ret_pc & 0x1FFFFFFFu32).to_u64()
+        end_pc = fr.end_pc.to_u64()
+        cbase = fr.cbase.to_u64()
+        st.base_sp = fr.base_sp.to_u64()
+        st.cur_ret_slot = fr.ret_slot.to_u64()
+        st.cur_unwind_base = fu.unwind_base.to_u64()
+        st.cur_handler_base = fu.handler_base.to_u64()
+        st.cur_spec_mark = fu.spec_mark
+        st.cur_handler_mark = fu.handler_mark
+        return (false, .None)
+    }
     if ms.is_mapcar {
         let mcell = vm.alloc_cons_fast(ret_val, runtime.value.V_NIL)
         if mcell == runtime.value.V_UNBOUND {
@@ -8425,23 +8588,29 @@ priv fn handle_non_local(
                 .Exit(_) => false,
             }
             if matched {
-                let pushed_val = match active_ctrl {
-                    .Throw { val, .. } => val,
-                    .Signal { sym, data } => match runtime.eval.take_or_alloc_error_cell(mut vm, sym, data) {
-                        .Ok(c) => c,
-                        .Err(he) => { active_ctrl = runtime.control.sig_of_heap_err(he); continue },
-                    },
-                    .Quit => match runtime.eval.take_or_alloc_error_cell(mut vm, runtime.symbol.SYM_QUIT, runtime.value.V_NIL) {
-                        .Ok(c) => c,
-                        .Err(he) => { active_ctrl = runtime.control.sig_of_heap_err(he); continue },
-                    },
-                    .Ok(v) => v,
-                    .Exit(_) => runtime.value.V_NIL,
+                let dest_u = top_h.dest.to_u64()
+                if !vm.signal_dirty && dest_u < end_pc && insn_op(cache.insns[dest_u]) == QOP_DISCARD {
+                    sp = top_h.saved_sp
+                    pc = dest_u + 1
+                } else {
+                    let pushed_val = match active_ctrl {
+                        .Throw { val, .. } => val,
+                        .Signal { sym, data } => match runtime.eval.take_or_alloc_error_cell(mut vm, sym, data) {
+                            .Ok(c) => c,
+                            .Err(he) => { active_ctrl = runtime.control.sig_of_heap_err(he); continue },
+                        },
+                        .Quit => match runtime.eval.take_or_alloc_error_cell(mut vm, runtime.symbol.SYM_QUIT, runtime.value.V_NIL) {
+                            .Ok(c) => c,
+                            .Err(he) => { active_ctrl = runtime.control.sig_of_heap_err(he); continue },
+                        },
+                        .Ok(v) => v,
+                        .Exit(_) => runtime.value.V_NIL,
+                    }
+                    sp = top_h.saved_sp
+                    vm.bc_stack[sp] = pushed_val
+                    sp += 1
+                    pc = dest_u
                 }
-                sp = top_h.saved_sp
-                vm.bc_stack[sp] = pushed_val
-                sp += 1
-                pc = top_h.dest.to_u64()
                 st.has_unwinds = !st.bc_unwinds.is_empty() || !st.bc_handlers.is_empty()
                     || vm.specpdl.len().to_u32() > st.init_spec_mark || vm.handlers.len().to_u32() > st.init_handler_mark
                 if !st.has_unwinds { st.frame_unwinds_synced = false }
@@ -8509,6 +8678,40 @@ priv fn handle_non_local(
 @overflow(wrap)
 /// Out-of-line hot subr dispatcher called from `QOP_CALL` without moving `stack`/`insns`/`consts`/`frames`.
 /// Keeps `exec_bytecode_loop` small so LLVM keeps `pc`/`sp`/`stack`/`insns` in hardware registers!
+@inline(never)
+@overflow(wrap)
+priv fn fast_s2n_non10(vm: runtime.gc.Vm, sv: u64, base_i: i64) -> u64 {
+    if base_i < 2 || base_i > 16 || base_i == 10 { return runtime.value.V_UNBOUND }
+    let si = runtime.value.as_idx(sv)
+    if si >= vm.strings.len() || !vm.strings[si].alive { return runtime.value.V_UNBOUND }
+    let bs = vm.str_bytes_view(si)
+    let n = bs.len()
+    let p: u64 = 0
+    while p < n && (bs[p] == 32u8 || bs[p] == 9u8) {
+        p += 1
+    }
+    let neg = false
+    if p < n {
+        if bs[p] == 45u8 { neg = true; p += 1 }
+        else if bs[p] == 43u8 { p += 1 }
+    }
+    if n - p > 14 { return runtime.value.V_UNBOUND }
+    let base_u = base_i.to_u64()
+    let acc: u64 = 0
+    while p < n {
+        let ch = bs[p]
+        let d: u64 = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_u64() }
+            else if ch >= 65u8 && ch <= 70u8 { (ch - 55u8).to_u64() }
+            else if ch >= 97u8 && ch <= 102u8 { (ch - 87u8).to_u64() }
+            else { 255u64 }
+        if d >= base_u { break }
+        acc = acc * base_u + d
+        p += 1
+    }
+    let res_i: i64 = if neg { -(acc.to_i64()) } else { acc.to_i64() }
+    runtime.value.mk_fix(res_i)
+}
+
 /// Returns `V_UNBOUND` when the subr should fall back to `call_slow_path`.
 @inline(never)
 @overflow(wrap)
@@ -8645,7 +8848,11 @@ priv fn exec_inline_subr(
                 return mv
             }
         },
-        711 => if eff_nargs >= 2 && eff_nargs <= 3 {
+        711 => if eff_nargs == 2 || eff_nargs == 3 {
+            if eff_nargs == 2 {
+                let r_smp = core.host_editor.fast_string_match_p_u64(vm, stack[arg_start], stack[arg_start + 1])
+                if r_smp != runtime.value.V_UNBOUND { return r_smp }
+            }
             let start_v = if eff_nargs >= 3 { stack[arg_start + 2] } else { runtime.value.V_NIL }
             if core.host_editor.fast_string_match(mut vm, stack[arg_start], stack[arg_start + 1], start_v, true, true, false) is .Ok(mv) {
                 return mv
@@ -8662,8 +8869,13 @@ priv fn exec_inline_subr(
             }
         },
         428 => if eff_nargs == 1 || eff_nargs == 2 {
+            let sv = stack[arg_start]
             let b_v = if eff_nargs == 2 { stack[arg_start + 1] } else { runtime.value.V_NIL }
-            if runtime.subr_seq.fast_string_to_number(mut vm, stack[arg_start], b_v) is .Some(nv) {
+            if runtime.value.is_str(sv) && runtime.value.is_fix(b_v) {
+                let nv0 = fast_s2n_non10(vm, sv, runtime.value.as_fix(b_v))
+                if nv0 != runtime.value.V_UNBOUND { return nv0 }
+            }
+            if runtime.subr_seq.fast_string_to_number(mut vm, sv, b_v) is .Some(nv) {
                 return nv
             }
         },
@@ -8730,7 +8942,7 @@ priv fn exec_inline_subr(
             if env_v != runtime.value.V_NIL {
                 let ecur = env_v
                 let esteps: u32 = 0
-                while runtime.value.is_cons(ecur) && esteps < 16 {
+                while runtime.value.is_cons(ecur) && esteps < 64 {
                     let ec = vm.cons_cell_fast(ecur)
                     if runtime.value.is_cons(ec.car) {
                         let ent = vm.cons_cell_fast(ec.car)
@@ -8901,7 +9113,7 @@ priv fn exec_inline_subr(
             }
         },
         974 => if eff_nargs == 1 {
-            let uv = core.host_os.fast_unicode_property_table_internal(vm, stack[arg_start])
+            let uv = core.host_os.fast_unicode_property_table_internal(mut vm, stack[arg_start])
             if uv != runtime.value.V_UNBOUND { return uv }
         },
         331 => if eff_nargs == 2 {
@@ -8921,6 +9133,25 @@ priv fn exec_inline_subr(
                 steps_p += 1
             }
             if !runtime.value.is_cons(cur) { return runtime.value.V_NIL }
+        },
+        147 => if eff_nargs == 1 || eff_nargs == 2 {
+            let fv = stack[arg_start]
+            if fv == runtime.value.V_NIL || fv == runtime.value.V_T
+                || (fv & 3u64) == 2u64 || (fv & 7u64) == 4u64 || (fv & 7u64) == 7u64
+            {
+                return fv
+            }
+            if runtime.value.is_cons(fv) {
+                let fc = vm.cons_cell_fast(fv)
+                if fc.car == runtime.symbol.sym_val_of(runtime.symbol.SYM_QUOTE)
+                    && runtime.value.is_cons(fc.cdr)
+                {
+                    let ac = vm.cons_cell_fast(fc.cdr)
+                    if ac.cdr == runtime.value.V_NIL {
+                        return ac.car
+                    }
+                }
+            }
         },
         100 => if eff_nargs == 1 {
             return if !runtime.value.is_cons(stack[arg_start]) { runtime.value.V_T } else { runtime.value.V_NIL }
@@ -9334,8 +9565,12 @@ priv fn exec_inline_subr(
                         let ecell = cv[runtime.value.as_cons_idx(ec)]
                         let ee = ecell.car
                         if runtime.value.is_cons(ee) {
-                            let ek = cv[runtime.value.as_cons_idx(ee)].car
+                            let eec = cv[runtime.value.as_cons_idx(ee)]
+                            let ek = eec.car
                             if ek == head || (sp_on && runtime.value.is_veclike(ek) && vm.strip_sym_pos_if_enabled(ek) == head) {
+                                if eec.cdr == runtime.value.V_NIL {
+                                    return form
+                                }
                                 hit_e = true
                                 break
                             }
@@ -11360,6 +11595,9 @@ priv fn jit_run_fiber(
                 if fast_r != runtime.value.V_UNBOUND {
                     stack[fn_slot] = fast_r
                     jit_ctx.sp = fn_slot + 1
+                } else if sid == 434 && (nargs == 6 || nargs == 7) && (!runtime.value.is_str(stack[arg_start]) || !runtime.value.is_str(stack[arg_start + 3])) {
+                    let bad_s = if !runtime.value.is_str(stack[arg_start]) { stack[arg_start] } else { stack[arg_start + 3] }
+                    host_ctrl = .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: bad_s })
                 } else if st.fp + cur_jit_depth >= st.fp_limit {
                     host_ctrl = .Some(signal_max_eval_depth(mut vm))
                 } else {
@@ -11478,7 +11716,7 @@ priv fn jit_run_fiber(
                                     cm = cache.metas[cmi]
                                 }
                             }
-                            if (cm.flags & (META_FLAG_JIT_HAS_CODE | META_FLAG_JIT_NO_ENTRY0 | META_FLAG_JIT_HAS_HANDLER | META_FLAG_JIT_USES_HOST | META_FLAG_JIT_USES_SPECPDL | META_FLAG_JIT_HAS_IC | META_FLAG_JIT_MUTATES)) == META_FLAG_JIT_HAS_CODE {
+                            if (cm.flags & (META_FLAG_JIT_HAS_CODE | META_FLAG_JIT_NO_ENTRY0 | META_FLAG_JIT_HAS_HANDLER | META_FLAG_JIT_USES_SPECPDL | META_FLAG_JIT_HAS_IC | META_FLAG_JIT_MUTATES | META_FLAG_JIT_USES_HOST)) == META_FLAG_JIT_HAS_CODE {
                                 let c_init = cm.init_slots.to_u64()
                                 let need_sub = arg_start + c_init + cm.maxdepth.to_u64() + 16
                                 if need_sub > stack.len() {
@@ -13582,15 +13820,15 @@ priv fn exec_bytecode_loop_inner(
                                     let head0_q = vm.car_fast(form_q)
                                     let env_clear_q = env_q == runtime.value.V_NIL
                                     let env_shadow_q = false
-                                    if !env_clear_q && !vm.has_sympos && runtime.value.is_cons(env_q) {
+                                    if !env_clear_q && runtime.value.is_cons(env_q) {
                                         let ec_q = env_q
                                         let st_q: u32 = 0
                                         let hit_q = false
-                                        while runtime.value.is_cons(ec_q) && st_q < 16u32 {
+                                        while runtime.value.is_cons(ec_q) && st_q < 64u32 {
                                             let cell_q = vm.cons_cell_fast(ec_q)
                                             if runtime.value.is_cons(cell_q.car) {
                                                 let ent_q = vm.cons_cell_fast(cell_q.car)
-                                                if ent_q.car == head0_q {
+                                                if ent_q.car == head0_q || (vm.has_sympos && vm.eq_val(ent_q.car, head0_q)) {
                                                     if ent_q.cdr == runtime.value.V_NIL {
                                                         env_shadow_q = true
                                                     }
@@ -13635,7 +13873,7 @@ priv fn exec_bytecode_loop_inner(
                                     }
                                 },
                                 0x800001F5u32 => if tf_q == runtime.value.mk_subr(501) && (nargs == 1 || nargs == 2) {
-                                    // `macroexpand` ultra-fast non-macro path
+                                    // `macroexpand` ultra-fast non-macro path (with non-nil env support up to 64 entries!)
                                     let form_q = stack[fn_slot + 1]
                                     if !runtime.value.is_cons(form_q) {
                                         stack[fn_slot] = form_q
@@ -13643,8 +13881,38 @@ priv fn exec_bytecode_loop_inner(
                                         continue
                                     }
                                     let env_q = if nargs == 2 { stack[fn_slot + 2] } else { runtime.value.V_NIL }
-                                    if env_q == runtime.value.V_NIL {
-                                        let head0_q = vm.car_fast(form_q)
+                                    let head0_q = vm.car_fast(form_q)
+                                    let env_clear_q = env_q == runtime.value.V_NIL
+                                    let env_shadow_q = false
+                                    if !env_clear_q && runtime.value.is_cons(env_q) {
+                                        let ec_q = env_q
+                                        let st_q: u32 = 0
+                                        let hit_q = false
+                                        while runtime.value.is_cons(ec_q) && st_q < 64u32 {
+                                            let cell_q = vm.cons_cell_fast(ec_q)
+                                            if runtime.value.is_cons(cell_q.car) {
+                                                let ent_q = vm.cons_cell_fast(cell_q.car)
+                                                if ent_q.car == head0_q || (vm.has_sympos && vm.eq_val(ent_q.car, head0_q)) {
+                                                    if ent_q.cdr == runtime.value.V_NIL {
+                                                        env_shadow_q = true
+                                                    }
+                                                    hit_q = true
+                                                    break
+                                                }
+                                            }
+                                            ec_q = cell_q.cdr
+                                            st_q += 1u32
+                                        }
+                                        if !hit_q && ec_q == runtime.value.V_NIL {
+                                            env_clear_q = true
+                                        }
+                                    }
+                                    if env_shadow_q {
+                                        stack[fn_slot] = form_q
+                                        sp = fn_slot + 1
+                                        continue
+                                    }
+                                    if env_clear_q {
                                         let head_q = if vm.has_sympos { vm.strip_sym_pos_if_enabled(head0_q) } else { head0_q }
                                         if runtime.symbol.sym_id_of(head_q) is .Some(hsid_q) {
                                             let hsi_q = hsid_q.to_u64()
@@ -13663,6 +13931,25 @@ priv fn exec_bytecode_loop_inner(
                                             }
                                         } else {
                                             stack[fn_slot] = form_q
+                                            sp = fn_slot + 1
+                                            continue
+                                        }
+                                    }
+                                },
+                                0x800001B2u32 => if tf_q == runtime.value.mk_subr(434) && (nargs == 6 || nargs == 7) {
+                                    let s1_q = stack[fn_slot + 1]
+                                    let s2_q = stack[fn_slot + 4]
+                                    if !runtime.value.is_str(s1_q) {
+                                        non_local = .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: s1_q })
+                                    } else if !runtime.value.is_str(s2_q) {
+                                        non_local = .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: s2_q })
+                                    } else {
+                                        let ign_q = nargs == 7 && stack[fn_slot + 7] != runtime.value.V_NIL
+                                        if runtime.subr_seq.fast_compare_strings_7(
+                                            vm, s1_q, stack[fn_slot + 2], stack[fn_slot + 3],
+                                            s2_q, stack[fn_slot + 5], stack[fn_slot + 6], ign_q,
+                                        ) is .Some(cv_q) {
+                                            stack[fn_slot] = cv_q
                                             sp = fn_slot + 1
                                             continue
                                         }
@@ -13739,8 +14026,13 @@ priv fn exec_bytecode_loop_inner(
                                         continue
                                     }
                                 },
-                                0x8000046Du32 => if tf_q == runtime.value.mk_subr(1133) && nargs == 1 && !vm.has_sympos {
-                                    stack[fn_slot] = runtime.value.V_NIL
+                                0x8000046Du32 => if tf_q == runtime.value.mk_subr(1133) && nargs == 1 {
+                                    let a0_sp = stack[fn_slot + 1]
+                                    stack[fn_slot] = if vm.has_sympos && runtime.value.is_veclike(a0_sp) && runtime.gc.is_sym_with_pos(vm, a0_sp) {
+                                        runtime.value.V_T
+                                    } else {
+                                        runtime.value.V_NIL
+                                    }
                                     sp = fn_slot + 1
                                     continue
                                 },
@@ -14084,7 +14376,7 @@ priv fn exec_bytecode_loop_inner(
                             let head0_m = vm.car_fast(form)
                             let env_clear_m = env_v == runtime.value.V_NIL
                             let env_shadow_m = false
-                            if !env_clear_m && !vm.has_sympos && runtime.value.is_cons(env_v) {
+                            if !env_clear_m && runtime.value.is_cons(env_v) {
                                 let ec_m = env_v
                                 let st_m: u32 = 0
                                 let hit_m = false
@@ -14092,7 +14384,7 @@ priv fn exec_bytecode_loop_inner(
                                     let cell_m = vm.cons_cell_fast(ec_m)
                                     if runtime.value.is_cons(cell_m.car) {
                                         let ent_m = vm.cons_cell_fast(cell_m.car)
-                                        if ent_m.car == head0_m {
+                                        if ent_m.car == head0_m || (vm.has_sympos && vm.eq_val(ent_m.car, head0_m)) {
                                             if ent_m.cdr == runtime.value.V_NIL {
                                                 env_shadow_m = true
                                             }
@@ -14163,31 +14455,48 @@ priv fn exec_bytecode_loop_inner(
                                 insns[pc - 1] = pack_insn(qop, arg, 0x800001F5u32)
                             }
                             let form = stack[arg_start]
-                            if !runtime.value.is_cons(form) {
+                            let env_v = if eff_nargs == 2 { stack[arg_start + 1] } else { runtime.value.V_NIL }
+                            if aux != 0x800001F5u32 && is_definitely_non_macro(vm, form, env_v) {
                                 stack[ret_slot] = form
                                 sp = ret_slot + 1
                                 continue
                             }
-                            let env_v = if eff_nargs == 2 { stack[arg_start + 1] } else { runtime.value.V_NIL }
-                            if env_v == runtime.value.V_NIL {
-                                let head = vm.strip_sym_pos_if_enabled(vm.car_fast(form))
-                                if runtime.symbol.sym_id_of(head) is .Some(hsid) {
-                                    let hsi = hsid.to_u64()
-                                    if hsi < vm.syms.len() {
-                                        let hfl = vm.syms[hsi].flags
-                                        if (hfl & runtime.symbol.SYM_MACRO) == 0 {
-                                            let hfn = vm.syms[hsi].func
-                                            if (hfl & runtime.symbol.SYM_FBOUND) == 0
-                                                || (!runtime.value.is_cons(hfn) && !runtime.value.is_sym(hfn) && hfn != runtime.value.V_NIL && hfn != runtime.value.V_T)
-                                            {
-                                                stack[ret_slot] = form
-                                                sp = ret_slot + 1
-                                                continue
-                                            }
-                                        }
-                                    }
-                                } else {
+                            if arg_start == ret_slot + 1 {
+                                if ret_slot + 4 > stack.len() {
+                                    let tgt = ret_slot + 64
+                                    stack.reserve(tgt - stack.len())
+                                    while stack.len() < tgt { stack.push(runtime.value.V_NIL) }
+                                    st.bc_cap = stack.len(); st.jit_stack_len = std.u64.MAX
+                                }
+                                let mx_rc = try_inline_macroexpand1(mut vm, mut cache, mut insns, mut consts, mut stack, mut st, mut frames, form, env_v, ret_slot + 2, 0u32, mut pc, mut end_pc, mut cbase, mut sp)
+                                if mx_rc == 2 {
                                     stack[ret_slot] = form
+                                    stack[ret_slot + 1] = env_v
+                                    frames[st.fp - 1].ret_pc = (frames[st.fp - 1].ret_pc & 0x1FFFFFFFu32) | 0x40000000u32
+                                    st.map_stack.push(BcMapState {
+                                        ret_slot: ret_slot.to_u32(),
+                                        callee_mi: 0xFFFFFFFFu32,
+                                        steps: 0,
+                                        limit: 0,
+                                        is_mapcar: false,
+                                    })
+                                    let mx_fl = cache.metas[st.cur_meta_idx.to_u64()].flags
+                                    cur_has_jit = if (mx_fl & META_FLAG_JIT_HAS_CODE) != 0 { 0x20000000u32 } else { 0u32 }
+                                    if (mx_fl & META_FLAG_JIT_NO_ENTRY0) == 0 {
+                                        if try_jit_enter(mut vm, mut cache, mut st, mut frames, mut stack, mut insns, mut consts, mut cbase, true, mut pc, mut end_pc, mut sp, mut cur_has_jit, mut non_local) is .Some(jrv_mx) {
+                                            ret_val_v = jrv_mx
+                                            do_ret = true
+                                            handled = true
+                                        } else if non_local is .Some(_) {
+                                            handled = true
+                                        } else {
+                                            continue
+                                        }
+                                    } else {
+                                        continue
+                                    }
+                                } else if mx_rc == 1 {
+                                    stack[ret_slot] = stack[ret_slot + 2]
                                     sp = ret_slot + 1
                                     continue
                                 }
@@ -14195,6 +14504,26 @@ priv fn exec_bytecode_loop_inner(
                         },
                         147 => if eff_nargs == 1 || eff_nargs == 2 {
                             let form_v = stack[arg_start]
+                            if form_v == runtime.value.V_NIL || form_v == runtime.value.V_T
+                                || (form_v & 3u64) == 2u64 || (form_v & 7u64) == 4u64 || (form_v & 7u64) == 7u64
+                            {
+                                stack[ret_slot] = form_v
+                                sp = ret_slot + 1
+                                continue
+                            }
+                            if runtime.value.is_cons(form_v) {
+                                let fc = vm.cons_cell_fast(form_v)
+                                if fc.car == runtime.symbol.sym_val_of(runtime.symbol.SYM_QUOTE)
+                                    && runtime.value.is_cons(fc.cdr)
+                                {
+                                    let ac = vm.cons_cell_fast(fc.cdr)
+                                    if ac.cdr == runtime.value.V_NIL {
+                                        stack[ret_slot] = ac.car
+                                        sp = ret_slot + 1
+                                        continue
+                                    }
+                                }
+                            }
                             let lex_v = if eff_nargs == 2 { stack[arg_start + 1] } else { runtime.value.V_NIL }
                             if !runtime.value.is_cons(lex_v) {
                                 if try_inline_eval_fast(
@@ -14221,6 +14550,11 @@ priv fn exec_bytecode_loop_inner(
                                     continue
                                 }
                             }
+                        },
+                        434 => if (eff_nargs == 6 || eff_nargs == 7) && (!runtime.value.is_str(stack[arg_start]) || !runtime.value.is_str(stack[arg_start + 3])) {
+                            let bad_s = if !runtime.value.is_str(stack[arg_start]) { stack[arg_start] } else { stack[arg_start + 3] }
+                            non_local = .Some(.Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: bad_s })
+                            handled = true
                         },
                         _ => (),
                     }
@@ -15676,7 +16010,14 @@ priv fn exec_bytecode_loop_inner(
                         continue
                     } else if raw_op == OP_CURRENT_BUFFER {
                         let cb_id = vm.host[0].buffers.current_buffer()
+                        if vm.host[0].buf_handle_cache_id == cb_id && vm.host[0].buf_handle_cache_val != runtime.value.V_NIL {
+                            stack[sp] = vm.host[0].buf_handle_cache_val
+                            sp += 1
+                            continue
+                        }
                         if vm.host[0].buf_handles.lookup(cb_id) is .Some(bh) {
+                            vm.host[0].buf_handle_cache_id = cb_id
+                            vm.host[0].buf_handle_cache_val = bh
                             stack[sp] = bh
                             sp += 1
                             continue
@@ -15700,19 +16041,26 @@ priv fn exec_bytecode_loop_inner(
                     } else if raw_op == OP_DELETE_REGION {
                         let sv = stack[sp - 2]
                         let ev = stack[sp - 1]
-                        if runtime.value.is_fix(sv) && runtime.value.is_fix(ev) && core.host_editor_edit.can_fast_edit_no_hooks(vm) {
-                            vm.bc_stack_top = sp
-                            vm.bc_stack = move stack
-                            let dr = core.host_editor.fast_delete_region(mut vm, sv, ev)
-                            stack = std.mem.take(mut vm.bc_stack)
-                            st.bc_cap = stack.len(); st.jit_stack_len = std.u64.MAX
-                            match dr {
-                                .Ok(rv) => {
-                                    stack[sp - 2] = rv
-                                    sp -= 1
-                                    continue
-                                },
-                                other => { non_local = .Some(other) },
+                        if runtime.value.is_fix(sv) && runtime.value.is_fix(ev) {
+                            if core.host_editor.try_delete_region_no_hooks_no_undo(mut vm, sv, ev) {
+                                stack[sp - 2] = runtime.value.V_NIL
+                                sp -= 1
+                                continue
+                            }
+                            if core.host_editor_edit.can_fast_edit_no_hooks(vm) {
+                                vm.bc_stack_top = sp
+                                vm.bc_stack = move stack
+                                let dr = core.host_editor.fast_delete_region(mut vm, sv, ev)
+                                stack = std.mem.take(mut vm.bc_stack)
+                                st.bc_cap = stack.len(); st.jit_stack_len = std.u64.MAX
+                                match dr {
+                                    .Ok(rv) => {
+                                        stack[sp - 2] = rv
+                                        sp -= 1
+                                        continue
+                                    },
+                                    other => { non_local = .Some(other) },
+                                }
                             }
                         }
                     }
@@ -15740,19 +16088,27 @@ priv fn exec_bytecode_loop_inner(
             },
             101 => {
                 // QOP_INSERTN: fast 1-arg string insert (`buf_ins_del_200k`, `undo_50k`) when no Elisp hooks/overlays can run
-                if arg == 1 && !vm.host.is_empty() && runtime.value.is_str(stack[sp - 1]) && core.host_editor_edit.can_fast_edit_no_hooks(vm) {
+                if arg == 1 && !vm.host.is_empty() && runtime.value.is_str(stack[sp - 1]) {
                     let s_arg = stack[sp - 1]
-                    vm.bc_stack_top = sp
-                    vm.bc_stack = move stack
-                    let ir = core.host_editor.fast_insert_1(mut vm, s_arg)
-                    stack = std.mem.take(mut vm.bc_stack)
-                    st.bc_cap = stack.len(); st.jit_stack_len = std.u64.MAX
-                    match ir {
-                        .Ok(iv) => {
-                            stack[sp - 1] = iv
-                            continue
-                        },
-                        other => { non_local = .Some(other) },
+                    if core.host_editor.try_insert_str_no_hooks_no_undo(mut vm, s_arg) {
+                        stack[sp - 1] = runtime.value.V_NIL
+                        continue
+                    }
+                    if core.host_editor_edit.can_fast_edit_no_hooks(vm) {
+                        vm.bc_stack_top = sp
+                        vm.bc_stack = move stack
+                        let ir = core.host_editor.fast_insert_1(mut vm, s_arg)
+                        stack = std.mem.take(mut vm.bc_stack)
+                        st.bc_cap = stack.len(); st.jit_stack_len = std.u64.MAX
+                        match ir {
+                            .Ok(iv) => {
+                                stack[sp - 1] = iv
+                                continue
+                            },
+                            other => { non_local = .Some(other) },
+                        }
+                    } else {
+                        do_cold = true
                     }
                 } else {
                     do_cold = true
@@ -16100,8 +16456,10 @@ priv fn exec_bytecode_loop_inner(
                         if vm.veclikes[jvi] is .HashTable(jhid) {
                             is_ht = true
                             let jhi = jhid.to_u64()
-                            if !vm.hash_tables[jhi].is_custom && vm.hash_tables[jhi].test_kind == .Eq && !vm.sympos_active() {
-                                let h = runtime.tables.hash_eq_u64(key)
+                            if !vm.hash_tables[jhi].is_custom && vm.hash_tables[jhi].test_kind == .Eq {
+                                let sp_sw = vm.sympos_active()
+                                let k_sw = if sp_sw && (key & 7u64) == 5u64 { vm.strip_sym_pos_if_enabled(key) } else { key }
+                                let h = runtime.tables.hash_eq_u64(k_sw)
                                 let tag = runtime.tables.ht_h2(h)
                                 let mask = vm.hash_tables[jhi].mask
                                 let ctrl = vm.hash_tables[jhi].ctrl.view_of()
@@ -16110,9 +16468,12 @@ priv fn exec_bytecode_loop_inner(
                                 while true {
                                     let c = ctrl[sl]
                                     if c == 0u8 { break }
-                                    if c == tag && keys[sl] == key {
-                                        tgt_val = vm.hash_tables[jhi].vals[sl]
-                                        break
+                                    if c == tag {
+                                        let sk = keys[sl]
+                                        if sk == k_sw || (sp_sw && (sk & 7u64) == 5u64 && vm.strip_sym_pos_if_enabled(sk) == k_sw) {
+                                            tgt_val = vm.hash_tables[jhi].vals[sl]
+                                            break
+                                        }
                                     }
                                     sl = (sl + 1) & mask
                                 }
@@ -16978,8 +17339,10 @@ priv fn exec_bytecode_loop_inner(
             if frame_clean {
                 if st.fp > 0 {
                     if (frames[st.fp - 1].ret_pc & 0x40000000u32) != 0 {
-                        if step_inline_map_ret(mut vm, mut cache, mut consts, mut stack, mut st, frames, ret_val_v, mut pc, mut end_pc, mut cbase, mut sp) is .Some(merr) {
+                        if step_inline_map_ret(mut vm, mut cache, mut insns, mut consts, mut stack, mut st, mut frames, ret_val_v, mut pc, mut end_pc, mut cbase, mut sp) is .Some(merr) {
                             non_local = .Some(merr)
+                        } else {
+                            cur_has_jit = if (cache.metas[st.cur_meta_idx.to_u64()].flags & META_FLAG_JIT_HAS_CODE) != 0 { 0x20000000u32 } else { 0u32 }
                         }
                         break
                     }
@@ -17092,21 +17455,52 @@ priv fn exec_bytecode_loop_inner(
 
         if non_local is .Some(ctrl) {
             non_local = .None
-            vm.bc_stack_top = sp
-            vm.bc_stack = move stack
-            cache.insns = move insns
-            cache.consts = move consts
-            st.frames = move frames
-            let nl_res = handle_non_local(mut vm, mut cache, mut st, ctrl, qop, arg, mut pc, mut end_pc, mut cbase, mut sp)
-            stack = std.mem.take(mut vm.bc_stack)
-            insns = std.mem.take(mut cache.insns)
-            consts = std.mem.take(mut cache.consts)
-            frames = std.mem.take(mut st.frames)
-            st.bc_cap = stack.len(); st.jit_stack_len = std.u64.MAX
-            cur_has_jit = if (cache.metas[st.cur_meta_idx.to_u64()].flags & META_FLAG_JIT_HAS_CODE) != 0 { 0x20000000u32 } else { 0u32 }
-            if nl_res is .Some(final_ctrl) {
-                ret_ctrl = .Some(final_ctrl)
-                break
+            let fast_caught = false
+            if ctrl is .Signal { sym, .. } {
+                if !vm.signal_dirty && st.bc_handlers.len() > st.cur_handler_base && !runtime.eval.has_active_handler_bind(vm) {
+                    let top_hi = st.bc_handlers.len() - 1
+                    let top_h = st.bc_handlers[top_hi]
+                    let dest_u = top_h.dest.to_u64()
+                    if top_h.kind == .ConditionCase
+                        && st.bc_unwinds.len() <= top_h.unwind_top
+                        && dest_u < end_pc
+                        && insn_op(insns[dest_u]) == QOP_DISCARD
+                        && !runtime.eval.signal_skips_hmark(vm, top_h.handler_mark)
+                        && bc_condition_spec_matches(vm, top_h.tag_or_clauses, sym)
+                    {
+                        st.bc_handlers.truncate(top_hi)
+                        if vm.specpdl.len().to_u32() > top_h.spec_top {
+                            runtime.eval.spec_unwind_to(mut vm, top_h.spec_top)
+                        }
+                        if vm.handlers.len().to_u32() > top_h.handler_mark {
+                            runtime.control.handler_pop_to(mut vm, top_h.handler_mark)
+                        }
+                        sp = top_h.saved_sp
+                        pc = dest_u + 1
+                        st.has_unwinds = !st.bc_unwinds.is_empty() || !st.bc_handlers.is_empty()
+                            || vm.specpdl.len().to_u32() > st.init_spec_mark || vm.handlers.len().to_u32() > st.init_handler_mark
+                        if !st.has_unwinds { st.frame_unwinds_synced = false }
+                        fast_caught = true
+                    }
+                }
+            }
+            if !fast_caught {
+                vm.bc_stack_top = sp
+                vm.bc_stack = move stack
+                cache.insns = move insns
+                cache.consts = move consts
+                st.frames = move frames
+                let nl_res = handle_non_local(mut vm, mut cache, mut st, ctrl, qop, arg, mut pc, mut end_pc, mut cbase, mut sp)
+                stack = std.mem.take(mut vm.bc_stack)
+                insns = std.mem.take(mut cache.insns)
+                consts = std.mem.take(mut cache.consts)
+                frames = std.mem.take(mut st.frames)
+                st.bc_cap = stack.len(); st.jit_stack_len = std.u64.MAX
+                cur_has_jit = if (cache.metas[st.cur_meta_idx.to_u64()].flags & META_FLAG_JIT_HAS_CODE) != 0 { 0x20000000u32 } else { 0u32 }
+                if nl_res is .Some(final_ctrl) {
+                    ret_ctrl = .Some(final_ctrl)
+                    break
+                }
             }
         }
     }
@@ -17274,10 +17668,10 @@ pub fn try_exec_closure_readonly(
         return .None
     }
     let nargs = args.len()
-    if nargs != m.nonrest.to_u64() || nargs + m.maxdepth.to_u64() > 32 {
+    if nargs != m.nonrest.to_u64() || nargs + m.maxdepth.to_u64() > 16 {
         return .None
     }
-    let lstack: [u64; 32] = [0u64; 32]
+    let lstack: [u64; 16] = [0u64; 16]
     for k in 0..nargs {
         lstack[k] = args[k]
     }
@@ -17345,7 +17739,7 @@ pub fn try_exec_closure_readonly(
                 let tmi = (tslot - 1).to_u64()
                 if tmi < vm.bc_caches[ci].active_floor || tmi >= vm.bc_caches[ci].metas.len() { return .None }
                 let tm = vm.bc_caches[ci].metas[tmi]
-                if tm.vi != tvi || (tm.flags & (META_FLAG_DYNAMIC | META_FLAG_HAS_REST)) != 0 || tm.nonrest != 0 || tm.maxdepth > 32 {
+                if tm.vi != tvi || (tm.flags & (META_FLAG_DYNAMIC | META_FLAG_HAS_REST)) != 0 || tm.nonrest != 0 || tm.maxdepth > 16 {
                     return .None
                 }
                 pc = tm.insn_start.to_u64()
@@ -17446,7 +17840,10 @@ pub fn try_exec_closure_readonly(
                 if !vm.host.is_empty() && vm.host[0].buffers.current_buffer() != editor.buffer.BUF_NONE {
                     if raw_op == OP_CURRENT_BUFFER {
                         let cb_id = vm.host[0].buffers.current_buffer()
-                        if vm.host[0].buf_handles.lookup(cb_id) is .Some(bh) {
+                        if vm.host[0].buf_handle_cache_id == cb_id && vm.host[0].buf_handle_cache_val != runtime.value.V_NIL {
+                            lstack[sp] = vm.host[0].buf_handle_cache_val
+                            sp += 1
+                        } else if vm.host[0].buf_handles.lookup(cb_id) is .Some(bh) {
                             lstack[sp] = bh
                             sp += 1
                         } else { return .None }
