@@ -36,8 +36,8 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Re-verify every P0 cluster (C1..C4) directly via ./artifacts/tools/bloodmacs and capture artifacts/audit/snapshot_d1.json before unlocking Wave D2. (`TZ.md` FR-05, FR-06, FR-07, FR-09, NFR-01, NFR-03, NFR-05, NFR-07, NFR-09, NFR-10).
 ## Stage D2
 
-- [x] 14 C5: Fix doom doctor (listp :all) and M1 runtime/obarray/eval edge cases -- `tasks/14-d2-c5-doom-doctor-and-m1-runtime-parity.toml` -- G13 -> G14 -- inline fail_cases
-  Bad paths: fmakunbound on nil/t returns nil instead of signaling setting-constant, or internal--obarray-buckets fails; doom doctor aborts mid-check with '! Attempt to load DOOM failed (listp :all)' (`TZ.md` FR-01, FR-02, FR-09, NFR-01, NFR-05).
+- [x] 14 C5: M1 runtime, signal, obarray, garbage-collect-maybe, and bytecode error parity -- `tasks/14-d2-c5-doom-doctor-and-m1-runtime-parity.toml` -- G13 -> G14 -- inline fail_cases
+  Bad paths: fmakunbound on nil/t returns nil instead of signaling setting-constant, or internal--obarray-buckets fails on global obarray; signal on undefined error symbol bypasses (error ...) handler or garbage-collect-maybe triggers prematurely on fresh startup (`TZ.md` FR-01, FR-02, FR-09, NFR-01, NFR-05).
 - [x] 15 C6a: Text intervals default-text-properties, markers-in, category-table, composite-get-gstring, casefiddle -- `tasks/15-d2-c6a-intervals-markers-category-parity.toml` -- G13 -> G15 -- inline fail_cases
   Bad paths: get-char-property ignores default-text-properties or markers-in returns nil for active buffer markers (`TZ.md` FR-03, NFR-01, NFR-03, NFR-05).
 - [x] 16 C7: Interactive callint prefix-arg PTY, keyboard-translate-table, event-convert-list, posn-point, x-popup-dialog -- `tasks/16-d2-c7-callint-keyboard-menu-parity.toml` -- G13 -> G16 -- inline fail_cases
@@ -62,3 +62,9 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Confirm all GUI checks ran strictly in headless Xvfb with 0-byte FD 1 stdout leak and zero bench_gate --strict-all regressions. (`TZ.md` FR-01, FR-05, FR-07, FR-10, FR-12, NFR-01, NFR-03, NFR-09, NFR-10).
 - [x] 25 WAVE-EXIT D3: Full 180-file 4-layer re-audit, 5-axis Pareto gate vs snapshot_w3, and README sync -- `tasks/25-wave-exit-d3-full-parity-closure.toml` -- G24 -> G25 -- `scenarios/v3-d3-p2-printer-abi-gtk3-gate.feature`
   Bad paths: Every single cluster C1..C11 must pass directly against ./artifacts/tools/bloodmacs with 0 regressions vs snapshot_w3.json. (`TZ.md` FR-01, FR-02, FR-03, FR-04, FR-05, FR-06, FR-07, FR-08, FR-09, FR-10, FR-11, FR-12, NFR-01, NFR-02, NFR-03, NFR-04, NFR-05, NFR-06, NFR-07, NFR-08, NFR-09, NFR-10).
+## Stage D4
+
+- [-] 26 D4.1: Permanent real-workload profiler, official elisp-benchmarks suite, and UI-stall/Peak-RAM baseline -- `tasks/26-d4-real-workload-profiler-and-baseline.toml` -- G25 -> G26 -- inline fail_cases
+  Bad paths: Profiler gate fails to catch a regression in latency, Peak RSS, or interactive UI stall (> 16 ms); Child Peak RSS is inflated by parent Python fork HWM inheritance (false identical RSS across tiny and large children); A benchmark passes with wrong/truncated output or skips checksum parity vs Oracle GNU Emacs 32.0.50 (`TZ.md` FR-06, FR-09, NFR-01, NFR-03, NFR-07, NFR-08, NFR-09, NFR-10).
+- [ ] 27 WAVE-EXIT D4.1: Review real-workload profile + PoC-X/PoC-Y and slice prioritized D4.2..D4.5 tasks -- `tasks/27-wave-exit-d4-1-profile-review-and-slice.toml` -- G26 -> G27 -- `scenarios/v4-d4-1-real-profiler-gate.feature`
+  Bad paths: Never slice speculative engine rewrites before the D4.1 profiling report and PoC-X/PoC-Y confirm exact bottlenecks and thread-safety seams. (`TZ.md` FR-06, FR-09, NFR-01, NFR-03, NFR-07, NFR-08, NFR-09, NFR-10).
