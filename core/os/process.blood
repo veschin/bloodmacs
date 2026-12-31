@@ -311,6 +311,16 @@ priv fn make_sigpipe_sigset() -> std.sys.SigSet {
     set
 }
 
+priv fn make_child_sigdefault_set() -> std.sys.SigSet {
+    let set = std.sys.SigSet { words: [0u64; 16] }
+    let b_pipe = (std.os.SIGPIPE - 1).to_u64()
+    let b_int = (std.os.SIGINT - 1).to_u64()
+    let b_quit = (std.os.SIGQUIT - 1).to_u64()
+    let b_term = (std.os.SIGTERM - 1).to_u64()
+    set.words[0] = (1u64 << b_pipe) | (1u64 << b_int) | (1u64 << b_quit) | (1u64 << b_term)
+    set
+}
+
 priv fn collect_envp(env_override: Option<Vec<str>>) -> Vec<str> needs { std.sys.ProcSys } {
     if env_override is .Some(custom) {
         return custom.clone()
@@ -436,21 +446,38 @@ priv fn release_proc_slot(mut tbl: ProcessTable, slot: u64) {
     tbl.free_slots.push(slot)
 }
 
-/// Executes `program` synchronously with `args`, optional `stdin_data`, and optional `cwd`.
-/// Ignores `SIGPIPE` in parent while resetting `SIGPIPE` to `SIG_DFL` in the child via
-/// `SPAWN_SETSIGDEF`. Uses a direct blocking single-fd read fast path when `!has_stdin && merge_stderr`,
-/// and multiplexes stdin + stdout/stderr via `std.sys.Poll` otherwise (0 zombies, 0 FD leaks).
-pub fn call_process(
+/// Executes `program` synchronously with full GNU Emacs `callproc.c` redirection modes:
+/// - `infile_fd_in >= 0`: uses that already-open FD for child stdin (takes ownership and closes it).
+/// - Otherwise, if `stdin_data.len() > 0`: streams `stdin_data` via a non-blocking `O_CLOEXEC` pipe.
+/// - Otherwise: redirects child stdin to `/dev/null`.
+/// - `out_mode`: `0` = `/dev/null`, `1` = capture stdout pipe.
+/// - `err_mode`: `0` = `/dev/null`, `1` = merge stderr into stdout (when `out_mode == 1`, else `/dev/null`),
+///   `2` = capture separate stderr pipe.
+/// - `env_override`: `.Some(envp)` uses custom `process-environment`; `.None` inherits parent env.
+/// Uses `posix_spawnp` with `O_CLOEXEC` pipes + `dup2`/`open`/`chdir` file actions, direct blocking
+/// single-FD read fast paths (0 pipes for `/dev/null`, 1 pipe with 0 epoll for single-stream capture),
+/// and `std.sys.Poll` multiplexing (zero busy-wait, zero zombies, zero FD leaks) for multi-pipe I/O.
+pub fn call_process_sync(
     program: str,
     args: [str],
     stdin_data: [u8],
+    infile_fd_in: i32,
     cwd: str,
-    merge_stderr: bool
+    env_override: Option<Vec<str>>,
+    out_mode: i32,
+    err_mode: i32
 ) -> CallProcessResult needs { std.sys.ProcSys, std.os.Libc, std.sys.Poll } fails { std.sys.IoError } {
     ignore_sigpipe()
 
-    let has_stdin = stdin_data.len() > 0
-    let fast_single_fd = !has_stdin && merge_stderr
+    let infile_fd: i32 = infile_fd_in
+    let has_stdin = infile_fd < 0 && stdin_data.len() > 0
+    let capture_out = out_mode == 1i32
+    let merge_err = err_mode == 1i32 && capture_out
+    let capture_err = err_mode == 2i32
+    let fast_no_pipes = !has_stdin && !capture_out && !capture_err
+    let fast_single_out = !has_stdin && capture_out && !capture_err
+    let fast_single_err = !has_stdin && !capture_out && capture_err
+
     let in_r: i32 = -1
     let in_w: i32 = -1
     let out_r: i32 = -1
@@ -459,6 +486,7 @@ pub fn call_process(
     let err_w: i32 = -1
 
     defer {
+        close_raw_fd(infile_fd)
         close_raw_fd(in_r)
         close_raw_fd(in_w)
         close_raw_fd(out_r)
@@ -474,18 +502,22 @@ pub fn call_process(
         set_fd_nonblock(in_w)?
     }
 
-    let p_out = make_pipe_cloexec()?
-    out_r = p_out.read
-    out_w = p_out.write
-    if !fast_single_fd {
-        set_fd_nonblock(out_r)?
+    if capture_out {
+        let p_out = make_pipe_cloexec()?
+        out_r = p_out.read
+        out_w = p_out.write
+        if !fast_single_out {
+            set_fd_nonblock(out_r)?
+        }
     }
 
-    if !merge_stderr {
+    if capture_err {
         let p_err = make_pipe_cloexec()?
         err_r = p_err.read
         err_w = p_err.write
-        set_fd_nonblock(err_r)?
+        if !fast_single_err {
+            set_fd_nonblock(err_r)?
+        }
     }
 
     let actions = std.sys.SpawnActions { words: [0u64; 12] }
@@ -509,13 +541,18 @@ pub fn call_process(
     if rc_fl != 0 {
         fail std.sys.io_of(rc_fl, "posix_spawnattr_setflags")
     }
-    let sigdef = make_sigpipe_sigset()
+    let sigdef = make_child_sigdefault_set()
     let rc_sd = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut sigdef)
     if rc_sd != 0 {
         fail std.sys.io_of(rc_sd, "posix_spawnattr_setsigdefault")
     }
 
-    if has_stdin {
+    if infile_fd >= 0 {
+        let rc = std.sys.ProcSys.actions_dup(mut actions, infile_fd, 0)
+        if rc != 0 {
+            fail std.sys.io_of(rc, "dup2 infile stdin")
+        }
+    } else if has_stdin {
         let rc = std.sys.ProcSys.actions_dup(mut actions, in_r, 0)
         if rc != 0 {
             fail std.sys.io_of(rc, "dup2 stdin")
@@ -523,23 +560,36 @@ pub fn call_process(
     } else {
         let rc = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0u16)
         if rc != 0 {
-            fail std.sys.io_of(rc, "open /dev/null")
+            fail std.sys.io_of(rc, "open /dev/null stdin")
         }
     }
 
-    let rc_o = std.sys.ProcSys.actions_dup(mut actions, out_w, 1)
-    if rc_o != 0 {
-        fail std.sys.io_of(rc_o, "dup2 stdout")
+    if capture_out {
+        let rc_o = std.sys.ProcSys.actions_dup(mut actions, out_w, 1)
+        if rc_o != 0 {
+            fail std.sys.io_of(rc_o, "dup2 stdout")
+        }
+    } else {
+        let rc_o = std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", std.os.O_WRONLY, 0u16)
+        if rc_o != 0 {
+            fail std.sys.io_of(rc_o, "open /dev/null stdout")
+        }
     }
-    if merge_stderr {
+
+    if capture_err {
+        let rc_e = std.sys.ProcSys.actions_dup(mut actions, err_w, 2)
+        if rc_e != 0 {
+            fail std.sys.io_of(rc_e, "dup2 stderr")
+        }
+    } else if merge_err {
         let rc_e = std.sys.ProcSys.actions_dup(mut actions, out_w, 2)
         if rc_e != 0 {
             fail std.sys.io_of(rc_e, "dup2 stderr->stdout")
         }
     } else {
-        let rc_e = std.sys.ProcSys.actions_dup(mut actions, err_w, 2)
+        let rc_e = std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", std.os.O_WRONLY, 0u16)
         if rc_e != 0 {
-            fail std.sys.io_of(rc_e, "dup2 stderr")
+            fail std.sys.io_of(rc_e, "open /dev/null stderr")
         }
     }
 
@@ -555,7 +605,7 @@ pub fn call_process(
     for i in 0..args.len() {
         argv.push(args[i].clone())
     }
-    let envp = collect_envp(.None)
+    let envp = collect_envp(env_override)
 
     let pid_out = std.sys.SpawnPid { value: 0 }
     let sp_rc = try {
@@ -569,6 +619,8 @@ pub fn call_process(
     let pid = pid_out.value
 
     // Close child-side pipe ends immediately in parent so EOF fires cleanly on child exit.
+    close_raw_fd(infile_fd)
+    infile_fd = -1
     close_raw_fd(in_r)
     in_r = -1
     close_raw_fd(out_w)
@@ -576,11 +628,13 @@ pub fn call_process(
     close_raw_fd(err_w)
     err_w = -1
 
-    let stdout_b = std.bytes.Bytes.with_capacity(4096)
-    let stderr_b = std.bytes.Bytes.with_capacity(if merge_stderr { 0u64 } else { 1024u64 })
+    let stdout_b = std.bytes.Bytes.with_capacity(if capture_out { 4096u64 } else { 0u64 })
+    let stderr_b = std.bytes.Bytes.with_capacity(if capture_err { 1024u64 } else { 0u64 })
     let in_off: u64 = 0
 
-    if fast_single_fd {
+    if fast_no_pipes {
+        // No pipes to drain; proceed straight to synchronous waitpid.
+    } else if fast_single_out {
         // Fast path: direct blocking single-fd read (skips epoll_create1/epoll_ctl/close!).
         loop {
             let f = std.os.from_raw(out_r)
@@ -602,6 +656,28 @@ pub fn call_process(
         }
         close_raw_fd(out_r)
         out_r = -1
+    } else if fast_single_err {
+        // Fast path: direct blocking single-fd stderr read (skips epoll_create1/epoll_ctl/close!).
+        loop {
+            let f = std.os.from_raw(err_r)
+            let rd = try stderr_b.read_from_fd_upto(f, IO_CHUNK_BYTES)
+            let _ = std.os.into_raw(move f)
+            match rd {
+                .Ok(n) => {
+                    if n == 0 {
+                        break
+                    }
+                },
+                .Err(err) => {
+                    if err.code == std.os.EINTR {
+                        continue
+                    }
+                    break
+                },
+            }
+        }
+        close_raw_fd(err_r)
+        err_r = -1
     } else {
         let poller = match try std.sys.Poll.open() {
             .Ok(p) => p,
@@ -622,7 +698,9 @@ pub fn call_process(
             let _ = try std.sys.Poll.close(mut poller)
         }
 
-        poll_watch(mut poller, out_r, 1u64, std.sys.Interest.of(.Readable))
+        if out_r >= 0 {
+            poll_watch(mut poller, out_r, 1u64, std.sys.Interest.of(.Readable))
+        }
         if err_r >= 0 {
             poll_watch(mut poller, err_r, 2u64, std.sys.Interest.of(.Readable))
         }
@@ -761,6 +839,29 @@ pub fn call_process(
         stdout: std.bytes.Bytes.into_vec(move stdout_b),
         stderr: std.bytes.Bytes.into_vec(move stderr_b),
     }
+}
+
+/// Executes `program` synchronously with `args`, optional `stdin_data`, and optional `cwd`.
+/// Ignores `SIGPIPE` in parent while resetting `SIGPIPE` to `SIG_DFL` in the child via
+/// `SPAWN_SETSIGDEF`. Uses a direct blocking single-fd read fast path when `!has_stdin && merge_stderr`,
+/// and multiplexes stdin + stdout/stderr via `std.sys.Poll` otherwise (0 zombies, 0 FD leaks).
+pub fn call_process(
+    program: str,
+    args: [str],
+    stdin_data: [u8],
+    cwd: str,
+    merge_stderr: bool
+) -> CallProcessResult needs { std.sys.ProcSys, std.os.Libc, std.sys.Poll } fails { std.sys.IoError } {
+    call_process_sync(
+        program,
+        args,
+        stdin_data,
+        -1i32,
+        cwd,
+        .None,
+        1i32,
+        if merge_stderr { 1i32 } else { 2i32 }
+    )?
 }
 
 // ============================================================================
