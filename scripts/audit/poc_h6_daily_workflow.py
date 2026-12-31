@@ -41,7 +41,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 DEFAULT_BM = ROOT / "artifacts/tools/bloodmacs"
 DEFAULT_ORACLE = ROOT / "artifacts/oracle/install/bin/emacs"
 MAGIT_LISP_DIR = pathlib.Path("/home/veschin/.config/emacs/.local/straight/repos/magit/lisp")
-SGR_COLOR_RE = re.compile(r"\x1b\[[0-9;]*[349][0-9;]*m")
+SGR_COLOR_RE = re.compile(
+    r"\x1b\[(?:[0-9;]*;)?(?:3[0-7]|4[0-7]|9[0-7]|10[0-7]|38;[25];[0-9;]+|48;[25];[0-9;]+)(?:;[0-9;]*)*m"
+)
 ANSI_STRIP_RE = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07]*\x07|\([A-Za-z0-9]|=|>|[78])")
 
 
