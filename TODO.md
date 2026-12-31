@@ -36,13 +36,13 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Re-verify every P0 cluster (C1..C4) directly via ./artifacts/tools/bloodmacs and capture artifacts/audit/snapshot_d1.json before unlocking Wave D2. (`TZ.md` FR-05, FR-06, FR-07, FR-09, NFR-01, NFR-03, NFR-05, NFR-07, NFR-09, NFR-10).
 ## Stage D2
 
-- [ ] 14 C5: Fix doom doctor (listp :all) and M1 runtime/obarray/eval edge cases -- `tasks/14-d2-c5-doom-doctor-and-m1-runtime-parity.toml` -- G13 -> G14 -- inline fail_cases
+- [x] 14 C5: Fix doom doctor (listp :all) and M1 runtime/obarray/eval edge cases -- `tasks/14-d2-c5-doom-doctor-and-m1-runtime-parity.toml` -- G13 -> G14 -- inline fail_cases
   Bad paths: fmakunbound on nil/t returns nil instead of signaling setting-constant, or internal--obarray-buckets fails; doom doctor aborts mid-check with '! Attempt to load DOOM failed (listp :all)' (`TZ.md` FR-01, FR-02, FR-09, NFR-01, NFR-05).
-- [ ] 15 C6a: Text intervals default-text-properties, markers-in, category-table, composite-get-gstring, casefiddle -- `tasks/15-d2-c6a-intervals-markers-category-parity.toml` -- G13 -> G15 -- inline fail_cases
+- [x] 15 C6a: Text intervals default-text-properties, markers-in, category-table, composite-get-gstring, casefiddle -- `tasks/15-d2-c6a-intervals-markers-category-parity.toml` -- G13 -> G15 -- inline fail_cases
   Bad paths: get-char-property ignores default-text-properties or markers-in returns nil for active buffer markers (`TZ.md` FR-03, NFR-01, NFR-03, NFR-05).
-- [ ] 16 C7: Interactive callint prefix-arg PTY, keyboard-translate-table, event-convert-list, posn-point, x-popup-dialog -- `tasks/16-d2-c7-callint-keyboard-menu-parity.toml` -- G13 -> G16 -- inline fail_cases
+- [x] 16 C7: Interactive callint prefix-arg PTY, keyboard-translate-table, event-convert-list, posn-point, x-popup-dialog -- `tasks/16-d2-c7-callint-keyboard-menu-parity.toml` -- G13 -> G16 -- inline fail_cases
   Bad paths: posn-point silently returns nil on non-list or x-popup-dialog crashes on invalid args (`TZ.md` FR-06, NFR-01, NFR-05).
-- [ ] 17 RETRO-D2-1: Sequential release build & Zero-Trust audit of D2-B1 (Tasks 14, 15, 16) -- `tasks/17-retro-d2-1-audit-batch-b1.toml` -- G14, G15, G16 -> G17 -- inline fail_cases
+- [x] 17 RETRO-D2-1: Sequential release build & Zero-Trust audit of D2-B1 (Tasks 14, 15, 16) -- `tasks/17-retro-d2-1-audit-batch-b1.toml` -- G14, G15, G16 -> G17 -- inline fail_cases
   Bad paths: Verify M1/M2 edits preserved 66/66 bench_gate --strict-all and zero GC root regressions. (`TZ.md` FR-01, FR-03, FR-06, FR-09, NFR-01, NFR-03, NFR-09, NFR-10).
 - [ ] 18 C6b: Coding & charset metadata parity (cp65001 alias, plists, priority list) and daemon-initialized error -- `tasks/18-d2-c6b-coding-charset-daemon-parity.toml` -- G17 -> G18 -- inline fail_cases
   Bad paths: coding-system-aliases for utf-8 omits cp65001 or daemon-initialized returns nil outside daemon mode (`TZ.md` FR-03, FR-07, NFR-01).
