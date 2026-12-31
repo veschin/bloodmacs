@@ -15,7 +15,7 @@ namespace compiler.native_comp
 //   Lisp `u64` values, making GC rooting and cons compaction 100% leak-free by construction.
 // - Direct LIMPLE -> x86-64 AOT codegen: `compile_ctxt_to_eln_bytes` lowers each `comp-func`
 //   directly to relocatable x86-64 machine code serialized via `compiler.aot_cache` (`"BMAOT001"`)
-//   inside deterministic `"BMELN002"` `.eln` files (sorted by `c_name`, `'entry` block first then
+//   inside deterministic `"BMELN003"` `.eln` files (sorted by `c_name`, `'entry` block first then
 //   lexicographical, zero runtime pointers baked into `.text` -> bit-exact `comp-tests-bootstrap`).
 // - Execution runs true x86-64 machine code on the Dual-Mapped W^X bump-slab + re-entrant
 //   `BmJitFiber` (`AbiBridge.jit_enter_fiber` / `jit_resume_fiber`) with 3-instruction
@@ -77,10 +77,12 @@ pub const FUNC_FLAG_NARGS: u32 = 2u32
 pub struct NativeFuncMeta {
     pub code_off: u32
     pub code_len: u32
+    pub dyn_entry_off: u32
     pub frame_size: u32
     pub min_args: i32
     pub max_args: i32
     pub flags: u32
+    pub lisp_sym_idx: i32
 }
 
 pub struct CompUnitCode {
@@ -98,6 +100,7 @@ pub struct CompUnitCode {
     pub consts_cache: Vec<u64>
     pub consts_cu_val: u64
     pub consts_gc_epoch: u64
+    pub consts_fset_epoch: u64
     pub consts_in_use: bool
 }
 
@@ -546,19 +549,35 @@ priv const CTX_CONSTS: i32 = 16
 priv const CTX_CONS: i32 = 24
 priv const CTX_CONS_LEN: i32 = 32
 priv const CTX_SYMS: i32 = 40
+priv const CTX_SYMS_LEN: i32 = 48
+// 1-entry inline vector cache for `aref`/`aset` (repurposes unused `exit_pc` & `cons_bump_*` slots)
+priv const CTX_VEC_CACHE_VAL: i32 = 56
 priv const CTX_RET_VAL: i32 = 64
 priv const CTX_STACK_CAP_BYTES: i32 = 72
 priv const CTX_FLAGS: i32 = 80
 priv const CTX_JIT_DEPTH: i32 = 82
 priv const CTX_MAX_JIT_DEPTH: i32 = 84
+priv const CTX_VEC_CACHE_PTR: i32 = 88
+priv const CTX_VEC_CACHE_LEN: i32 = 96
 priv const CTX_CONS_FREE_WORD: i32 = 104
 priv const CTX_CONS_FREE_BASE: i32 = 112
 priv const CTX_CONS_FREE_REM: i32 = 120
 priv const CTX_HOST_TRAMP: i32 = 152
+priv const CTX_SPECPDL_PTR: i32 = 160
+priv const CTX_SPECPDL_LEN: i32 = 168
+priv const CTX_SPECPDL_CAP: i32 = 176
+priv const CTX_SPECPDL_BARRIER: i32 = 184
 priv const CTX_HOST_OP: i32 = 192
 priv const CTX_HOST_ARG0: i32 = 196
 priv const CTX_HOST_ARG1: i32 = 200
 priv const CTX_HOST_REL_PC: i32 = 208
+
+// SymbolCell flag masks (exact match with `jit_x64.blood` & `runtime.symbol`)
+priv const SYM_FLAG_BOUND: u32 = 32u32
+priv const SYM_FLAG_VARREF_MASK: u32 = 32u32 | 512u32
+priv const SYM_FLAG_VARSET_FORBID: u32 = 2u32 | 256u32 | 512u32 | 1024u32 | 2048u32 | 4096u32 | 8192u32 | 16384u32
+priv const SYM_FLAG_VARBIND_FORBID: u32 = 0x80007F02u32
+priv const SYM_FLAG_UNBIND_FORBID: u32 = 256u32 | 1024u32 | 16384u32
 
 // Native AOT host trampoline opcodes (`ctx.host_op`, offset 192)
 priv const NC_HOST_GROW_STACK: u32 = 1u32
@@ -577,6 +596,13 @@ priv const NC_HOST_SAVE_CURRENT_BUF: u32 = 13u32
 priv const NC_HOST_SAVE_EXCURSION: u32 = 14u32
 priv const NC_HOST_SAVE_RESTRICTION: u32 = 15u32
 priv const NC_HOST_GC_OR_QUIT: u32 = 16u32
+priv const NC_HOST_GROW_SPECPDL: u32 = 17u32
+priv const NC_HOST_SPECBIND_SYM: u32 = 18u32
+priv const NC_HOST_UNBIND_COUNT: u32 = 19u32
+priv const NC_HOST_SET_SYM: u32 = 20u32
+priv const NC_HOST_VARREF_SYM: u32 = 21u32
+priv const NC_HOST_AREF_FAST: u32 = 22u32
+priv const NC_HOST_ASET_FAST: u32 = 23u32
 
 // x86-64 register encodings
 priv const RAX: u8 = 0u8
@@ -585,10 +611,12 @@ priv const RDX: u8 = 2u8
 priv const RBX: u8 = 3u8
 priv const RSP: u8 = 4u8
 priv const RBP: u8 = 5u8
+priv const RSI: u8 = 6u8
 priv const RDI: u8 = 7u8
 priv const R8: u8 = 8u8
 priv const R9: u8 = 9u8
 priv const R10: u8 = 10u8
+priv const R11: u8 = 11u8
 priv const R12: u8 = 12u8
 priv const R13: u8 = 13u8
 priv const R14: u8 = 14u8
@@ -623,6 +651,16 @@ priv struct Opnd {
 priv struct DirectCallFixup {
     patch_pos: u32
     target_fn: u32
+    use_dyn_entry: bool
+}
+
+priv struct FuncCallSpec {
+    is_lex: bool
+    has_dyn_wrapper: bool
+    min_args: i32
+    max_args: i32
+    lisp_sym_idx: i32
+    dyn_param_sym_idxs: Vec<u32>
 }
 
 priv struct BbFixup {
@@ -856,6 +894,65 @@ priv fn emit_mov_mr_sib1(mut a: NcAsm, base: u8, idx: u8, disp: i32, src: u8) {
     }
 }
 
+/// `mov [base + idx + disp], src32` (32-bit, scale = 1; `idx` must NOT be RSP!)
+priv fn emit_mov32_mr_sib1(mut a: NcAsm, base: u8, idx: u8, disp: i32, src: u8) {
+    if src >= 8u8 || idx >= 8u8 || base >= 8u8 {
+        a.b(rex_byte(false, src, idx, base))
+    }
+    a.b(0x89u8)
+    let r = src & 7u8
+    let b = base & 7u8
+    let sib = ((idx & 7u8) << 3) | b
+    if disp == 0 && b != 5u8 {
+        a.b(0x04u8 | (r << 3))
+        a.b(sib)
+    } else if disp >= -128 && disp <= 127 {
+        a.b(0x44u8 | (r << 3))
+        a.b(sib)
+        a.b((disp & 0xFF).to_u8())
+    } else {
+        a.b(0x84u8 | (r << 3))
+        a.b(sib)
+        a.i32_le(disp)
+    }
+}
+
+/// `mov dst32, [base + disp]` (32-bit zero-extended to 64-bit)
+priv fn emit_mov32_rm(mut a: NcAsm, dst: u8, base: u8, disp: i32) {
+    if dst >= 8u8 || base >= 8u8 {
+        a.b(rex_byte(false, dst, 0, base))
+    }
+    a.b(0x8Bu8)
+    emit_modrm_disp(mut a, dst, base, disp)
+}
+
+/// `mov [base + disp], src32` (32-bit)
+priv fn emit_mov32_mr(mut a: NcAsm, base: u8, disp: i32, src: u8) {
+    if src >= 8u8 || base >= 8u8 {
+        a.b(rex_byte(false, src, 0, base))
+    }
+    a.b(0x89u8)
+    emit_modrm_disp(mut a, src, base, disp)
+}
+
+/// `mov byte ptr [base + disp], imm8`
+priv fn emit_mov8_mi(mut a: NcAsm, base: u8, disp: i32, imm: u8) {
+    if base >= 8u8 { a.b(0x41u8) }
+    a.b(0xC6u8)
+    emit_modrm_disp(mut a, 0, base, disp)
+    a.b(imm)
+}
+
+/// `movzx dst32, byte ptr [base + disp]`
+priv fn emit_movzx8_rm(mut a: NcAsm, dst: u8, base: u8, disp: i32) {
+    if dst >= 8u8 || base >= 8u8 {
+        a.b(rex_byte(false, dst, 0, base))
+    }
+    a.b(0x0Fu8)
+    a.b(0xB6u8)
+    emit_modrm_disp(mut a, dst, base, disp)
+}
+
 /// `mov dst, [base + idx*8]` (`idx` must NOT be RSP!)
 priv fn emit_mov_rm_idx8(mut a: NcAsm, dst: u8, base: u8, idx: u8) {
     a.b(rex_byte(true, dst, idx, base))
@@ -866,6 +963,20 @@ priv fn emit_mov_rm_idx8(mut a: NcAsm, dst: u8, base: u8, idx: u8) {
         a.b(0u8)
     } else {
         a.b(0x04u8 | ((dst & 7u8) << 3))
+        a.b(0xC0u8 | ((idx & 7u8) << 3) | (base & 7u8))
+    }
+}
+
+/// `mov [base + idx*8], src` (`idx` must NOT be RSP!)
+priv fn emit_mov_mr_idx8(mut a: NcAsm, base: u8, idx: u8, src: u8) {
+    a.b(rex_byte(true, src, idx, base))
+    a.b(0x89u8)
+    if (base & 7u8) == 5u8 {
+        a.b(0x44u8 | ((src & 7u8) << 3))
+        a.b(0xC0u8 | ((idx & 7u8) << 3) | 5u8)
+        a.b(0u8)
+    } else {
+        a.b(0x04u8 | ((src & 7u8) << 3))
         a.b(0xC0u8 | ((idx & 7u8) << 3) | (base & 7u8))
     }
 }
@@ -1000,6 +1111,35 @@ priv fn emit_test8_mi(mut a: NcAsm, base: u8, disp: i32, imm: u8) {
     a.b(0xF6u8)
     emit_modrm_disp(mut a, 0, base, disp)
     a.b(imm)
+}
+
+priv fn emit_test32_ri(mut a: NcAsm, reg: u8, imm: u32) {
+    if reg >= 8u8 { a.b(0x41u8) }
+    a.b(0xF7u8)
+    a.b(0xC0u8 | (reg & 7u8))
+    a.u32_le(imm)
+}
+
+priv fn emit_or32_ri(mut a: NcAsm, dst: u8, imm: u32) {
+    if dst >= 8u8 { a.b(0x41u8) }
+    a.b(0x81u8)
+    a.b(0xC8u8 | (dst & 7u8))
+    a.u32_le(imm)
+}
+
+priv fn emit_or32_rr(mut a: NcAsm, dst: u8, src: u8) {
+    if dst >= 8u8 || src >= 8u8 {
+        a.b(rex_byte(false, src, 0, dst))
+    }
+    a.b(0x09u8)
+    a.b(0xC0u8 | ((src & 7u8) << 3) | (dst & 7u8))
+}
+
+priv fn emit_imul_rri(mut a: NcAsm, dst: u8, src: u8, imm: i32) {
+    a.b(rex_byte(true, dst, 0, src))
+    a.b(0x69u8)
+    a.b(0xC0u8 | ((dst & 7u8) << 3) | (src & 7u8))
+    a.i32_le(imm)
 }
 
 priv fn emit_shl_ri(mut a: NcAsm, reg: u8, cnt: u8) {
@@ -1215,7 +1355,7 @@ priv fn local_slot_disp(frame_len: u32, slot: u16) -> i32 {
     0 - ((frame_len - eff) * 8u32).to_i32()
 }
 
-priv fn emit_load_opnd(mut a: NcAsm, reg: u8, opnd: Opnd, frame_len: u32, def_len: u32) {
+priv fn emit_load_opnd(mut a: NcAsm, reg: u8, opnd: Opnd, frame_len: u32, def_len: u32, nfuncs: u32) {
     if opnd.kind == OPND_SLOT {
         emit_mov_rm(mut a, reg, RBX, local_slot_disp(frame_len, opnd.val.to_u16()))
         return
@@ -1237,11 +1377,11 @@ priv fn emit_load_opnd(mut a: NcAsm, reg: u8, opnd: Opnd, frame_len: u32, def_le
         return
     }
     if opnd.kind == OPND_RELOC_DEF {
-        emit_mov_rm(mut a, reg, R14, (opnd.val * 8).to_i32())
+        emit_mov_rm(mut a, reg, R14, ((nfuncs.to_u64() + opnd.val) * 8).to_i32())
         return
     }
     if opnd.kind == OPND_RELOC_EPH {
-        emit_mov_rm(mut a, reg, R14, ((def_len.to_u64() + opnd.val) * 8).to_i32())
+        emit_mov_rm(mut a, reg, R14, ((nfuncs.to_u64() + def_len.to_u64() + opnd.val) * 8).to_i32())
         return
     }
     emit_mov_ri32(mut a, reg, 0u32)
@@ -1259,13 +1399,14 @@ priv fn emit_host_call_sym(
     has_dst: bool,
     dst: u16,
     frame_len: u32,
-    def_len: u32
+    def_len: u32,
+    nfuncs: u32
 ) {
     let nargs = args.len().to_u32()
     if nargs > 0u32 {
         emit_grow_stack_check(mut a, nargs)
         for i in 0..args.len() {
-            emit_load_opnd(mut a, RAX, args[i], frame_len, def_len)
+            emit_load_opnd(mut a, RAX, args[i], frame_len, def_len, nfuncs)
             emit_mov_mr(mut a, RBX, (i * 8).to_i32(), RAX)
         }
         emit_add_ri(mut a, RBX, (nargs * 8u32).to_i32())
@@ -1357,13 +1498,14 @@ priv fn emit_inline_prim_call(
     has_dst: bool,
     dst: u16,
     frame_len: u32,
-    def_len: u32
+    def_len: u32,
+    nfuncs: u32
 ) {
     let slow_jumps: Vec<u32> = Vec.with_capacity(6)
     emit_prim_guard(mut a, layout, sym_idx, expected_subr_imm, mut slow_jumps)
 
     if args.len() == 1 {
-        emit_load_opnd(mut a, RAX, args[0], frame_len, def_len)
+        emit_load_opnd(mut a, RAX, args[0], frame_len, def_len, nfuncs)
         if name == "null" || name == "not" {
             emit_test_rr(mut a, RAX)
             emit_bool_from_cc(mut a, CC_E)
@@ -1424,17 +1566,21 @@ priv fn emit_inline_prim_call(
             emit_mov_ri32(mut a, RAX, 8u32)
             patch_near_here(mut a, j_end)
         } else if name == "1+" {
-            emit_mov_rr(mut a, RCX, RAX)
-            emit_and32_ri(mut a, RCX, 3u32)
-            emit_cmp32_ri(mut a, RCX, 2u32)
-            slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+            if args[0].kind != OPND_FIX {
+                emit_mov_rr(mut a, RCX, RAX)
+                emit_and32_ri(mut a, RCX, 3u32)
+                emit_cmp32_ri(mut a, RCX, 2u32)
+                slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+            }
             emit_add_ri(mut a, RAX, 4)
             slow_jumps.push(emit_jcc_near_fwd(mut a, CC_O))
         } else if name == "1-" {
-            emit_mov_rr(mut a, RCX, RAX)
-            emit_and32_ri(mut a, RCX, 3u32)
-            emit_cmp32_ri(mut a, RCX, 2u32)
-            slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+            if args[0].kind != OPND_FIX {
+                emit_mov_rr(mut a, RCX, RAX)
+                emit_and32_ri(mut a, RCX, 3u32)
+                emit_cmp32_ri(mut a, RCX, 2u32)
+                slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+            }
             emit_sub_ri(mut a, RAX, 4)
             slow_jumps.push(emit_jcc_near_fwd(mut a, CC_O))
         } else if name == "car" || name == "cdr" {
@@ -1469,42 +1615,87 @@ priv fn emit_inline_prim_call(
             patch_near_here(mut a, j_end)
         }
     } else if args.len() == 2 {
-        emit_load_opnd(mut a, RAX, args[0], frame_len, def_len)
-        emit_load_opnd(mut a, RDX, args[1], frame_len, def_len)
+        let a0_fix = args[0].kind == OPND_FIX
+        let a1_fix = args[1].kind == OPND_FIX
         if name == "+" {
-            emit_mov_rr(mut a, RCX, RAX)
-            emit_and32_ri(mut a, RCX, 3u32)
-            emit_cmp32_ri(mut a, RCX, 2u32)
-            slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
-            emit_mov_rr(mut a, RCX, RDX)
-            emit_and32_ri(mut a, RCX, 3u32)
-            emit_cmp32_ri(mut a, RCX, 2u32)
-            slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
-            emit_sub_ri(mut a, RAX, 2)
-            emit_add_rr(mut a, RAX, RDX)
-            slow_jumps.push(emit_jcc_near_fwd(mut a, CC_O))
+            emit_load_opnd(mut a, RAX, args[0], frame_len, def_len, nfuncs)
+            if !a0_fix {
+                emit_mov_rr(mut a, RCX, RAX)
+                emit_and32_ri(mut a, RCX, 3u32)
+                emit_cmp32_ri(mut a, RCX, 2u32)
+                slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+            }
+            if a1_fix {
+                let raw_fix = runtime.value.as_fix(args[1].val)
+                if raw_fix == 0 {
+                    // x + 0 == x (already verified fixnum; cannot overflow)
+                } else if raw_fix >= -536870912 && raw_fix <= 536870911 {
+                    emit_add_ri(mut a, RAX, (raw_fix * 4).to_i32())
+                    slow_jumps.push(emit_jcc_near_fwd(mut a, CC_O))
+                } else {
+                    emit_load_opnd(mut a, RDX, args[1], frame_len, def_len, nfuncs)
+                    emit_sub_ri(mut a, RAX, 2)
+                    emit_add_rr(mut a, RAX, RDX)
+                    slow_jumps.push(emit_jcc_near_fwd(mut a, CC_O))
+                }
+            } else {
+                emit_load_opnd(mut a, RDX, args[1], frame_len, def_len, nfuncs)
+                emit_mov_rr(mut a, RCX, RDX)
+                emit_and32_ri(mut a, RCX, 3u32)
+                emit_cmp32_ri(mut a, RCX, 2u32)
+                slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+                emit_sub_ri(mut a, RAX, 2)
+                emit_add_rr(mut a, RAX, RDX)
+                slow_jumps.push(emit_jcc_near_fwd(mut a, CC_O))
+            }
         } else if name == "-" {
-            emit_mov_rr(mut a, RCX, RAX)
-            emit_and32_ri(mut a, RCX, 3u32)
-            emit_cmp32_ri(mut a, RCX, 2u32)
-            slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
-            emit_mov_rr(mut a, RCX, RDX)
-            emit_and32_ri(mut a, RCX, 3u32)
-            emit_cmp32_ri(mut a, RCX, 2u32)
-            slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
-            emit_sub_rr(mut a, RAX, RDX)
-            slow_jumps.push(emit_jcc_near_fwd(mut a, CC_O))
-            emit_add_ri(mut a, RAX, 2)
-            slow_jumps.push(emit_jcc_near_fwd(mut a, CC_O))
+            emit_load_opnd(mut a, RAX, args[0], frame_len, def_len, nfuncs)
+            if !a0_fix {
+                emit_mov_rr(mut a, RCX, RAX)
+                emit_and32_ri(mut a, RCX, 3u32)
+                emit_cmp32_ri(mut a, RCX, 2u32)
+                slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+            }
+            if a1_fix {
+                let raw_fix = runtime.value.as_fix(args[1].val)
+                if raw_fix == 0 {
+                    // x - 0 == x (already verified fixnum; cannot overflow)
+                } else if raw_fix >= -536870912 && raw_fix <= 536870911 {
+                    emit_sub_ri(mut a, RAX, (raw_fix * 4).to_i32())
+                    slow_jumps.push(emit_jcc_near_fwd(mut a, CC_O))
+                } else {
+                    emit_load_opnd(mut a, RDX, args[1], frame_len, def_len, nfuncs)
+                    emit_sub_rr(mut a, RAX, RDX)
+                    slow_jumps.push(emit_jcc_near_fwd(mut a, CC_O))
+                    emit_add_ri(mut a, RAX, 2)
+                    slow_jumps.push(emit_jcc_near_fwd(mut a, CC_O))
+                }
+            } else {
+                emit_load_opnd(mut a, RDX, args[1], frame_len, def_len, nfuncs)
+                emit_mov_rr(mut a, RCX, RDX)
+                emit_and32_ri(mut a, RCX, 3u32)
+                emit_cmp32_ri(mut a, RCX, 2u32)
+                slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+                emit_sub_rr(mut a, RAX, RDX)
+                slow_jumps.push(emit_jcc_near_fwd(mut a, CC_O))
+                emit_add_ri(mut a, RAX, 2)
+                slow_jumps.push(emit_jcc_near_fwd(mut a, CC_O))
+            }
         } else if name == "*" {
-            emit_mov_rr(mut a, RCX, RAX)
-            emit_and32_ri(mut a, RCX, 3u32)
-            emit_cmp32_ri(mut a, RCX, 2u32)
-            slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
-            emit_mov_rr(mut a, RCX, RDX)
-            emit_and32_ri(mut a, RCX, 3u32)
-            emit_cmp32_ri(mut a, RCX, 2u32)
-            slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+            emit_load_opnd(mut a, RAX, args[0], frame_len, def_len, nfuncs)
+            emit_load_opnd(mut a, RDX, args[1], frame_len, def_len, nfuncs)
+            if !a0_fix {
+                emit_mov_rr(mut a, RCX, RAX)
+                emit_and32_ri(mut a, RCX, 3u32)
+                emit_cmp32_ri(mut a, RCX, 2u32)
+                slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+            }
+            if !a1_fix {
+                emit_mov_rr(mut a, RCX, RDX)
+                emit_and32_ri(mut a, RCX, 3u32)
+                emit_cmp32_ri(mut a, RCX, 2u32)
+                slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+            }
             emit_sar_ri(mut a, RAX, 2u8)
             emit_mov_rr(mut a, RCX, RDX)
             emit_sub_ri(mut a, RCX, 2)
@@ -1513,18 +1704,34 @@ priv fn emit_inline_prim_call(
             emit_add_ri(mut a, RAX, 2)
             slow_jumps.push(emit_jcc_near_fwd(mut a, CC_O))
         } else if name == "<" || name == ">" || name == "<=" || name == ">=" || name == "=" {
-            emit_mov_rr(mut a, RCX, RAX)
-            emit_and32_ri(mut a, RCX, 3u32)
-            emit_cmp32_ri(mut a, RCX, 2u32)
-            slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
-            emit_mov_rr(mut a, RCX, RDX)
-            emit_and32_ri(mut a, RCX, 3u32)
-            emit_cmp32_ri(mut a, RCX, 2u32)
-            slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
-            emit_cmp_rr(mut a, RAX, RDX)
+            emit_load_opnd(mut a, RAX, args[0], frame_len, def_len, nfuncs)
+            if !a0_fix {
+                emit_mov_rr(mut a, RCX, RAX)
+                emit_and32_ri(mut a, RCX, 3u32)
+                emit_cmp32_ri(mut a, RCX, 2u32)
+                slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+            }
             let cc = if name == "<" { CC_L } else if name == ">" { CC_G } else if name == "<=" { CC_LE } else if name == ">=" { CC_GE } else { CC_E }
+            if a1_fix {
+                let raw_fix = runtime.value.as_fix(args[1].val)
+                if raw_fix >= -32 && raw_fix <= 31 {
+                    emit_cmp_ri8(mut a, RAX, (raw_fix * 4 + 2).to_i32())
+                } else {
+                    emit_load_opnd(mut a, RDX, args[1], frame_len, def_len, nfuncs)
+                    emit_cmp_rr(mut a, RAX, RDX)
+                }
+            } else {
+                emit_load_opnd(mut a, RDX, args[1], frame_len, def_len, nfuncs)
+                emit_mov_rr(mut a, RCX, RDX)
+                emit_and32_ri(mut a, RCX, 3u32)
+                emit_cmp32_ri(mut a, RCX, 2u32)
+                slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+                emit_cmp_rr(mut a, RAX, RDX)
+            }
             emit_bool_from_cc(mut a, cc)
         } else if name == "eq" {
+            emit_load_opnd(mut a, RAX, args[0], frame_len, def_len, nfuncs)
+            emit_load_opnd(mut a, RDX, args[1], frame_len, def_len, nfuncs)
             emit_cmp_rr(mut a, RAX, RDX)
             let j_eq = emit_jcc_near_fwd(mut a, CC_E)
             emit_test8_mi(mut a, R12, CTX_FLAGS, 1u8)
@@ -1536,6 +1743,8 @@ priv fn emit_inline_prim_call(
             patch_near_here(mut a, j_end)
         } else if name == "setcar" || name == "setcdr" {
             let field_off = if name == "setcar" { 0 } else { 8 }
+            emit_load_opnd(mut a, RAX, args[0], frame_len, def_len, nfuncs)
+            emit_load_opnd(mut a, RDX, args[1], frame_len, def_len, nfuncs)
             emit_mov_rr(mut a, RCX, RAX)
             emit_and32_ri(mut a, RCX, 7u32)
             emit_cmp32_ri(mut a, RCX, 3u32)
@@ -1547,6 +1756,8 @@ priv fn emit_inline_prim_call(
             emit_mov_mr_sib1(mut a, R13, RAX, field_off, RDX)
             emit_mov_rr(mut a, RAX, RDX)
         } else if name == "cons" {
+            emit_load_opnd(mut a, RAX, args[0], frame_len, def_len, nfuncs)
+            emit_load_opnd(mut a, RDX, args[1], frame_len, def_len, nfuncs)
             // Inline freelist cons allocation (12 insns, ~2 ns); falls back to host `cons` when word == 0!
             emit_cmp_m0(mut a, R12, CTX_CONS_FREE_REM)
             slow_jumps.push(emit_jcc_near_fwd(mut a, CC_E))
@@ -1577,7 +1788,7 @@ priv fn emit_inline_prim_call(
     for si in 0..slow_jumps.len() {
         patch_near_here(mut a, slow_jumps[si])
     }
-    emit_host_call_sym(mut a, sym_idx, args, has_dst, dst, frame_len, def_len)
+    emit_host_call_sym(mut a, sym_idx, args, has_dst, dst, frame_len, def_len, nfuncs)
     patch_near_here(mut a, j_after_slow)
 }
 
@@ -1590,12 +1801,13 @@ priv fn emit_inline_negate(
     has_dst: bool,
     dst: u16,
     frame_len: u32,
-    def_len: u32
+    def_len: u32,
+    nfuncs: u32
 ) {
     let slow_jumps: Vec<u32> = Vec.with_capacity(4)
     let minus_imm = runtime.value.mk_subr(runtime.symbol.SYM_SUB.to_u16()).to_u32()
     emit_prim_guard(mut a, layout, minus_sym_idx, minus_imm, mut slow_jumps)
-    emit_load_opnd(mut a, RAX, arg, frame_len, def_len)
+    emit_load_opnd(mut a, RAX, arg, frame_len, def_len, nfuncs)
     emit_mov_rr(mut a, RCX, RAX)
     emit_and32_ri(mut a, RCX, 3u32)
     emit_cmp32_ri(mut a, RCX, 2u32)
@@ -1612,12 +1824,496 @@ priv fn emit_inline_negate(
         patch_near_here(mut a, slow_jumps[si])
     }
     let fallback_args: [Opnd; 1] = [arg]
-    emit_host_call_sym(mut a, minus_sym_idx, fallback_args, has_dst, dst, frame_len, def_len)
+    emit_host_call_sym(mut a, minus_sym_idx, fallback_args, has_dst, dst, frame_len, def_len, nfuncs)
     patch_near_here(mut a, j_after_slow)
 }
 
+/// Emits 5-instruction inline `(call symbol-value (member sym))` with `NC_HOST_VARREF_SYM` fallback.
+priv fn emit_inline_varref_sym(
+    mut a: NcAsm,
+    layout: compiler.jit_x64.JitLayout,
+    var_sym_idx: u32,
+    has_dst: bool,
+    dst: u16,
+    frame_len: u32
+) {
+    emit_mov_sym_off_reloc(mut a, R8, var_sym_idx)
+    emit_mov32_rm_sib1(mut a, R9, R15, R8, layout.off_flags.to_i32())
+    emit_and32_ri(mut a, R9, SYM_FLAG_VARREF_MASK)
+    emit_cmp32_ri(mut a, R9, SYM_FLAG_BOUND)
+    let j_slow = emit_jcc_near_fwd(mut a, CC_NE)
+    emit_mov_rm_sib1(mut a, RAX, R15, R8, layout.off_val.to_i32())
+    let j_done = emit_jmp_near_fwd(mut a)
+    patch_near_here(mut a, j_slow)
+    emit_sync_sp(mut a)
+    emit_mov32_mi(mut a, R12, CTX_HOST_OP, NC_HOST_VARREF_SYM)
+    emit_mov32_mi(mut a, R12, CTX_HOST_ARG0, var_sym_idx)
+    emit_call_host_tramp(mut a)
+    patch_near_here(mut a, j_done)
+    if has_dst {
+        emit_store_slot(mut a, frame_len, dst, RAX)
+    }
+}
+
+/// Emits 6-instruction inline `(call set_internal (member sym) val)` with `NC_HOST_SET_SYM` fallback.
+priv fn emit_inline_set_sym(
+    mut a: NcAsm,
+    layout: compiler.jit_x64.JitLayout,
+    var_sym_idx: u32,
+    val_opnd: Opnd,
+    has_dst: bool,
+    dst: u16,
+    frame_len: u32,
+    def_len: u32,
+    nfuncs: u32
+) {
+    emit_load_opnd(mut a, RAX, val_opnd, frame_len, def_len, nfuncs)
+    emit_mov_sym_off_reloc(mut a, R8, var_sym_idx)
+    emit_mov32_rm_sib1(mut a, R9, R15, R8, layout.off_flags.to_i32())
+    emit_test32_ri(mut a, R9, SYM_FLAG_VARSET_FORBID)
+    let j_slow = emit_jcc_near_fwd(mut a, CC_NE)
+    emit_mov_mr_sib1(mut a, R15, R8, layout.off_val.to_i32(), RAX)
+    emit_or32_ri(mut a, R9, SYM_FLAG_BOUND)
+    emit_mov32_mr_sib1(mut a, R15, R8, layout.off_flags.to_i32(), R9)
+    let j_done = emit_jmp_near_fwd(mut a)
+    patch_near_here(mut a, j_slow)
+    emit_mov_mr(mut a, R12, CTX_RET_VAL, RAX)
+    emit_grow_stack_check(mut a, 1u32)
+    emit_mov_rm(mut a, RAX, R12, CTX_RET_VAL)
+    emit_mov_mr(mut a, RBX, 0, RAX)
+    emit_add_ri(mut a, RBX, 8)
+    emit_sync_sp(mut a)
+    emit_mov32_mi(mut a, R12, CTX_HOST_OP, NC_HOST_SET_SYM)
+    emit_mov32_mi(mut a, R12, CTX_HOST_ARG0, var_sym_idx)
+    emit_call_host_tramp(mut a)
+    patch_near_here(mut a, j_done)
+    if has_dst {
+        emit_store_slot(mut a, frame_len, dst, RAX)
+    }
+}
+
+/// Emits inline `specpdl` dynamic bind for value already in `RAX` to `var_sym_idx`,
+/// with `NC_HOST_SPECBIND_SYM` fallback. Requires `sym_stride in {32, 64}` and `spec_stride > 0`.
+priv fn emit_inline_specbind_rax_sym(
+    mut a: NcAsm,
+    layout: compiler.jit_x64.JitLayout,
+    var_sym_idx: u32
+) {
+    let sym_shift: u8 = if layout.sym_stride == 32u32 { 5u8 } else { 6u8 }
+    emit_mov_sym_off_reloc(mut a, R8, var_sym_idx)
+    emit_mov32_rm_sib1(mut a, RCX, R15, R8, layout.off_flags.to_i32())
+    emit_test32_ri(mut a, RCX, SYM_FLAG_VARBIND_FORBID)
+    let j_slow1 = emit_jcc_near_fwd(mut a, CC_NE)
+    emit_cmp_ri8(mut a, RAX, 16) // V_UNBOUND requires clearing SYM_BOUND on slow path
+    let j_slow_ub = emit_jcc_near_fwd(mut a, CC_E)
+    emit_mov_rm(mut a, R9, R12, CTX_SPECPDL_LEN)
+    emit_cmp_rm(mut a, R9, R12, CTX_SPECPDL_CAP)
+    let j_slow2 = emit_jcc_near_fwd(mut a, CC_AE)
+
+    emit_imul_rri(mut a, R10, R9, layout.spec_stride.to_i32())
+    emit_mov_rm(mut a, R11, R12, CTX_SPECPDL_PTR)
+    emit_add_rr(mut a, R10, R11)
+
+    emit_mov_rm_sib1(mut a, RDX, R15, R8, layout.off_val.to_i32())
+    emit_mov_mr(mut a, R10, layout.spec_off_old_val.to_i32(), RDX)
+    emit_mov_rr(mut a, RDX, R8)
+    emit_shr_ri(mut a, RDX, sym_shift)
+    emit_mov32_mr(mut a, R10, layout.spec_off_sym_id.to_i32(), RDX)
+    emit_mov32_mr(mut a, R10, layout.spec_off_old_flags.to_i32(), RCX)
+    emit_mov32_mi(mut a, R10, layout.spec_off_bound_buf.to_i32(), 0xFFFFFFFFu32)
+    emit_mov8_mi(mut a, R10, layout.spec_off_kind.to_i32(), 0u8)
+
+    emit_add_ri(mut a, R9, 1)
+    emit_mov_mr(mut a, R12, CTX_SPECPDL_LEN, R9)
+
+    emit_mov_mr_sib1(mut a, R15, R8, layout.off_val.to_i32(), RAX)
+    emit_or32_ri(mut a, RCX, SYM_FLAG_BOUND)
+    emit_mov32_mr_sib1(mut a, R15, R8, layout.off_flags.to_i32(), RCX)
+    let j_done = emit_jmp_near_fwd(mut a)
+
+    patch_near_here(mut a, j_slow1)
+    patch_near_here(mut a, j_slow_ub)
+    patch_near_here(mut a, j_slow2)
+    emit_mov_mr(mut a, R12, CTX_RET_VAL, RAX)
+    emit_grow_stack_check(mut a, 1u32)
+    emit_mov_rm(mut a, RAX, R12, CTX_RET_VAL)
+    emit_mov_mr(mut a, RBX, 0, RAX)
+    emit_add_ri(mut a, RBX, 8)
+    emit_sync_sp(mut a)
+    emit_mov32_mi(mut a, R12, CTX_HOST_OP, NC_HOST_SPECBIND_SYM)
+    emit_mov32_mi(mut a, R12, CTX_HOST_ARG0, var_sym_idx)
+    emit_call_host_tramp(mut a)
+    patch_near_here(mut a, j_done)
+}
+
+/// Emits inline `specpdl` unbind of `count` entries (`>= 1`), with `NC_HOST_UNBIND_COUNT` fallback.
+/// When `preserve_rax` is `true`, `RAX` is untouched on the fast path and GC-rooted on `bc_stack`
+/// across any slow-path host call!
+priv fn emit_inline_unbind_n(
+    mut a: NcAsm,
+    layout: compiler.jit_x64.JitLayout,
+    count: u32,
+    preserve_rax: bool
+) {
+    if count == 0u32 { return }
+    let sym_shift: u8 = if layout.sym_stride == 32u32 { 5u8 } else { 6u8 }
+    let loop_top: u32 = 0
+    if count > 1u32 {
+        emit_mov_ri32(mut a, RDI, count)
+        loop_top = a.pos()
+    }
+    emit_mov_rm(mut a, R9, R12, CTX_SPECPDL_LEN)
+    emit_cmp_rm(mut a, R9, R12, CTX_SPECPDL_BARRIER)
+    let j_slow1 = emit_jcc_near_fwd(mut a, CC_BE)
+    emit_sub_ri(mut a, R9, 1)
+    emit_imul_rri(mut a, R10, R9, layout.spec_stride.to_i32())
+    emit_mov_rm(mut a, R11, R12, CTX_SPECPDL_PTR)
+    emit_add_rr(mut a, R10, R11)
+
+    emit_movzx8_rm(mut a, RDX, R10, layout.spec_off_kind.to_i32())
+    emit_test_rr(mut a, RDX)
+    let j_slow2 = emit_jcc_near_fwd(mut a, CC_NE)
+
+    emit_mov32_rm(mut a, R8, R10, layout.spec_off_sym_id.to_i32())
+    emit_cmp_rm(mut a, R8, R12, CTX_SYMS_LEN)
+    let j_slow3 = emit_jcc_near_fwd(mut a, CC_AE)
+
+    emit_shl_ri(mut a, R8, sym_shift)
+    emit_mov32_rm_sib1(mut a, RCX, R15, R8, layout.off_flags.to_i32())
+    emit_test32_ri(mut a, RCX, SYM_FLAG_UNBIND_FORBID)
+    let j_slow4 = emit_jcc_near_fwd(mut a, CC_NE)
+
+    emit_mov32_rm(mut a, RDX, R10, layout.spec_off_old_flags.to_i32())
+    emit_test32_ri(mut a, RDX, 0x80000000u32)
+    let j_slow5 = emit_jcc_near_fwd(mut a, CC_NE)
+
+    // Commit unbind (RAX untouched!)
+    emit_mov_mr(mut a, R12, CTX_SPECPDL_LEN, R9)
+    emit_mov_rm(mut a, R9, R10, layout.spec_off_old_val.to_i32())
+    emit_mov_ri32_noflags(mut a, R11, 16u32) // V_UNBOUND = 16
+    emit_test32_ri(mut a, RDX, SYM_FLAG_BOUND)
+    emit_cmov(mut a, CC_E, R9, R11)
+    emit_mov_mr_sib1(mut a, R15, R8, layout.off_val.to_i32(), R9)
+    emit_and32_ri(mut a, RCX, 0xFFFFFFDFu32) // clear SYM_BOUND
+    emit_and32_ri(mut a, RDX, SYM_FLAG_BOUND)
+    emit_or32_rr(mut a, RCX, RDX)
+    emit_mov32_mr_sib1(mut a, R15, R8, layout.off_flags.to_i32(), RCX)
+
+    if count > 1u32 {
+        emit_dec32_r(mut a, RDI)
+        emit_jcc_near_back(mut a, CC_NE, loop_top)
+    }
+    let j_done = emit_jmp_near_fwd(mut a)
+
+    patch_near_here(mut a, j_slow1)
+    patch_near_here(mut a, j_slow2)
+    patch_near_here(mut a, j_slow3)
+    patch_near_here(mut a, j_slow4)
+    patch_near_here(mut a, j_slow5)
+    if preserve_rax {
+        if count > 1u32 { emit_push(mut a, RDI) }
+        emit_mov_mr(mut a, R12, CTX_RET_VAL, RAX)
+        emit_grow_stack_check(mut a, 1u32)
+        emit_mov_rm(mut a, RAX, R12, CTX_RET_VAL)
+        emit_mov_mr(mut a, RBX, 0, RAX)
+        emit_add_ri(mut a, RBX, 8)
+        if count > 1u32 { emit_pop(mut a, RDI) }
+    }
+    emit_sync_sp(mut a)
+    emit_mov32_mi(mut a, R12, CTX_HOST_OP, NC_HOST_UNBIND_COUNT)
+    if count > 1u32 {
+        emit_mov32_mr(mut a, R12, CTX_HOST_ARG0, RDI)
+    } else {
+        emit_mov32_mi(mut a, R12, CTX_HOST_ARG0, 1u32)
+    }
+    emit_call_host_tramp(mut a)
+    if preserve_rax {
+        emit_sub_ri(mut a, RBX, 8)
+        emit_mov_rm(mut a, RAX, RBX, 0)
+    }
+    patch_near_here(mut a, j_done)
+}
+
+/// Emits advice-guarded inline `(aref vec idx)` using the 1-entry `BmJitCtx` vector cache,
+/// falling back to `NC_HOST_AREF_FAST` on cache miss / non-vector / OOB and `emit_host_call_sym` on advice.
+priv fn emit_inline_aref(
+    mut a: NcAsm,
+    layout: compiler.jit_x64.JitLayout,
+    aref_sym_idx: u32,
+    args: [Opnd],
+    has_dst: bool,
+    dst: u16,
+    frame_len: u32,
+    def_len: u32,
+    nfuncs: u32
+) {
+    let guard_jumps: Vec<u32> = Vec.with_capacity(2)
+    let aref_imm = runtime.value.mk_subr(400u16).to_u32()
+    emit_prim_guard(mut a, layout, aref_sym_idx, aref_imm, mut guard_jumps)
+
+    emit_load_opnd(mut a, RAX, args[0], frame_len, def_len, nfuncs)
+    emit_load_opnd(mut a, RDX, args[1], frame_len, def_len, nfuncs)
+    emit_cmp_rm(mut a, RAX, R12, CTX_VEC_CACHE_VAL)
+    let j_miss1 = emit_jcc_near_fwd(mut a, CC_NE)
+    let j_miss2: u32 = 0
+    if args[1].kind != OPND_FIX {
+        emit_mov_rr(mut a, RCX, RDX)
+        emit_and32_ri(mut a, RCX, 3u32)
+        emit_cmp32_ri(mut a, RCX, 2u32)
+        j_miss2 = emit_jcc_near_fwd(mut a, CC_NE)
+    }
+    emit_sar_ri(mut a, RDX, 2u8)
+    emit_cmp_rm(mut a, RDX, R12, CTX_VEC_CACHE_LEN)
+    let j_miss3 = emit_jcc_near_fwd(mut a, CC_AE)
+    emit_mov_rm(mut a, RCX, R12, CTX_VEC_CACHE_PTR)
+    emit_mov_rm_idx8(mut a, RAX, RCX, RDX)
+    if has_dst {
+        emit_store_slot(mut a, frame_len, dst, RAX)
+    }
+    let j_done1 = emit_jmp_near_fwd(mut a)
+
+    patch_near_here(mut a, j_miss1)
+    if args[1].kind != OPND_FIX { patch_near_here(mut a, j_miss2) }
+    patch_near_here(mut a, j_miss3)
+    emit_grow_stack_check(mut a, 2u32)
+    emit_load_opnd(mut a, RAX, args[0], frame_len, def_len, nfuncs)
+    emit_load_opnd(mut a, RDX, args[1], frame_len, def_len, nfuncs)
+    emit_mov_mr(mut a, RBX, 0, RAX)
+    emit_mov_mr(mut a, RBX, 8, RDX)
+    emit_add_ri(mut a, RBX, 16)
+    emit_sync_sp(mut a)
+    emit_mov32_mi(mut a, R12, CTX_HOST_OP, NC_HOST_AREF_FAST)
+    emit_call_host_tramp(mut a)
+    if has_dst {
+        emit_store_slot(mut a, frame_len, dst, RAX)
+    }
+    let j_done2 = emit_jmp_near_fwd(mut a)
+
+    for gi in 0..guard_jumps.len() {
+        patch_near_here(mut a, guard_jumps[gi])
+    }
+    emit_host_call_sym(mut a, aref_sym_idx, args, has_dst, dst, frame_len, def_len, nfuncs)
+    patch_near_here(mut a, j_done1)
+    patch_near_here(mut a, j_done2)
+}
+
+/// Emits advice-guarded inline `(aset vec idx newelt)` using the 1-entry `BmJitCtx` vector cache,
+/// falling back to `NC_HOST_ASET_FAST` on cache miss / non-vector / OOB and `emit_host_call_sym` on advice.
+priv fn emit_inline_aset(
+    mut a: NcAsm,
+    layout: compiler.jit_x64.JitLayout,
+    aset_sym_idx: u32,
+    args: [Opnd],
+    has_dst: bool,
+    dst: u16,
+    frame_len: u32,
+    def_len: u32,
+    nfuncs: u32
+) {
+    let guard_jumps: Vec<u32> = Vec.with_capacity(2)
+    let aset_imm = runtime.value.mk_subr(401u16).to_u32()
+    emit_prim_guard(mut a, layout, aset_sym_idx, aset_imm, mut guard_jumps)
+
+    emit_load_opnd(mut a, RAX, args[0], frame_len, def_len, nfuncs)
+    emit_load_opnd(mut a, RDX, args[1], frame_len, def_len, nfuncs)
+    emit_load_opnd(mut a, R8, args[2], frame_len, def_len, nfuncs)
+    emit_cmp_rm(mut a, RAX, R12, CTX_VEC_CACHE_VAL)
+    let j_miss1 = emit_jcc_near_fwd(mut a, CC_NE)
+    let j_miss2: u32 = 0
+    if args[1].kind != OPND_FIX {
+        emit_mov_rr(mut a, RCX, RDX)
+        emit_and32_ri(mut a, RCX, 3u32)
+        emit_cmp32_ri(mut a, RCX, 2u32)
+        j_miss2 = emit_jcc_near_fwd(mut a, CC_NE)
+    }
+    emit_sar_ri(mut a, RDX, 2u8)
+    emit_cmp_rm(mut a, RDX, R12, CTX_VEC_CACHE_LEN)
+    let j_miss3 = emit_jcc_near_fwd(mut a, CC_AE)
+    emit_mov_rm(mut a, RCX, R12, CTX_VEC_CACHE_PTR)
+    emit_mov_mr_idx8(mut a, RCX, RDX, R8)
+    emit_mov_rr(mut a, RAX, R8)
+    if has_dst {
+        emit_store_slot(mut a, frame_len, dst, RAX)
+    }
+    let j_done1 = emit_jmp_near_fwd(mut a)
+
+    patch_near_here(mut a, j_miss1)
+    if args[1].kind != OPND_FIX { patch_near_here(mut a, j_miss2) }
+    patch_near_here(mut a, j_miss3)
+    emit_grow_stack_check(mut a, 3u32)
+    emit_load_opnd(mut a, RAX, args[0], frame_len, def_len, nfuncs)
+    emit_load_opnd(mut a, RDX, args[1], frame_len, def_len, nfuncs)
+    emit_load_opnd(mut a, R8, args[2], frame_len, def_len, nfuncs)
+    emit_mov_mr(mut a, RBX, 0, RAX)
+    emit_mov_mr(mut a, RBX, 8, RDX)
+    emit_mov_mr(mut a, RBX, 16, R8)
+    emit_add_ri(mut a, RBX, 24)
+    emit_sync_sp(mut a)
+    emit_mov32_mi(mut a, R12, CTX_HOST_OP, NC_HOST_ASET_FAST)
+    emit_call_host_tramp(mut a)
+    if has_dst {
+        emit_store_slot(mut a, frame_len, dst, RAX)
+    }
+    let j_done2 = emit_jmp_near_fwd(mut a)
+
+    for gi in 0..guard_jumps.len() {
+        patch_near_here(mut a, guard_jumps[gi])
+    }
+    emit_host_call_sym(mut a, aset_sym_idx, args, has_dst, dst, frame_len, def_len, nfuncs)
+    patch_near_here(mut a, j_done1)
+    patch_near_here(mut a, j_done2)
+}
+
+/// Emits an `fset`/advice-guarded direct intra-unit x86-64 `call rel32` to either a lexical
+/// function (`code_off`) or a dynamic function's inline-specbind wrapper (`dyn_entry_off`),
+/// with zero fiber bounces and instant fallback to `emit_host_call_sym` on redefinition/advice.
+priv fn emit_guarded_intra_unit_call(
+    mut a: NcAsm,
+    layout: compiler.jit_x64.JitLayout,
+    guard_funcall: bool,
+    fc_sym_idx: u32,
+    tgt_sym_idx: u32,
+    target_fi: u32,
+    use_dyn_entry: bool,
+    all_opnds: [Opnd],
+    call_args_start: u64,
+    has_dst: bool,
+    dst: u16,
+    frame_len: u32,
+    def_len: u32,
+    nfuncs: u32
+) {
+    let slow_jumps: Vec<u32> = Vec.with_capacity(6)
+    if guard_funcall {
+        let fc_imm = runtime.value.mk_subr(runtime.symbol.SYM_FUNCALL.to_u16()).to_u32()
+        emit_prim_guard(mut a, layout, fc_sym_idx, fc_imm, mut slow_jumps)
+    }
+    emit_mov_sym_off_reloc(mut a, R8, tgt_sym_idx)
+    emit_mov_rm_sib1(mut a, R9, R15, R8, layout.off_func.to_i32())
+    emit_cmp_rm(mut a, R9, R14, (target_fi * 8u32).to_i32())
+    slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+    emit_mov32_rm_sib1(mut a, R10, R15, R8, layout.off_flags.to_i32())
+    emit_and32_ri(mut a, R10, 68u32) // SYM_FBOUND (64) | SYM_MACRO (4)
+    emit_cmp32_ri(mut a, R10, 64u32)
+    slow_jumps.push(emit_jcc_near_fwd(mut a, CC_NE))
+
+    let nargs = (all_opnds.len() - call_args_start).to_u32()
+    if nargs > 0u32 {
+        emit_grow_stack_check(mut a, nargs)
+        for i in 0..nargs.to_u64() {
+            emit_load_opnd(mut a, RAX, all_opnds[call_args_start + i], frame_len, def_len, nfuncs)
+            emit_mov_mr(mut a, RBX, (i * 8).to_i32(), RAX)
+        }
+        emit_add_ri(mut a, RBX, (nargs * 8u32).to_i32())
+    }
+    emit_mov_ri32(mut a, RAX, nargs)
+    a.b(0xE8u8) // call rel32 (patched intra-unit!)
+    let p = a.pos()
+    a.i32_le(0)
+    a.direct_calls.push(DirectCallFixup {
+        patch_pos: p,
+        target_fn: target_fi,
+        use_dyn_entry: use_dyn_entry,
+    })
+    if has_dst {
+        emit_store_slot(mut a, frame_len, dst, RAX)
+    }
+    let j_after_slow = emit_jmp_near_fwd(mut a)
+
+    for si in 0..slow_jumps.len() {
+        patch_near_here(mut a, slow_jumps[si])
+    }
+    let fallback_sym = if guard_funcall { fc_sym_idx } else { tgt_sym_idx }
+    emit_host_call_sym(mut a, fallback_sym, all_opnds, has_dst, dst, frame_len, def_len, nfuncs)
+    patch_near_here(mut a, j_after_slow)
+}
+
+/// Emits the inline dynamic-scope direct-call wrapper (`dyn_entry_off`) right after a
+/// `comp-func-d`'s epilogue: binds `param_sym_idxs[0..K)` on `specpdl`, calls `fn_start`,
+/// and unbinds `K` entries while preserving `RAX` (zero new fiber slots!).
+@overflow(wrap)
+priv fn emit_dyn_entry_wrapper(
+    mut a: NcAsm,
+    layout: compiler.jit_x64.JitLayout,
+    fn_start: u32,
+    min_args: i32,
+    max_args: i32,
+    param_sym_idxs: [u32]
+) -> u32 {
+    let k = param_sym_idxs.len()
+    if k == 0 {
+        return fn_start
+    }
+    a.align16()
+    let wrapper_start = a.pos()
+    let k_u32 = k.to_u32()
+    let fixed_arity = min_args == max_args
+
+    // Ensure `specpdl` has at least `k` free slots without materializing to `unwinds`
+    emit_mov_rm(mut a, R9, R12, CTX_SPECPDL_LEN)
+    emit_lea_rm(mut a, R10, R9, k_u32.to_i32())
+    emit_cmp_rm(mut a, R10, R12, CTX_SPECPDL_CAP)
+    let j_cap_ok = emit_jcc_near_fwd(mut a, CC_BE)
+    if !fixed_arity { emit_push(mut a, RAX) }
+    emit_sync_sp(mut a)
+    emit_mov32_mi(mut a, R12, CTX_HOST_OP, NC_HOST_GROW_SPECPDL)
+    emit_mov32_mi(mut a, R12, CTX_HOST_ARG0, k_u32)
+    emit_call_host_tramp(mut a)
+    if !fixed_arity { emit_pop(mut a, RAX) }
+    patch_near_here(mut a, j_cap_ok)
+
+    if fixed_arity {
+        for j in 0..k {
+            emit_mov_rm(mut a, RAX, RBX, 0 - ((k - j) * 8).to_i32())
+            emit_inline_specbind_rax_sym(mut a, layout, param_sym_idxs[j])
+        }
+        emit_sub_ri(mut a, RBX, (k * 8).to_i32())
+    } else {
+        emit_sub_ri(mut a, RSP, 16)
+        emit_mov_mr(mut a, RSP, 0, RAX) // save nargs
+        for j in 0..k {
+            let j_i32 = j.to_i32()
+            if j_i32 < min_args {
+                emit_mov_rm(mut a, RCX, RSP, 0)
+                emit_shl_ri(mut a, RCX, 3u8)
+                emit_mov_rr(mut a, RDX, RBX)
+                emit_sub_rr(mut a, RDX, RCX)
+                emit_mov_rm(mut a, RAX, RDX, j_i32 * 8)
+            } else {
+                emit_cmp64_mi(mut a, RSP, 0, j_i32)
+                let j_def = emit_jcc_near_fwd(mut a, CC_BE)
+                emit_mov_rm(mut a, RCX, RSP, 0)
+                emit_shl_ri(mut a, RCX, 3u8)
+                emit_mov_rr(mut a, RDX, RBX)
+                emit_sub_rr(mut a, RDX, RCX)
+                emit_mov_rm(mut a, RAX, RDX, j_i32 * 8)
+                let j_bind = emit_jmp_near_fwd(mut a)
+                patch_near_here(mut a, j_def)
+                emit_mov_ri32(mut a, RAX, 0u32)
+                patch_near_here(mut a, j_bind)
+            }
+            emit_inline_specbind_rax_sym(mut a, layout, param_sym_idxs[j])
+        }
+        emit_mov_rm(mut a, RAX, RSP, 0)
+        emit_add_ri(mut a, RSP, 16)
+        emit_shl_ri(mut a, RAX, 3u8)
+        emit_sub_rr(mut a, RBX, RAX)
+    }
+
+    // Direct PC-relative call to dynamic body (`nargs = 0`)
+    emit_mov_ri32(mut a, RAX, 0u32)
+    a.b(0xE8u8)
+    let next_p = a.pos() + 4u32
+    a.i32_le(fn_start.to_i32() - next_p.to_i32())
+
+    // Inline unbind `k` entries preserving return value in `RAX`
+    emit_inline_unbind_n(mut a, layout, k_u32, true)
+    emit_ret(mut a)
+    wrapper_start
+}
+
 // =========================================================================
-// Binary Serialization Helpers (Deterministic Little-Endian `"BMELN002"`)
+// Binary Serialization Helpers (Deterministic Little-Endian `"BMELN003"`)
 // =========================================================================
 
 @overflow(wrap)
@@ -1993,6 +2689,16 @@ priv fn sym_name_of(vm: runtime.gc.Vm, v: u64) -> str {
     ""
 }
 
+priv fn interned_sym_name(vm: runtime.gc.Vm, v: u64) -> Option<str> {
+    if runtime.symbol.sym_id_of(v) is .Some(sid) {
+        let si = sid.to_u64()
+        if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_INTERNED) != 0 {
+            return .Some(vm.sym_names[si].clone())
+        }
+    }
+    .None
+}
+
 priv fn list_len_and_items(vm: runtime.gc.Vm, head: u64) -> Vec<u64> {
     let cur = head
     let out: Vec<u64> = Vec.with_capacity(8)
@@ -2041,13 +2747,14 @@ priv fn emit_helper_host_op(
     has_dst: bool,
     dst: u16,
     frame_len: u32,
-    def_len: u32
+    def_len: u32,
+    nfuncs: u32
 ) {
     let nargs = args.len().to_u32()
     if nargs > 0u32 {
         emit_grow_stack_check(mut a, nargs)
         for i in 0..args.len() {
-            emit_load_opnd(mut a, RAX, args[i], frame_len, def_len)
+            emit_load_opnd(mut a, RAX, args[i], frame_len, def_len, nfuncs)
             emit_mov_mr(mut a, RBX, (i * 8).to_i32(), RAX)
         }
         emit_add_ri(mut a, RBX, (nargs * 8u32).to_i32())
@@ -2072,10 +2779,13 @@ priv fn emit_call_x64(
     frame_size: u32,
     frame_len: u32,
     def_len: u32,
+    nfuncs: u32,
     non_mat_h: u64,
     d_def_idx: u64,
     d_eph_idx: u64,
     func_by_cname: Map<str, u32>,
+    func_by_lisp_name: Map<str, u32>,
+    func_specs: [FuncCallSpec],
     mut sym_names: Vec<str>,
     mut sym_map: Map<str, u32>
 ) -> Result<(), runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
@@ -2096,7 +2806,7 @@ priv fn emit_call_x64(
         if na > 0u32 {
             emit_grow_stack_check(mut a, na)
             for i in 0..opnds.len() {
-                emit_load_opnd(mut a, RAX, opnds[i], frame_len, def_len)
+                emit_load_opnd(mut a, RAX, opnds[i], frame_len, def_len, nfuncs)
                 emit_mov_mr(mut a, RBX, (i * 8).to_i32(), RAX)
             }
             emit_add_ri(mut a, RBX, (na * 8u32).to_i32())
@@ -2105,7 +2815,7 @@ priv fn emit_call_x64(
         a.b(0xE8u8) // call rel32 (patched intra-unit!)
         let p = a.pos()
         a.i32_le(0)
-        a.direct_calls.push(DirectCallFixup { patch_pos: p, target_fn: target_fn })
+        a.direct_calls.push(DirectCallFixup { patch_pos: p, target_fn: target_fn, use_dyn_entry: false })
         if has_dst {
             emit_store_slot(mut a, frame_len, dst_slot, RAX)
         }
@@ -2113,38 +2823,102 @@ priv fn emit_call_x64(
     }
 
     let cname = sym_name_of(vm, callee)
+    let can_specpdl = (layout.sym_stride == 32u32 || layout.sym_stride == 64u32) && layout.spec_stride > 0u16
     if call_op == "call" {
+        if cname == "symbol-value" && items.len() == 2 && layout.sym_stride >= 32 {
+            if mvar_imm_value(vm, items[1]) is .Some(sym_v) {
+                if sym_v == runtime.value.V_NIL {
+                    if has_dst {
+                        emit_mov_ri32(mut a, RAX, 0u32)
+                        emit_store_slot(mut a, frame_len, dst_slot, RAX)
+                    }
+                    return .Ok(())
+                }
+                if sym_v == runtime.value.V_T {
+                    if has_dst {
+                        emit_mov_ri32(mut a, RAX, 8u32)
+                        emit_store_slot(mut a, frame_len, dst_slot, RAX)
+                    }
+                    return .Ok(())
+                }
+                if interned_sym_name(vm, sym_v) is .Some(vname) {
+                    let vsym_idx = intern_cu_sym(mut sym_names, mut sym_map, vname)
+                    emit_inline_varref_sym(mut a, layout, vsym_idx, has_dst, dst_slot, frame_len)
+                    return .Ok(())
+                }
+            }
+        }
         if cname == "set_internal" {
-            emit_helper_host_op(mut a, NC_HOST_SET_INTERNAL, opnds.view_of(), has_dst, dst_slot, frame_len, def_len)
+            if items.len() == 3 && layout.sym_stride >= 32 {
+                if mvar_imm_value(vm, items[1]) is .Some(sym_v) {
+                    if interned_sym_name(vm, sym_v) is .Some(vname) {
+                        let vsym_idx = intern_cu_sym(mut sym_names, mut sym_map, vname)
+                        emit_inline_set_sym(mut a, layout, vsym_idx, opnds[1], has_dst, dst_slot, frame_len, def_len, nfuncs)
+                        return .Ok(())
+                    }
+                }
+            }
+            emit_helper_host_op(mut a, NC_HOST_SET_INTERNAL, opnds.view_of(), has_dst, dst_slot, frame_len, def_len, nfuncs)
             return .Ok(())
         }
         if cname == "specbind" {
-            emit_helper_host_op(mut a, NC_HOST_SPECBIND, opnds.view_of(), has_dst, dst_slot, frame_len, def_len)
+            if items.len() == 3 && can_specpdl {
+                if mvar_imm_value(vm, items[1]) is .Some(sym_v) {
+                    if interned_sym_name(vm, sym_v) is .Some(vname) {
+                        let vsym_idx = intern_cu_sym(mut sym_names, mut sym_map, vname)
+                        emit_load_opnd(mut a, RAX, opnds[1], frame_len, def_len, nfuncs)
+                        emit_inline_specbind_rax_sym(mut a, layout, vsym_idx)
+                        if has_dst {
+                            emit_mov_ri32(mut a, RAX, 0u32)
+                            emit_store_slot(mut a, frame_len, dst_slot, RAX)
+                        }
+                        return .Ok(())
+                    }
+                }
+            }
+            emit_helper_host_op(mut a, NC_HOST_SPECBIND, opnds.view_of(), has_dst, dst_slot, frame_len, def_len, nfuncs)
             return .Ok(())
         }
         if cname == "helper_unbind_n" {
-            emit_helper_host_op(mut a, NC_HOST_UNBIND_N, opnds.view_of(), has_dst, dst_slot, frame_len, def_len)
+            if items.len() == 2 && can_specpdl {
+                if mvar_imm_value(vm, items[1]) is .Some(cnt_v) {
+                    if runtime.value.is_fix(cnt_v) {
+                        let cnt = runtime.value.as_fix(cnt_v)
+                        if cnt >= 0 && cnt <= 64 {
+                            if cnt > 0 {
+                                emit_inline_unbind_n(mut a, layout, cnt.to_u32(), false)
+                            }
+                            if has_dst {
+                                emit_mov_ri32(mut a, RAX, 0u32)
+                                emit_store_slot(mut a, frame_len, dst_slot, RAX)
+                            }
+                            return .Ok(())
+                        }
+                    }
+                }
+            }
+            emit_helper_host_op(mut a, NC_HOST_UNBIND_N, opnds.view_of(), has_dst, dst_slot, frame_len, def_len, nfuncs)
             return .Ok(())
         }
         if cname == "helper_unwind_protect" {
-            emit_helper_host_op(mut a, NC_HOST_UNWIND_PROTECT, opnds.view_of(), has_dst, dst_slot, frame_len, def_len)
+            emit_helper_host_op(mut a, NC_HOST_UNWIND_PROTECT, opnds.view_of(), has_dst, dst_slot, frame_len, def_len, nfuncs)
             return .Ok(())
         }
         if cname == "record_unwind_current_buffer" {
-            emit_helper_host_op(mut a, NC_HOST_SAVE_CURRENT_BUF, opnds.view_of(), has_dst, dst_slot, frame_len, def_len)
+            emit_helper_host_op(mut a, NC_HOST_SAVE_CURRENT_BUF, opnds.view_of(), has_dst, dst_slot, frame_len, def_len, nfuncs)
             return .Ok(())
         }
         if cname == "record_unwind_protect_excursion" {
-            emit_helper_host_op(mut a, NC_HOST_SAVE_EXCURSION, opnds.view_of(), has_dst, dst_slot, frame_len, def_len)
+            emit_helper_host_op(mut a, NC_HOST_SAVE_EXCURSION, opnds.view_of(), has_dst, dst_slot, frame_len, def_len, nfuncs)
             return .Ok(())
         }
         if cname == "helper_save_restriction" {
-            emit_helper_host_op(mut a, NC_HOST_SAVE_RESTRICTION, opnds.view_of(), has_dst, dst_slot, frame_len, def_len)
+            emit_helper_host_op(mut a, NC_HOST_SAVE_RESTRICTION, opnds.view_of(), has_dst, dst_slot, frame_len, def_len, nfuncs)
             return .Ok(())
         }
         if cname == "helper_sanitizer_assert" {
             if has_dst && !opnds.is_empty() {
-                emit_load_opnd(mut a, RAX, opnds[0], frame_len, def_len)
+                emit_load_opnd(mut a, RAX, opnds[0], frame_len, def_len, nfuncs)
                 emit_store_slot(mut a, frame_len, dst_slot, RAX)
             }
             return .Ok(())
@@ -2160,20 +2934,73 @@ priv fn emit_call_x64(
         }
         if cname == "negate" && opnds.len() == 1 {
             let minus_idx = intern_cu_sym(mut sym_names, mut sym_map, "-")
-            emit_inline_negate(mut a, layout, minus_idx, opnds[0], has_dst, dst_slot, frame_len, def_len)
+            emit_inline_negate(mut a, layout, minus_idx, opnds[0], has_dst, dst_slot, frame_len, def_len, nfuncs)
             return .Ok(())
         }
     }
 
+    // Guarded direct intra-unit x86-64 call for `(callref funcall (member sym) args...)`
+    if cname == "funcall" && items.len() >= 2 && layout.sym_stride >= 32 {
+        if mvar_imm_value(vm, items[1]) is .Some(tsym_v) {
+            if interned_sym_name(vm, tsym_v) is .Some(target_name) {
+                if func_by_lisp_name.lookup(target_name.clone()) is .Some(target_fi) {
+                    let tfi = target_fi.to_u64()
+                    let call_nargs = (opnds.len() - 1).to_i32()
+                    let min_a = func_specs[tfi].min_args
+                    let max_a = func_specs[tfi].max_args
+                    let is_lex_t = func_specs[tfi].is_lex
+                    let has_dw = func_specs[tfi].has_dyn_wrapper
+                    if call_nargs >= min_a && (max_a < 0 || call_nargs <= max_a) && (is_lex_t || has_dw) {
+                        let fc_idx = intern_cu_sym(mut sym_names, mut sym_map, "funcall")
+                        let tgt_idx = intern_cu_sym(mut sym_names, mut sym_map, target_name)
+                        emit_guarded_intra_unit_call(
+                            mut a, layout, true, fc_idx, tgt_idx, target_fi, !is_lex_t,
+                            opnds.view_of(), 1, has_dst, dst_slot, frame_len, def_len, nfuncs,
+                        )
+                        return .Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    // Guarded direct intra-unit x86-64 call for `(call/callref target_sym args...)`
+    if layout.sym_stride >= 32 {
+        if func_by_lisp_name.lookup(cname.clone()) is .Some(target_fi) {
+            let tfi = target_fi.to_u64()
+            let call_nargs = opnds.len().to_i32()
+            let min_a = func_specs[tfi].min_args
+            let max_a = func_specs[tfi].max_args
+            let is_lex_t = func_specs[tfi].is_lex
+            let has_dw = func_specs[tfi].has_dyn_wrapper
+            if call_nargs >= min_a && (max_a < 0 || call_nargs <= max_a) && (is_lex_t || has_dw) {
+                let tgt_idx = intern_cu_sym(mut sym_names, mut sym_map, cname)
+                emit_guarded_intra_unit_call(
+                    mut a, layout, false, tgt_idx, tgt_idx, target_fi, !is_lex_t,
+                    opnds.view_of(), 0, has_dst, dst_slot, frame_len, def_len, nfuncs,
+                )
+                return .Ok(())
+            }
+        }
+    }
+
     let sym_idx = intern_cu_sym(mut sym_names, mut sym_map, cname.clone())
+    if cname == "aref" && opnds.len() == 2 && layout.sym_stride >= 32 {
+        emit_inline_aref(mut a, layout, sym_idx, opnds.view_of(), has_dst, dst_slot, frame_len, def_len, nfuncs)
+        return .Ok(())
+    }
+    if cname == "aset" && opnds.len() == 3 && layout.sym_stride >= 32 {
+        emit_inline_aset(mut a, layout, sym_idx, opnds.view_of(), has_dst, dst_slot, frame_len, def_len, nfuncs)
+        return .Ok(())
+    }
     let subr_imm = inline_prim_subr_imm(cname.clone(), opnds.len())
     if subr_imm != 0u32 && layout.sym_stride >= 32 {
         emit_inline_prim_call(
             mut a, layout, cname, sym_idx, subr_imm, opnds.view_of(),
-            has_dst, dst_slot, frame_len, def_len,
+            has_dst, dst_slot, frame_len, def_len, nfuncs,
         )
     } else {
-        emit_host_call_sym(mut a, sym_idx, opnds.view_of(), has_dst, dst_slot, frame_len, def_len)
+        emit_host_call_sym(mut a, sym_idx, opnds.view_of(), has_dst, dst_slot, frame_len, def_len, nfuncs)
     }
     .Ok(())
 }
@@ -2184,15 +3011,23 @@ priv fn emit_single_func_x64(
     mut a: NcAsm,
     layout: compiler.jit_x64.JitLayout,
     func_val: u64,
+    cur_fi: u32,
     def_len: u32,
+    nfuncs: u32,
     non_mat_h: u64,
     d_def_idx: u64,
     d_eph_idx: u64,
     func_by_cname: Map<str, u32>,
+    func_by_lisp_name: Map<str, u32>,
+    func_specs: [FuncCallSpec],
     mut sym_names: Vec<str>,
     mut sym_map: Map<str, u32>
 ) -> Result<NativeFuncMeta, runtime.control.Control> needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
-    let is_lex = is_sym_named(vm, rec_get_slot(vm, func_val, 0) ?? runtime.value.V_NIL, "comp-func-l")
+    let cur_fi_u = cur_fi.to_u64()
+    let is_lex = func_specs[cur_fi_u].is_lex
+    let min_args = func_specs[cur_fi_u].min_args
+    let max_args = func_specs[cur_fi_u].max_args
+    let lisp_sym_idx = func_specs[cur_fi_u].lisp_sym_idx
     let fs_v = match call_elisp_1(mut vm, "comp-func-frame-size", func_val) {
         .Ok(v) => v,
         other => return .Err(other),
@@ -2204,30 +3039,14 @@ priv fn emit_single_func_x64(
     }
 
     let is_nargs = false
-    let min_args: i32 = 0
-    let max_args: i32 = 0
     if is_lex {
         let args_obj = match call_elisp_1(mut vm, "comp-func-l-args", func_val) {
             .Ok(v) => v,
             other => return .Err(other),
         }
         let a_tag = rec_get_slot(vm, args_obj, 0) ?? runtime.value.V_NIL
-        let a_min = rec_get_slot(vm, args_obj, 1) ?? runtime.value.mk_fix(0)
-        min_args = if runtime.value.is_fix(a_min) { runtime.value.as_fix(a_min).to_i32() } else { 0 }
         if is_sym_named(vm, a_tag, "comp-nargs") {
             is_nargs = true
-            let nonrest_v = rec_get_slot(vm, args_obj, 2) ?? runtime.value.mk_fix(0)
-            let rest_v = rec_get_slot(vm, args_obj, 3) ?? runtime.value.V_NIL
-            if rest_v != runtime.value.V_NIL {
-                max_args = -1
-            } else if runtime.value.is_fix(nonrest_v) {
-                max_args = runtime.value.as_fix(nonrest_v).to_i32()
-            } else {
-                max_args = -1
-            }
-        } else {
-            let a_max = rec_get_slot(vm, args_obj, 2) ?? runtime.value.mk_fix(0)
-            max_args = if runtime.value.is_fix(a_max) { runtime.value.as_fix(a_max).to_i32() } else { min_args }
         }
     }
 
@@ -2261,6 +3080,16 @@ priv fn emit_single_func_x64(
 
     // ---- Function Prologue ----
     // Input: rax = nargs, [rbx - nargs*8 .. rbx) = args
+    // 0. Quit-flag check (honors C-g in deep/caught recursion without polling loops)
+    emit_test8_mi(mut a, R12, CTX_FLAGS, 2u8)
+    let j_no_quit = emit_jcc_near_fwd(mut a, CC_E)
+    a.b(0x50u8) // push rax (preserve nargs across host check)
+    emit_sync_sp(mut a)
+    emit_mov32_mi(mut a, R12, CTX_HOST_OP, NC_HOST_GC_OR_QUIT)
+    emit_call_host_tramp(mut a)
+    a.b(0x58u8) // pop rax
+    patch_near_here(mut a, j_no_quit)
+
     // 1. Recursion depth guard
     emit_inc16_m(mut a, R12, CTX_JIT_DEPTH)
     emit_movzx16_rm(mut a, RCX, R12, CTX_JIT_DEPTH)
@@ -2344,19 +3173,27 @@ priv fn emit_single_func_x64(
                     let b_is_nil = if mvar_imm_value(vm, b_mv) is .Some(v) { v == runtime.value.V_NIL } else { false }
                     let a_opnd = lower_mvar_opnd(mut vm, a_mv, frame_size, non_mat_h, d_def_idx, d_eph_idx)?
                     let b_opnd = lower_mvar_opnd(mut vm, b_mv, frame_size, non_mat_h, d_def_idx, d_eph_idx)?
-                    emit_load_opnd(mut a, RAX, a_opnd, frame_len, def_len)
-                    emit_load_opnd(mut a, RDX, b_opnd, frame_len, def_len)
-                    emit_cmp_rr(mut a, RAX, RDX)
-                    emit_jcc_bb(mut a, CC_E, mut bb_fixups, t1_nm.clone())
-                    if a_is_nil || b_is_nil {
+                    if b_is_nil {
+                        emit_load_opnd(mut a, RAX, a_opnd, frame_len, def_len, nfuncs)
+                        emit_test_rr(mut a, RAX)
+                        emit_jcc_bb(mut a, CC_E, mut bb_fixups, t1_nm)
+                        emit_jmp_bb(mut a, mut bb_fixups, t2_nm)
+                    } else if a_is_nil {
+                        emit_load_opnd(mut a, RAX, b_opnd, frame_len, def_len, nfuncs)
+                        emit_test_rr(mut a, RAX)
+                        emit_jcc_bb(mut a, CC_E, mut bb_fixups, t1_nm)
                         emit_jmp_bb(mut a, mut bb_fixups, t2_nm)
                     } else {
+                        emit_load_opnd(mut a, RAX, a_opnd, frame_len, def_len, nfuncs)
+                        emit_load_opnd(mut a, RDX, b_opnd, frame_len, def_len, nfuncs)
+                        emit_cmp_rr(mut a, RAX, RDX)
+                        emit_jcc_bb(mut a, CC_E, mut bb_fixups, t1_nm.clone())
                         emit_test8_mi(mut a, R12, CTX_FLAGS, 1u8)
                         emit_jcc_bb(mut a, CC_E, mut bb_fixups, t2_nm.clone())
                         // Slow path when `symbols-with-pos-enabled` is non-nil and raw bits differ
                         emit_grow_stack_check(mut a, 2u32)
-                        emit_load_opnd(mut a, RAX, a_opnd, frame_len, def_len)
-                        emit_load_opnd(mut a, RDX, b_opnd, frame_len, def_len)
+                        emit_load_opnd(mut a, RAX, a_opnd, frame_len, def_len, nfuncs)
+                        emit_load_opnd(mut a, RDX, b_opnd, frame_len, def_len, nfuncs)
                         emit_mov_mr(mut a, RBX, 0, RAX)
                         emit_mov_mr(mut a, RBX, 8, RDX)
                         emit_add_ri(mut a, RBX, 16)
@@ -2394,7 +3231,7 @@ priv fn emit_single_func_x64(
                     let hbb_nm = sym_name_of(vm, items[2])
                     let gbb_nm = sym_name_of(vm, items[3])
                     emit_grow_stack_check(mut a, 1u32)
-                    emit_load_opnd(mut a, RAX, h_opnd, frame_len, def_len)
+                    emit_load_opnd(mut a, RAX, h_opnd, frame_len, def_len, nfuncs)
                     emit_mov_mr(mut a, RBX, 0, RAX)
                     emit_add_ri(mut a, RBX, 8)
                     let lea_p = emit_lea_rip_rel(mut a, RDX)
@@ -2430,14 +3267,14 @@ priv fn emit_single_func_x64(
                     let rhs = items[1]
                     if is_comp_mvar(vm, rhs) {
                         let r_opnd = lower_mvar_opnd(mut vm, rhs, frame_size, non_mat_h, d_def_idx, d_eph_idx)?
-                        emit_load_opnd(mut a, RAX, r_opnd, frame_len, def_len)
+                        emit_load_opnd(mut a, RAX, r_opnd, frame_len, def_len, nfuncs)
                         emit_store_slot(mut a, frame_len, dst_s, RAX)
                     } else if runtime.value.is_cons(rhs) {
                         let rop = sym_name_of(vm, vm.car_fast(rhs))
                         emit_call_x64(
                             mut vm, mut a, layout, rop, vm.cdr_fast(rhs), true, dst_s,
-                            frame_size, frame_len, def_len, non_mat_h, d_def_idx, d_eph_idx,
-                            func_by_cname, mut sym_names, mut sym_map,
+                            frame_size, frame_len, def_len, nfuncs, non_mat_h, d_def_idx, d_eph_idx,
+                            func_by_cname, func_by_lisp_name, func_specs, mut sym_names, mut sym_map,
                         )?
                     }
                 }
@@ -2446,8 +3283,8 @@ priv fn emit_single_func_x64(
             if op_name == "call" || op_name == "callref" || op_name == "direct-call" || op_name == "direct-callref" {
                 emit_call_x64(
                     mut vm, mut a, layout, op_name, rest, false, 0u16,
-                    frame_size, frame_len, def_len, non_mat_h, d_def_idx, d_eph_idx,
-                    func_by_cname, mut sym_names, mut sym_map,
+                    frame_size, frame_len, def_len, nfuncs, non_mat_h, d_def_idx, d_eph_idx,
+                    func_by_cname, func_by_lisp_name, func_specs, mut sym_names, mut sym_map,
                 )?
                 continue
             }
@@ -2529,7 +3366,7 @@ priv fn emit_single_func_x64(
                         let rel = lookup_reloc(mut vm, imm, d_def_idx, d_eph_idx)?
                         Opnd { kind: if rel.0 { OPND_RELOC_EPH } else { OPND_RELOC_DEF }, val: rel.1 }
                     }
-                    emit_load_opnd(mut a, RAX, opnd, frame_len, def_len)
+                    emit_load_opnd(mut a, RAX, opnd, frame_len, def_len, nfuncs)
                     emit_store_slot(mut a, frame_len, dst_s, RAX)
                 }
                 continue
@@ -2537,7 +3374,7 @@ priv fn emit_single_func_x64(
             if op_name == "return" {
                 let rv_mv = if runtime.value.is_cons(rest) { vm.car_fast(rest) } else { runtime.value.V_NIL }
                 let rv_opnd = lower_mvar_opnd(mut vm, rv_mv, frame_size, non_mat_h, d_def_idx, d_eph_idx)?
-                emit_load_opnd(mut a, RAX, rv_opnd, frame_len, def_len)
+                emit_load_opnd(mut a, RAX, rv_opnd, frame_len, def_len, nfuncs)
                 ret_fixups.push(emit_jmp_near_fwd(mut a))
                 continue
             }
@@ -2568,6 +3405,20 @@ priv fn emit_single_func_x64(
         a.patch_i32(p, rel)
     }
 
+    // Emit inline dynamic-scope direct-call wrapper right after epilogue (same code range!)
+    let dyn_entry_off: u32 = if !is_lex && func_specs[cur_fi_u].has_dyn_wrapper {
+        emit_dyn_entry_wrapper(
+            mut a,
+            layout,
+            fn_start,
+            min_args,
+            max_args,
+            func_specs[cur_fi_u].dyn_param_sym_idxs.view_of(),
+        )
+    } else {
+        0u32
+    }
+
     let fn_end = a.pos()
     let fflags: u32 = (if is_lex { FUNC_FLAG_LEX } else { 0u32 })
         | (if is_nargs { FUNC_FLAG_NARGS } else { 0u32 })
@@ -2575,10 +3426,12 @@ priv fn emit_single_func_x64(
     .Ok(NativeFuncMeta {
         code_off: fn_start,
         code_len: fn_end - fn_start,
+        dyn_entry_off: dyn_entry_off,
         frame_size: frame_len - 1,
         min_args: min_args,
         max_args: max_args,
         flags: fflags,
+        lisp_sym_idx: lisp_sym_idx,
     })
 }
 
@@ -2601,7 +3454,7 @@ priv fn build_optim_qualities(
     vm.alloc_cons(p1, l2)
 }
 
-/// Compiles `comp-ctxt` directly to deterministic `"BMELN002"` bytes containing a
+/// Compiles `comp-ctxt` directly to deterministic `"BMELN003"` bytes containing a
 /// validated `"BMAOT001"` relocatable x86-64 `AotUnit`.
 pub fn compile_ctxt_to_eln_bytes(
     mut vm: runtime.gc.Vm,
@@ -2717,6 +3570,110 @@ pub fn compile_ctxt_to_eln_bytes(
 
     let sym_names: Vec<str> = Vec.with_capacity(64)
     let sym_map: Map<str, u32> = Map.new()
+    let func_by_lisp_name: Map<str, u32> = Map.new()
+    let func_specs: Vec<FuncCallSpec> = Vec.with_capacity(nfuncs)
+    let can_specpdl = (layout.sym_stride == 32u32 || layout.sym_stride == 64u32) && layout.spec_stride > 0u16
+
+    // Deterministic pre-scan of all functions in unit to enable direct guarded intra-unit calls
+    for fi in 0..nfuncs {
+        let fval = fn_pairs[fi].1
+        let is_lex = is_sym_named(vm, rec_get_slot(vm, fval, 0) ?? runtime.value.V_NIL, "comp-func-l")
+        let fname_v = match call_elisp_1(mut vm, "comp-func-name", fval) {
+            .Ok(v) => v,
+            other => return .Err(other),
+        }
+        let lisp_sym_idx: i32 = -1
+        if fname_v != runtime.value.V_NIL {
+            if interned_sym_name(vm, fname_v) is .Some(lname) {
+                lisp_sym_idx = intern_cu_sym(mut sym_names, mut sym_map, lname.clone()).to_i32()
+                func_by_lisp_name.insert(lname, fi.to_u32())
+            }
+        }
+        let min_a: i32 = 0
+        let max_a: i32 = 0
+        let has_dw = false
+        let dparams: Vec<u32> = Vec.new()
+        if is_lex {
+            let args_obj = match call_elisp_1(mut vm, "comp-func-l-args", fval) {
+                .Ok(v) => v,
+                other => return .Err(other),
+            }
+            let a_tag = rec_get_slot(vm, args_obj, 0) ?? runtime.value.V_NIL
+            let a_min = rec_get_slot(vm, args_obj, 1) ?? runtime.value.mk_fix(0)
+            min_a = if runtime.value.is_fix(a_min) { runtime.value.as_fix(a_min).to_i32() } else { 0 }
+            if is_sym_named(vm, a_tag, "comp-nargs") {
+                let nonrest_v = rec_get_slot(vm, args_obj, 2) ?? runtime.value.mk_fix(0)
+                let rest_v = rec_get_slot(vm, args_obj, 3) ?? runtime.value.V_NIL
+                if rest_v != runtime.value.V_NIL {
+                    max_a = -1
+                } else if runtime.value.is_fix(nonrest_v) {
+                    max_a = runtime.value.as_fix(nonrest_v).to_i32()
+                } else {
+                    max_a = -1
+                }
+            } else {
+                let a_max = rec_get_slot(vm, args_obj, 2) ?? runtime.value.mk_fix(0)
+                max_a = if runtime.value.is_fix(a_max) { runtime.value.as_fix(a_max).to_i32() } else { min_a }
+            }
+        } else if can_specpdl {
+            let llist = match call_elisp_1(mut vm, "comp-func-d-lambda-list", fval) {
+                .Ok(v) => v,
+                other => return .Err(other),
+            }
+            let cur = llist
+            let seen_opt = false
+            let ok_dw = true
+            let steps: u32 = 0
+            while runtime.value.is_cons(cur) && steps < 32 {
+                let elem = vm.car_fast(cur)
+                cur = vm.cdr_fast(cur)
+                steps += 1
+                if runtime.symbol.sym_id_of(elem) is .Some(esid) {
+                    if esid == runtime.symbol.SYM_AMP_OPTIONAL {
+                        if seen_opt { ok_dw = false; break }
+                        seen_opt = true
+                        continue
+                    }
+                    if esid == runtime.symbol.SYM_AMP_REST {
+                        ok_dw = false
+                        break
+                    }
+                }
+                if interned_sym_name(vm, elem) is .Some(pname) {
+                    if pname == "nil" || pname == "t" || dparams.len() >= 8 {
+                        ok_dw = false
+                        break
+                    }
+                    let pidx = intern_cu_sym(mut sym_names, mut sym_map, pname)
+                    dparams.push(pidx)
+                    if !seen_opt { min_a += 1 }
+                    max_a += 1
+                } else {
+                    ok_dw = false
+                    break
+                }
+            }
+            if cur != runtime.value.V_NIL {
+                ok_dw = false
+            }
+            if ok_dw {
+                has_dw = true
+            } else {
+                dparams.clear()
+                min_a = 0
+                max_a = -1
+            }
+        }
+        func_specs.push(FuncCallSpec {
+            is_lex: is_lex,
+            has_dyn_wrapper: has_dw,
+            min_args: min_a,
+            max_args: max_a,
+            lisp_sym_idx: lisp_sym_idx,
+            dyn_param_sym_idxs: dparams,
+        })
+    }
+
     let func_meta: Vec<NativeFuncMeta> = Vec.with_capacity(nfuncs)
     let aot_funcs: Vec<compiler.aot_cache.AotFuncEntry> = Vec.with_capacity(nfuncs)
     let top_idx: i32 = -1
@@ -2732,8 +3689,10 @@ pub fn compile_ctxt_to_eln_bytes(
         if cname == "late_top_level_run" { late_idx = fi.to_i32() }
         let rel_start = a.relocs.len().to_u32()
         let fm = emit_single_func_x64(
-            mut vm, mut a, layout, fval, def_len, non_mat_h, d_def_idx, d_eph_idx,
-            func_by_cname, mut sym_names, mut sym_map,
+            mut vm, mut a, layout, fval, fi.to_u32(), def_len, nfuncs.to_u32(),
+            non_mat_h, d_def_idx, d_eph_idx,
+            func_by_cname, func_by_lisp_name, func_specs.view_of(),
+            mut sym_names, mut sym_map,
         )?
         let rel_len = a.relocs.len().to_u32() - rel_start
         let cn_bs: [u8] = cname
@@ -2753,12 +3712,16 @@ pub fn compile_ctxt_to_eln_bytes(
         func_meta.push(fm)
     }
 
-    // Patch all intra-unit PC-relative `direct-call` fixups
+    // Patch all intra-unit PC-relative direct & guarded call fixups
     for di in 0..a.direct_calls.len() {
         let dc = a.direct_calls[di]
         let tfn = dc.target_fn.to_u64()
         if tfn < func_meta.len() {
-            let target_off = func_meta[tfn].code_off
+            let target_off = if dc.use_dyn_entry {
+                func_meta[tfn].dyn_entry_off
+            } else {
+                func_meta[tfn].code_off
+            }
             let rel = target_off.to_i32() - (dc.patch_pos.to_i32() + 4)
             a.patch_i32(dc.patch_pos, rel)
         }
@@ -2777,9 +3740,9 @@ pub fn compile_ctxt_to_eln_bytes(
     }
     let aot_bytes = compiler.aot_cache.serialize_aot_unit(aot_unit)
 
-    // Serialize deterministic `"BMELN002"` envelope wrapping `BMAOT001` x86-64 payload
+    // Serialize deterministic `"BMELN003"` envelope wrapping `BMAOT001` x86-64 payload
     let out: Vec<u8> = Vec.with_capacity(1024 + aot_bytes.len())
-    let magic: [u8] = b"BMELN002"
+    let magic: [u8] = b"BMELN003"
     for i in 0..8u64 { out.push(magic[i]) }
     put_str(mut out, abi_hash.clone())
     put_u32(mut out, def_len)
@@ -2793,16 +3756,18 @@ pub fn compile_ctxt_to_eln_bytes(
     for fi in 0..nfuncs {
         put_str(mut out, func_cnames[fi].clone())
         let fm = func_meta[fi]
+        put_u32(mut out, fm.dyn_entry_off)
         put_u32(mut out, fm.frame_size)
         put_i32(mut out, fm.min_args)
         put_i32(mut out, fm.max_args)
         put_u32(mut out, fm.flags)
+        put_i32(mut out, fm.lisp_sym_idx)
     }
     put_bytes(mut out, aot_bytes.view_of())
     .Ok(out)
 }
 
-/// Validates and loads a `"BMELN002"` `.eln` image into the Dual-Mapped W^X RX bump-slab,
+/// Validates and loads a `"BMELN003"` `.eln` image into the Dual-Mapped W^X RX bump-slab,
 /// applies all `"BMAOT001"` relocations in RW memory prior to `jit_alloc`, interns unit symbols,
 /// and registers the live `CompUnitCode` in `vm.host[0].native_comp.units`.
 pub fn load_eln_unit(
@@ -2811,7 +3776,7 @@ pub fn load_eln_unit(
     cur_abi: str
 ) -> Result<LoadedElnStatic, str> needs { abi.bridge.AbiBridge } {
     if raw.len() < 8 { return .Err("invalid eln header") }
-    let magic: [u8] = b"BMELN002"
+    let magic: [u8] = b"BMELN003"
     for i in 0..8u64 {
         if raw[i] != magic[i] { return .Err("invalid eln magic") }
     }
@@ -2838,19 +3803,23 @@ pub fn load_eln_unit(
     let func_by_cname: Map<str, u32> = Map.new()
     for fi in 0..nfuncs {
         let cname = read_str(raw, mut pos)?
+        let dyn_entry_off = read_u32(raw, mut pos)?
         let frame_size = read_u32(raw, mut pos)?
         let min_args = read_i32(raw, mut pos)?
         let max_args = read_i32(raw, mut pos)?
         let fflags = read_u32(raw, mut pos)?
+        let lisp_sym_idx = read_i32(raw, mut pos)?
         func_by_cname.insert(cname.clone(), fi.to_u32())
         func_cnames.push(cname)
         func_meta.push(NativeFuncMeta {
             code_off: 0u32,
             code_len: 0u32,
+            dyn_entry_off: dyn_entry_off,
             frame_size: frame_size,
             min_args: min_args,
             max_args: max_args,
             flags: fflags,
+            lisp_sym_idx: lisp_sym_idx,
         })
     }
     let aot_bytes = read_bytes(raw, mut pos)?
@@ -2864,13 +3833,23 @@ pub fn load_eln_unit(
     if aot_unit.funcs.len() != nfuncs || aot_unit.code_bytes.is_empty() {
         return .Err("mismatched BMAOT001 function directory")
     }
+    let nsyms = aot_unit.sym_names.len()
     for fi in 0..nfuncs {
-        func_meta[fi].code_off = aot_unit.funcs[fi].code_off
-        func_meta[fi].code_len = aot_unit.funcs[fi].code_len
+        let co = aot_unit.funcs[fi].code_off
+        let cl = aot_unit.funcs[fi].code_len
+        let de = func_meta[fi].dyn_entry_off
+        let lsi = func_meta[fi].lisp_sym_idx
+        if de != 0u32 && (de < co || de.to_u64() >= co.to_u64() + cl.to_u64()) {
+            return .Err("corrupt eln dyn_entry_off")
+        }
+        if lsi >= 0 && lsi.to_u64() >= nsyms {
+            return .Err("corrupt eln lisp_sym_idx")
+        }
+        func_meta[fi].code_off = co
+        func_meta[fi].code_len = cl
     }
 
     // Intern all unit symbol names and compute live `sym_id * sym_stride` relocation targets
-    let nsyms = aot_unit.sym_names.len()
     let sym_ids: Vec<u32> = Vec.with_capacity(nsyms)
     let sym_vals: Vec<u64> = Vec.with_capacity(nsyms)
     let sym_stride = layout.sym_stride.to_u64()
@@ -2924,6 +3903,7 @@ pub fn load_eln_unit(
         consts_cache: Vec.new(),
         consts_cu_val: runtime.value.V_UNBOUND,
         consts_gc_epoch: 0u64,
+        consts_fset_epoch: 0u64,
         consts_in_use: false,
     })
 
@@ -3025,8 +4005,62 @@ priv fn unwind_nc_to(
     err_override
 }
 
-priv fn populate_consts_buf(vm: runtime.gc.Vm, cu_val: u64, def_len: u32, mut out: Vec<u64>) {
+@inline(always)
+priv fn is_native_comp_function_at(vm: runtime.gc.Vm, v: u64, cu_id: u32, fn_idx: u32) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return false }
+    match vm.veclikes[vi] {
+        .Record(elems) => {
+            elems.len() >= NF_REC_LEN
+                && is_sym_named(vm, elems[0], "native-comp-function")
+                && elems[NF_SLOT_CU_ID] == runtime.value.mk_fix(cu_id.to_i64())
+                && elems[NF_SLOT_FN_IDX] == runtime.value.mk_fix(fn_idx.to_i64())
+        },
+        _ => false,
+    }
+}
+
+priv fn refresh_expected_fns(vm: runtime.gc.Vm, cu_id: u32, load_on: bool, mut out: Vec<u64>) {
+    let ui = cu_id.to_u64()
+    let nfuncs = vm.host[0].native_comp.units[ui].func_meta.len()
+    let nsyms = vm.host[0].native_comp.units[ui].sym_ids.len()
+    let limit = if nfuncs < out.len() { nfuncs } else { out.len() }
+    for fi in 0..limit {
+        let exp = runtime.value.V_UNBOUND
+        if !load_on {
+            let lsi = vm.host[0].native_comp.units[ui].func_meta[fi].lisp_sym_idx
+            if lsi >= 0 {
+                let lu = lsi.to_u64()
+                if lu < nsyms {
+                    let sid = vm.host[0].native_comp.units[ui].sym_ids[lu]
+                    let si = sid.to_u64()
+                    if si < vm.syms.len()
+                        && (vm.syms[si].flags & (runtime.symbol.SYM_FBOUND | runtime.symbol.SYM_MACRO)) == runtime.symbol.SYM_FBOUND
+                    {
+                        let fv = vm.syms[si].func
+                        if is_native_comp_function_at(vm, fv, cu_id, fi.to_u32()) {
+                            exp = fv
+                        }
+                    }
+                }
+            }
+        }
+        out[fi] = exp
+    }
+}
+
+priv fn populate_consts_buf(
+    vm: runtime.gc.Vm,
+    cu_val: u64,
+    cu_id: u32,
+    def_len: u32,
+    load_on: bool,
+    mut out: Vec<u64>
+) {
     out.clear()
+    let ui = cu_id.to_u64()
+    let nfuncs = vm.host[0].native_comp.units[ui].func_meta.len()
     let data_vec = rec_get_slot(vm, cu_val, CU_SLOT_DATA_VEC) ?? runtime.value.V_NIL
     let data_eph = rec_get_slot(vm, cu_val, CU_SLOT_DATA_EPH_VEC) ?? runtime.value.V_NIL
     let dlen = def_len.to_u64()
@@ -3044,8 +4078,13 @@ priv fn populate_consts_buf(vm: runtime.gc.Vm, cu_val: u64, def_len: u32, mut ou
     } else {
         0
     }
-    let total = dlen + elen
+    let total = nfuncs + dlen + elen
     out.reserve(if total == 0 { 1 } else { total })
+    for _ in 0..nfuncs {
+        out.push(runtime.value.V_UNBOUND)
+    }
+    refresh_expected_fns(vm, cu_id, load_on, mut out)
+
     if runtime.value.is_veclike(data_vec) {
         let dvi = runtime.value.as_idx(data_vec)
         if dvi < vm.veclikes.len() {
@@ -3064,7 +4103,7 @@ priv fn populate_consts_buf(vm: runtime.gc.Vm, cu_val: u64, def_len: u32, mut ou
             }
         }
     }
-    while out.len() < dlen { out.push(runtime.value.V_NIL) }
+    while out.len() < nfuncs + dlen { out.push(runtime.value.V_NIL) }
     if elen > 0 && runtime.value.is_veclike(data_eph) {
         let evi = runtime.value.as_idx(data_eph)
         if evi < vm.veclikes.len() {
@@ -3106,7 +4145,7 @@ priv fn nc_max_depth(vm: runtime.gc.Vm) -> u64 {
     } else {
         1600
     }
-    if d < 100 { 100 } else if d > 3000 { 3000 } else { d.to_u64() }
+    if d < 10 { 10 } else if d > 3000 { 3000 } else { d.to_u64() }
 }
 
 priv fn ensure_stack_headroom(mut stack: Vec<u64>, needed_total: u64) {
@@ -3120,8 +4159,59 @@ priv fn ensure_stack_headroom(mut stack: Vec<u64>, needed_total: u64) {
     }
 }
 
-/// Checks whether `fn_v` is a lexical `native-comp-function` belonging to `cu_id` whose
-/// arity accepts `nargs`. If so, returns `.Some(rx_entry_ptr)` for same-fiber `CF=1` call!
+@inline(always)
+priv fn nc_prepare_specpdl(
+    mut vm: runtime.gc.Vm,
+    mut ctx: abi.bridge.BmJitCtx,
+    synced_spec_len: u64,
+    spare: u64
+) {
+    let live_len = vm.specpdl.len()
+    ctx.specpdl_len = live_len
+    ctx.specpdl_barrier = synced_spec_len
+    vm.specpdl.reserve(spare)
+    let dummy = runtime.specpdl.SpecEntry {
+        sym_id: 0u32,
+        old_val: 0u64,
+        old_flags: 0u32,
+        bound_buf: editor.buffer.BUF_NONE,
+        kind: runtime.specpdl.SPECPDL_KIND_PLAIN,
+    }
+    let k: u64 = 0
+    while k < spare {
+        vm.specpdl.push(dummy)
+        k += 1
+    }
+    ctx.specpdl_cap = vm.specpdl.len()
+}
+
+@inline(never)
+priv fn materialize_nc_specpdl(
+    mut unwinds: Vec<NcUnwind>,
+    mut synced_spec_len: u64,
+    live_spec_len: u64
+) {
+    while synced_spec_len < live_spec_len {
+        unwinds.push(NcUnwind {
+            kind: UW_SPECBIND,
+            spec_mark: synced_spec_len.to_u32(),
+            root_idx: 0,
+            buf_id: 0,
+            exc_marker_id: 0,
+            exc_saved_buf: 0,
+            res_buf: 0,
+            res_beg_marker: 0,
+            res_end_marker: 0,
+            res_labeled_stamp: 0,
+            res_was_widened: false,
+        })
+        synced_spec_len += 1
+    }
+}
+
+/// Checks whether `fn_v` is a lexical or inline-wrapper dynamic `native-comp-function`
+/// belonging to `cu_id` whose arity accepts `nargs`. If so, returns `.Some(rx_entry_ptr)`
+/// for zero-fiber-slot same-fiber `CF=1` call!
 priv fn same_unit_native_entry(
     vm: runtime.gc.Vm,
     cu_id: u32,
@@ -3130,7 +4220,6 @@ priv fn same_unit_native_entry(
 ) -> Option<u64> {
     if !is_native_comp_function(vm, fn_v) { return .None }
     let is_dyn = (rec_get_slot(vm, fn_v, NF_SLOT_IS_DYN) ?? runtime.value.V_NIL) != runtime.value.V_NIL
-    if is_dyn { return .None }
     let cu_v = rec_get_slot(vm, fn_v, NF_SLOT_CU_ID) ?? runtime.value.mk_fix(-1)
     if !runtime.value.is_fix(cu_v) || runtime.value.as_fix(cu_v).to_u32() != cu_id {
         return .None
@@ -3150,6 +4239,11 @@ priv fn same_unit_native_entry(
     if fi >= vm.host[0].native_comp.units[ui].func_meta.len() { return .None }
     let rx_base = vm.host[0].native_comp.units[ui].rx_base
     if rx_base == 0 { return .None }
+    if is_dyn {
+        let doff = vm.host[0].native_comp.units[ui].func_meta[fi].dyn_entry_off
+        if doff == 0u32 { return .None }
+        return .Some(rx_base + doff.to_u64())
+    }
     .Some(rx_base + vm.host[0].native_comp.units[ui].func_meta[fi].code_off.to_u64())
 }
 
@@ -3166,7 +4260,8 @@ priv fn exec_native_func(
     if vm.host.is_empty() || ui >= vm.host[0].native_comp.units.len() {
         return .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
     }
-    if fi >= vm.host[0].native_comp.units[ui].func_meta.len() {
+    let nfuncs = vm.host[0].native_comp.units[ui].func_meta.len()
+    if fi >= nfuncs {
         return .Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL }
     }
     let rx_base = vm.host[0].native_comp.units[ui].rx_base
@@ -3192,19 +4287,24 @@ priv fn exec_native_func(
     } else {
         Vec.new()
     }
+    let load_on = native_comp_unit_load_ongoing(vm, cu_val)
     let last_gc_epoch = vm.gc_epoch
+    let last_fset_epoch = vm.fset_epoch
     let cache_valid = borrowed_cache
-        && !consts_buf.is_empty()
+        && consts_buf.len() >= nfuncs + def_len.to_u64()
         && vm.host[0].native_comp.units[ui].consts_cu_val == cu_val
         && vm.host[0].native_comp.units[ui].consts_gc_epoch == last_gc_epoch
-        && !native_comp_unit_load_ongoing(vm, cu_val)
+        && !load_on
     if !cache_valid {
-        populate_consts_buf(vm, cu_val, def_len, mut consts_buf)
+        populate_consts_buf(vm, cu_val, cu_id, def_len, load_on, mut consts_buf)
+    } else if vm.host[0].native_comp.units[ui].consts_fset_epoch != last_fset_epoch {
+        refresh_expected_fns(vm, cu_id, false, mut consts_buf)
     }
     defer {
         if borrowed_cache && !vm.host.is_empty() && ui < vm.host[0].native_comp.units.len() {
             vm.host[0].native_comp.units[ui].consts_cu_val = vm.root_get(.Stack, cu_root_idx)
             vm.host[0].native_comp.units[ui].consts_gc_epoch = last_gc_epoch
+            vm.host[0].native_comp.units[ui].consts_fset_epoch = last_fset_epoch
             vm.host[0].native_comp.units[ui].consts_cache = move consts_buf
             vm.host[0].native_comp.units[ui].consts_in_use = false
         }
@@ -3219,21 +4319,29 @@ priv fn exec_native_func(
         stack[saved_bc_top + i] = call_args[i]
     }
 
+    let entry_spec_mark = vm.specpdl.len().to_u32()
+    let synced_spec_len: u64 = vm.specpdl.len()
+    let specpdl_spare: u64 = 32
+    let vec_cache_val: u64 = runtime.value.V_UNBOUND
+    let vec_cache_ptr: u64 = 0u64
+    let vec_cache_len: u64 = 0u64
+
     let ctx = abi.bridge.BmJitCtx.zero()
     ctx.sp = saved_bc_top + nargs
     ctx.ret_val = nargs
     ctx.host_arg1 = fn_entry
     ctx.override_plist_id = (stack.len() - 64) * 8
     ctx.flags = nc_flags_byte0(vm) | (nc_max_depth(vm) << 32)
-    ctx.specpdl_len = vm.specpdl.len()
-    ctx.specpdl_cap = vm.specpdl.len()
-    ctx.specpdl_barrier = vm.specpdl.len()
 
     let unwinds: Vec<NcUnwind> = Vec.new()
     let handlers: Vec<NcFiberHandler> = Vec.new()
     let result: runtime.control.Control = .Ok(runtime.value.V_NIL)
 
+    nc_prepare_specpdl(mut vm, mut ctx, synced_spec_len, specpdl_spare)
     let bstart = vm.jit_begin_cons(mut ctx, 0)
+    ctx.exit_pc = vec_cache_val
+    ctx.cons_bump_idx = vec_cache_ptr
+    ctx.cons_bump_rem = vec_cache_len
     let rc = abi.bridge.AbiBridge.jit_enter_fiber(
         rx_base,
         mut ctx,
@@ -3246,6 +4354,9 @@ priv fn exec_native_func(
         mut vm.specpdl.view_of_mut(),
     )
     vm.jit_end_cons(ctx, bstart)
+    if ctx.specpdl_len <= vm.specpdl.len() {
+        vm.specpdl.truncate(ctx.specpdl_len)
+    }
 
     while rc == compiler.jit_x64.JIT_RC_HOST_CALL {
         let hop = ctx.host_op
@@ -3258,7 +4369,224 @@ priv fn exec_native_func(
         if hop == NC_HOST_GROW_STACK {
             ensure_stack_headroom(mut stack, cur_sp + harg0.to_u64() + 512)
             ctx.override_plist_id = (stack.len() - 64) * 8
+        } else if hop == NC_HOST_GROW_SPECPDL {
+            let need = harg0.to_u64()
+            let next_sp = specpdl_spare * 2
+            specpdl_spare = if next_sp > need + 64 { next_sp } else { need + 64 }
+            if specpdl_spare > 2048 { specpdl_spare = 2048 }
+        } else if hop == NC_HOST_AREF_FAST {
+            let arr = stack[cur_sp - 2]
+            let idx_v = stack[cur_sp - 1]
+            ctx.sp = cur_sp - 2
+            let handled = false
+            if runtime.value.is_veclike(arr) && runtime.value.is_fix(idx_v) {
+                let idx_i = runtime.value.as_fix(idx_v)
+                let vi = runtime.value.as_idx(arr)
+                if idx_i >= 0 && vi < vm.veclikes.len() {
+                    let u = idx_i.to_u64()
+                    let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+                    let put_back = match move old {
+                        .Vector(elems) => {
+                            if u < elems.len() {
+                                ctx.ret_val = elems[u]
+                                if !elems.is_empty() && !vm.bc_watched_vl.get(vi) {
+                                    let ptr = abi.bridge.AbiBridge.jit_exec_fast(
+                                        0u64,
+                                        mut ctx,
+                                        mut elems.view_of_mut(),
+                                        consts_buf.view_of(),
+                                        mut vm.cons.view_of_mut(),
+                                        mut vm.syms.view_of_mut(),
+                                    )
+                                    if ptr != 0 {
+                                        vec_cache_val = arr
+                                        vec_cache_ptr = ptr
+                                        vec_cache_len = elems.len()
+                                    }
+                                }
+                                handled = true
+                            }
+                            runtime.pool.VecLikeData.Vector(elems)
+                        },
+                        other => other,
+                    }
+                    vm.veclikes[vi] = put_back
+                }
+            }
+            if !handled {
+                vec_cache_val = runtime.value.V_UNBOUND
+                vec_cache_ptr = 0u64
+                vec_cache_len = 0u64
+                let arg_base = vm.arg_stack.len()
+                vm.arg_stack.push(arr)
+                vm.arg_stack.push(idx_v)
+                vm.bc_stack_top = cur_sp - 2
+                vm.bc_stack = move stack
+                let cres = runtime.eval.eval_builtin(mut vm, 400u32, arg_base, 2)
+                vm.arg_stack.truncate(arg_base)
+                stack = std.mem.take(mut vm.bc_stack)
+                match cres {
+                    .Ok(rv) => { ctx.ret_val = rv },
+                    other => { host_ctrl = .Some(other) },
+                }
+            }
+        } else if hop == NC_HOST_ASET_FAST {
+            let arr = stack[cur_sp - 3]
+            let idx_v = stack[cur_sp - 2]
+            let newelt = stack[cur_sp - 1]
+            ctx.sp = cur_sp - 3
+            let handled = false
+            if runtime.value.is_veclike(arr) && runtime.value.is_fix(idx_v) {
+                let idx_i = runtime.value.as_fix(idx_v)
+                let vi = runtime.value.as_idx(arr)
+                if idx_i >= 0 && vi < vm.veclikes.len() && !vm.bc_watched_vl.get(vi) {
+                    let u = idx_i.to_u64()
+                    let old = std.Vec.replace(mut vm.veclikes, vi, move runtime.pool.VecLikeData.Free) ?? runtime.pool.VecLikeData.Free
+                    let put_back = match move old {
+                        .Vector(elems) => {
+                            if u < elems.len() {
+                                elems[u] = newelt
+                                ctx.ret_val = newelt
+                                if !elems.is_empty() {
+                                    let ptr = abi.bridge.AbiBridge.jit_exec_fast(
+                                        0u64,
+                                        mut ctx,
+                                        mut elems.view_of_mut(),
+                                        consts_buf.view_of(),
+                                        mut vm.cons.view_of_mut(),
+                                        mut vm.syms.view_of_mut(),
+                                    )
+                                    if ptr != 0 {
+                                        vec_cache_val = arr
+                                        vec_cache_ptr = ptr
+                                        vec_cache_len = elems.len()
+                                    }
+                                }
+                                handled = true
+                            }
+                            runtime.pool.VecLikeData.Vector(elems)
+                        },
+                        other => other,
+                    }
+                    vm.veclikes[vi] = put_back
+                }
+            }
+            if !handled {
+                vec_cache_val = runtime.value.V_UNBOUND
+                vec_cache_ptr = 0u64
+                vec_cache_len = 0u64
+                let arg_base = vm.arg_stack.len()
+                vm.arg_stack.push(arr)
+                vm.arg_stack.push(idx_v)
+                vm.arg_stack.push(newelt)
+                vm.bc_stack_top = cur_sp - 3
+                vm.bc_stack = move stack
+                let cres = runtime.eval.eval_builtin(mut vm, 401u32, arg_base, 3)
+                vm.arg_stack.truncate(arg_base)
+                stack = std.mem.take(mut vm.bc_stack)
+                match cres {
+                    .Ok(rv) => { ctx.ret_val = rv },
+                    other => { host_ctrl = .Some(other) },
+                }
+            }
+        } else if hop == NC_HOST_VARREF_SYM {
+            let s_idx = harg0.to_u64()
+            if s_idx >= vm.host[0].native_comp.units[ui].sym_ids.len() {
+                host_ctrl = .Some(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
+            } else {
+                let v_sid = vm.host[0].native_comp.units[ui].sym_ids[s_idx]
+                let arg_base = vm.arg_stack.len()
+                vm.arg_stack.push(runtime.symbol.sym_val_of(v_sid))
+                vm.bc_stack_top = cur_sp
+                vm.bc_stack = move stack
+                let cres = runtime.eval.eval_builtin(mut vm, runtime.symbol.SYM_SYMBOL_VALUE, arg_base, 1)
+                vm.arg_stack.truncate(arg_base)
+                stack = std.mem.take(mut vm.bc_stack)
+                match cres {
+                    .Ok(rv) => { ctx.ret_val = rv },
+                    other => { host_ctrl = .Some(other) },
+                }
+            }
+        } else if hop == NC_HOST_SET_SYM {
+            vec_cache_val = runtime.value.V_UNBOUND
+            vec_cache_ptr = 0u64
+            vec_cache_len = 0u64
+            let s_idx = harg0.to_u64()
+            let val = stack[cur_sp - 1]
+            ctx.sp = cur_sp - 1
+            if s_idx >= vm.host[0].native_comp.units[ui].sym_ids.len() {
+                host_ctrl = .Some(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
+            } else {
+                let v_sid = vm.host[0].native_comp.units[ui].sym_ids[s_idx]
+                vm.bc_stack_top = cur_sp - 1
+                vm.bc_stack = move stack
+                let cres = runtime.eval.set_dynamic_var(mut vm, v_sid, val)
+                stack = std.mem.take(mut vm.bc_stack)
+                match cres {
+                    .Ok(rv) => { ctx.ret_val = rv },
+                    other => { host_ctrl = .Some(other) },
+                }
+            }
+        } else if hop == NC_HOST_SPECBIND_SYM {
+            vec_cache_val = runtime.value.V_UNBOUND
+            vec_cache_ptr = 0u64
+            vec_cache_len = 0u64
+            let s_idx = harg0.to_u64()
+            let val = stack[cur_sp - 1]
+            ctx.sp = cur_sp - 1
+            if s_idx >= vm.host[0].native_comp.units[ui].sym_ids.len() {
+                host_ctrl = .Some(.Signal { sym: runtime.symbol.SYM_ERROR, data: runtime.value.V_NIL })
+            } else {
+                let v_sid = vm.host[0].native_comp.units[ui].sym_ids[s_idx]
+                materialize_nc_specpdl(mut unwinds, mut synced_spec_len, vm.specpdl.len())
+                let sm = vm.specpdl.len().to_u32()
+                vm.bc_stack_top = cur_sp - 1
+                vm.bc_stack = move stack
+                let berr = runtime.eval.spec_bind_dyn_checked(mut vm, v_sid, val)
+                stack = std.mem.take(mut vm.bc_stack)
+                if berr is .Some(sig) {
+                    host_ctrl = .Some(sig)
+                } else {
+                    if vm.specpdl.len() > sm.to_u64() {
+                        unwinds.push(NcUnwind {
+                            kind: UW_SPECBIND,
+                            spec_mark: sm,
+                            root_idx: 0,
+                            buf_id: 0,
+                            exc_marker_id: 0,
+                            exc_saved_buf: 0,
+                            res_buf: 0,
+                            res_beg_marker: 0,
+                            res_end_marker: 0,
+                            res_labeled_stamp: 0,
+                            res_was_widened: false,
+                        })
+                        synced_spec_len = vm.specpdl.len()
+                    }
+                    if specpdl_spare < 256 { specpdl_spare = specpdl_spare * 2 }
+                    ctx.ret_val = runtime.value.V_NIL
+                }
+            }
+        } else if hop == NC_HOST_UNBIND_COUNT {
+            vec_cache_val = runtime.value.V_UNBOUND
+            vec_cache_ptr = 0u64
+            vec_cache_len = 0u64
+            let cnt = harg0.to_u64()
+            materialize_nc_specpdl(mut unwinds, mut synced_spec_len, vm.specpdl.len())
+            let target = if unwinds.len() > cnt { unwinds.len() - cnt } else { 0 }
+            vm.bc_stack_top = cur_sp
+            vm.bc_stack = move stack
+            let uerr = unwind_nc_to(mut vm, mut unwinds, target)
+            synced_spec_len = vm.specpdl.len()
+            stack = std.mem.take(mut vm.bc_stack)
+            match uerr {
+                .Some(err_c) => { host_ctrl = .Some(err_c) },
+                .None => { ctx.ret_val = runtime.value.V_NIL },
+            }
         } else if hop == NC_HOST_MAX_DEPTH {
+            vec_cache_val = runtime.value.V_UNBOUND
+            vec_cache_ptr = 0u64
+            vec_cache_len = 0u64
             let msg_v = match vm.alloc_bytes(b"Lisp nesting exceeds `max-lisp-eval-depth'", false) {
                 .Ok(s) => s,
                 .Err(_) => runtime.value.V_NIL,
@@ -3274,6 +4602,9 @@ priv fn exec_native_func(
             ctx.sp = cur_sp - 2
             ctx.ret_val = core.host.bool_val(vm.eq_val(a_v, b_v))
         } else if hop == NC_HOST_MAKE_REST_LIST {
+            vec_cache_val = runtime.value.V_UNBOUND
+            vec_cache_ptr = 0u64
+            vec_cache_len = 0u64
             let slot_n = harg0.to_u64()
             let pbase = ctx.host_rel_pc
             let fn_nargs = harg1 & 0xFFFFFFFFu64
@@ -3300,6 +4631,7 @@ priv fn exec_native_func(
             stack = std.mem.take(mut vm.bc_stack)
             ctx.ret_val = list_v
         } else if hop == NC_HOST_PUSH_HANDLER {
+            materialize_nc_specpdl(mut unwinds, mut synced_spec_len, vm.specpdl.len())
             let is_catch = harg0 != 0u32
             let hv = stack[cur_sp - 1]
             let handler_sp = cur_sp - 1
@@ -3362,6 +4694,9 @@ priv fn exec_native_func(
             }
             ctx.ret_val = v
         } else if hop == NC_HOST_GC_OR_QUIT {
+            vec_cache_val = runtime.value.V_UNBOUND
+            vec_cache_ptr = 0u64
+            vec_cache_len = 0u64
             if nc_has_quit_pending(vm) {
                 host_ctrl = .Some(.Quit)
             } else if vm.should_auto_gc() || vm.should_pressure_gc() {
@@ -3418,6 +4753,9 @@ priv fn exec_native_func(
                     ctx.host_arg1 = pair.1
                     resume_nonlocal = 1
                 } else {
+                    vec_cache_val = runtime.value.V_UNBOUND
+                    vec_cache_ptr = 0u64
+                    vec_cache_len = 0u64
                     // Standard host call: root active stack slots, copy args to `vm.arg_stack`, invoke `funcall`
                     let arg_base = vm.arg_stack.len()
                     vm.arg_stack.reserve(call_nargs)
@@ -3446,6 +4784,12 @@ priv fn exec_native_func(
             }
         } else {
             // Unwind & dynamic-binding helpers (`NC_HOST_SET_INTERNAL`..`NC_HOST_SAVE_RESTRICTION`)
+            vec_cache_val = runtime.value.V_UNBOUND
+            vec_cache_ptr = 0u64
+            vec_cache_len = 0u64
+            if hop != NC_HOST_SET_INTERNAL {
+                materialize_nc_specpdl(mut unwinds, mut synced_spec_len, vm.specpdl.len())
+            }
             let na = harg0.to_u64()
             let arg_start = cur_sp - na
             let a0 = if na >= 1 { stack[arg_start] } else { runtime.value.V_NIL }
@@ -3462,21 +4806,28 @@ priv fn exec_native_func(
                 match runtime.subr_data.unwrap_sym_id(vm, a0) {
                     .Some(sid) => {
                         let sm = vm.specpdl.len().to_u32()
-                        runtime.eval.spec_bind_dyn(mut vm, sid, a1)
-                        unwinds.push(NcUnwind {
-                            kind: UW_SPECBIND,
-                            spec_mark: sm,
-                            root_idx: 0,
-                            buf_id: 0,
-                            exc_marker_id: 0,
-                            exc_saved_buf: 0,
-                            res_buf: 0,
-                            res_beg_marker: 0,
-                            res_end_marker: 0,
-                            res_labeled_stamp: 0,
-                            res_was_widened: false,
-                        })
-                        .Ok(runtime.value.V_NIL)
+                        match runtime.eval.spec_bind_dyn_checked(mut vm, sid, a1) {
+                            .Some(sig) => sig,
+                            .None => {
+                                if vm.specpdl.len() > sm.to_u64() {
+                                    unwinds.push(NcUnwind {
+                                        kind: UW_SPECBIND,
+                                        spec_mark: sm,
+                                        root_idx: 0,
+                                        buf_id: 0,
+                                        exc_marker_id: 0,
+                                        exc_saved_buf: 0,
+                                        res_buf: 0,
+                                        res_beg_marker: 0,
+                                        res_end_marker: 0,
+                                        res_labeled_stamp: 0,
+                                        res_was_widened: false,
+                                    })
+                                    synced_spec_len = vm.specpdl.len()
+                                }
+                                .Ok(runtime.value.V_NIL)
+                            },
+                        }
                     },
                     .None => .Signal { sym: runtime.symbol.SYM_WRONG_TYPE_ARGUMENT, data: a0 },
                 }
@@ -3487,7 +4838,9 @@ priv fn exec_native_func(
                     0
                 }
                 let target = if unwinds.len() > cnt { unwinds.len() - cnt } else { 0 }
-                match unwind_nc_to(mut vm, mut unwinds, target) {
+                let uerr = unwind_nc_to(mut vm, mut unwinds, target)
+                synced_spec_len = vm.specpdl.len()
+                match uerr {
                     .Some(err_c) => err_c,
                     .None => .Ok(runtime.value.V_NIL),
                 }
@@ -3571,6 +4924,9 @@ priv fn exec_native_func(
 
         // Dispatch non-local exit against active fiber handlers (or abort fiber if uncaught!)
         if host_ctrl is .Some(nl) {
+            vec_cache_val = runtime.value.V_UNBOUND
+            vec_cache_ptr = 0u64
+            vec_cache_len = 0u64
             let caught = false
             match nl {
                 .Signal { sym, data } => {
@@ -3582,6 +4938,7 @@ priv fn exec_native_func(
                         if cond_spec_matches(vm, cond_spec, sym) {
                             let h = handlers[hi]
                             let hsp = h.handler_sp.to_u64()
+                            materialize_nc_specpdl(mut unwinds, mut synced_spec_len, vm.specpdl.len())
                             vm.bc_stack_top = hsp
                             vm.bc_stack = move stack
                             let err_cell = match runtime.eval.take_or_alloc_error_cell(mut vm, sym, data) {
@@ -3599,6 +4956,7 @@ priv fn exec_native_func(
                             handlers.truncate(hi + 1)
                             let _ = unwind_nc_to(mut vm, mut unwinds, h.unwind_mark.to_u64())
                             runtime.eval.spec_unwind_to(mut vm, h.spec_mark)
+                            synced_spec_len = vm.specpdl.len()
                             stack = std.mem.take(mut vm.bc_stack)
                             ctx.sp = hsp
                             ctx.jit_sp = h.handler_rsp
@@ -3623,6 +4981,7 @@ priv fn exec_native_func(
                         if vm.eq_val(tag, htag) {
                             let h = handlers[hi]
                             let hsp = h.handler_sp.to_u64()
+                            materialize_nc_specpdl(mut unwinds, mut synced_spec_len, vm.specpdl.len())
                             vm.bc_stack_top = hsp
                             vm.bc_stack = move stack
                             handlers[hi].active = false
@@ -3632,6 +4991,7 @@ priv fn exec_native_func(
                             handlers.truncate(hi + 1)
                             let _ = unwind_nc_to(mut vm, mut unwinds, h.unwind_mark.to_u64())
                             runtime.eval.spec_unwind_to(mut vm, h.spec_mark)
+                            synced_spec_len = vm.specpdl.len()
                             stack = std.mem.take(mut vm.bc_stack)
                             ctx.sp = hsp
                             ctx.jit_sp = h.handler_rsp
@@ -3656,6 +5016,7 @@ priv fn exec_native_func(
                         if cond_spec_matches(vm, cond_spec, runtime.symbol.SYM_QUIT) {
                             let h = handlers[hi]
                             let hsp = h.handler_sp.to_u64()
+                            materialize_nc_specpdl(mut unwinds, mut synced_spec_len, vm.specpdl.len())
                             vm.bc_stack_top = hsp
                             vm.bc_stack = move stack
                             let qcell = match vm.alloc_cons(runtime.symbol.sym_val_of(runtime.symbol.SYM_QUIT), runtime.value.V_NIL) {
@@ -3673,6 +5034,7 @@ priv fn exec_native_func(
                             handlers.truncate(hi + 1)
                             let _ = unwind_nc_to(mut vm, mut unwinds, h.unwind_mark.to_u64())
                             runtime.eval.spec_unwind_to(mut vm, h.spec_mark)
+                            synced_spec_len = vm.specpdl.len()
                             stack = std.mem.take(mut vm.bc_stack)
                             ctx.sp = hsp
                             ctx.jit_sp = h.handler_rsp
@@ -3700,21 +5062,29 @@ priv fn exec_native_func(
             }
         }
 
-        // Refresh `consts_buf` ONLY if GC relocated values or unit load is still populating `data_vec`
-        // (ordinary `vm.mut_epoch` cons/vector mutations never alter a loaded unit's constant pool!).
+        // Refresh `consts_buf` ONLY if GC relocated values or unit load is still populating `data_vec`;
+        // refresh `consts_buf[0..nfuncs]` if `fset` modified any function cell.
         let cur_cu = vm.root_get(.Stack, cu_root_idx)
-        if native_comp_unit_load_ongoing(vm, cur_cu) || vm.gc_epoch != last_gc_epoch {
-            populate_consts_buf(vm, cur_cu, def_len, mut consts_buf)
+        if load_on {
+            load_on = native_comp_unit_load_ongoing(vm, cur_cu)
+        }
+        if load_on || vm.gc_epoch != last_gc_epoch {
+            populate_consts_buf(vm, cur_cu, cu_id, def_len, load_on, mut consts_buf)
             last_gc_epoch = vm.gc_epoch
+            last_fset_epoch = vm.fset_epoch
+        } else if vm.fset_epoch != last_fset_epoch {
+            refresh_expected_fns(vm, cu_id, false, mut consts_buf)
+            last_fset_epoch = vm.fset_epoch
         }
         ctx.override_plist_id = (stack.len() - 64) * 8
-        ctx.flags = (ctx.flags & (0xFFu64 ^ std.u64.MAX)) | nc_flags_byte0(vm)
+        ctx.flags = (ctx.flags & 0x0000FFFF0000u64) | nc_flags_byte0(vm) | (nc_max_depth(vm) << 32)
         ctx.host_nonlocal = resume_nonlocal
-        ctx.specpdl_len = vm.specpdl.len()
-        ctx.specpdl_cap = vm.specpdl.len()
-        ctx.specpdl_barrier = vm.specpdl.len()
 
+        nc_prepare_specpdl(mut vm, mut ctx, synced_spec_len, specpdl_spare)
         bstart = vm.jit_begin_cons(mut ctx, 0)
+        ctx.exit_pc = vec_cache_val
+        ctx.cons_bump_idx = vec_cache_ptr
+        ctx.cons_bump_rem = vec_cache_len
         rc = abi.bridge.AbiBridge.jit_resume_fiber(
             mut ctx,
             mut stack.view_of_mut(),
@@ -3725,6 +5095,9 @@ priv fn exec_native_func(
             mut vm.specpdl.view_of_mut(),
         )
         vm.jit_end_cons(ctx, bstart)
+        if ctx.specpdl_len <= vm.specpdl.len() {
+            vm.specpdl.truncate(ctx.specpdl_len)
+        }
     }
 
     if rc == compiler.jit_x64.JIT_RC_RETURN {
@@ -3741,12 +5114,15 @@ priv fn exec_native_func(
         result = .Signal { sym: runtime.symbol.SYM_ERROR, data: d_v }
     }
 
+    // Materialize any remaining inline specpdl entries before unwinding cleanups in exact LIFO order!
+    materialize_nc_specpdl(mut unwinds, mut synced_spec_len, vm.specpdl.len())
     // Restore `vm.bc_stack` before unwinding cleanups (so cleanup functions can use `vm.bc_stack`!)
     vm.bc_stack = move stack
     vm.bc_stack_top = saved_bc_top
     if !unwinds.is_empty() {
         let _ = unwind_nc_to(mut vm, mut unwinds, 0)
     }
+    runtime.eval.spec_unwind_to(mut vm, entry_spec_mark)
     if vm.handlers.len() > handler_save {
         vm.handlers.truncate(handler_save)
     }

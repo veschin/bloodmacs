@@ -3592,10 +3592,10 @@ void bm_abi_jit_free(uint64_t ptr, uint64_t len) {
 }
 
 /* =========================================================================
- * 16-Slot Re-entrant 256 KiB BmJitFiber + Host Call Trampoline (Task 113)
+ * 64-Slot Re-entrant 512 KiB BmJitFiber + Host Call Trampoline (Task 113 / W3 T26)
  * ========================================================================= */
-#define BM_JIT_MAX_FIBERS   16
-#define BM_JIT_FIBER_STACK  (256 * 1024)
+#define BM_JIT_MAX_FIBERS   64
+#define BM_JIT_FIBER_STACK  (512 * 1024)
 
 typedef struct {
     BmJitCtx *active_ctx;  /* offset 0: read by bm_jit_enter_fiber_asm on normal JIT return */
@@ -3732,13 +3732,15 @@ uint64_t bm_abi_jit_enter_fiber(
         return 5ULL; /* JIT_RC_NO_FIBER */
     }
     if (!bm_jit_fibers[slot].stack_mem) {
-        void *sm = mmap(NULL, BM_JIT_FIBER_STACK, PROT_READ | PROT_WRITE,
+        size_t guard_sz = 4096ULL;
+        void *sm = mmap(NULL, guard_sz + BM_JIT_FIBER_STACK, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (sm == MAP_FAILED) {
             ctx->fiber_slot = UINT64_MAX;
             return 5ULL;
         }
-        bm_jit_fibers[slot].stack_mem = (uint8_t *)sm;
+        (void)mprotect(sm, guard_sz, PROT_NONE);
+        bm_jit_fibers[slot].stack_mem = (uint8_t *)sm + guard_sz;
     }
     bm_jit_fibers[slot].in_use = 1;
     bm_jit_fibers[slot].active_ctx = ctx;
@@ -3855,6 +3857,10 @@ uint64_t bm_abi_jit_exec_fast(
     uint8_t *cons,
     uint8_t *syms
 ) {
+    /* Safe data-pointer query mode (`entry_ptr == 0`): returns raw `stack` slice address without jumping. */
+    if (entry_ptr == 0ULL) {
+        return (uint64_t)(uintptr_t)stack;
+    }
     ctx->stack = stack;
     ctx->consts = consts + ctx->cons_len;
     ctx->consts_base_ptr = (uint64_t)(uintptr_t)consts;
