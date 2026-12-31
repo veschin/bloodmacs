@@ -6,11 +6,11 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
 
 ## Stage A0
 
-- [ ] 01 Behavior-first live pain stands and traces (bdoom sync, Vertico autocomplete, z m folding) -- `tasks/01-behavior-first-live-pain-stands-and-traces.toml` -- no deps -> G01 -- inline fail_cases
+- [x] 01 Behavior-first live pain stands and traces (bdoom sync, Vertico autocomplete, z m folding) -- `tasks/01-behavior-first-live-pain-stands-and-traces.toml` -- no deps -> G01 -- inline fail_cases
   Bad paths: Auditing 80 C files alphabetically wastes tokens on rarely hit code and misses cross-file interactive seams; behavior-first tracing ensures Wave-0 slices target exact failing Vertico and z m chains. (`TZ.md` FR-05, FR-06, FR-09, NFR-01, NFR-03, NFR-10).
-- [ ] 02 Permanent 3-track differential audit engine (summary-first slicer, batch/stream/PTY-cursor judge, Evidence v2) -- `tasks/02-permanent-three-track-differential-audit-engine.toml` -- no deps -> G02 -- inline fail_cases
+- [-] 02 Permanent 3-track differential audit engine (summary-first slicer, batch/stream/PTY-cursor judge, Evidence v2) -- `tasks/02-permanent-three-track-differential-audit-engine.toml` -- no deps -> G02 -- inline fail_cases
   Bad paths: Uncalibrated judge exits 0 on --planted-bad or misclassifies an Oracle-failing probe as a Bloodmacs defect; C slicer truncates large functions silently without recording omitted branches for Evidence v2 coverage (`TZ.md` FR-06, NFR-01, NFR-06, NFR-10).
-- [ ] 03 Fix confirmed bdoom sync and PoC B gaps (live --batch PTY streaming, posix_spawn+poll call-process, CP-09 getenv-internal) -- `tasks/03-fix-batch-streaming-call-process-and-getenv-cp09.toml` -- no deps -> G03 -- inline fail_cases
+- [-] 03 Fix confirmed bdoom sync and PoC B gaps (live --batch PTY streaming, posix_spawn+poll call-process, CP-09 getenv-internal) -- `tasks/03-fix-batch-streaming-call-process-and-getenv-cp09.toml` -- no deps -> G03 -- inline fail_cases
   Bad paths: Batch princ/message buffers output until CLI argument completion (0.0 ms PTY spread during external subprocess work); getenv-internal returns nil instead of t for negative ENV list entries without '=' (PoC B CP-09); call-process with separate stdout/stderr pipe capture spins on sleep_ms(1) or falls back to slow fork() (`TZ.md` FR-05, FR-07, FR-09, NFR-01, NFR-03, NFR-05).
 - [ ] 04 RETRO-A0-1: Audit behavior-first traces, 3-track judge calibration, and bdoom sync + CP-09 fixes -- `tasks/04-retro-a0-1-traces-judge-and-bdoom-sync.toml` -- G01, G02, G03 -> G04 -- inline fail_cases
   Bad paths: Verify batch stdout flushing did not introduce any FD 1 leak in headless Xvfb GUI mode or regress bench_gate --strict-all 66/66. (`TZ.md` FR-05, FR-06, FR-07, FR-09, NFR-01, NFR-03, NFR-09, NFR-10).
