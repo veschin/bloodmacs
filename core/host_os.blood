@@ -3094,41 +3094,172 @@ priv fn ascii_ci_starts_with(text: str, prefix: str, ignore_case: bool) -> bool 
     true
 }
 
+priv fn match_all_re_slots(
+    mut cache: editor.regex.RegexCache,
+    slots: [u64],
+    name: str,
+    stbl: editor.syntax.SyntaxTable,
+) -> Result<bool, str> {
+    let name_bytes: [u8] = name
+    for k in 0..slots.len() {
+        let r = cache.exec_slot_forward(
+            slots[k],
+            name_bytes,
+            0,
+            name_bytes.len(),
+            stbl,
+            editor.regex.ExecLimits.default(),
+            { => false },
+            true,
+            false,
+        )
+        match r {
+            .Ok(.Some(_)) => (),
+            .Ok(.None) => return .Ok(false),
+            .Err(msg) => return .Err(msg.clone()),
+        }
+    }
+    .Ok(true)
+}
+
 priv fn collect_file_completions(
-    vm: runtime.gc.Vm,
+    mut vm: runtime.gc.Vm,
     prefix: str,
     dir: str
-) -> Result<Vec<str>, (str, std.sys.IoError)> needs { std.sys.Fs } {
+) -> Result<Vec<str>, runtime.control.Control> needs { std.sys.Fs } {
     let ignore_case = get_var_val(vm, "read-file-name-completion-ignore-case") != runtime.value.V_NIL
         || get_var_val(vm, "completion-ignore-case") != runtime.value.V_NIL
     let expanded_dir = expand_path(vm, dir)
     let entries = match try std.sys.Fs.list(expanded_dir) {
         .Ok(es) => es,
-        .Err(e) => return .Err((expanded_dir, e)),
+        .Err(e) => return .Err(sig_io_err(mut vm, "Opening directory", expanded_dir, e)),
     }
+    // 1:1 GNU Emacs `dired.c:754`: filter bare dirent names against `completion-regexp-list`.
+    // Compile all regexps once before scanning entries.
+    let re_list: u64 = get_var_val(vm, "completion-regexp-list")
+    let re_slots: Vec<u64> = Vec.new()
+    if re_list != runtime.value.V_NIL {
+        core.host.ensure_host(mut vm)
+        let cur: u64 = re_list
+        let steps: u32 = 0
+        while runtime.value.is_cons(cur) && steps < 4096 {
+            let re_v: u64 = vm.car_fast(cur)
+            cur = vm.cdr_fast(cur)
+            steps += 1
+            if !is_live_str(vm, re_v) {
+                return .Err(core.host.wrong_type(re_v))
+            }
+            let ri: u64 = runtime.value.as_idx(re_v)
+            let pat_mb: bool = vm.strings[ri].multibyte
+            vm.str_ensure_owned(ri)
+            let pat_bytes: Vec<u8> = std.mem.take(mut vm.strings[ri].bytes)
+            let slot_res: Result<u64, str> = vm.host[0].regex_cache.get_or_compile_id(
+                re_v,
+                vm.mut_epoch,
+                pat_bytes.view_of(),
+                ignore_case,
+                pat_mb,
+            )
+            vm.strings[ri].bytes = move pat_bytes
+            match slot_res {
+                .Ok(slot) => re_slots.push(slot),
+                .Err(msg) => return .Err(core.host_editor.signal_invalid_regexp(mut vm, msg)),
+            }
+        }
+    }
+    let has_re: bool = !re_slots.is_empty()
+    let empty_stbl: editor.syntax.SyntaxTable = editor.syntax.SyntaxTable {
+        ascii: Vec.new(),
+        non_ascii_default: 0,
+        extra_keys: Vec.new(),
+        extra_vals: Vec.new(),
+        extra_ranges: Vec.new(),
+    }
+    if has_re {
+        core.host_editor.sync_active_syntax_table(mut vm)
+    }
+    let stbl: editor.syntax.SyntaxTable = if has_re {
+        std.mem.replace(
+            mut vm.host[0].syntax_table,
+            editor.syntax.SyntaxTable {
+                ascii: Vec.new(),
+                non_ascii_default: 0,
+                extra_keys: Vec.new(),
+                extra_vals: Vec.new(),
+                extra_ranges: Vec.new(),
+            },
+        )
+    } else {
+        move empty_stbl
+    }
+    let re_err: Option<str> = .None
     let out: Vec<str> = Vec.with_capacity(entries.len() + 2)
     // 1:1 GNU Emacs `dired.c:file_name_completion`: include "./" and "../" when matching
-    // empty prefix or dot prefix.
+    // empty prefix or dot prefix. Test regexps on bare "." and ".." before appending "/".
     if prefix.is_empty() || prefix.starts_with(".") {
-        if ascii_ci_starts_with("./", prefix, ignore_case) { out.push("./") }
-        if ascii_ci_starts_with("../", prefix, ignore_case) { out.push("../") }
+        if ascii_ci_starts_with("./", prefix, ignore_case) {
+            let dot_ok: bool = if has_re {
+                match match_all_re_slots(mut vm.host[0].regex_cache, re_slots.view_of(), ".", stbl) {
+                    .Ok(m) => m,
+                    .Err(msg) => {
+                        re_err = .Some(msg)
+                        false
+                    },
+                }
+            } else {
+                true
+            }
+            if dot_ok { out.push("./") }
+        }
+        if re_err is .None && ascii_ci_starts_with("../", prefix, ignore_case) {
+            let ddot_ok: bool = if has_re {
+                match match_all_re_slots(mut vm.host[0].regex_cache, re_slots.view_of(), "..", stbl) {
+                    .Ok(m) => m,
+                    .Err(msg) => {
+                        re_err = .Some(msg)
+                        false
+                    },
+                }
+            } else {
+                true
+            }
+            if ddot_ok { out.push("../") }
+        }
     }
     let dir_prefix = os_layer.fileio.file_name_as_directory(expanded_dir)
-    for i in 0..entries.len() {
-        let is_dir = if entries[i].kind is .Dir {
-            true
-        } else if entries[i].kind is .Symlink {
-            match os_layer.fileio.file_stat("${dir_prefix}${entries[i].name}") {
-                .Ok(st) => st.kind is .Dir,
-                .Err(_) => false,
+    if re_err is .None {
+        for i in 0..entries.len() {
+            if has_re {
+                let re_ok: bool = match match_all_re_slots(mut vm.host[0].regex_cache, re_slots.view_of(), entries[i].name, stbl) {
+                    .Ok(m) => m,
+                    .Err(msg) => {
+                        re_err = .Some(msg)
+                        break
+                    },
+                }
+                if !re_ok { continue }
             }
-        } else {
-            false
+            let is_dir = if entries[i].kind is .Dir {
+                true
+            } else if entries[i].kind is .Symlink {
+                match os_layer.fileio.file_stat("${dir_prefix}${entries[i].name}") {
+                    .Ok(st) => st.kind is .Dir,
+                    .Err(_) => false,
+                }
+            } else {
+                false
+            }
+            let cand = if is_dir { "${entries[i].name}/" } else { entries[i].name.clone() }
+            if ascii_ci_starts_with(cand, prefix, ignore_case) {
+                out.push(move cand)
+            }
         }
-        let cand = if is_dir { "${entries[i].name}/" } else { entries[i].name.clone() }
-        if ascii_ci_starts_with(cand, prefix, ignore_case) {
-            out.push(move cand)
-        }
+    }
+    if has_re {
+        vm.host[0].syntax_table = move stbl
+    }
+    if re_err is .Some(msg) {
+        return .Err(sig_err_msg(mut vm, msg))
     }
     .Ok(out)
 }
@@ -3174,9 +3305,9 @@ priv fn subr_file_name_completion(
     let .Some(prefix) = core.host.extract_str(vm, file_v) else { return core.host.wrong_type(file_v) }
     let .Some(dir) = core.host.extract_str(vm, dir_v) else { return core.host.wrong_type(dir_v) }
 
-    let raw_cands = match collect_file_completions(vm, prefix, dir) {
+    let raw_cands = match collect_file_completions(mut vm, prefix, dir) {
         .Ok(cs) => cs,
-        .Err(pair) => return sig_io_err(mut vm, "Opening directory", pair.0, pair.1),
+        .Err(ctrl) => return ctrl,
     }
     let cands: Vec<str> = Vec.with_capacity(raw_cands.len())
     if pred_v == runtime.value.V_NIL {
@@ -3256,9 +3387,9 @@ priv fn subr_file_name_all_completions(
     let .Some(prefix) = core.host.extract_str(vm, file_v) else { return core.host.wrong_type(file_v) }
     let .Some(dir) = core.host.extract_str(vm, dir_v) else { return core.host.wrong_type(dir_v) }
 
-    let cands = match collect_file_completions(vm, prefix, dir) {
+    let cands = match collect_file_completions(mut vm, prefix, dir) {
         .Ok(cs) => cs,
-        .Err(pair) => return sig_io_err(mut vm, "Opening directory", pair.0, pair.1),
+        .Err(ctrl) => return ctrl,
     }
     let acc = runtime.value.V_NIL
     let i = cands.len()

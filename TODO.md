@@ -30,9 +30,9 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Minibuffer with expanded multi-line or hook-updated after-string places cursor on wrong (row, col) (XD-09/KM-03); Custom string ellipsis in buffer-invisibility-spec or display prop on invisible overlay collapses to hardcoded '...' (`TZ.md` FR-06, NFR-01, NFR-03, NFR-05).
 - [x] 11 RETRO-D1-1: Sequential release build & Zero-Trust audit of D1-B1 (Tasks 08, 09, 10) -- `tasks/11-retro-d1-1-audit-batch-b1.toml` -- G08, G09, G10 -> G11 -- inline fail_cases
   Bad paths: Verify zero FD 1 GUI leak after batch streaming changes, zero regression in 28.75 MiB JSON redisplay latency, and exact cursor parity on XD-09/KM-03. (`TZ.md` FR-05, FR-06, FR-07, FR-09, NFR-01, NFR-03, NFR-09, NFR-10).
-- [ ] 12 C2: Vertico file completion (completion-regexp-list in dired/fileio), file-attributes-lessp, and file-system-info -- `tasks/12-d1-c2-vertico-file-completion-dired-fileio.toml` -- G11 -> G12 -- inline fail_cases
+- [x] 12 C2: Vertico file completion (completion-regexp-list in dired/fileio), file-attributes-lessp, and file-system-info -- `tasks/12-d1-c2-vertico-file-completion-dired-fileio.toml` -- G11 -> G12 -- inline fail_cases
   Bad paths: file-name-all-completions and read-file-name-internal ignore completion-regexp-list (breaks Vertico + Orderless C-x C-f); file-system-info returns nil instead of (TOTAL FREE AVAIL) or file-attributes-lessp signals wrong-type-argument (`TZ.md` FR-05, FR-06, FR-09, NFR-01, NFR-03).
-- [ ] 13 WAVE-EXIT D1: Verify all 24 P0 defects (bdoom sync, Vertico, z m) and 5-axis Pareto gate vs snapshot_w3 -- `tasks/13-wave-exit-d1-p0-ux-gate.toml` -- G12 -> G13 -- `scenarios/v3-d1-p0-ux-parity-gate.feature`
+- [x] 13 WAVE-EXIT D1: Verify all 24 P0 defects (bdoom sync, Vertico, z m) and 5-axis Pareto gate vs snapshot_w3 -- `tasks/13-wave-exit-d1-p0-ux-gate.toml` -- G12 -> G13 -- `scenarios/v3-d1-p0-ux-parity-gate.feature`
   Bad paths: Re-verify every P0 cluster (C1..C4) directly via ./artifacts/tools/bloodmacs and capture artifacts/audit/snapshot_d1.json before unlocking Wave D2. (`TZ.md` FR-05, FR-06, FR-07, FR-09, NFR-01, NFR-03, NFR-05, NFR-07, NFR-09, NFR-10).
 ## Stage D2
 
