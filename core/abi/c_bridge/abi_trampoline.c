@@ -3369,9 +3369,11 @@ typedef struct {
     uint64_t *ht_ptr;                 /* 312 */
     uint64_t ht_len;                  /* 320 */
     uint64_t ht_dirty_hi;             /* 328 */
+    uint64_t preempt_rem;             /* 336 */
 } BmJitCtx;
 
-_Static_assert(sizeof(BmJitCtx) == 336, "BmJitCtx size mismatch");
+_Static_assert(sizeof(BmJitCtx) == 344, "BmJitCtx size mismatch");
+_Static_assert(offsetof(BmJitCtx, preempt_rem) == 336, "BmJitCtx.preempt_rem offset mismatch");
 _Static_assert(offsetof(BmJitCtx, sympos_ptr) == 256, "BmJitCtx.sympos_ptr offset mismatch");
 _Static_assert(offsetof(BmJitCtx, sympos_len) == 264, "BmJitCtx.sympos_len offset mismatch");
 _Static_assert(offsetof(BmJitCtx, ope_val) == 272, "BmJitCtx.ope_val offset mismatch");

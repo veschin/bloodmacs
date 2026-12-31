@@ -603,10 +603,11 @@ def run_ui_stalls(tmp_dir: pathlib.Path, fixtures: dict[str, pathlib.Path]) -> l
     ev_cg = (
         f'(progn '
         f'(run-at-time 0.05 nil (lambda () '
-        f'  (let ((t0 (float-time)) (aborted nil)) '
+        f'  (let ((inhibit-quit nil) (t0 (float-time)) (aborted nil)) '
         f'    (condition-case nil '
         f'        (let ((i 0)) (while (< i 15000000) (setq i (1+ i)))) '
         f'      (quit (setq aborted t))) '
+        f'    (setq quit-flag nil) '
         f'    (with-temp-file "{cg_file}" '
         f'      (insert (format "aborted=%s elapsed_ms=%.2f" aborted (* 1000.0 (- (float-time) t0))))) '
         f'    (kill-emacs 0)))))'

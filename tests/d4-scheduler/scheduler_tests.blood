@@ -1,0 +1,509 @@
+namespace d4_scheduler_tests
+
+/// Formal TLA+-style model matching the real `os_layer.scheduler.TaskRegistry` semantics:
+/// - Single UI owner (edits remain enabled regardless of background workers)
+/// - 2 concurrent worker slots capturing immutable COW buffer revisions (`snap_rev`)
+/// - Immediate transition to `Done` / `Stale` / `Cancelling` with `active_tasks` decremented
+///   and `waker_pending` armed so the UI event loop drains completed/cancelled slots
+/// - `C-g` cancellation (`CancelCg`) without leaking `active_tasks`
+@derive(Copy, Eq, Hash)
+pub enum WorkerPhase {
+    Idle,
+    Running { snap_rev: u8 },
+    Done,
+    Stale,
+    Cancelling,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct SchedState {
+    pub buf_rev: u8
+    pub w0: WorkerPhase
+    pub w1: WorkerPhase
+    pub active_tasks: u8
+    pub waker_pending: bool
+    pub stale_applied: bool
+    pub committed_count: u8
+}
+
+@derive(Copy, Eq)
+pub enum SchedAct {
+    UserEdit,
+    Submit { slot: u8 },
+    WorkerFinish { slot: u8 },
+    CancelCg { slot: u8 },
+    UiDrainWake,
+}
+
+@derive(Copy, Eq)
+pub enum SchedPred {
+    AnyActive,
+    AllIdle,
+    WakerPending,
+    WakerDrained,
+}
+
+@derive(Copy, Eq)
+pub enum SchedLaw {
+    Worker0Progress,
+    Worker1Progress,
+    UiDrainProgress,
+}
+
+@derive(Copy)
+pub struct EditorSchedModel {
+    pub max_rev: u8 = 2u8
+    /// Planted mutation 1: forget to signal Waker when worker finishes/cancels.
+    pub bug_lost_wakeup: bool = false
+    /// Planted mutation 2: ignore `snap_rev != buf_rev` guard when committing worker result.
+    pub bug_stale_overwrite: bool = false
+    /// Planted mutation 3: forget to decrement `active_tasks` on cancel.
+    pub bug_leak_counter: bool = false
+}
+
+priv fn count_running(w0: WorkerPhase, w1: WorkerPhase) -> u8 {
+    let n: u8 = 0u8
+    if w0 is .Running { .. } {
+        n += 1u8
+    }
+    if w1 is .Running { .. } {
+        n += 1u8
+    }
+    n
+}
+
+priv fn is_pending_drain(p: WorkerPhase) -> bool {
+    match p {
+        .Done | .Stale | .Cancelling => true,
+        _ => false,
+    }
+}
+
+priv fn get_slot(s: SchedState, slot: u8) -> WorkerPhase {
+    if slot == 0u8 { s.w0 } else { s.w1 }
+}
+
+priv fn set_slot(s: SchedState, slot: u8, p: WorkerPhase) -> SchedState {
+    if slot == 0u8 {
+        SchedState { w0: p, ..s }
+    } else {
+        SchedState { w1: p, ..s }
+    }
+}
+
+impl verify.Named<SchedAct> for EditorSchedModel {
+    fn action_name(_m: EditorSchedModel, a: SchedAct) -> str {
+        match a {
+            .UserEdit => "user_edit",
+            .Submit { slot } => if slot == 0u8 { "submit_0" } else { "submit_1" },
+            .WorkerFinish { slot } => if slot == 0u8 { "finish_0" } else { "finish_1" },
+            .CancelCg { slot } => if slot == 0u8 { "cancel_0" } else { "cancel_1" },
+            .UiDrainWake => "ui_drain_wake",
+        }
+    }
+}
+
+impl verify.Model<SchedState, SchedAct> for EditorSchedModel {
+    fn init(_m: EditorSchedModel, mut out: Vec<SchedState>) {
+        out.push(SchedState {
+            buf_rev: 0u8,
+            w0: .Idle,
+            w1: .Idle,
+            active_tasks: 0u8,
+            waker_pending: false,
+            stale_applied: false,
+            committed_count: 0u8,
+        })
+    }
+
+    fn actions(m: EditorSchedModel, s: SchedState, mut out: Vec<SchedAct>) {
+        if s.buf_rev < m.max_rev {
+            out.push(.UserEdit)
+        }
+        if s.w0 is .Idle {
+            out.push(.Submit { slot: 0u8 })
+        }
+        if s.w1 is .Idle {
+            out.push(.Submit { slot: 1u8 })
+        }
+        if s.w0 is .Running { .. } {
+            out.push(.WorkerFinish { slot: 0u8 })
+            out.push(.CancelCg { slot: 0u8 })
+        }
+        if s.w1 is .Running { .. } {
+            out.push(.WorkerFinish { slot: 1u8 })
+            out.push(.CancelCg { slot: 1u8 })
+        }
+        if s.waker_pending {
+            out.push(.UiDrainWake)
+        }
+    }
+
+    fn step(m: EditorSchedModel, s: SchedState, a: SchedAct) -> Option<SchedState> {
+        match a {
+            .UserEdit => {
+                if s.buf_rev >= m.max_rev {
+                    return .None
+                }
+                .Some(SchedState { buf_rev: s.buf_rev + 1u8, ..s })
+            },
+            .Submit { slot } => {
+                let p = get_slot(s, slot)
+                if !(p is .Idle) {
+                    return .None
+                }
+                let ns = set_slot(s, slot, .Running { snap_rev: s.buf_rev })
+                .Some(SchedState { active_tasks: ns.active_tasks + 1u8, ..ns })
+            },
+            .WorkerFinish { slot } => {
+                let p = get_slot(s, slot)
+                let .Running { snap_rev } = p else { return .None }
+                let stale = snap_rev != s.buf_rev
+                let wake = if m.bug_lost_wakeup { s.waker_pending } else { true }
+                let next_phase: WorkerPhase = if stale && !m.bug_stale_overwrite {
+                    .Stale
+                } else {
+                    .Done
+                }
+                let next_stale_applied = s.stale_applied || (stale && m.bug_stale_overwrite)
+                let next_committed = if !stale && s.committed_count < 2u8 {
+                    s.committed_count + 1u8
+                } else {
+                    s.committed_count
+                }
+                let next_active = if s.active_tasks > 0u8 { s.active_tasks - 1u8 } else { 0u8 }
+                let ns = set_slot(s, slot, next_phase)
+                .Some(SchedState {
+                    active_tasks: next_active,
+                    waker_pending: wake,
+                    stale_applied: next_stale_applied,
+                    committed_count: next_committed,
+                    ..ns
+                })
+            },
+            .CancelCg { slot } => {
+                let p = get_slot(s, slot)
+                if !(p is .Running { .. }) {
+                    return .None
+                }
+                let wake = if m.bug_lost_wakeup { s.waker_pending } else { true }
+                let next_active = if !m.bug_leak_counter && s.active_tasks > 0u8 {
+                    s.active_tasks - 1u8
+                } else {
+                    s.active_tasks
+                }
+                let ns = set_slot(s, slot, .Cancelling)
+                .Some(SchedState { active_tasks: next_active, waker_pending: wake, ..ns })
+            },
+            .UiDrainWake => {
+                if !s.waker_pending {
+                    return .None
+                }
+                let next_w0: WorkerPhase = if is_pending_drain(s.w0) { .Idle } else { s.w0 }
+                let next_w1: WorkerPhase = if is_pending_drain(s.w1) { .Idle } else { s.w1 }
+                .Some(SchedState { w0: next_w0, w1: next_w1, waker_pending: false, ..s })
+            },
+        }
+    }
+
+    fn check(_m: EditorSchedModel, s: SchedState, mut broken: Vec<verify.FailureId>) {
+        // Safety 1: Stale COW snapshot delta NEVER overwrites a modified buffer.
+        if s.stale_applied {
+            broken.push(verify.FailureId.invariant("cow_commit", .Custom("stale_snapshot_applied")))
+        }
+        // Safety 2: Active task badge ALWAYS equals live running workers.
+        if s.active_tasks != count_running(s.w0, s.w1) {
+            broken.push(verify.FailureId.invariant("progress_badge", .Custom("active_count_drift")))
+        }
+        // Safety 3: No lost wakeup — any finished/stale/cancelled worker MUST have waker armed.
+        if (is_pending_drain(s.w0) || is_pending_drain(s.w1)) && !s.waker_pending {
+            broken.push(verify.FailureId.invariant("waker", .Custom("lost_wakeup")))
+        }
+    }
+}
+
+impl verify.Temporal<SchedState, SchedAct, SchedPred, SchedLaw> for EditorSchedModel {
+    fn holds(_m: EditorSchedModel, p: SchedPred, s: SchedState) -> bool {
+        match p {
+            .AnyActive => s.active_tasks > 0u8,
+            .AllIdle => s.active_tasks == 0u8,
+            .WakerPending => s.waker_pending,
+            .WakerDrained => !s.waker_pending,
+        }
+    }
+
+    fn law(_m: EditorSchedModel, a: SchedAct) -> Option<SchedLaw> {
+        match a {
+            .WorkerFinish { slot } | .CancelCg { slot } => {
+                if slot == 0u8 { .Some(.Worker0Progress) } else { .Some(.Worker1Progress) }
+            },
+            .UiDrainWake => .Some(.UiDrainProgress),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: EditorSchedModel, law: SchedLaw) -> u8 {
+        match law {
+            .Worker0Progress => 0u8,
+            .Worker1Progress => 1u8,
+            .UiDrainProgress => 2u8,
+        }
+    }
+
+    fn properties(
+        _m: EditorSchedModel,
+        mut props: Vec<verify.Property<SchedPred>>,
+        mut fair: Vec<verify.Fairness<SchedLaw>>,
+    ) {
+        props.push(.LeadsTo { trigger: .WakerPending, response: .WakerDrained })
+        fair.push(.Weak { law: .UiDrainProgress })
+        fair.push(.Weak { law: .Worker0Progress })
+        fair.push(.Weak { law: .Worker1Progress })
+    }
+}
+
+priv fn get_slot_id(sut: LiveRegistrySut, slot: u8) -> u64 {
+    if slot == 0u8 { sut.slot0_id } else { sut.slot1_id }
+}
+
+priv fn set_slot_id(mut sut: LiveRegistrySut, slot: u8, id: u64) {
+    if slot == 0u8 {
+        sut.slot0_id = id
+    } else {
+        sut.slot1_id = id
+    }
+}
+
+priv fn is_running_task(reg: os_layer.scheduler.TaskRegistry, tid: u64) -> bool {
+    if tid == 0u64 {
+        return false
+    }
+    match reg.task_phase(tid) {
+        .Some(ph) => ph == os_layer.scheduler.TASK_RUNNING,
+        .None => false,
+    }
+}
+
+priv fn observe_slot(reg: os_layer.scheduler.TaskRegistry, tid: u64) -> WorkerPhase {
+    if tid == 0u64 {
+        return .Idle
+    }
+    match reg.task_phase(tid) {
+        .Some(ph) => {
+            if ph == os_layer.scheduler.TASK_RUNNING {
+                let rev = reg.task_snap_rev(tid) ?? 0u64
+                .Running { snap_rev: rev.to_u8() }
+            } else if ph == os_layer.scheduler.TASK_DONE {
+                .Done
+            } else if ph == os_layer.scheduler.TASK_STALE {
+                .Stale
+            } else if ph == os_layer.scheduler.TASK_CANCELLED {
+                .Cancelling
+            } else {
+                .Idle
+            }
+        },
+        .None => .Idle,
+    }
+}
+
+/// Concrete SUT backed by the real production `os_layer.scheduler.TaskRegistry`.
+pub struct LiveRegistrySut {
+    priv reg: os_layer.scheduler.TaskRegistry
+    priv buf_rev: u8
+    priv slot0_id: u64
+    priv slot1_id: u64
+    priv stale_applied: bool
+    priv now_ns: u64
+}
+
+impl verify.Sut<SchedState, SchedAct> for LiveRegistrySut {
+    fn reset(mut sut: LiveRegistrySut) {
+        sut.reg = os_layer.scheduler.TaskRegistry.new()
+        sut.buf_rev = 0u8
+        sut.slot0_id = 0u64
+        sut.slot1_id = 0u64
+        sut.stale_applied = false
+        sut.now_ns = 0u64
+    }
+
+    fn apply(mut sut: LiveRegistrySut, a: SchedAct) fails { verify.Refused } {
+        match a {
+            .UserEdit => {
+                if sut.buf_rev >= 2u8 {
+                    fail verify.Refused {}
+                }
+                sut.buf_rev += 1u8
+            },
+            .Submit { slot } => {
+                if get_slot_id(sut, slot) != 0u64 {
+                    fail verify.Refused {}
+                }
+                let lbl = if slot == 0u8 { "worker-0" } else { "worker-1" }
+                sut.now_ns += 1_000_000u64
+                let id = sut.reg.submit(lbl, 0u32, sut.buf_rev.to_u64(), sut.now_ns)
+                set_slot_id(mut sut, slot, id)
+            },
+            .WorkerFinish { slot } => {
+                let tid = get_slot_id(sut, slot)
+                if !is_running_task(sut.reg, tid) {
+                    fail verify.Refused {}
+                }
+                let snap_rev = sut.reg.task_snap_rev(tid) ?? 0u64
+                sut.now_ns += 1_000_000u64
+                let committed = sut.reg.mark_done_and_commit(tid, sut.buf_rev.to_u64(), sut.now_ns)
+                if committed && snap_rev != sut.buf_rev.to_u64() {
+                    sut.stale_applied = true
+                }
+            },
+            .CancelCg { slot } => {
+                let tid = get_slot_id(sut, slot)
+                if !is_running_task(sut.reg, tid) {
+                    fail verify.Refused {}
+                }
+                sut.now_ns += 1_000_000u64
+                let ok = sut.reg.cancel_task(tid, sut.now_ns)
+                if !ok {
+                    fail verify.Refused {}
+                }
+            },
+            .UiDrainWake => {
+                if !sut.reg.waker_pending {
+                    fail verify.Refused {}
+                }
+                sut.reg.drain_wake()
+                if sut.slot0_id != 0u64 && !is_running_task(sut.reg, sut.slot0_id) {
+                    sut.slot0_id = 0u64
+                }
+                if sut.slot1_id != 0u64 && !is_running_task(sut.reg, sut.slot1_id) {
+                    sut.slot1_id = 0u64
+                }
+            },
+        }
+    }
+
+    fn observe(sut: LiveRegistrySut) -> SchedState {
+        let w0 = observe_slot(sut.reg, sut.slot0_id)
+        let w1 = observe_slot(sut.reg, sut.slot1_id)
+        let raw_committed = sut.reg.committed_count
+        let committed: u8 = if raw_committed > 2u64 { 2u8 } else { raw_committed.to_u8() }
+        SchedState {
+            buf_rev: sut.buf_rev,
+            w0,
+            w1,
+            active_tasks: sut.reg.active_len().to_u8(),
+            waker_pending: sut.reg.waker_pending,
+            stale_applied: sut.stale_applied,
+            committed_count: committed,
+        }
+    }
+}
+
+test "d4_scheduler_safety_liveness_conformance_and_mutation_proof" {
+    let sp = verify.spec<EditorSchedModel, SchedState, SchedAct>(EditorSchedModel {})
+
+    // 1. Exhaustive BFS Safety + Deadlock-Freedom Proof
+    let explored = sp.try_explore(.{ name: "d4_sched", deadlock: true })
+    explored.verdict.assert_proved()
+    assert explored.space.states_len() > 0u64
+    assert explored.space.generated_edges() > 0u64
+
+    // 2. Exhaustive Temporal Liveness Proof (WakerPending ~> WakerDrained under Weak fairness)
+    let live = sp.try_liveness(explored.space, .{ name: "d4_sched_live" })
+    live.assert_proved()
+
+    // 3. Exact Edge Conformance Proof against the real `os_layer.scheduler.TaskRegistry`
+    let sut = LiveRegistrySut {
+        reg: os_layer.scheduler.TaskRegistry.new(),
+        buf_rev: 0u8,
+        slot0_id: 0u64,
+        slot1_id: 0u64,
+        stale_applied: false,
+        now_ns: 0u64,
+    }
+    sp.conform(explored.space, mut sut, .{ name: "d4_sched_conform" })
+
+    // 4. Mutation Gates: verify all 3 planted scheduler defects are caught
+    let m_lost_wake = verify.spec<EditorSchedModel, SchedState, SchedAct>(EditorSchedModel {
+        bug_lost_wakeup: true,
+    })
+    let p1 = m_lost_wake.try_explore(.{ name: "mut_lost_wake", deadlock: true }).verdict
+    verify.breaks("lost_wakeup", p1, .{}).assert_caught()
+
+    let m_stale = verify.spec<EditorSchedModel, SchedState, SchedAct>(EditorSchedModel {
+        bug_stale_overwrite: true,
+    })
+    let p2 = m_stale.try_explore(.{ name: "mut_stale_cow", deadlock: true }).verdict
+    verify.breaks("stale_cow_overwrite", p2, .{}).assert_caught()
+
+    let m_leak = verify.spec<EditorSchedModel, SchedState, SchedAct>(EditorSchedModel {
+        bug_leak_counter: true,
+    })
+    let p3 = m_leak.try_explore(.{ name: "mut_leak_badge", deadlock: true }).verdict
+    verify.breaks("progress_badge_leak", p3, .{}).assert_caught()
+}
+
+test "d4_task_registry_formatting_cancel_all_and_stale_discard" {
+    let reg = os_layer.scheduler.TaskRegistry.new()
+    assert reg.active_len() == 0u64
+    assert !reg.waker_pending
+    assert reg.format_mode_line() == ""
+
+    // Single task progress badge and clamping to 100%
+    let id1 = reg.submit("grep", 1u32, 1u64, 10_000_000u64)
+    assert reg.active_len() == 1u64
+    assert reg.format_mode_line() == "[⟳ 1]"
+    reg.update_progress(id1, 42u8)
+    assert reg.format_mode_line() == "[⟳ 1 · 42%]"
+    reg.update_progress(id1, 150u8)
+    assert reg.format_mode_line() == "[⟳ 1 · 100%]"
+
+    // Multiple active tasks show count badge
+    let id2 = reg.submit("lsp", 2u32, 1u64, 15_000_000u64)
+    assert reg.active_len() == 2u64
+    assert reg.format_mode_line() == "[⟳ 2]"
+
+    // Matching COW revision commits cleanly
+    assert reg.mark_done_and_commit(id1, 1u64, 25_000_000u64)
+    assert reg.committed_count == 1u64
+    assert reg.stale_discarded == 0u64
+    assert reg.active_len() == 1u64
+    assert reg.waker_pending
+    reg.drain_wake()
+    assert !reg.waker_pending
+
+    // Mismatched COW revision is discarded as stale
+    let id3 = reg.submit("stale-job", 3u32, 1u64, 30_000_000u64)
+    assert !reg.mark_done_and_commit(id3, 2u64, 35_000_000u64)
+    assert reg.committed_count == 1u64
+    assert reg.stale_discarded == 1u64
+    assert reg.waker_pending
+    reg.drain_wake()
+    assert !reg.waker_pending
+
+    // cancel_all cancels every remaining running task (id2 and id4)
+    let id4 = reg.submit("build", 4u32, 2u64, 40_000_000u64)
+    assert reg.active_len() == 2u64
+    let cancelled = reg.cancel_all(50_000_000u64)
+    assert cancelled == 2u64
+    assert reg.active_len() == 0u64
+    assert reg.waker_pending
+    assert reg.cancel_epoch == 1u64
+    assert reg.format_mode_line() == ""
+    assert !reg.cancel_task(id2, 55_000_000u64)
+    assert !reg.cancel_task(id4, 55_000_000u64)
+
+    // Tabular *Tasks* output contains headers, labels, and terminal statuses
+    let table = reg.format_tasks_table(60_000_000u64)
+    assert table.contains("ID")
+    assert table.contains("Status")
+    assert table.contains("Progress")
+    assert table.contains("Elapsed(ms)")
+    assert table.contains("Label")
+    assert table.contains("grep")
+    assert table.contains("done")
+    assert table.contains("stale-job")
+    assert table.contains("stale")
+    assert table.contains("build")
+    assert table.contains("cancelled")
+}
