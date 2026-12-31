@@ -42,6 +42,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -4158,6 +4159,21 @@ int32_t bm_abi_chmod_path(const uint8_t *path, uint64_t path_len, uint32_t mode)
     memcpy(buf, path, (size_t)path_len);
     buf[path_len] = '\0';
     return chmod(buf, (mode_t)mode) == 0 ? 0 : -1;
+}
+
+int32_t bm_abi_statvfs(const uint8_t *path, uint64_t path_len,
+                       uint64_t *out_total, uint64_t *out_free, uint64_t *out_avail) {
+    if (!path || path_len == 0 || path_len >= 4096) return -1;
+    char buf[4096];
+    memcpy(buf, path, (size_t)path_len);
+    buf[path_len] = '\0';
+    struct statvfs st;
+    if (statvfs(buf, &st) != 0) return -1;
+    uint64_t unit = st.f_frsize ? (uint64_t)st.f_frsize : (uint64_t)st.f_bsize;
+    if (out_total) *out_total = (uint64_t)st.f_blocks * unit;
+    if (out_free)  *out_free  = (uint64_t)st.f_bfree * unit;
+    if (out_avail) *out_avail = (uint64_t)st.f_bavail * unit;
+    return 0;
 }
 
 uint32_t bm_abi_set_umask(uint32_t mask) {
