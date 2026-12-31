@@ -52,13 +52,13 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Capture artifacts/audit/snapshot_d2.json and verify zero regressions across all 5 axes before unlocking Wave D3. (`TZ.md` FR-01, FR-02, FR-03, FR-06, FR-07, FR-09, FR-12, NFR-01, NFR-03, NFR-05, NFR-07, NFR-09, NFR-10).
 ## Stage D3
 
-- [ ] 21 C9: Object printer parity (#<process NAME>, #<frame NAME 0x...>, unibyte string print) -- `tasks/21-d3-c9-object-printer-parity.toml` -- G20 -> G21 -- inline fail_cases
+- [x] 21 C9: Object printer parity (#<process NAME>, #<frame NAME 0x...>, unibyte string print) -- `tasks/21-d3-c9-object-printer-parity.toml` -- G20 -> G21 -- inline fail_cases
   Bad paths: prin1-to-string on a live process prints #<process> without its process name (`TZ.md` FR-01, FR-05, FR-06, NFR-01).
-- [ ] 22 C10: Process, JSON, sound, serial, and dynamic C-module ABI validation parity -- `tasks/22-d3-c10-process-json-sound-module-validation.toml` -- G20 -> G22 -- inline fail_cases
+- [x] 22 C10: Process, JSON, sound, serial, and dynamic C-module ABI validation parity -- `tasks/22-d3-c10-process-json-sound-module-validation.toml` -- G20 -> G22 -- inline fail_cases
   Bad paths: make-network-process accepts invalid args without host/service, or json/sound signal wrong error symbols (`TZ.md` FR-05, FR-10, FR-12, NFR-01).
-- [ ] 23 C11: PGTK argument guards, GTK3-Oracle M8 calibration (51 probes), and emacsclient daemon wire gate -- `tasks/23-d3-c11-pgtk-gtk3-oracle-and-emacsclient-gate.toml` -- G20 -> G23 -- inline fail_cases
+- [x] 23 C11: PGTK argument guards, GTK3-Oracle M8 calibration (51 probes), and emacsclient daemon wire gate -- `tasks/23-d3-c11-pgtk-gtk3-oracle-and-emacsclient-gate.toml` -- G20 -> G23 -- inline fail_cases
   Bad paths: pgtk-set-monitor-scale-factor crashes in batch, pgtk-use-im-context is void, or emacsclient daemon roundtrip fails (`TZ.md` FR-07, FR-12, NFR-01, NFR-10).
-- [ ] 24 RETRO-D3-1: Sequential release build & Zero-Trust audit of D3-B1 (Tasks 21, 22, 23) -- `tasks/24-retro-d3-1-audit-batch-b1.toml` -- G21, G22, G23 -> G24 -- inline fail_cases
+- [x] 24 RETRO-D3-1: Sequential release build & Zero-Trust audit of D3-B1 (Tasks 21, 22, 23) -- `tasks/24-retro-d3-1-audit-batch-b1.toml` -- G21, G22, G23 -> G24 -- inline fail_cases
   Bad paths: Confirm all GUI checks ran strictly in headless Xvfb with 0-byte FD 1 stdout leak and zero bench_gate --strict-all regressions. (`TZ.md` FR-01, FR-05, FR-07, FR-10, FR-12, NFR-01, NFR-03, NFR-09, NFR-10).
 - [ ] 25 WAVE-EXIT D3: Full 180-file 4-layer re-audit, 5-axis Pareto gate vs snapshot_w3, and README sync -- `tasks/25-wave-exit-d3-full-parity-closure.toml` -- G24 -> G25 -- `scenarios/v3-d3-p2-printer-abi-gtk3-gate.feature`
   Bad paths: Every single cluster C1..C11 must pass directly against ./artifacts/tools/bloodmacs with 0 regressions vs snapshot_w3.json. (`TZ.md` FR-01, FR-02, FR-03, FR-04, FR-05, FR-06, FR-07, FR-08, FR-09, FR-10, FR-11, FR-12, NFR-01, NFR-02, NFR-03, NFR-04, NFR-05, NFR-06, NFR-07, NFR-08, NFR-09, NFR-10).
