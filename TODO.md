@@ -44,11 +44,11 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: posn-point silently returns nil on non-list or x-popup-dialog crashes on invalid args (`TZ.md` FR-06, NFR-01, NFR-05).
 - [x] 17 RETRO-D2-1: Sequential release build & Zero-Trust audit of D2-B1 (Tasks 14, 15, 16) -- `tasks/17-retro-d2-1-audit-batch-b1.toml` -- G14, G15, G16 -> G17 -- inline fail_cases
   Bad paths: Verify M1/M2 edits preserved 66/66 bench_gate --strict-all and zero GC root regressions. (`TZ.md` FR-01, FR-03, FR-06, FR-09, NFR-01, NFR-03, NFR-09, NFR-10).
-- [ ] 18 C6b: Coding & charset metadata parity (cp65001 alias, plists, priority list) and daemon-initialized error -- `tasks/18-d2-c6b-coding-charset-daemon-parity.toml` -- G17 -> G18 -- inline fail_cases
+- [x] 18 C6b: Coding & charset metadata parity (cp65001 alias, plists, priority list) and daemon-initialized error -- `tasks/18-d2-c6b-coding-charset-daemon-parity.toml` -- G17 -> G18 -- inline fail_cases
   Bad paths: coding-system-aliases for utf-8 omits cp65001 or daemon-initialized returns nil outside daemon mode (`TZ.md` FR-03, FR-07, NFR-01).
-- [ ] 19 C8: Populated frame-face-hash-table, face validation, dispnew state flags, overlay-arrow-variable-list, image defaults -- `tasks/19-d2-c8-faces-dispnew-images-parity.toml` -- G17 -> G19 -- inline fail_cases
+- [x] 19 C8: Populated frame-face-hash-table, face validation, dispnew state flags, overlay-arrow-variable-list, image defaults -- `tasks/19-d2-c8-faces-dispnew-images-parity.toml` -- G17 -> G19 -- inline fail_cases
   Bad paths: frame-face-hash-table is empty, internal-set-lisp-face-attribute ignores invalid attr type, or overlay-arrow-variable-list omits overlay-arrow-position (`TZ.md` FR-06, FR-12, NFR-01, NFR-05).
-- [ ] 20 WAVE-EXIT D2: Verify all 34 P1 defects (C5..C8) and 5-axis Pareto gate vs snapshot_d1 and snapshot_w3 -- `tasks/20-wave-exit-d2-p1-core-gate.toml` -- G18, G19 -> G20 -- `scenarios/v3-d2-p1-core-text-faces-gate.feature`
+- [x] 20 WAVE-EXIT D2: Verify all 34 P1 defects (C5..C8) and 5-axis Pareto gate vs snapshot_d1 and snapshot_w3 -- `tasks/20-wave-exit-d2-p1-core-gate.toml` -- G18, G19 -> G20 -- `scenarios/v3-d2-p1-core-text-faces-gate.feature`
   Bad paths: Capture artifacts/audit/snapshot_d2.json and verify zero regressions across all 5 axes before unlocking Wave D3. (`TZ.md` FR-01, FR-02, FR-03, FR-06, FR-07, FR-09, FR-12, NFR-01, NFR-03, NFR-05, NFR-07, NFR-09, NFR-10).
 ## Stage D3
 
