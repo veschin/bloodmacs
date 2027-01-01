@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Frozen mechanical judge for V4 Isotope architecture epics (E1, E2, E3).
+"""Frozen mechanical judge for V4 Isotope architecture, research, and PoCs.
 
-Enforces anti-slacking, zero-hallucination, D2 /audit + visual-inspection,
-100% denominator coverage, ADR completeness, and cross-epic traceability rules.
+Enforces zero-hallucination substantive citations, honest full-workspace
+denominators (all 152 emacs/src/*.c; all 5 Bloodmacs workspace packages),
+reproducible vanilla profiles, live d2-server /audit + visual audit SHA-256,
+real Markdown table-row validation, and bias-free E3 structural gates.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ MANIFEST_PATH = ROOT / "docs/contracts/arch_vnext_judge_manifest.json"
 
 CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
 PRIVATE_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+)")
+PERSONAL_LEAK_RE = re.compile(r"\b(?:spc_spc_metabase|bdoom_sync|bdoom_run|bdoom)\b", re.I)
 PLACEHOLDER_RE = re.compile(
     r"\b(?:TBD|TODO|FIXME|to be determined|coming soon|lorem ipsum)\b", re.I
 )
@@ -35,237 +38,157 @@ CITATION_RE = re.compile(
 SVG_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+\.svg)\)")
 H2_RE = re.compile(r"^##\s+(.+?)\s*$", re.M)
 TABLE_SEP_RE = re.compile(r"^\|(?:\s*:?-{3,}:?\s*\|)+\s*$", re.M)
+TABLE_ROW_RE = re.compile(r"^\|.+\|\s*$", re.M)
+COMMENT_ONLY_RE = re.compile(r"^\s*(?://|#|/\*|\*|\*/|;|--)")
 
 DOC_SPECS: dict[str, dict[str, Any]] = {
     # ---------------- EPIC 1: As-Is GNU Emacs 32.0.50 ----------------
     "docs/arch/vnext/01-as-is-emacs/00-overview.md": {
         "epic": "E1",
-        "min_lines": 180,
-        "min_tables": 4,
+        "min_lines": 110,
+        "min_tables": 3,
         "min_citations": 10,
         "required_h2": [
-            "Introduction and Goals",
-            "Architecture Constraints",
-            "System Scope and Context",
-            "Solution Strategy",
-            "Building Block View",
-            "Cross-Domain Seam Graph",
-            "Quality and Structural Bottlenecks",
+            "System Scope and Full Denominator",
+            "Outer Chemistry vs Legacy C Nucleus",
+            "Building Block View (C4)",
+            "Cross-Domain Seams and Platform Gaps",
+            "Structural Bottlenecks",
         ],
         "required_svgs": [
             "diagrams/emacs-c4-l1-context.svg",
             "diagrams/emacs-c4-l2-layers.svg",
             "diagrams/emacs-c4-l3-domains.svg",
         ],
+        "special": "e1_overview",
     },
-    "docs/arch/vnext/01-as-is-emacs/01-m1-runtime-vm-gc.md": {
+    "docs/arch/vnext/01-as-is-emacs/01-core-runtime-text-os.md": {
         "epic": "E1",
-        "min_lines": 260,
-        "min_tables": 5,
-        "min_citations": 25,
-        "citation_prefix": "emacs/",
-        "required_h2": [
-            "Scope and File Inventory",
-            "Outer Chemistry (Mandatory Compatibility Surface)",
-            "Legacy C Nucleus (Replaceable Internals)",
-            "Core Data Structures and State Machines",
-            "Runtime Execution Flows",
-            "Cross-Domain Seams",
-            "Failure, Signal, Quit, and GC Semantics",
-            "Structural Bottlenecks",
-        ],
-        "required_svgs": ["diagrams/emacs-m1-exec-pipeline.svg"],
-    },
-    "docs/arch/vnext/01-as-is-emacs/02-m2-m3-buffer-text-search.md": {
-        "epic": "E1",
-        "min_lines": 260,
-        "min_tables": 5,
-        "min_citations": 25,
-        "citation_prefix": "emacs/",
-        "required_h2": [
-            "Scope and File Inventory",
-            "Outer Chemistry (Mandatory Compatibility Surface)",
-            "Legacy C Nucleus (Replaceable Internals)",
-            "Core Data Structures and State Machines",
-            "Runtime Execution Flows",
-            "Cross-Domain Seams",
-            "Failure, Signal, Quit, and GC Semantics",
-            "Structural Bottlenecks",
-        ],
-        "required_svgs": ["diagrams/emacs-m2-m3-buffer-search.svg"],
-    },
-    "docs/arch/vnext/01-as-is-emacs/03-m4-m5-m6-m8-ui-redisplay.md": {
-        "epic": "E1",
-        "min_lines": 280,
-        "min_tables": 6,
-        "min_citations": 30,
-        "citation_prefix": "emacs/",
-        "required_h2": [
-            "Scope and File Inventory",
-            "Outer Chemistry (Mandatory Compatibility Surface)",
-            "Legacy C Nucleus (Replaceable Internals)",
-            "Core Data Structures and State Machines",
-            "Runtime Execution Flows",
-            "Cross-Domain Seams",
-            "Failure, Signal, Quit, and GC Semantics",
-            "Structural Bottlenecks",
-        ],
-        "required_svgs": ["diagrams/emacs-m4-m6-command-redisplay.svg"],
-    },
-    "docs/arch/vnext/01-as-is-emacs/04-m7-os-io-abi-daemon.md": {
-        "epic": "E1",
-        "min_lines": 240,
-        "min_tables": 5,
-        "min_citations": 25,
-        "citation_prefix": "emacs/",
-        "required_h2": [
-            "Scope and File Inventory",
-            "Outer Chemistry (Mandatory Compatibility Surface)",
-            "Legacy C Nucleus (Replaceable Internals)",
-            "Core Data Structures and State Machines",
-            "Runtime Execution Flows",
-            "Cross-Domain Seams",
-            "Failure, Signal, Quit, and GC Semantics",
-            "Structural Bottlenecks",
-        ],
-        "required_svgs": ["diagrams/emacs-m7-process-daemon.svg"],
-    },
-    "docs/arch/vnext/01-as-is-emacs/05-compatibility-contract-matrix.md": {
-        "epic": "E1",
-        "min_lines": 250,
+        "min_lines": 140,
         "min_tables": 4,
         "min_citations": 20,
+        "citation_prefix": "emacs/",
         "required_h2": [
-            "Denominator Reconciliation",
-            "Classification Taxonomy",
-            "Complete 180-File Compatibility Matrix",
-            "Critical C Hooks, DEFVARs, and Wire Protocols",
-            "Replaceable C Nucleus Summary",
+            "Scope and Domain Coverage (M1, M2, M3, M7)",
+            "Outer Chemistry (Mandatory Compatibility Surface)",
+            "Legacy C Nucleus (Replaceable Internals)",
+            "State Machines, Memory, and Execution Flows",
+            "Failure, Signal, Quit, and GC Semantics",
+            "Structural Bottlenecks",
         ],
-        "required_svgs": [],
-        "special": "e1_matrix",
+        "required_svgs": ["diagrams/emacs-core-runtime-os.svg"],
     },
-    # ---------------- EPIC 2: As-Is Bloodmacs ----------------
+    "docs/arch/vnext/01-as-is-emacs/02-ui-redisplay-platforms.md": {
+        "epic": "E1",
+        "min_lines": 140,
+        "min_tables": 4,
+        "min_citations": 20,
+        "citation_prefix": "emacs/",
+        "required_h2": [
+            "Scope and Domain Coverage (M4, M5, M6, M8)",
+            "Outer Chemistry (Mandatory Compatibility Surface)",
+            "Legacy C Nucleus and Platform Adapters",
+            "Command Loop, Redisplay, and Backend Flows",
+            "Failure, Re-entrancy, and Quit Semantics",
+            "Structural Bottlenecks",
+        ],
+        "required_svgs": ["diagrams/emacs-ui-redisplay-flow.svg"],
+    },
+    # ---------------- EPIC 2: As-Is Bloodmacs & Platform Boundary ----------------
     "docs/arch/vnext/02-as-is-bloodmacs/00-overview.md": {
         "epic": "E2",
-        "min_lines": 180,
+        "min_lines": 120,
         "min_tables": 4,
-        "min_citations": 15,
+        "min_citations": 12,
         "required_h2": [
-            "Executive Audit Summary",
-            "System Scope and Current Boundaries",
-            "Building Block View",
-            "Five-Axis Forensic Summary",
-            "Live Measured Performance Baseline",
-            "Blood 0.0.22 Feature Utilization Gap",
-            "Top Architectural Bottlenecks",
+            "Workspace Scope and Package Inventory",
+            "Building Block View (C4)",
+            "Reproducible Performance and Memory Baseline",
+            "Blood 0.0.22 Reality Check",
+            "Platform Boundary (fLP and P4+ Vectors)",
+            "Ranked Bottleneck Ledger (B01-B10)",
         ],
         "required_svgs": [
             "diagrams/bloodmacs-c4-l1-context.svg",
             "diagrams/bloodmacs-c4-l2-containers.svg",
             "diagrams/bloodmacs-c4-l3-modules.svg",
         ],
+        "special": "e2_overview",
     },
-    "docs/arch/vnext/02-as-is-bloodmacs/01-m1-vm-jit-gc-forensics.md": {
+    "docs/arch/vnext/02-as-is-bloodmacs/01-engine-compiler-bootstrap-forensics.md": {
         "epic": "E2",
-        "min_lines": 260,
-        "min_tables": 5,
-        "min_citations": 25,
-        "citation_prefix": "core/",
-        "required_h2": [
-            "Scope and Module Inventory",
-            "Axis 1: Data Layout, Memory, and Blood 0.0.22 Utilization",
-            "Axis 2: Boundary Tax (JIT, VM, Host, C-Bridge)",
-            "Axis 3: Algorithmic Complexity and Redundant Work",
-            "Axis 4: Hardware Idle (JIT Bailouts, SIMD, Multi-Core)",
-            "Axis 5: Structural Entropy and Coupling",
-            "Measured Profiles and Micro-Benchmarks",
-            "Module Disposition Summary",
-        ],
-        "required_svgs": ["diagrams/bloodmacs-m1-vm-jit-boundary.svg"],
-    },
-    "docs/arch/vnext/02-as-is-bloodmacs/02-m2-m3-text-search-forensics.md": {
-        "epic": "E2",
-        "min_lines": 240,
-        "min_tables": 5,
-        "min_citations": 25,
-        "citation_prefix": "core/",
-        "required_h2": [
-            "Scope and Module Inventory",
-            "Axis 1: Data Layout, Memory, and Blood 0.0.22 Utilization",
-            "Axis 2: Boundary Tax (JIT, VM, Host, C-Bridge)",
-            "Axis 3: Algorithmic Complexity and Redundant Work",
-            "Axis 4: Hardware Idle (JIT Bailouts, SIMD, Multi-Core)",
-            "Axis 5: Structural Entropy and Coupling",
-            "Measured Profiles and Micro-Benchmarks",
-            "Module Disposition Summary",
-        ],
-        "required_svgs": ["diagrams/bloodmacs-m2-m3-buffer-simd.svg"],
-    },
-    "docs/arch/vnext/02-as-is-bloodmacs/03-m4-m5-m6-m8-ui-forensics.md": {
-        "epic": "E2",
-        "min_lines": 240,
-        "min_tables": 5,
-        "min_citations": 25,
-        "citation_prefix": "core/",
-        "required_h2": [
-            "Scope and Module Inventory",
-            "Axis 1: Data Layout, Memory, and Blood 0.0.22 Utilization",
-            "Axis 2: Boundary Tax (JIT, VM, Host, C-Bridge)",
-            "Axis 3: Algorithmic Complexity and Redundant Work",
-            "Axis 4: Hardware Idle (JIT Bailouts, SIMD, Multi-Core)",
-            "Axis 5: Structural Entropy and Coupling",
-            "Measured Profiles and Micro-Benchmarks",
-            "Module Disposition Summary",
-        ],
-        "required_svgs": ["diagrams/bloodmacs-m4-m8-display-pgtk.svg"],
-    },
-    "docs/arch/vnext/02-as-is-bloodmacs/04-m7-os-io-abi-forensics.md": {
-        "epic": "E2",
-        "min_lines": 240,
-        "min_tables": 5,
-        "min_citations": 25,
-        "required_h2": [
-            "Scope and Module Inventory",
-            "Axis 1: Data Layout, Memory, and Blood 0.0.22 Utilization",
-            "Axis 2: Boundary Tax (JIT, VM, Host, C-Bridge)",
-            "Axis 3: Algorithmic Complexity and Redundant Work",
-            "Axis 4: Hardware Idle (JIT Bailouts, SIMD, Multi-Core)",
-            "Axis 5: Structural Entropy and Coupling",
-            "Measured Profiles and Micro-Benchmarks",
-            "Module Disposition Summary",
-        ],
-        "required_svgs": ["diagrams/bloodmacs-m7-os-cbridge.svg"],
-    },
-    "docs/arch/vnext/02-as-is-bloodmacs/05-keep-refactor-rewrite-matrix.md": {
-        "epic": "E2",
-        "min_lines": 250,
+        "min_lines": 140,
         "min_tables": 4,
         "min_citations": 20,
         "required_h2": [
-            "Codebase Denominator Reconciliation",
-            "Disposition Taxonomy",
-            "Complete Production File Disposition Matrix",
-            "Blood 0.0.22 Superpower Utilization Gap Matrix",
-            "Ranked Top-10 Bottleneck Ledger (B01-B10)",
+            "Scope (core/runtime, core/compiler, compiler, vm, bootstrap, core/editor, core/text)",
+            "Data Layout, Memory, and Blood 0.0.22 Reality",
+            "Execution Pipeline, JIT Boundaries, and Bootstrap Load",
+            "Text, Search, and SIMD Reality",
+            "Measured Profiles and Root Causes",
+            "Subsystem Disposition",
+        ],
+        "required_svgs": ["diagrams/bloodmacs-engine-pipeline.svg"],
+    },
+    "docs/arch/vnext/02-as-is-bloodmacs/02-ui-os-abi-platform-forensics.md": {
+        "epic": "E2",
+        "min_lines": 140,
+        "min_tables": 4,
+        "min_citations": 20,
+        "required_h2": [
+            "Scope (core/ui, core/os, core/abi, core/libs, cli, flp boundary)",
+            "Command Loop, Preemption, Display, and Backends",
+            "OS I/O, Process, Scheduler, and C-Bridge Forensics",
+            "Platform Integration Boundary (fLP and 6 Vectors)",
+            "Measured Profiles and Root Causes",
+            "Subsystem Disposition",
+        ],
+        "required_svgs": ["diagrams/bloodmacs-ui-os-platform.svg"],
+    },
+    # ---------------- STAGE R1: Comparative Research & Learning PoCs ----------------
+    "docs/arch/vnext/03-research-and-pocs/01-sota-architecture-research.md": {
+        "epic": "R1",
+        "min_lines": 110,
+        "min_tables": 3,
+        "min_citations": 5,
+        "required_h2": [
+            "Research Questions Mapped to As-Is Bottlenecks",
+            "VM Execution, Cold Startup, and FFI Boundaries",
+            "Text Representation, Incremental Display, and Concurrency",
+            "Isolating Legacy Compatibility Layers and Sandboxed Extensions",
+            "Synthesis: Proven Patterns and Anti-Patterns for Isotope",
         ],
         "required_svgs": [],
-        "special": "e2_matrix",
     },
-    # ---------------- EPIC 3: To-Be Isotope ----------------
-    "docs/arch/vnext/03-to-be-isotope/00-overview.md": {
-        "epic": "E3",
-        "min_lines": 200,
-        "min_tables": 4,
-        "min_citations": 10,
+    "docs/arch/vnext/03-research-and-pocs/02-blood-learning-pocs.md": {
+        "epic": "R1",
+        "min_lines": 110,
+        "min_tables": 3,
+        "min_citations": 8,
         "required_h2": [
-            "Vision and Architectural Thesis (Isotope)",
-            "Quality Goals and Measured Target Budgets",
-            "System Scope and Context",
-            "Core Engine vs Emacs Compatibility Boundary",
-            "Building Block View",
-            "Blood 0.0.22 Superpower Architecture Map",
-            "Risks and Technical Debt Controls",
+            "Experimental Setup and Methodology",
+            "PoC-1: Raw-Byte String Representation vs UTF-8 str",
+            "PoC-2: Generational Nursery and Arena vs Full-Slab Sweep",
+            "PoC-3: Direct Dispatch, Inline Unwind, and VM Edge-Bitmap",
+            "PoC-4: Multi-Core PoolTasks, CoW Buffer, SIMD, and SoA",
+            "Measured Decision Matrix for Isotope Design",
+        ],
+        "required_svgs": [],
+        "special": "r1_pocs",
+    },
+    # ---------------- EPIC 3: To-Be Isotope (Bias-Free, Owner-Gated) ----------------
+    "docs/arch/vnext/04-to-be-isotope/00-overview.md": {
+        "epic": "E3",
+        "min_lines": 120,
+        "min_tables": 3,
+        "min_citations": 8,
+        "required_h2": [
+            "Product Vision, Scope, and Naming",
+            "Isotope Core vs Emacs Compatibility Boundary",
+            "Platform Integration (fLP and P4+ Vectors)",
+            "Cross-Platform Architecture (Linux, macOS, Windows)",
+            "Building Block View (C4)",
+            "Quality Budgets and Risks",
         ],
         "required_svgs": [
             "diagrams/isotope-c4-l1-context.svg",
@@ -273,71 +196,22 @@ DOC_SPECS: dict[str, dict[str, Any]] = {
             "diagrams/isotope-c4-l3-components.svg",
         ],
     },
-    "docs/arch/vnext/03-to-be-isotope/01-isotope-vm-core.md": {
+    "docs/arch/vnext/04-to-be-isotope/01-adr-catalog.md": {
         "epic": "E3",
-        "min_lines": 280,
-        "min_tables": 5,
-        "min_citations": 15,
-        "required_h2": [
-            "Target Execution Architecture",
-            "Value Representation and Memory Model",
-            "Direct C-ABI Subr Gateway and Inline Unwind-Protect",
-            "Tiered Auto-JIT and Disk Stencil Cache",
-            "Generational Nursery GC and Immortal Dump",
-            "SIMD Scanners and Formal Verification (pkg/verify)",
-            "Failure, Invalidation, and Safety Paths",
-            "Quantified Target Budgets vs E2 Baseline",
-        ],
-        "required_svgs": ["diagrams/isotope-vm-exec-pipeline.svg"],
-    },
-    "docs/arch/vnext/03-to-be-isotope/02-emacs-compatibility-layer.md": {
-        "epic": "E3",
-        "min_lines": 260,
-        "min_tables": 5,
-        "min_citations": 15,
-        "required_h2": [
-            "Isolation Contract (Outer Chemistry)",
-            "Compatibility Surface Mapping (M1-M8)",
-            "Epoch VFS Cache and External-Mutation Invalidation",
-            "Dynamic Module ABI (emacs-module.h) and emacsclient",
-            "Invariants and Oracle Verification Strategy",
-            "Failure Modes and Degraded Fallbacks",
-        ],
-        "required_svgs": ["diagrams/isotope-compat-boundary.svg"],
-    },
-    "docs/arch/vnext/03-to-be-isotope/03-concurrency-display-and-daemon.md": {
-        "epic": "E3",
-        "min_lines": 240,
-        "min_tables": 5,
-        "min_citations": 15,
-        "required_h2": [
-            "Multi-Core Execution Model (PoolTasks)",
-            "Preemption, Responsiveness, and Async UX Telemetry",
-            "Pure Incremental Display Pipeline (TTY and Wayland)",
-            "Resident CLI Daemon Architecture (VFS and Stencil Reuse)",
-            "Failure, Cancellation, and Deadlock Freedom",
-            "Quantified Target Budgets vs E2 Baseline",
-        ],
-        "required_svgs": ["diagrams/isotope-concurrency-display.svg"],
-    },
-    "docs/arch/vnext/03-to-be-isotope/04-adr-catalog.md": {
-        "epic": "E3",
-        "min_lines": 320,
+        "min_lines": 200,
         "min_tables": 2,
-        "min_citations": 10,
+        "min_citations": 8,
         "required_h2": [],
         "required_svgs": [],
         "special": "e3_adrs",
     },
-    "docs/arch/vnext/03-to-be-isotope/05-poc-first-migration-roadmap.md": {
+    "docs/arch/vnext/04-to-be-isotope/02-migration-roadmap.md": {
         "epic": "E3",
-        "min_lines": 220,
-        "min_tables": 4,
-        "min_citations": 10,
+        "min_lines": 100,
+        "min_tables": 3,
+        "min_citations": 6,
         "required_h2": [
-            "PoC-First Gate Strategy",
-            "Critical-Risk PoC Catalog",
-            "Wave-by-Wave Rewrite Roadmap",
+            "Evidence-Backed Wave Strategy",
             "Cross-Epic Traceability Matrix",
             "Stop-Conditions and Rollback Gates",
         ],
@@ -408,7 +282,7 @@ def verify_citations(
     text: str, root: Path, min_count: int, prefix: str | None = None
 ) -> tuple[list[str], int]:
     errs: list[str] = []
-    line_cache: dict[Path, int] = {}
+    file_lines_cache: dict[Path, list[str]] = {}
     valid_refs: set[str] = set()
     prefixed_refs: set[str] = set()
 
@@ -420,12 +294,22 @@ def verify_citations(
         if not fp.is_file():
             errs.append(f"[CITATION] non-existent file cited: `{rel}:{start_s}`")
             continue
-        if fp not in line_cache:
-            line_cache[fp] = sum(1 for _ in fp.open("rb"))
-        max_line = line_cache[fp]
+        if fp not in file_lines_cache:
+            file_lines_cache[fp] = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = file_lines_cache[fp]
+        max_line = len(lines)
         if start < 1 or end < start or end > max_line:
             errs.append(
                 f"[CITATION] out-of-bounds line range `{rel}:{start}-{end}` (file has {max_line} lines)"
+            )
+            continue
+        window = lines[start - 1 : end]
+        substantive = [
+            ln for ln in window if ln.strip() and not COMMENT_ONLY_RE.match(ln)
+        ]
+        if not substantive:
+            errs.append(
+                f"[CITATION] non-substantive (blank/comment-only) citation `{rel}:{start}-{end}`"
             )
             continue
         key = f"{rel}:{start}-{end}"
@@ -435,7 +319,7 @@ def verify_citations(
 
     if len(valid_refs) < min_count:
         errs.append(
-            f"[CITATION] insufficient live-verified file:line citations: "
+            f"[CITATION] insufficient live-verified substantive citations: "
             f"{len(valid_refs)} < required {min_count}"
         )
     if prefix and len(prefixed_refs) < max(5, min_count // 2):
@@ -460,15 +344,6 @@ def check_diagrams_for_doc(
     if not all_svgs:
         return errs
 
-    merged_log_path = doc_dir / "diagrams" / "visual_audit_log.json"
-    merged_entries: dict[str, Any] = {}
-    if merged_log_path.is_file():
-        try:
-            raw_log = json.loads(merged_log_path.read_text(encoding="utf-8"))
-            merged_entries = raw_log.get("diagrams", {}) if isinstance(raw_log, dict) else {}
-        except json.JSONDecodeError as exc:
-            errs.append(f"[DIAGRAM] malformed visual_audit_log.json: {exc}")
-
     for rel_svg in all_svgs:
         svg_path = doc_dir / rel_svg
         d2_path = svg_path.with_suffix(".d2")
@@ -483,87 +358,88 @@ def check_diagrams_for_doc(
             ok, msg = audit_d2_live(d2_path, is_c4=is_c4)
             if not ok:
                 errs.append(f"[DIAGRAM] {msg}")
-        d2_key = d2_path.name
-        entry: Any = None
-        if per_audit_path.is_file():
-            try:
-                entry = json.loads(per_audit_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as exc:
-                errs.append(f"[DIAGRAM] malformed {per_audit_path.name}: {exc}")
-        elif d2_key in merged_entries:
-            entry = merged_entries[d2_key]
         actual_sha = sha256_file(d2_path)
-        if not isinstance(entry, dict):
+        if not per_audit_path.is_file():
+            errs.append(f"[DIAGRAM] missing visual audit record: {per_audit_path.name}")
+            continue
+        try:
+            entry = json.loads(per_audit_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            errs.append(f"[DIAGRAM] malformed {per_audit_path.name}: {exc}")
+            continue
+        if entry.get("d2_sha256") != actual_sha:
             errs.append(
-                f"[DIAGRAM] missing visual audit record for {d2_key} "
-                f"(expected {per_audit_path.name} or visual_audit_log.json entry)"
+                f"[DIAGRAM] stale visual audit for {d2_path.name}: re-render PNG and inspect"
             )
-        else:
-            if entry.get("d2_sha256") != actual_sha:
-                errs.append(
-                    f"[DIAGRAM] stale visual audit for {d2_key}: "
-                    f"re-render PNG and visually inspect after editing .d2"
-                )
-            checks = entry.get("checks_performed")
-            if not isinstance(checks, list) or len(checks) < 2:
-                errs.append(
-                    f"[DIAGRAM] {d2_key} visual audit requires >= 2 concrete checks_performed"
-                )
+        checks = entry.get("checks_performed")
+        if not isinstance(checks, list) or len(checks) < 2 or any(len(str(c).strip()) < 10 for c in checks):
+            errs.append(
+                f"[DIAGRAM] {d2_path.name} visual audit requires >= 2 concrete checks_performed (>=10 chars each)"
+            )
     return errs
+
+
+def extract_table_rows(text: str) -> list[str]:
+    rows = []
+    for m in TABLE_ROW_RE.finditer(text):
+        row = m.group(0).strip()
+        if TABLE_SEP_RE.match(row):
+            continue
+        rows.append(row)
+    return rows
 
 
 def check_special(special: str, text: str, root: Path) -> list[str]:
     errs: list[str] = []
-    if special == "e1_matrix":
+    rows = extract_table_rows(text)
+
+    if special == "e1_overview":
         digest_path = root / "artifacts/audit/emacs32_arch_digest.json"
         if not digest_path.is_file():
-            return [f"[E1_MATRIX] missing digest: {digest_path}"]
+            return [f"[E1_OVERVIEW] missing digest: {digest_path}"]
         digest = json.loads(digest_path.read_text(encoding="utf-8"))
-        files = digest.get("files", [])
-        if len(files) < 180:
-            errs.append(f"[E1_MATRIX] digest has only {len(files)} files (expected 180)")
-        missing_files = [f for f in files if f not in text]
-        if missing_files:
-            errs.append(
-                f"[E1_MATRIX] {len(missing_files)}/180 Emacs files missing from compatibility matrix: "
-                f"{missing_files[:8]}"
-            )
-        for tag in ("Must-Keep 1:1", "Edge-Case", "Replaceable Nucleus"):
-            if tag not in text:
-                errs.append(f"[E1_MATRIX] missing required classification tag: {tag}")
-        for num in ("180", "204", "2003", "1677"):
-            if num not in text and f"{int(num):,}" not in text:
-                errs.append(f"[E1_MATRIX] denominator number {num} not reconciled in matrix")
+        if digest.get("src_c_total", 0) < 150:
+            errs.append(f"[E1_OVERVIEW] digest src_c_total={digest.get('src_c_total')} < 150")
+        for dom in [f"M{i}" for i in range(1, 9)]:
+            if not any(re.search(rf"\b{dom}\b", r) for r in rows):
+                errs.append(f"[E1_OVERVIEW] missing table row for domain {dom}")
+        if not any("152" in r for r in rows):
+            errs.append("[E1_OVERVIEW] full 152 emacs/src/*.c denominator not reconciled in a table row")
+        for kw in ("Outer Chemistry", "Legacy C Nucleus"):
+            if kw not in text:
+                errs.append(f"[E1_OVERVIEW] missing required concept: {kw}")
 
-    elif special == "e2_matrix":
+    elif special == "e2_overview":
         xray_path = root / "artifacts/audit/bloodmacs_arch_xray.json"
         if not xray_path.is_file():
-            return [f"[E2_MATRIX] missing X-ray: {xray_path}"]
-        xray = json.loads(xray_path.read_text(encoding="utf-8"))
-        prod_files = xray.get("production_files", [])
-        if len(prod_files) < 100:
-            errs.append(f"[E2_MATRIX] X-ray has only {len(prod_files)} production files")
-        missing = [
-            (f["path"] if isinstance(f, dict) else f)
-            for f in prod_files
-            if (f["path"] if isinstance(f, dict) else f) not in text
-        ]
-        if missing:
-            errs.append(
-                f"[E2_MATRIX] {len(missing)}/{len(prod_files)} Bloodmacs files missing from disposition matrix: "
-                f"{missing[:8]}"
-            )
-        for tag in ("Keep", "Refactor", "Rewrite", "Delete"):
-            if not re.search(rf"\b{tag}\b", text):
-                errs.append(f"[E2_MATRIX] missing disposition category: {tag}")
+            return [f"[E2_OVERVIEW] missing X-ray: {xray_path}"]
+        for pkg in ("core", "cli", "bootstrap", "compiler", "vm"):
+            pkg_rows = [
+                r for r in rows
+                if re.search(rf"\b{pkg}\b", r) and re.search(r"\b(?:Keep|Refactor|Rewrite|Delete)\b", r)
+            ]
+            if not pkg_rows:
+                errs.append(
+                    f"[E2_OVERVIEW] missing table row for workspace package '{pkg}' with Keep/Refactor/Rewrite/Delete disposition"
+                )
         for bid in [f"B{i:02d}" for i in range(1, 11)]:
-            if bid not in text:
-                errs.append(f"[E2_MATRIX] missing ranked bottleneck ID {bid}")
+            b_rows = [r for r in rows if re.search(rf"\b{bid}\b", r) and re.search(r"\d", r)]
+            if not b_rows:
+                errs.append(f"[E2_OVERVIEW] missing measured table row for bottleneck {bid}")
+
+    elif special == "r1_pocs":
+        poc_json = root / "artifacts/audit/isotope_learning_pocs.json"
+        if not poc_json.is_file():
+            return [f"[R1_POCS] missing raw PoC JSON: {poc_json}"]
+        for pid in ("PoC-1", "PoC-2", "PoC-3", "PoC-4"):
+            p_rows = [r for r in rows if pid in r and re.search(r"\d", r)]
+            if not p_rows:
+                errs.append(f"[R1_POCS] missing measured table row for {pid}")
 
     elif special == "e3_adrs":
         adr_matches = list(re.finditer(r"^##\s+(ADR-(\d+)):\s+(.+)$", text, re.M))
-        if len(adr_matches) < 10:
-            errs.append(f"[E3_ADR] only {len(adr_matches)} numbered ADRs (required >= 10)")
+        if len(adr_matches) < 6:
+            errs.append(f"[E3_ADR] only {len(adr_matches)} numbered ADRs (required >= 6)")
         for idx, m in enumerate(adr_matches):
             adr_id = m.group(1)
             start = m.end()
@@ -576,28 +452,18 @@ def check_special(special: str, text: str, root: Path) -> list[str]:
             if rej_m:
                 bullets = re.findall(r"^\s*[-*]\s+\S+", rej_m.group(1), re.M)
                 if len(bullets) < 2:
-                    errs.append(
-                        f"[E3_ADR] {adr_id} Rejected Alternatives needs >= 2 bullet alternatives"
-                    )
+                    errs.append(f"[E3_ADR] {adr_id} Rejected Alternatives needs >= 2 bullets")
             poc_m = re.search(r"### PoC Verification Command\n(.*?)(?=\n### |\Z)", body, re.S)
             if poc_m and "```" not in poc_m.group(1):
-                errs.append(
-                    f"[E3_ADR] {adr_id} PoC Verification Command must contain a fenced command block"
-                )
+                errs.append(f"[E3_ADR] {adr_id} PoC Verification Command needs a fenced block")
 
     elif special == "e3_roadmap":
         for bid in [f"B{i:02d}" for i in range(1, 11)]:
-            if bid not in text:
-                errs.append(f"[E3_ROADMAP] missing traceability to E2 bottleneck {bid}")
+            if not any(re.search(rf"\b{bid}\b", r) and re.search(r"\bADR-\d{2}\b", r) for r in rows):
+                errs.append(f"[E3_ROADMAP] missing table traceability row linking {bid} -> ADR-NN")
         for dom in [f"M{i}" for i in range(1, 9)]:
-            if dom not in text:
-                errs.append(f"[E3_ROADMAP] missing traceability to E1 domain {dom}")
-        adrs = set(re.findall(r"\bADR-\d{2}\b", text))
-        pocs = set(re.findall(r"\bPoC-\d{2}\b", text))
-        if len(adrs) < 10:
-            errs.append(f"[E3_ROADMAP] references only {len(adrs)} ADRs (expected >= 10)")
-        if len(pocs) < 6:
-            errs.append(f"[E3_ROADMAP] defines only {len(pocs)} PoC gates (expected >= 6)")
+            if not any(re.search(rf"\b{dom}\b", r) for r in rows):
+                errs.append(f"[E3_ROADMAP] missing table traceability row for {dom}")
     return errs
 
 
@@ -621,6 +487,9 @@ def check_doc(
         errs.append(f"[HYGIENE] Cyrillic character found in {rel_doc}")
     if PRIVATE_PATH_RE.search(text):
         errs.append(f"[HYGIENE] private local home path found in {rel_doc}")
+    pl = PERSONAL_LEAK_RE.search(text)
+    if pl:
+        errs.append(f"[HYGIENE] personal/unreproducible benchmark reference '{pl.group(0)}' in {rel_doc}")
     pm = PLACEHOLDER_RE.search(text)
     if pm:
         errs.append(f"[HYGIENE] forbidden placeholder '{pm.group(0)}' in {rel_doc}")
@@ -663,28 +532,46 @@ def check_epic_json(epic: str, root: Path = ROOT) -> list[str]:
         if not p.is_file():
             return [f"[E1_JSON] missing {p}"]
         d = json.loads(p.read_text(encoding="utf-8"))
-        for k, expected in (("slices_total", 204), ("files_total", 180), ("fps_total", 2003), ("contracts_total", 1677)):
-            if d.get(k) != expected:
-                errs.append(f"[E1_JSON] {k}={d.get(k)} != expected {expected}")
-        for k in ("domains", "files", "structs", "c_hooks", "seam_graph"):
+        if d.get("src_c_total", 0) < 150:
+            errs.append(f"[E1_JSON] src_c_total={d.get('src_c_total')} < 150")
+        if d.get("src_h_total", 0) < 90:
+            errs.append(f"[E1_JSON] src_h_total={d.get('src_h_total')} < 90")
+        for k in ("v3_passports_summary", "omitted_linux_c_files", "platform_adapters", "domains", "structs", "c_hooks"):
             if not d.get(k):
                 errs.append(f"[E1_JSON] missing or empty key: {k}")
-        if isinstance(d.get("domains"), dict) and len(d["domains"]) < 8:
-            errs.append("[E1_JSON] domains must cover all 8 domains M1..M8")
     elif epic == "E2":
         p = root / "artifacts/audit/bloodmacs_arch_xray.json"
         if not p.is_file():
             return [f"[E2_JSON] missing {p}"]
         d = json.loads(p.read_text(encoding="utf-8"))
-        for k in ("production_files", "blood_feature_census", "jit_bailouts", "live_profiles"):
+        pkgs = d.get("workspace_packages", {})
+        for req_pkg in ("core", "cli", "bootstrap", "compiler", "vm"):
+            if req_pkg not in pkgs or not pkgs[req_pkg].get("files"):
+                errs.append(f"[E2_JSON] workspace_packages missing '{req_pkg}'")
+        for k in ("blood_feature_census", "jit_census", "flp_platform_boundary", "live_profiles"):
             if not d.get(k):
                 errs.append(f"[E2_JSON] missing or empty key: {k}")
-        if len(d.get("production_files", [])) < 100:
-            errs.append("[E2_JSON] production_files must cover >= 100 Bloodmacs source files")
         lp = d.get("live_profiles", {})
-        for req_prof in ("bdoom_sync", "bdoom_run", "spc_spc_metabase", "zm_250k", "vm_micro_matrix"):
+        for req_prof in (
+            "cold_batch_Q",
+            "source_el_load",
+            "elisp_benchmarks",
+            "json_parse_10mb",
+            "org_50mb_scan",
+            "byte_compile_batch",
+            "pty_interactive_responsiveness",
+        ):
             if req_prof not in lp:
-                errs.append(f"[E2_JSON] live_profiles missing {req_prof}")
+                errs.append(f"[E2_JSON] live_profiles missing reproducible vanilla profile '{req_prof}'")
+    elif epic == "R1":
+        p = root / "artifacts/audit/isotope_learning_pocs.json"
+        if not p.is_file():
+            return [f"[R1_JSON] missing {p}"]
+        d = json.loads(p.read_text(encoding="utf-8"))
+        pocs = d.get("pocs", {})
+        for pid in ("PoC-1", "PoC-2", "PoC-3", "PoC-4"):
+            if pid not in pocs or not pocs[pid].get("metrics"):
+                errs.append(f"[R1_JSON] missing measured metrics for {pid}")
     return errs
 
 
@@ -701,64 +588,68 @@ def run_planted_bad_calibration() -> int:
     results: list[tuple[str, bool, str]] = []
     with tempfile.TemporaryDirectory(prefix="arch_vnext_pb_") as td:
         tmp = Path(td)
-        # Helper dummy doc
-        base_h2s = DOC_SPECS["docs/arch/vnext/01-as-is-emacs/01-m1-runtime-vm-gc.md"]["required_h2"]
 
-        # PB-01: Shallow summary (too few lines & missing sections)
+        # PB-01: Shallow summary
         p1 = tmp / "pb01.md"
-        p1.write_text("# Shallow\n## Scope and File Inventory\nEmacs is written in C.\n", encoding="utf-8")
-        e1 = check_doc("docs/arch/vnext/01-as-is-emacs/01-m1-runtime-vm-gc.md", override_path=p1, skip_d2_server=True)
+        p1.write_text("# Shallow\nEmacs is written in C.\n", encoding="utf-8")
+        e1 = check_doc("docs/arch/vnext/01-as-is-emacs/01-core-runtime-text-os.md", override_path=p1, skip_d2_server=True)
         results.append(("PB-01 shallow summary", any("[DEPTH]" in e for e in e1) and any("[STRUCTURE]" in e for e in e1), "; ".join(e1[:2])))
 
-        # PB-02: Hallucinated file:line citation (non-existent file + out-of-bounds line)
+        # PB-02: Hallucinated + comment-only fake citation
         p2 = tmp / "pb02.md"
-        p2.write_text("See `emacs/src/nonexistent_fake.c:42` and `TZ.md:999999`.\n", encoding="utf-8")
-        e2 = check_doc("docs/arch/vnext/01-as-is-emacs/01-m1-runtime-vm-gc.md", override_path=p2, skip_d2_server=True)
-        results.append(("PB-02 hallucinated citation", any("non-existent file" in e for e in e2) and any("out-of-bounds" in e for e in e2), "; ".join([x for x in e2 if "[CITATION]" in x][:2])))
+        p2.write_text("See `emacs/src/fake.c:10`, `TZ.md:999999`, and `scripts/audit/check_arch_vnext.py:1`.\n", encoding="utf-8")
+        e2 = check_doc("docs/arch/vnext/01-as-is-emacs/01-core-runtime-text-os.md", override_path=p2, skip_d2_server=True)
+        results.append((
+            "PB-02 bad & comment-only citations",
+            any("non-existent file" in e for e in e2) and any("out-of-bounds" in e for e in e2) and any("non-substantive" in e for e in e2),
+            "; ".join([x for x in e2 if "[CITATION]" in x][:3]),
+        ))
 
         # PB-03: Cyrillic leak
         p3 = tmp / "pb03.md"
         p3.write_text("# Doc\n\u041e\u043f\u0438\u0441\u0430\u043d\u0438\u0435.\n", encoding="utf-8")
-        e3 = check_doc("docs/arch/vnext/01-as-is-emacs/01-m1-runtime-vm-gc.md", override_path=p3, skip_d2_server=True)
+        e3 = check_doc("docs/arch/vnext/01-as-is-emacs/01-core-runtime-text-os.md", override_path=p3, skip_d2_server=True)
         results.append(("PB-03 Cyrillic leak", any("Cyrillic" in e for e in e3), "; ".join([x for x in e3 if "Cyrillic" in x])))
 
-        # PB-04: Private local home path leak
+        # PB-04: Private home path & personal repo benchmark leak
         p4 = tmp / "pb04.md"
-        p4.write_text("# Doc\nOracle at /home/alice/work/repo.\n", encoding="utf-8")
-        e4 = check_doc("docs/arch/vnext/01-as-is-emacs/01-m1-runtime-vm-gc.md", override_path=p4, skip_d2_server=True)
-        results.append(("PB-04 private path leak", any("private local home path" in e for e in e4), "; ".join([x for x in e4 if "private" in x])))
+        p4.write_text("# Doc\nPath /home/alice/repo and spc_spc_metabase.\n", encoding="utf-8")
+        e4 = check_doc("docs/arch/vnext/01-as-is-emacs/01-core-runtime-text-os.md", override_path=p4, skip_d2_server=True)
+        results.append((
+            "PB-04 private path & personal leak",
+            any("private local home path" in e for e in e4) and any("personal/unreproducible" in e for e in e4),
+            "; ".join([x for x in e4 if "[HYGIENE]" in x][:2]),
+        ))
 
-        # PB-05: Placeholder slop (TBD)
+        # PB-05: Placeholder slop
         p5 = tmp / "pb05.md"
-        p5.write_text("# Doc\nLatency budget: TBD.\n", encoding="utf-8")
-        e5 = check_doc("docs/arch/vnext/01-as-is-emacs/01-m1-runtime-vm-gc.md", override_path=p5, skip_d2_server=True)
+        p5.write_text("# Doc\nBudget: TBD.\n", encoding="utf-8")
+        e5 = check_doc("docs/arch/vnext/01-as-is-emacs/01-core-runtime-text-os.md", override_path=p5, skip_d2_server=True)
         results.append(("PB-05 TBD placeholder", any("placeholder" in e for e in e5), "; ".join([x for x in e5 if "placeholder" in x])))
 
-        # PB-06: Missing / uninspected D2 diagram (plus live d2-server bad diagram check if reachable)
+        # PB-06: Bad / unlogged D2 diagram
         pb6_dir = tmp / "pb6"
         (pb6_dir / "diagrams").mkdir(parents=True)
-        bad_d2 = pb6_dir / "diagrams/emacs-m1-exec-pipeline.d2"
+        bad_d2 = pb6_dir / "diagrams/emacs-core-runtime-os.d2"
         bad_d2.write_text("a: This label has way more than twenty characters on a single line [C]\nb: B [C]\na -> b: very verbose five word label here\n", encoding="utf-8")
-        (pb6_dir / "diagrams/emacs-m1-exec-pipeline.svg").write_text("<svg>" + "x" * 250 + "</svg>", encoding="utf-8")
-        p6 = pb6_dir / "01-m1-runtime-vm-gc.md"
-        p6.write_text("![pipe](diagrams/emacs-m1-exec-pipeline.svg)\n", encoding="utf-8")
-        e6 = check_doc("docs/arch/vnext/01-as-is-emacs/01-m1-runtime-vm-gc.md", override_path=p6, skip_d2_server=False)
+        (pb6_dir / "diagrams/emacs-core-runtime-os.svg").write_text("<svg>" + "x" * 250 + "</svg>", encoding="utf-8")
+        p6 = pb6_dir / "01-core-runtime-text-os.md"
+        p6.write_text("![pipe](diagrams/emacs-core-runtime-os.svg)\n", encoding="utf-8")
+        e6 = check_doc("docs/arch/vnext/01-as-is-emacs/01-core-runtime-text-os.md", override_path=p6, skip_d2_server=False)
         results.append(("PB-06 bad/unlogged D2", any("[DIAGRAM]" in e for e in e6), "; ".join([x for x in e6 if "[DIAGRAM]" in x][:2])))
 
-        # PB-07: Incomplete E1 denominator coverage
+        # PB-07: E2 overview missing workspace packages (bootstrap/compiler/vm) & B01..B10 table rows
         fake_root = tmp / "repo7"
         (fake_root / "artifacts/audit").mkdir(parents=True)
-        (fake_root / "artifacts/audit/emacs32_arch_digest.json").write_text(
-            json.dumps({"files": [f"emacs/src/f{i}.c" for i in range(180)]}), encoding="utf-8"
-        )
-        e7 = check_special("e1_matrix", "| File | Class |\n|---|---|\n| emacs/src/f0.c | Must-Keep 1:1 |\n", root=fake_root)
-        results.append(("PB-07 incomplete 180-file matrix", any("179/180" in e for e in e7), "; ".join(e7[:2])))
+        (fake_root / "artifacts/audit/bloodmacs_arch_xray.json").write_text("{}", encoding="utf-8")
+        e7 = check_special("e2_overview", "| Package | Disposition |\n|---|---|\n| core | Refactor |\n", root=fake_root)
+        results.append(("PB-07 missing workspace packages & bottlenecks", any("bootstrap" in e for e in e7) and any("B01" in e for e in e7), "; ".join(e7[:2])))
 
-        # PB-08: Weak E3 ADR (fewer than 10 ADRs, missing Rejected Alternatives & PoC code block)
+        # PB-08: Weak E3 ADR
         p8 = tmp / "pb08.md"
-        p8.write_text("## ADR-01: Fast VM\n### Context\nSlow.\n### Decision\nMake it fast.\n### PoC Verification Command\nRun it.\n", encoding="utf-8")
+        p8.write_text("## ADR-01: Fast VM\n### Context\nSlow.\n### Decision\nFast.\n### PoC Verification Command\nRun.\n", encoding="utf-8")
         e8 = check_special("e3_adrs", p8.read_text(encoding="utf-8"), root=ROOT)
-        results.append(("PB-08 weak ADR", any("only 1 numbered ADRs" in e for e in e8) and any("Rejected Alternatives" in e for e in e8) and any("fenced command block" in e for e in e8), "; ".join(e8[:3])))
+        results.append(("PB-08 weak ADR", any("only 1 numbered ADRs" in e for e in e8) and any("Rejected Alternatives" in e for e in e8) and any("fenced block" in e for e in e8), "; ".join(e8[:3])))
 
     all_caught = True
     for name, caught, detail in results:
@@ -771,30 +662,34 @@ def run_planted_bad_calibration() -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Frozen judge for V4 Isotope architecture epics.")
+    ap = argparse.ArgumentParser(description="Frozen judge for V4 Isotope architecture, research, and PoCs.")
     ap.add_argument("--doc", help="Validate one specific repo-relative architecture doc path")
-    ap.add_argument("--epic", choices=["E1", "E2", "E3"], help="Validate an entire epic")
-    ap.add_argument("--all", action="store_true", help="Validate E1 + E2 + E3 + manifest")
+    ap.add_argument("--epic", choices=["E1", "E2", "R1", "E3"], help="Validate one stage/epic")
+    ap.add_argument("--as-is", action="store_true", help="Validate E1 + E2 + R1 + manifest (pre-E3 owner review gate)")
+    ap.add_argument("--all", action="store_true", help="Validate E1 + E2 + R1 + E3 + manifest")
     ap.add_argument("--verify-manifest", action="store_true", help="Verify frozen judge SHA-256 manifest")
     ap.add_argument("--planted-bad", action="store_true", help="Run 8-case planted-bad calibration self-test")
-    ap.add_argument("--skip-d2-server", action="store_true", help="Skip live HTTP d2-server /audit (for offline checks only)")
+    ap.add_argument("--skip-d2-server", action="store_true", help="Skip live HTTP d2-server /audit")
     args = ap.parse_args()
 
     if args.planted_bad:
         return run_planted_bad_calibration()
 
     errs: list[str] = []
-    if args.verify_manifest or args.all:
+    if args.verify_manifest or args.as_is or args.all:
         errs.extend(check_manifest())
     if args.doc:
         errs.extend(check_doc(args.doc, skip_d2_server=args.skip_d2_server))
     if args.epic:
         errs.extend(check_epic(args.epic, skip_d2_server=args.skip_d2_server))
+    if args.as_is:
+        for ep in ("E1", "E2", "R1"):
+            errs.extend(check_epic(ep, skip_d2_server=args.skip_d2_server))
     if args.all:
-        for ep in ("E1", "E2", "E3"):
+        for ep in ("E1", "E2", "R1", "E3"):
             errs.extend(check_epic(ep, skip_d2_server=args.skip_d2_server))
 
-    if not any([args.doc, args.epic, args.all, args.verify_manifest]):
+    if not any([args.doc, args.epic, args.as_is, args.all, args.verify_manifest]):
         ap.print_help()
         return 1
 

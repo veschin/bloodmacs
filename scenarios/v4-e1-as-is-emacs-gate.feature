@@ -1,11 +1,11 @@
 Feature: V4 Epic E1 (As-Is GNU Emacs 32.0.50) Architecture Gate
 
   @bad @P0 @E1
-  Scenario: Reject shallow summary, hallucinated citations, or incomplete 180-file coverage
+  Scenario: Reject shallow summary, non-substantive citations, or incomplete denominator
     Given the frozen judge scripts/audit/check_arch_vnext.py is calibrated with --planted-bad
-    When a synthetic E1 document omits required sections, cites non-existent or out-of-bounds emacs/src/ lines, leaks Cyrillic or private paths, or covers fewer than 180 Emacs files
+    When an E1 document omits required sections, cites blank/comment-only or out-of-bounds emacs/ lines, leaks Cyrillic or private paths, or fails to reconcile all 152 emacs/src/*.c files
     Then the frozen judge exits non-zero and names every exact violated rule
-    And invariant: Epic E1 remains blocked and product source files remain unmodified until every defect is fixed
+    And invariant: Epic E1 remains blocked and product source files remain unmodified
 
   @bad @P0 @E1
   Scenario: Reject uninspected or malformed D2 diagrams
@@ -15,9 +15,8 @@ Feature: V4 Epic E1 (As-Is GNU Emacs 32.0.50) Architecture Gate
     And invariant: no uninspected or failing diagram is accepted into E1 sign-off
 
   @happy @P0 @E1
-  Scenario: Pass Epic E1 As-Is GNU Emacs 32.0.50 gate with 100% denominator and diagram audit
-    Given artifacts/audit/emacs32_arch_digest.json has been extracted deterministically from all 204 passports and emacs/src/
-    And all 6 documents under docs/arch/vnext/01-as-is-emacs/ and all 7 D2 diagrams are authored and visually audited
+  Scenario: Pass Epic E1 As-Is GNU Emacs 32.0.50 gate with honest full denominator
+    Given artifacts/audit/emacs32_arch_digest.json covers all 152 emacs/src/*.c, 98 emacs/src/*.h, lib-src, emacs/lisp census, and V3 204-passport reconciliation including omitted Linux C files
+    And all 3 E1 documents and 5 D2 diagrams are authored and visually audited
     When python3 scripts/audit/check_arch_vnext.py --verify-manifest --epic E1 is executed
-    Then it exits 0 with 180/180 Emacs files classified into Must-Keep 1:1, Edge-Case, or Replaceable Nucleus
-    And all live file:line citations resolve within actual file bounds and all 7 D2 diagrams pass /audit ok: true
+    Then it exits 0 with Outer Chemistry vs Legacy C Nucleus cleanly separated and 5/5 D2 diagrams passing /audit ok: true

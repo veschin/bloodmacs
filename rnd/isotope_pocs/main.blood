@@ -1,0 +1,679 @@
+namespace isotope_pocs.main
+
+// =========================================================================
+// Standalone Blood 0.0.22 Learning PoCs for Isotope Architecture (Stage R1)
+// =========================================================================
+// Zero production code touched; measures real Blood 0.0.22 behavior on:
+//   PoC-1: Raw-Byte Inline SSO vs Heap RawStr (Vec<u8>) vs UTF-8 str
+//   PoC-2: Generational Nursery + Arena Scratch vs Full-Slab Mark-Sweep
+//   PoC-3: VM Dispatch + Compact Inline Unwind + fLP 64 KiB Edge-Bitmap
+//   PoC-4: Multi-Core PoolTasks CoW Buffer + u8x64 SIMD + std.SoA vs AoS
+
+// -------------------------------------------------------------------------
+// PoC-1: String Representation (Raw Bytes vs UTF-8)
+// -------------------------------------------------------------------------
+
+struct HeapRawStr {
+    bytes: Vec<u8>
+    multibyte: bool
+}
+
+// 24-byte Copy inline-or-heap raw-byte string: handles arbitrary non-UTF8 bytes!
+// flags bit 0 = inline (<=22 bytes), bit 1 = multibyte, bit 2 = has_raw_bytes
+@derive(Copy)
+struct InlineRawStr {
+    data: [u8; 22]
+    len: u8
+    flags: u8
+}
+
+struct InlineRawPool {
+    entries: Vec<InlineRawStr>
+    overflow: Vec<Vec<u8>>
+}
+
+priv fn inline_raw_push(mut pool: InlineRawPool, src: [u8], multibyte: bool) -> u64 {
+    let n = src.len()
+    let id = pool.entries.len()
+    if n <= 22u64 {
+        let arr: [u8; 22] = [0u8; 22]
+        let i: u64 = 0u64
+        while i < n {
+            arr[i] = src[i]
+            i += 1u64
+        }
+        let fl: u8 = if multibyte { 3u8 } else { 1u8 }
+        pool.entries.push(InlineRawStr { data: arr, len: n.to_u8(), flags: fl })
+    } else {
+        let ov_idx = pool.overflow.len()
+        let v: Vec<u8> = Vec.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            v.push(src[i])
+            i += 1u64
+        }
+        pool.overflow.push(move v)
+        let arr: [u8; 22] = [0u8; 22]
+        arr[0] = (ov_idx & 0xFFu64).to_u8()
+        arr[1] = ((ov_idx >> 8) & 0xFFu64).to_u8()
+        arr[2] = ((ov_idx >> 16) & 0xFFu64).to_u8()
+        arr[3] = ((ov_idx >> 24) & 0xFFu64).to_u8()
+        let fl: u8 = if multibyte { 2u8 } else { 0u8 }
+        pool.entries.push(InlineRawStr { data: arr, len: 0u8, flags: fl })
+    }
+    id
+}
+
+@overflow(wrap)
+priv fn inline_raw_hash(pool: InlineRawPool, id: u64) -> u64 {
+    let e = pool.entries[id]
+    if (e.flags & 1u8) != 0u8 {
+        let n = e.len.to_u64()
+        let h: u64 = 1469598103934665603u64
+        let i: u64 = 0u64
+        while i < n {
+            h = (h ^ e.data[i].to_u64()) * 1099511628211u64
+            i += 1u64
+        }
+        return h
+    }
+    let ov_idx = e.data[0].to_u64()
+        | (e.data[1].to_u64() << 8)
+        | (e.data[2].to_u64() << 16)
+        | (e.data[3].to_u64() << 24)
+    let n = pool.overflow[ov_idx].len()
+    let h: u64 = 1469598103934665603u64
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ pool.overflow[ov_idx][i].to_u64()) * 1099511628211u64
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn run_poc1() -> (u64, u64, u64, bool, u64) needs { std.sys.Clock } {
+    let count: u64 = 200000u64
+    // Build sample payloads: 85% short (14B), 15% long (48B), plus raw non-UTF8 bytes
+    let short_ascii: [u8; 14] = [105u8, 115u8, 111u8, 45u8, 115u8, 121u8, 109u8, 45u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8]
+    let short_raw: [u8; 14] = [105u8, 115u8, 111u8, 45u8, 0xFFu8, 0xFEu8, 0x80u8, 45u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8]
+    let long_ascii: Vec<u8> = Vec.with_capacity(48u64)
+    let k: u64 = 0u64
+    while k < 48u64 {
+        long_ascii.push((97u64 + (k % 26u64)).to_u8())
+        k += 1u64
+    }
+
+    // Verify UTF-8 rejection on raw Emacs bytes (0xFF 0xFE 0x80)
+    let raw_rejected_by_utf8 = try {
+        let _ = std.bytes.validate_utf8(short_raw)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+
+    // 1. Current Bloodmacs-style HeapRawStr (Vec<u8> per string)
+    let t0 = std.sys.Clock.now()
+    let heap_strs: Vec<HeapRawStr> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        if (i % 7u64) == 0u64 {
+            let v: Vec<u8> = Vec.with_capacity(48u64)
+            let j: u64 = 0u64
+            while j < 48u64 {
+                v.push(long_ascii[j])
+                j += 1u64
+            }
+            v[0] = (i & 0x7Fu64).to_u8()
+            heap_strs.push(HeapRawStr { bytes: move v, multibyte: true })
+        } else {
+            let v: Vec<u8> = Vec.with_capacity(14u64)
+            let j: u64 = 0u64
+            while j < 14u64 {
+                let b = if (i % 20u64) == 0u64 { short_raw[j] } else { short_ascii[j] }
+                v.push(b)
+                j += 1u64
+            }
+            v[13] = (48u64 + (i % 10u64)).to_u8()
+            heap_strs.push(HeapRawStr { bytes: move v, multibyte: true })
+        }
+        i += 1u64
+    }
+    let h_heap: u64 = 0u64
+    i = 0u64
+    while i < count {
+        let n = heap_strs[i].bytes.len()
+        let h: u64 = 1469598103934665603u64
+        let j: u64 = 0u64
+        while j < n {
+            h = (h ^ heap_strs[i].bytes[j].to_u64()) * 1099511628211u64
+            j += 1u64
+        }
+        h_heap ^= h
+        i += 1u64
+    }
+    let heap_ns = std.sys.Clock.now() - t0
+
+    // 2. InlineRawStr (24B Copy SSO + overflow pool; handles raw bytes 0xFF cleanly)
+    let t1 = std.sys.Clock.now()
+    let pool = InlineRawPool {
+        entries: Vec.with_capacity(count),
+        overflow: Vec.with_capacity(count / 6u64),
+    }
+    let scratch_short: [u8; 14] = [0u8; 14]
+    let scratch_long: Vec<u8> = long_ascii.clone()
+    i = 0u64
+    while i < count {
+        if (i % 7u64) == 0u64 {
+            scratch_long[0] = (i & 0x7Fu64).to_u8()
+            let _ = inline_raw_push(mut pool, scratch_long, true)
+        } else {
+            let j: u64 = 0u64
+            while j < 14u64 {
+                scratch_short[j] = if (i % 20u64) == 0u64 { short_raw[j] } else { short_ascii[j] }
+                j += 1u64
+            }
+            scratch_short[13] = (48u64 + (i % 10u64)).to_u8()
+            let _ = inline_raw_push(mut pool, scratch_short, true)
+        }
+        i += 1u64
+    }
+    let h_inline: u64 = 0u64
+    i = 0u64
+    while i < count {
+        h_inline ^= inline_raw_hash(pool, i)
+        i += 1u64
+    }
+    let inline_ns = std.sys.Clock.now() - t1
+
+    // 3. Built-in Blood UTF-8 str (UTF-8 ONLY subset — cannot store raw bytes!)
+    let t2 = std.sys.Clock.now()
+    let utf8_strs: Vec<str> = Vec.with_capacity(count)
+    i = 0u64
+    while i < count {
+        if (i % 7u64) == 0u64 {
+            utf8_strs.push("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv")
+        } else {
+            utf8_strs.push("iso-sym-000000")
+        }
+        i += 1u64
+    }
+    let h_utf8: u64 = 0u64
+    i = 0u64
+    while i < count {
+        let bs: [u8] = utf8_strs[i]
+        let n = bs.len()
+        let h: u64 = 1469598103934665603u64
+        let j: u64 = 0u64
+        while j < n {
+            h = (h ^ bs[j].to_u64()) * 1099511628211u64
+            j += 1u64
+        }
+        h_utf8 ^= h
+        i += 1u64
+    }
+    let utf8_ns = std.sys.Clock.now() - t2
+
+    assert h_heap == h_inline
+    (heap_ns, inline_ns, utf8_ns, raw_rejected_by_utf8, h_heap ^ h_utf8)
+}
+
+// -------------------------------------------------------------------------
+// PoC-2: Generational Nursery + Arena Scratch vs Full-Slab Mark-Sweep
+// -------------------------------------------------------------------------
+
+@derive(Copy)
+struct ConsCell {
+    car: u64
+    cdr: u64
+    mark: u8
+    gen: u8
+    pad: u16
+    pad2: u32
+}
+
+@overflow(wrap)
+priv fn run_poc2() -> (u64, u64, u64, u64, u64) needs { std.sys.Clock } {
+    let old_count: u64 = 100000u64
+    let young_per_cycle: u64 = 10000u64
+    let cycles: u64 = 150u64
+
+    // 1. Full-slab mark-sweep (scans all old + young every cycle)
+    let slab: Vec<ConsCell> = Vec.with_capacity(old_count + young_per_cycle)
+    let i: u64 = 0u64
+    while i < old_count {
+        let next = if i + 1u64 < old_count { i + 1u64 } else { 0u64 }
+        slab.push(ConsCell { car: i, cdr: next, mark: 0u8, gen: 1u8, pad: 0u16, pad2: 0u32 })
+        i += 1u64
+    }
+    let t0 = std.sys.Clock.now()
+    let c: u64 = 0u64
+    let acc1: u64 = 0u64
+    while c < cycles {
+        // Allocate young objects at tail
+        let j: u64 = 0u64
+        while j < young_per_cycle {
+            slab.push(ConsCell { car: j + c, cdr: 0u64, mark: 0u8, gen: 0u8, pad: 0u16, pad2: 0u32 })
+            j += 1u64
+        }
+        // Full mark: walk all old roots + 5% surviving young
+        i = 0u64
+        while i < old_count {
+            slab[i].mark = 1u8
+            i += 1u64
+        }
+        j = 0u64
+        while j < young_per_cycle {
+            if (j % 20u64) == 0u64 {
+                slab[old_count + j].mark = 1u8
+                acc1 += slab[old_count + j].car
+            }
+            j += 1u64
+        }
+        // Full sweep: scan ENTIRE slab
+        let total = slab.len()
+        i = 0u64
+        while i < total {
+            if slab[i].mark == 1u8 {
+                slab[i].mark = 0u8
+            }
+            i += 1u64
+        }
+        // Truncate dead young tail
+        while slab.len() > old_count {
+            let _ = try { slab.pop()? } catch { std.NotFound { .. } => ConsCell { car: 0u64, cdr: 0u64, mark: 0u8, gen: 0u8, pad: 0u16, pad2: 0u32 } }
+        }
+        c += 1u64
+    }
+    let full_ms_ns = std.sys.Clock.now() - t0
+
+    // 2. Generational bump nursery (old slab untouched; minor GC touches only nursery + 5% survivors)
+    let old_slab: Vec<ConsCell> = Vec.with_capacity(old_count + cycles * 500u64)
+    i = 0u64
+    while i < old_count {
+        old_slab.push(ConsCell { car: i, cdr: 0u64, mark: 0u8, gen: 1u8, pad: 0u16, pad2: 0u32 })
+        i += 1u64
+    }
+    let nursery: Vec<ConsCell> = Vec.with_capacity(young_per_cycle)
+    let t1 = std.sys.Clock.now()
+    c = 0u64
+    let acc2: u64 = 0u64
+    while c < cycles {
+        nursery.clear()
+        let j: u64 = 0u64
+        while j < young_per_cycle {
+            nursery.push(ConsCell { car: j + c, cdr: 0u64, mark: 0u8, gen: 0u8, pad: 0u16, pad2: 0u32 })
+            j += 1u64
+        }
+        // Minor GC: copy only 5% survivors, O(1) nursery reset!
+        j = 0u64
+        while j < young_per_cycle {
+            if (j % 20u64) == 0u64 {
+                acc2 += nursery[j].car
+                if old_slab.len() < old_count + 5000u64 {
+                    old_slab.push(nursery[j])
+                }
+            }
+            j += 1u64
+        }
+        c += 1u64
+    }
+    let nursery_ns = std.sys.Clock.now() - t1
+
+    // 3. Scratch buffer allocation: Vec.with_capacity vs provide { std.mem.Arena }
+    let iters: u64 = 50000u64
+    let t2 = std.sys.Clock.now()
+    let acc_vec: u64 = 0u64
+    i = 0u64
+    while i < iters {
+        let tmp: Vec<u64> = Vec.with_capacity(64u64)
+        let k: u64 = 0u64
+        while k < 64u64 {
+            tmp.push(i + k)
+            k += 1u64
+        }
+        acc_vec += tmp[63]
+        i += 1u64
+    }
+    let scratch_vec_ns = std.sys.Clock.now() - t2
+
+    let t3 = std.sys.Clock.now()
+    let acc_arena: u64 = 0u64
+    i = 0u64
+    while i < iters {
+        provide { std.mem.Arena } {
+            let tmp = std.slice.new<u64>(64u64, 0u64)
+            let k: u64 = 0u64
+            while k < 64u64 {
+                tmp[k] = i + k
+                k += 1u64
+            }
+            acc_arena += tmp[63]
+        }
+        i += 1u64
+    }
+    let scratch_arena_ns = std.sys.Clock.now() - t3
+
+    assert acc1 == acc2
+    assert acc_vec == acc_arena
+    (full_ms_ns, nursery_ns, scratch_vec_ns, scratch_arena_ns, acc1 ^ acc_arena)
+}
+
+// -------------------------------------------------------------------------
+// PoC-3: VM Dispatch + Compact Inline Unwind + Native fLP 64 KiB Edge-Bitmap
+// -------------------------------------------------------------------------
+
+@derive(Copy)
+struct UnwindFrame {
+    kind: u32
+    tag: u32
+    sym_id: u64
+    saved_val: u64
+    handler_pc: u64
+}
+
+struct HeapUnwindFrame {
+    kind: u32
+    cleanup_ops: Vec<u8>
+    saved_val: u64
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn cold_subr_dispatch(subr_id: u32, a: u64, b: u64) -> u64 {
+    match subr_id {
+        0u32 => a + b + 1u64,
+        1u32 => (a ^ b) + 3u64,
+        2u32 => (a * 3u64) ^ b,
+        _ => a + b,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fast_subr_inline(subr_id: u32, a: u64, b: u64) -> u64 {
+    if subr_id == 0u32 { return a + b + 1u64 }
+    if subr_id == 1u32 { return (a ^ b) + 3u64 }
+    if subr_id == 2u32 { return (a * 3u64) ^ b }
+    a + b
+}
+
+@overflow(wrap)
+priv fn run_poc3() -> (u64, u64, u64, u64) needs { std.sys.Clock } {
+    // 5M bytecode loop iterations, 500k unwind-protect frames
+    let steps: u64 = 5000000u64
+
+    // 1. Baseline: cold indirect dispatch + heap-allocated unwind frames every 10 steps
+    let t0 = std.sys.Clock.now()
+    let heap_unwinds: Vec<HeapUnwindFrame> = Vec.with_capacity(64u64)
+    let acc_base: u64 = 1u64
+    let pc: u64 = 0u64
+    while pc < steps {
+        let op = (pc & 3u64).to_u32()
+        acc_base = cold_subr_dispatch(op, acc_base, pc)
+        if (pc % 10u64) == 0u64 {
+            let ops: Vec<u8> = Vec.with_capacity(4u64)
+            ops.push(1u8)
+            ops.push(2u8)
+            heap_unwinds.push(HeapUnwindFrame { kind: 1u32, cleanup_ops: move ops, saved_val: acc_base })
+            let _ = try { let _ = heap_unwinds.pop()? } catch { std.NotFound { .. } => () }
+        }
+        pc += 1u64
+    }
+    let base_ns = std.sys.Clock.now() - t0
+
+    // 2. Compact 32B @derive(Copy) inline unwind stack + direct inline subr fast-path
+    let t1 = std.sys.Clock.now()
+    let unwinds: Vec<UnwindFrame> = Vec.with_capacity(64u64)
+    let acc_fast: u64 = 1u64
+    pc = 0u64
+    while pc < steps {
+        let op = (pc & 3u64).to_u32()
+        acc_fast = fast_subr_inline(op, acc_fast, pc)
+        if (pc % 10u64) == 0u64 {
+            unwinds.push(UnwindFrame { kind: 1u32, tag: 0u32, sym_id: 42u64, saved_val: acc_fast, handler_pc: pc })
+            let _ = try { let _ = unwinds.pop()? } catch { std.NotFound { .. } => () }
+        }
+        pc += 1u64
+    }
+    let fast_ns = std.sys.Clock.now() - t1
+
+    // 3. Same fast VM loop WITH always-on fLP H12 native 64 KiB edge-bitmap
+    let bitmap: Vec<u8> = Vec.with_capacity(65536u64)
+    let bi: u64 = 0u64
+    while bi < 65536u64 {
+        bitmap.push(0u8)
+        bi += 1u64
+    }
+    let t2 = std.sys.Clock.now()
+    let unwinds2: Vec<UnwindFrame> = Vec.with_capacity(64u64)
+    let acc_bmp: u64 = 1u64
+    let prev_loc: u64 = 0u64
+    pc = 0u64
+    while pc < steps {
+        let op = (pc & 3u64).to_u32()
+        acc_bmp = fast_subr_inline(op, acc_bmp, pc)
+        // Edge-bitmap update on taken control edge (fLP H12 model)
+        let cur_loc = (pc * 2654435761u64) & 0xFFFFu64
+        let edge_idx = (prev_loc ^ cur_loc) & 0xFFFFu64
+        bitmap[edge_idx] = bitmap[edge_idx] + 1u8
+        prev_loc = cur_loc >> 1u64
+        if (pc % 10u64) == 0u64 {
+            unwinds2.push(UnwindFrame { kind: 1u32, tag: 0u32, sym_id: 42u64, saved_val: acc_bmp, handler_pc: pc })
+            let _ = try { let _ = unwinds2.pop()? } catch { std.NotFound { .. } => () }
+        }
+        pc += 1u64
+    }
+    let bitmap_ns = std.sys.Clock.now() - t2
+
+    assert acc_base == acc_fast
+    assert acc_fast == acc_bmp
+    (base_ns, fast_ns, bitmap_ns, acc_bmp ^ bitmap[0].to_u64())
+}
+
+// -------------------------------------------------------------------------
+// PoC-4: Multi-Core PoolTasks CoW Buffer + u8x64 SIMD + @derive(std.SoA) vs AoS
+// -------------------------------------------------------------------------
+
+@derive(Copy, std.SoA)
+struct OverlayRec64 {
+    start: u64
+    end: u64
+    priority: i64
+    flags: u64
+    face_id: u64
+    before_id: u64
+    after_id: u64
+    evaporate: u64
+}
+
+@overflow(wrap)
+priv fn count_nl_scalar(data: [u8], lo: u64, hi: u64) -> u64 {
+    let pos: u64 = lo
+    let cnt: u64 = 0u64
+    while pos < hi {
+        if data[pos] == 10u8 { cnt += 1u64 }
+        pos += 1u64
+    }
+    cnt
+}
+
+@overflow(wrap)
+priv fn count_nl_avx512(data: [u8], lo: u64, hi: u64) -> u64 {
+    let nl_v = std.simd.u8x64.splat(10u8)
+    let pos: u64 = lo
+    let cnt: u64 = 0u64
+    while hi - pos >= 64u64 {
+        let v = std.simd.u8x64.load_slice(data, pos)
+        let m: u64 = std.simd.boolx64.bitmask(v == nl_v)
+        cnt += std.u64.popcount(m)
+        pos += 64u64
+    }
+    while pos < hi {
+        if data[pos] == 10u8 { cnt += 1u64 }
+        pos += 1u64
+    }
+    cnt
+}
+
+priv fn scan_shared_chunk(s: Shared<Vec<u8>>, lo: u64, hi: u64) -> u64 {
+    Shared.with(s) { b => count_nl_avx512(b, lo, hi) }
+}
+
+@overflow(wrap)
+priv fn run_poc4() -> (u64, u64, u64, u64, u64, u64, u64, u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    // 32 MiB text buffer
+    let buf_size: u64 = 33554432u64
+    let buf: Vec<u8> = Vec.with_capacity(buf_size)
+    let i: u64 = 0u64
+    while i < buf_size {
+        let b: u8 = if (i % 64u64) == 63u64 { 10u8 } else { (65u64 + (i % 26u64)).to_u8() }
+        buf.push(b)
+        i += 1u64
+    }
+
+    // 1. Scalar 1-core scan
+    let t0 = std.sys.Clock.now()
+    let c_scalar = count_nl_scalar(buf, 0u64, buf_size)
+    let scalar_ns = std.sys.Clock.now() - t0
+
+    // 2. u8x64 AVX-512 1-core scan
+    let t1 = std.sys.Clock.now()
+    let c_simd1 = count_nl_avx512(buf, 0u64, buf_size)
+    let simd1_ns = std.sys.Clock.now() - t1
+
+    // 3. u8x64 AVX-512 8-core PoolTasks CoW chunk scan (Shared read-only buffer)
+    let shared_buf = Shared.new(move buf)
+    let t2 = std.sys.Clock.now()
+    let workers: u64 = 8u64
+    let chunk: u64 = buf_size / workers
+    let partials = std.tasks.for_n_bounded(workers, workers) { wid =>
+        let lo = wid * chunk
+        let hi = if wid + 1u64 == workers { buf_size } else { lo + chunk }
+        let s = shared_buf.share()
+        let res = scan_shared_chunk(s, lo, hi)
+        s.release()
+        res
+    }
+    let c_simd8: u64 = 0u64
+    let wi: u64 = 0u64
+    while wi < partials.len() {
+        c_simd8 += partials[wi]
+        wi += 1u64
+    }
+    let simd8_ns = std.sys.Clock.now() - t2
+    shared_buf.release()
+
+    assert c_scalar == c_simd1
+    assert c_simd1 == c_simd8
+
+    // 4. @derive(std.SoA) vs AoS on 200,000 x 64B OverlayRec64
+    let n_recs: u64 = 200000u64
+    let aos: Vec<OverlayRec64> = Vec.with_capacity(n_recs)
+    let soa = OverlayRec64.SoA.with_capacity(n_recs)
+    i = 0u64
+    while i < n_recs {
+        let r = OverlayRec64 {
+            start: i * 10u64,
+            end: i * 10u64 + 50u64,
+            priority: (i % 16u64).to_i64(),
+            flags: i & 7u64,
+            face_id: i % 128u64,
+            before_id: 0u64,
+            after_id: 0u64,
+            evaporate: 1u64,
+        }
+        aos.push(r)
+        soa.push(r)
+        i += 1u64
+    }
+
+    // Hot 2-field linear scan (start/end overlap query) x 20 passes
+    let passes: u64 = 20u64
+    let query_pt: u64 = 1000025u64
+    let t3 = std.sys.Clock.now()
+    let hits_aos: u64 = 0u64
+    let p: u64 = 0u64
+    while p < passes {
+        i = 0u64
+        while i < n_recs {
+            if aos[i].start <= query_pt && query_pt < aos[i].end {
+                hits_aos += 1u64
+            }
+            i += 1u64
+        }
+        p += 1u64
+    }
+    let aos_scan_ns = std.sys.Clock.now() - t3
+
+    let t4 = std.sys.Clock.now()
+    let hits_soa: u64 = 0u64
+    let v_soa = soa.view_of()
+    p = 0u64
+    while p < passes {
+        i = 0u64
+        while i < n_recs {
+            if v_soa.start[i] <= query_pt && query_pt < v_soa.end[i] {
+                hits_soa += 1u64
+            }
+            i += 1u64
+        }
+        p += 1u64
+    }
+    let soa_scan_ns = std.sys.Clock.now() - t4
+
+    // Random multi-field lookup (honest negative control: where SoA does NOT win!)
+    let lookups: u64 = 200000u64
+    let t5 = std.sys.Clock.now()
+    let rnd_aos: u64 = 0u64
+    let idx: u64 = 1u64
+    i = 0u64
+    while i < lookups {
+        idx = (idx * 6364136223846793005u64 + 1442695040888963407u64) % n_recs
+        rnd_aos += aos[idx].start + aos[idx].end + aos[idx].flags + aos[idx].face_id + aos[idx].evaporate
+        i += 1u64
+    }
+    let aos_rand_ns = std.sys.Clock.now() - t5
+
+    let t6 = std.sys.Clock.now()
+    let rnd_soa: u64 = 0u64
+    idx = 1u64
+    i = 0u64
+    while i < lookups {
+        idx = (idx * 6364136223846793005u64 + 1442695040888963407u64) % n_recs
+        rnd_soa += v_soa.start[idx] + v_soa.end[idx] + v_soa.flags[idx] + v_soa.face_id[idx] + v_soa.evaporate[idx]
+        i += 1u64
+    }
+    let soa_rand_ns = std.sys.Clock.now() - t6
+
+    assert hits_aos == hits_soa
+    assert rnd_aos == rnd_soa
+    (scalar_ns, simd1_ns, simd8_ns, aos_scan_ns, soa_scan_ns, aos_rand_ns, soa_rand_ns, c_simd8 ^ hits_soa ^ rnd_soa)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let p1 = run_poc1()
+        let p2 = run_poc2()
+        let p3 = run_poc3()
+        let p4 = run_poc4()
+
+        std.sys.Stdio.write_out(
+            "{\n"
+        )?
+        std.sys.Stdio.write_out(
+            "  \"poc1\": {\"heap_rawstr_ns\": ${p1.0}, \"inline_rawstr_ns\": ${p1.1}, \"utf8_str_ns\": ${p1.2}, \"raw_rejected_by_utf8\": ${p1.3}, \"checksum\": ${p1.4}},\n"
+        )?
+        std.sys.Stdio.write_out(
+            "  \"poc2\": {\"full_mark_sweep_ns\": ${p2.0}, \"bump_nursery_ns\": ${p2.1}, \"scratch_vec_ns\": ${p2.2}, \"scratch_arena_ns\": ${p2.3}, \"checksum\": ${p2.4}},\n"
+        )?
+        std.sys.Stdio.write_out(
+            "  \"poc3\": {\"baseline_ns\": ${p3.0}, \"compact_inline_ns\": ${p3.1}, \"with_flp_64k_bitmap_ns\": ${p3.2}, \"checksum\": ${p3.3}},\n"
+        )?
+        std.sys.Stdio.write_out(
+            "  \"poc4\": {\"scalar_32m_ns\": ${p4.0}, \"simd_1core_32m_ns\": ${p4.1}, \"simd_8core_32m_ns\": ${p4.2}, \"aos_linear_scan_ns\": ${p4.3}, \"soa_linear_scan_ns\": ${p4.4}, \"aos_random_multi_ns\": ${p4.5}, \"soa_random_multi_ns\": ${p4.6}, \"checksum\": ${p4.7}}\n"
+        )?
+        std.sys.Stdio.write_out("}\n")?
+    }
+    0u8
+}
