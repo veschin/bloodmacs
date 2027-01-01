@@ -33,6 +33,8 @@ pub struct Vm {
     alloc_budget: u64
     live_total: u64
     alloc_total: u64
+    pub gc_alloc_bytes: u64
+    pub gc_next_bytes: u64
     pub gc_next_cons: u64
     pub gc_next_floats: u64
     pub gc_next_strings: u64
@@ -86,6 +88,8 @@ pub struct Vm {
     pub eq8_epoch: u64
     pub char_tables: Vec<runtime.tables.CharTableData>
     free_char_tables: Vec<u32>
+    pub json_tapes: Vec<runtime.tables.JsonTape>
+    free_json_tapes: Vec<u32>
 
     // Explicit GC roots (zero conservative C-stack scanning!)
     roots_globals: Vec<u64>
@@ -112,6 +116,7 @@ pub struct Vm {
     mark_floats: runtime.pool.MarkBits
     mark_strings: runtime.pool.MarkBits
     mark_veclikes: runtime.pool.MarkBits
+    mark_json_tapes: runtime.pool.MarkBits
     worklist: Vec<u64>
 
     // Zero-cost batch stdio buffers (inactive/empty unless enabled by CLI)
@@ -189,8 +194,10 @@ pub fn Vm.new(capacity: u64) -> Vm {
         alloc_budget: 0,
         live_total: 0,
         alloc_total: 0,
+        gc_alloc_bytes: 0,
+        gc_next_bytes: GC_BYTES_FLOOR,
         gc_next_cons: GC_CONS_FLOOR,
-        gc_next_floats: GC_SLAB_FLOOR,
+        gc_next_floats: GC_FLOAT_FLOOR,
         gc_next_strings: GC_SLAB_FLOOR,
         gc_next_veclikes: GC_SLAB_FLOOR,
         gc_next_cap_alloc: 0,
@@ -237,6 +244,8 @@ pub fn Vm.new(capacity: u64) -> Vm {
         eq8_epoch: 0,
         char_tables: Vec.with_capacity(16),
         free_char_tables: Vec.new(),
+        json_tapes: Vec.new(),
+        free_json_tapes: Vec.new(),
         roots_globals: Vec.with_capacity(64),
         roots_stack: Vec.with_capacity(256),
         specpdl: Vec.with_capacity(256),
@@ -255,6 +264,7 @@ pub fn Vm.new(capacity: u64) -> Vm {
         mark_floats: runtime.pool.MarkBits.new(),
         mark_strings: runtime.pool.MarkBits.new(),
         mark_veclikes: runtime.pool.MarkBits.new(),
+        mark_json_tapes: runtime.pool.MarkBits.new(),
         worklist: Vec.with_capacity(1024),
         capture_stdio: false,
         stdout_buf: Vec.new(),
@@ -401,17 +411,21 @@ priv fn recompute_cons_bump(mut vm: Vm) {
 
 pub fn Vm.capacity(vm: Vm) -> u64 { vm.capacity }
 
-const GC_CONS_FLOOR: u64 = 3550000
-const GC_CONS_MIN_STEP: u64 = 600000
-const GC_CONS_MAX_STEP: u64 = 1800000
-const GC_SLAB_FLOOR: u64 = 524288
-const GC_SLAB_MIN_STEP: u64 = 262144
-const GC_SLAB_MAX_STEP: u64 = 524288
+const GC_CONS_FLOOR: u64 = 983040
+const GC_CONS_MIN_STEP: u64 = 524288
+const GC_CONS_MAX_STEP: u64 = 1048576
+const GC_FLOAT_FLOOR: u64 = 1048576
+const GC_FLOAT_MIN_STEP: u64 = 524288
+const GC_FLOAT_MAX_STEP: u64 = 1048576
+const GC_SLAB_FLOOR: u64 = 196608
+const GC_SLAB_MIN_STEP: u64 = 98304
+const GC_SLAB_MAX_STEP: u64 = 262144
+const GC_BYTES_FLOOR: u64 = 50331648
 
 /// Recomputes adaptive post-GC slab high-water marks with bounded geometric hysteresis
-/// (`+25%`, capped at `1.5M` cons / `262k` other slabs) so a large live heap never triggers
-/// stop-the-world GC on every call while reclaiming dead temporary garbage before slabs cross
-/// huge power-of-2 doubling thresholds.
+/// (`+25%`, sized by element width: 8B floats vs 16B cons vs 40B strings/veclikes) so
+/// tight float/startup loops never thrash stop-the-world GC while reclaiming dead garbage
+/// before slabs cross huge power-of-2 doubling thresholds.
 @inline(never)
 @overflow(wrap)
 pub fn Vm.recompute_gc_thresholds(mut vm: Vm) {
@@ -426,9 +440,9 @@ pub fn Vm.recompute_gc_thresholds(mut vm: Vm) {
     vm.gc_next_cons = if nc > GC_CONS_FLOOR { nc } else { GC_CONS_FLOOR }
 
     let f_raw = lf >> 2
-    let f_step = if f_raw < GC_SLAB_MIN_STEP { GC_SLAB_MIN_STEP } else if f_raw > GC_SLAB_MAX_STEP { GC_SLAB_MAX_STEP } else { f_raw }
+    let f_step = if f_raw < GC_FLOAT_MIN_STEP { GC_FLOAT_MIN_STEP } else if f_raw > GC_FLOAT_MAX_STEP { GC_FLOAT_MAX_STEP } else { f_raw }
     let nf = lf + f_step
-    vm.gc_next_floats = if nf > GC_SLAB_FLOOR { nf } else { GC_SLAB_FLOOR }
+    vm.gc_next_floats = if nf > GC_FLOAT_FLOOR { nf } else { GC_FLOAT_FLOOR }
 
     let s_raw = ls >> 2
     let s_step = if s_raw < GC_SLAB_MIN_STEP { GC_SLAB_MIN_STEP } else if s_raw > GC_SLAB_MAX_STEP { GC_SLAB_MAX_STEP } else { s_raw }
@@ -439,6 +453,9 @@ pub fn Vm.recompute_gc_thresholds(mut vm: Vm) {
     let v_step = if v_raw < GC_SLAB_MIN_STEP { GC_SLAB_MIN_STEP } else if v_raw > GC_SLAB_MAX_STEP { GC_SLAB_MAX_STEP } else { v_raw }
     let nv = lv + v_step
     vm.gc_next_veclikes = if nv > GC_SLAB_FLOOR { nv } else { GC_SLAB_FLOOR }
+
+    vm.gc_alloc_bytes = 0
+    vm.gc_next_bytes = GC_BYTES_FLOOR
 
     let cap_rem = if vm.capacity > vm.live_total { vm.capacity - vm.live_total } else { 0 }
     let cap_step = cap_rem >> 2
@@ -459,10 +476,11 @@ pub fn Vm.recompute_gc_thresholds(mut vm: Vm) {
 @inline(always)
 @overflow(wrap)
 pub fn Vm.should_auto_gc(vm: Vm) -> bool {
-    let cons_free_empty = vm.cons_free_count <= (vm.cons_free_rem_start - vm.cons_free_rem) && vm.cons_jit_bump_rem == 0
+    let cons_free_empty = vm.cons_free_count <= (vm.cons_free_rem_start - vm.cons_free_rem)
     let cons_used = if vm.cons_jit_bump_rem > 0 { vm.cons_jit_bump_idx } else { vm.cons.len() }
     let near_margin = if vm.capacity > 16384 { 4096 } else { vm.capacity >> 2 }
     (cons_used >= vm.gc_next_cons && cons_free_empty)
+        || (vm.gc_alloc_bytes >= vm.gc_next_bytes)
         || (vm.floats.len() >= vm.gc_next_floats && vm.free_floats.is_empty())
         || (vm.strings.len() >= vm.gc_next_strings && vm.free_strings.is_empty())
         || (vm.veclikes.len() >= vm.gc_next_veclikes && vm.free_veclikes.is_empty())
@@ -861,9 +879,7 @@ pub fn Vm.jit_seed_bump_chunk(mut vm: Vm, want: u64) {
     let chunk = if vm.cons_bump_rem < want { vm.cons_bump_rem } else { want }
     let end = start + chunk
     let cons_v = std.mem.take(mut vm.cons)
-    if start >= 262144 && cons_v.cap() < 3400000 {
-        cons_v.reserve(3400000 - start)
-    } else if end > cons_v.cap() {
+    if end > cons_v.cap() {
         cons_v.reserve(chunk)
     }
     let z = runtime.pool.Cons { car: 0, cdr: 0 }
@@ -922,9 +938,7 @@ pub fn Vm.jit_seed_free_chunk(mut vm: Vm, want: u64) {
     let chunk = if vm.cons_bump_rem < want { vm.cons_bump_rem } else { want }
     let end = start + chunk
     let cons_v = std.mem.take(mut vm.cons)
-    if start >= 262144 && cons_v.cap() < 3400000 {
-        cons_v.reserve(3400000 - start)
-    } else if end > cons_v.cap() {
+    if end > cons_v.cap() {
         cons_v.reserve(chunk)
     }
     let z = runtime.pool.Cons { car: 0, cdr: 0 }
@@ -1341,9 +1355,11 @@ pub fn Vm.alloc_vec_bytes(mut vm: Vm, move buf: Vec<u8>, multibyte: bool) -> Res
         return .Err(.OutOfMemory { capacity: vm.capacity })
     }
     let idx = vm.strings.len().to_u32()
+    let blen = buf.len()
     vm.strings.push(runtime.pool.RawStr { bytes: buf, arena_off: runtime.pool.ARENA_NONE, arena_len: 0u32, multibyte: multibyte, alive: true, has_props: false })
     vm.live_total += 1
     vm.alloc_total += 1
+    vm.gc_alloc_bytes += blen + 40u64
     vm.stats.live_strings += 1
     if !fast_bump && !fast_free { recompute_cons_bump(mut vm) }
     .Ok(runtime.value.mk_str(idx))
@@ -1374,10 +1390,6 @@ pub fn Vm.alloc_str_substr_fast(mut vm: Vm, src_idx: u64, bf: u64, bt: u64, mult
     // Zero-copy O(1) substring slice when `src_idx` is already backed by immutable COW `dump_str_arena`!
     let src_aoff = vm.strings[src_idx].arena_off
     if !reused && total > 0 && src_aoff != runtime.pool.ARENA_NONE {
-        let sl = vm.strings.len()
-        if sl >= 65536u64 && vm.strings.cap() < 420000u64 {
-            vm.strings.reserve(420000u64 - sl)
-        }
         vm.strings.push(runtime.pool.RawStr {
             bytes: Vec.new(),
             arena_off: src_aoff + bf.to_u32(),
@@ -1424,6 +1436,7 @@ pub fn Vm.alloc_str_substr_fast(mut vm: Vm, src_idx: u64, bf: u64, bt: u64, mult
     }
     vm.live_total += 1
     vm.alloc_total += 1
+    vm.gc_alloc_bytes += total + 40u64
     vm.stats.live_strings += 1
     runtime.value.mk_str(idx)
 }
@@ -1499,6 +1512,7 @@ pub fn Vm.alloc_str_concat_fast(mut vm: Vm, parts: [u64], total_bytes: u64, mult
     }
     vm.live_total += 1
     vm.alloc_total += 1
+    vm.gc_alloc_bytes += total_bytes + 40u64
     vm.stats.live_strings += 1
     runtime.value.mk_str(idx)
 }
@@ -1560,6 +1574,7 @@ pub fn Vm.alloc_str_concat_args(mut vm: Vm, arg_base: u64, arg_len: u64, total: 
     }
     vm.live_total += 1
     vm.alloc_total += 1
+    vm.gc_alloc_bytes += total + 40u64
     vm.stats.live_strings += 1
     if !fast_bump && !fast_free { recompute_cons_bump(mut vm) }
     .Ok(runtime.value.mk_str(idx))
@@ -1619,6 +1634,7 @@ pub fn Vm.alloc_str_substr(mut vm: Vm, src_idx: u64, bf: u64, bt: u64, multibyte
     }
     vm.live_total += 1
     vm.alloc_total += 1
+    vm.gc_alloc_bytes += total + 40u64
     vm.stats.live_strings += 1
     if !fast_bump && !fast_free { recompute_cons_bump(mut vm) }
     .Ok(runtime.value.mk_str(idx))
@@ -1695,6 +1711,7 @@ pub fn Vm.alloc_str_concat(mut vm: Vm, parts: [u64], total_bytes: u64, multibyte
     }
     vm.live_total += 1
     vm.alloc_total += 1
+    vm.gc_alloc_bytes += total_bytes + 40u64
     vm.stats.live_strings += 1
     if !fast_bump && !fast_free { recompute_cons_bump(mut vm) }
     .Ok(runtime.value.mk_str(idx))
@@ -1742,20 +1759,12 @@ pub fn Vm.alloc_bytes(mut vm: Vm, raw: [u8], multibyte: bool) -> Result<u64, run
     } else if total == 0 {
         vm.strings.push(runtime.pool.RawStr { bytes: Vec.new(), arena_off: runtime.pool.ARENA_NONE, arena_len: 0u32, multibyte: multibyte, alive: true, has_props: false })
     } else if total <= 4096u64 && vm.dump_str_arena.len() + total <= 16777216u64 {
-        let sl = vm.strings.len()
-        if sl >= 65536u64 && vm.strings.cap() < 420000u64 {
-            vm.strings.reserve(420000u64 - sl)
-        }
         let off = vm.dump_str_arena.len()
         let need = off + total
         if need > vm.dump_str_arena.cap() {
-            if off >= 131072u64 && vm.dump_str_arena.cap() < 8388608u64 {
-                vm.dump_str_arena.reserve(8388608u64 - off)
-            } else {
-                let add = if off > total { off } else { total }
-                let add2 = if add < 65536u64 { 65536u64 } else { add }
-                vm.dump_str_arena.reserve(add2)
-            }
+            let add = if off > total { off } else { total }
+            let add2 = if add < 65536u64 { 65536u64 } else { add }
+            vm.dump_str_arena.reserve(add2)
         }
         std.Vec.resize_u8(mut vm.dump_str_arena, need, 0u8)
         std.Vec.copy_from_slice(mut vm.dump_str_arena, off, raw, 0, total)
@@ -1765,6 +1774,7 @@ pub fn Vm.alloc_bytes(mut vm: Vm, raw: [u8], multibyte: bool) -> Result<u64, run
     }
     vm.live_total += 1
     vm.alloc_total += 1
+    vm.gc_alloc_bytes += total + 40u64
     vm.stats.live_strings += 1
     if !fast_bump && !fast_free { recompute_cons_bump(mut vm) }
     .Ok(runtime.value.mk_str(idx))
@@ -1800,6 +1810,7 @@ priv fn Vm.alloc_arena_str_raw(mut vm: Vm, arena_off: u32, arena_len: u32, multi
     }
     vm.live_total += 1
     vm.alloc_total += 1
+    vm.gc_alloc_bytes += arena_len.to_u64() + 40u64
     vm.stats.live_strings += 1
     if !fast_bump && !fast_free { recompute_cons_bump(mut vm) }
     .Ok(runtime.value.mk_str(idx))
@@ -1827,20 +1838,12 @@ pub fn Vm.alloc_str_concat_slice(mut vm: Vm, vals: [u64], total: u64, multibyte:
         return .Ok(runtime.value.mk_str(idx))
     }
     if !reused && total <= 4096u64 && vm.dump_str_arena.len() + total <= 16777216u64 {
-        let sl = vm.strings.len()
-        if sl >= 65536u64 && vm.strings.cap() < 420000u64 {
-            vm.strings.reserve(420000u64 - sl)
-        }
         let off = vm.dump_str_arena.len()
         let need = off + total
         if need > vm.dump_str_arena.cap() {
-            if off >= 131072u64 && vm.dump_str_arena.cap() < 8388608u64 {
-                vm.dump_str_arena.reserve(8388608u64 - off)
-            } else {
-                let add = if off > total { off } else { total }
-                let add2 = if add < 65536u64 { 65536u64 } else { add }
-                vm.dump_str_arena.reserve(add2)
-            }
+            let add = if off > total { off } else { total }
+            let add2 = if add < 65536u64 { 65536u64 } else { add }
+            vm.dump_str_arena.reserve(add2)
         }
         std.Vec.resize_u8(mut vm.dump_str_arena, need, 0u8)
         let pos = off
@@ -1905,6 +1908,7 @@ pub fn Vm.alloc_str_concat_slice(mut vm: Vm, vals: [u64], total: u64, multibyte:
     }
     vm.live_total += 1
     vm.alloc_total += 1
+    vm.gc_alloc_bytes += total + 40u64
     vm.stats.live_strings += 1
     recompute_cons_bump(mut vm)
     .Ok(runtime.value.mk_str(idx))
@@ -2007,6 +2011,15 @@ priv fn alloc_veclike_data(mut vm: Vm, move data: runtime.pool.VecLikeData) -> R
         .SymWithPos { sym, pos } => .Some((sym, pos)),
         _ => .None,
     }
+    let payload_bytes: u64 = match data {
+        .Bignum(b) => b.limbs.len() * 4u64 + 40u64,
+        .Vector(v) => v.len() * 8u64 + 40u64,
+        .Record(v) => v.len() * 8u64 + 40u64,
+        .Closure(v) => v.len() * 8u64 + 40u64,
+        .WeakTable { entries, .. } => entries.len() * 16u64 + 40u64,
+        _ => 40u64,
+    }
+    vm.gc_alloc_bytes += payload_bytes
     if !vm.free_veclikes.is_empty() {
         let idx = vm.free_veclikes.pop() ?? 0
         let iu = idx.to_u64()
@@ -2028,9 +2041,6 @@ priv fn alloc_veclike_data(mut vm: Vm, move data: runtime.pool.VecLikeData) -> R
     }
     let idx = vm.veclikes.len().to_u32()
     let iu = idx.to_u64()
-    if iu >= 131072 && vm.veclikes.cap() < 420000 {
-        vm.veclikes.reserve(420000 - iu)
-    }
     vm.veclikes.push(data)
     if sp_pair is .Some(p) {
         sympos_table_set(mut vm, iu, p.0, p.1)
@@ -2042,6 +2052,30 @@ priv fn alloc_veclike_data(mut vm: Vm, move data: runtime.pool.VecLikeData) -> R
     vm.stats.live_veclikes += 1
     recompute_cons_bump(mut vm)
     .Ok(runtime.value.mk_veclike(idx))
+}
+
+pub fn Vm.alloc_hash_table_slab_id_only(mut vm: Vm, move ht: runtime.tables.HashTableData) -> u32 {
+    if !vm.free_hash_tables.is_empty() {
+        let hid = vm.free_hash_tables.pop() ?? 0u32
+        vm.hash_tables[hid.to_u64()] = move ht
+        vm.mark_ht_dirty(hid)
+        return hid
+    }
+    let hid = vm.hash_tables.len().to_u32()
+    vm.hash_tables.push(move ht)
+    vm.mark_ht_dirty(hid)
+    hid
+}
+
+pub fn Vm.alloc_json_tape(mut vm: Vm, move tape: runtime.tables.JsonTape) -> u32 {
+    if !vm.free_json_tapes.is_empty() {
+        let tid = vm.free_json_tapes.pop() ?? 0u32
+        vm.json_tapes[tid.to_u64()] = move tape
+        return tid
+    }
+    let tid = vm.json_tapes.len().to_u32()
+    vm.json_tapes.push(move tape)
+    tid
 }
 
 pub fn Vm.alloc_veclike(mut vm: Vm, move data: runtime.pool.VecLikeData) -> Result<u64, runtime.pool.HeapError> {
@@ -2178,10 +2212,6 @@ pub fn Vm.alloc_hash_table_slab(mut vm: Vm, move ht: runtime.tables.HashTableDat
         id
     } else {
         let id = vm.hash_tables.len().to_u32()
-        let hl = id.to_u64()
-        if hl >= 16384 && vm.hash_tables.cap() < 65536 {
-            vm.hash_tables.reserve(65536 - hl)
-        }
         vm.hash_tables.push(ht)
         id
     }
@@ -2416,6 +2446,45 @@ pub fn Vm.add(mut vm: Vm, a: u64, b: u64) -> Result<u64, runtime.pool.HeapError>
         let fb = as_f64(vm, b)?
         return vm.alloc_float(fa + fb)
     }
+    if runtime.value.is_veclike(a) && runtime.value.is_fix(b) {
+        let ia = runtime.value.as_idx(a)
+        if ia < vm.veclikes.len() {
+            let res_opt: Option<runtime.value.BigInt> = match vm.veclikes[ia] {
+                .Bignum(ba) => .Some(runtime.value.big_add_i64_view(ba.neg, ba.limbs.view_of(), runtime.value.as_fix(b))),
+                _ => .None,
+            }
+            if res_opt is .Some(res) { return vm.alloc_big(move res) }
+        }
+    } else if runtime.value.is_fix(a) && runtime.value.is_veclike(b) {
+        let ib = runtime.value.as_idx(b)
+        if ib < vm.veclikes.len() {
+            let res_opt: Option<runtime.value.BigInt> = match vm.veclikes[ib] {
+                .Bignum(bb) => .Some(runtime.value.big_add_i64_view(bb.neg, bb.limbs.view_of(), runtime.value.as_fix(a))),
+                _ => .None,
+            }
+            if res_opt is .Some(res) { return vm.alloc_big(move res) }
+        }
+    } else if runtime.value.is_veclike(a) && runtime.value.is_veclike(b) {
+        let ia = runtime.value.as_idx(a)
+        let ib = runtime.value.as_idx(b)
+        if ia < vm.veclikes.len() && ib < vm.veclikes.len() {
+            let res_opt: Option<runtime.value.BigInt> = if ia == ib {
+                match vm.veclikes[ia] {
+                    .Bignum(ba) => .Some(runtime.value.big_add_views(ba.neg, ba.limbs.view_of(), ba.neg, ba.limbs.view_of())),
+                    _ => .None,
+                }
+            } else {
+                match vm.veclikes[ia] {
+                    .Bignum(ba) => match vm.veclikes[ib] {
+                        .Bignum(bb) => .Some(runtime.value.big_add_views(ba.neg, ba.limbs.view_of(), bb.neg, bb.limbs.view_of())),
+                        _ => .None,
+                    },
+                    _ => .None,
+                }
+            }
+            if res_opt is .Some(res) { return vm.alloc_big(move res) }
+        }
+    }
     let ba = as_bigint(vm, a)?
     let bb = as_bigint(vm, b)?
     vm.alloc_big(move runtime.value.big_add(ba, bb))
@@ -2433,6 +2502,35 @@ pub fn Vm.sub(mut vm: Vm, a: u64, b: u64) -> Result<u64, runtime.pool.HeapError>
         let fb = as_f64(vm, b)?
         return vm.alloc_float(fa - fb)
     }
+    if runtime.value.is_veclike(a) && runtime.value.is_veclike(b) {
+        let ia = runtime.value.as_idx(a)
+        let ib = runtime.value.as_idx(b)
+        if ia < vm.veclikes.len() && ib < vm.veclikes.len() {
+            if ia == ib {
+                let is_bn = match vm.veclikes[ia] { .Bignum(_) => true, _ => false }
+                if is_bn { return .Ok(runtime.value.mk_fix(0)) }
+            } else {
+                let res_opt: Option<runtime.value.BigInt> = match vm.veclikes[ia] {
+                    .Bignum(ba) => match vm.veclikes[ib] {
+                        .Bignum(bb) => .Some(runtime.value.big_sub_views(ba.neg, ba.limbs.view_of(), bb.neg, bb.limbs.view_of())),
+                        _ => .None,
+                    },
+                    _ => .None,
+                }
+                if res_opt is .Some(res) { return vm.alloc_big(move res) }
+            }
+        }
+    } else if runtime.value.is_veclike(a) && runtime.value.is_fix(b) {
+        let ia = runtime.value.as_idx(a)
+        let fb = runtime.value.as_fix(b)
+        if ia < vm.veclikes.len() && fb != runtime.value.MOST_NEGATIVE_FIXNUM {
+            let res_opt: Option<runtime.value.BigInt> = match vm.veclikes[ia] {
+                .Bignum(ba) => .Some(runtime.value.big_add_i64_view(ba.neg, ba.limbs.view_of(), -fb)),
+                _ => .None,
+            }
+            if res_opt is .Some(res) { return vm.alloc_big(move res) }
+        }
+    }
     let ba = as_bigint(vm, a)?
     let bb = as_bigint(vm, b)?
     vm.alloc_big(move runtime.value.big_sub(ba, bb))
@@ -2449,6 +2547,45 @@ pub fn Vm.mul(mut vm: Vm, a: u64, b: u64) -> Result<u64, runtime.pool.HeapError>
         let fa = as_f64(vm, a)?
         let fb = as_f64(vm, b)?
         return vm.alloc_float(fa * fb)
+    }
+    if runtime.value.is_veclike(a) && runtime.value.is_fix(b) {
+        let ia = runtime.value.as_idx(a)
+        if ia < vm.veclikes.len() {
+            let res_opt: Option<runtime.value.BigInt> = match vm.veclikes[ia] {
+                .Bignum(ba) => .Some(runtime.value.big_mul_i64_view(ba.neg, ba.limbs.view_of(), runtime.value.as_fix(b))),
+                _ => .None,
+            }
+            if res_opt is .Some(res) { return vm.alloc_big(move res) }
+        }
+    } else if runtime.value.is_fix(a) && runtime.value.is_veclike(b) {
+        let ib = runtime.value.as_idx(b)
+        if ib < vm.veclikes.len() {
+            let res_opt: Option<runtime.value.BigInt> = match vm.veclikes[ib] {
+                .Bignum(bb) => .Some(runtime.value.big_mul_i64_view(bb.neg, bb.limbs.view_of(), runtime.value.as_fix(a))),
+                _ => .None,
+            }
+            if res_opt is .Some(res) { return vm.alloc_big(move res) }
+        }
+    } else if runtime.value.is_veclike(a) && runtime.value.is_veclike(b) {
+        let ia = runtime.value.as_idx(a)
+        let ib = runtime.value.as_idx(b)
+        if ia < vm.veclikes.len() && ib < vm.veclikes.len() {
+            let res_opt: Option<runtime.value.BigInt> = if ia == ib {
+                match vm.veclikes[ia] {
+                    .Bignum(ba) => .Some(runtime.value.big_mul_views(ba.neg, ba.limbs.view_of(), ba.neg, ba.limbs.view_of())),
+                    _ => .None,
+                }
+            } else {
+                match vm.veclikes[ia] {
+                    .Bignum(ba) => match vm.veclikes[ib] {
+                        .Bignum(bb) => .Some(runtime.value.big_mul_views(ba.neg, ba.limbs.view_of(), bb.neg, bb.limbs.view_of())),
+                        _ => .None,
+                    },
+                    _ => .None,
+                }
+            }
+            if res_opt is .Some(res) { return vm.alloc_big(move res) }
+        }
     }
     let ba = as_bigint(vm, a)?
     let bb = as_bigint(vm, b)?
@@ -2499,6 +2636,25 @@ pub fn Vm.num_eq(vm: Vm, a: u64, b: u64) -> Result<bool, runtime.pool.HeapError>
         let fb = vm.float_val(b)?
         let ba = as_bigint(vm, a)?
         return .Ok(runtime.value.big_eq_f64(ba, fb))
+    }
+    if runtime.value.is_veclike(a) && runtime.value.is_veclike(b) {
+        let ia = runtime.value.as_idx(a)
+        let ib = runtime.value.as_idx(b)
+        if ia < vm.veclikes.len() && ib < vm.veclikes.len() {
+            if ia == ib {
+                let is_bn = match vm.veclikes[ia] { .Bignum(_) => true, _ => false }
+                if is_bn { return .Ok(true) }
+            } else {
+                let eq_opt: Option<bool> = match vm.veclikes[ia] {
+                    .Bignum(ba) => match vm.veclikes[ib] {
+                        .Bignum(bb) => .Some(runtime.value.big_cmp_views(ba.neg, ba.limbs.view_of(), bb.neg, bb.limbs.view_of()) == 0),
+                        _ => .None,
+                    },
+                    _ => .None,
+                }
+                if eq_opt is .Some(eq) { return .Ok(eq) }
+            }
+        }
     }
     let ba = as_bigint(vm, a)?
     let bb = as_bigint(vm, b)?
@@ -3336,6 +3492,28 @@ priv fn drain_mark_worklist(mut vm: Vm) {
                         }
                     }
                 },
+                .JsonObj { tape, .. } => {
+                    let ti = tape.to_u64()
+                    if ti < vm.json_tapes.len() && vm.json_tapes[ti].alive && !vm.mark_json_tapes.get(ti) {
+                        vm.mark_json_tapes.set(ti)
+                        let no = vm.json_tapes[ti].null_obj
+                        let fo = vm.json_tapes[ti].false_obj
+                        let _ = mark_push(mut vm, no)
+                        let _ = mark_push(mut vm, fo)
+                        let pvn = vm.json_tapes[ti].pre_vals.len()
+                        for j in 0..pvn {
+                            let pv = vm.json_tapes[ti].pre_vals[j]
+                            let _ = mark_push(mut vm, pv)
+                        }
+                        let cvn = vm.json_tapes[ti].container_vals.len()
+                        for j in 0..cvn {
+                            let cv = vm.json_tapes[ti].container_vals[j]
+                            if cv != runtime.value.V_UNBOUND {
+                                let _ = mark_push(mut vm, cv)
+                            }
+                        }
+                    }
+                },
                 .CharTable(cid) => {
                     let ci = cid.to_u64()
                     let _ = mark_push(mut vm, vm.char_tables[ci].defalt)
@@ -3478,8 +3656,47 @@ pub fn Vm.note_str_mut(mut vm: Vm, si: u64) {
     }
 }
 
+@inline(never)
+@overflow(wrap)
+priv fn record_gc_stats_elisp(mut vm: Vm, elapsed_ns: u64) {
+    if runtime.obarray.intern_soft_str(vm, "gcs-done") is .Some(gsym) {
+        if runtime.symbol.sym_id_of(gsym) is .Some(sid) {
+            let si = sid.to_u64()
+            if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                let prev = vm.syms[si].val
+                if runtime.value.is_fix(prev) {
+                    vm.syms[si].val = runtime.value.mk_fix(runtime.value.as_fix(prev) + 1)
+                }
+            }
+        }
+    }
+    if elapsed_ns > 0 && !vm.host.is_empty() && vm.alloc_budget == 0 && vm.live_total < vm.capacity {
+        if runtime.obarray.intern_soft_str(vm, "gc-elapsed") is .Some(esym) {
+            if runtime.symbol.sym_id_of(esym) is .Some(sid) {
+                let si = sid.to_u64()
+                if si < vm.syms.len() && (vm.syms[si].flags & runtime.symbol.SYM_BOUND) != 0 {
+                    let prev_val = vm.syms[si].val
+                    let prev_s: f64 = if runtime.value.is_float(prev_val) {
+                        let fi = runtime.value.as_idx(prev_val)
+                        if fi < vm.floats.len() && vm.float_alive[fi] { vm.floats[fi] } else { 0.0 }
+                    } else if runtime.value.is_fix(prev_val) {
+                        runtime.value.as_fix(prev_val).to_f64()
+                    } else {
+                        0.0
+                    }
+                    let next_s = prev_s + (elapsed_ns.to_f64() / 1000000000.0)
+                    if vm.alloc_float(next_s) is .Ok(fv) {
+                        vm.syms[si].val = fv
+                    }
+                }
+            }
+        }
+    }
+}
+
 @overflow(wrap)
 pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
+    let gc_t0 = std.perf.now_ns()
     vm.gc_epoch += 1
     if !vm.host.is_empty() {
         vm.host[0].regex_cache.str_epoch += 1
@@ -3491,6 +3708,7 @@ pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
     vm.mark_floats.reset(vm.floats.len())
     vm.mark_strings.reset(vm.strings.len())
     vm.mark_veclikes.reset(vm.veclikes.len())
+    vm.mark_json_tapes.reset(vm.json_tapes.len())
     vm.worklist.clear()
 
     // Phase 1: Mark from explicit roots + eval/VM stacks + symbol cells + pure string cache + finalizer_log
@@ -3779,6 +3997,22 @@ pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
         }
     }
 
+    for ti in 0..vm.json_tapes.len() {
+        if vm.json_tapes[ti].alive && !vm.mark_json_tapes.get(ti) {
+            vm.json_tapes[ti].alive = false
+            vm.json_tapes[ti].src = Vec.new()
+            vm.json_tapes[ti].tags = Vec.new()
+            vm.json_tapes[ti].a = Vec.new()
+            vm.json_tapes[ti].b = Vec.new()
+            vm.json_tapes[ti].cache_idx = Vec.new()
+            vm.json_tapes[ti].pairs = Vec.new()
+            vm.json_tapes[ti].elems = Vec.new()
+            vm.json_tapes[ti].pre_vals = Vec.new()
+            vm.json_tapes[ti].container_vals = Vec.new()
+            vm.free_json_tapes.push(ti.to_u32())
+        }
+    }
+
     vm.live_total = live_cons + live_floats + live_strings + live_veclikes
     vm.stats = GcStats {
         live_cons: live_cons,
@@ -3794,6 +4028,9 @@ pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
     }
     vm.recompute_gc_thresholds()
     recompute_cons_bump(mut vm)
+    let gc_t1 = std.perf.now_ns()
+    let gc_dt = if gc_t1 >= gc_t0 { gc_t1 - gc_t0 } else { 0u64 }
+    record_gc_stats_elisp(mut vm, gc_dt)
     vm.stats
 }
 
@@ -4286,6 +4523,12 @@ pub fn Vm.compact_pools_for_dump(mut vm: Vm) {
     }
     vm.print_unreadable_map.clear()
     vm.sym_name_vals.clear()
+    // Promote any live lazy JsonObj handles to plain HashTables before `.bdmp` compaction.
+    for vi in 0..vm.veclikes.len() {
+        if vm.veclikes[vi] is .JsonObj { .. } {
+            let _ = runtime.tables.promote_json_obj_in_place(mut vm, vi)
+        }
+    }
 
     vm.compact_cons()
 

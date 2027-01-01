@@ -1,0 +1,263 @@
+namespace libs.json_simd
+
+// AVX-512 (`u8x64`) zero-allocation structural scanners and bitmask indexer for RFC 8259 JSON.
+//
+// Design notes (Blood 0.0.22 on Zen 5 / AVX-512BW):
+// - Uses `std.simd.u8x64.load_slice` + `in_range` / `== splat` + `std.simd.boolx64.bitmask()`.
+// - Avoids `u8x64.swizzle` (which lowers to per-16B `vpshufb`, not cross-64B `vpermb`).
+// - All functions are zero-copy over borrowed `[u8]` slices with `@overflow(wrap)` for bit masks.
+
+/// Skips JSON whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`) starting at `pos` using AVX-512 `u8x64`.
+@overflow(wrap)
+pub fn skip_ws(bs: [u8], pos: u64) -> u64 {
+    let n = bs.len()
+    let i = pos
+    if i >= n { return n }
+    // Fast 1-byte exit for the dominant case (no whitespace between compact JSON tokens).
+    let b0 = bs[i]
+    if b0 != 32u8 && b0 != 9u8 && b0 != 13u8 && b0 != 10u8 {
+        return i
+    }
+    i += 1
+    if i + 64u64 <= n {
+        let sp_v = std.simd.u8x64.splat(32u8)
+        let tb_v = std.simd.u8x64.splat(9u8)
+        let cr_v = std.simd.u8x64.splat(13u8)
+        let lf_v = std.simd.u8x64.splat(10u8)
+        while i + 64u64 <= n {
+            let v = std.simd.u8x64.load_slice(bs, i)
+            let ws_m: u64 = std.simd.boolx64.bitmask(v == sp_v)
+                | std.simd.boolx64.bitmask(v == tb_v)
+                | std.simd.boolx64.bitmask(v == cr_v)
+                | std.simd.boolx64.bitmask(v == lf_v)
+            if ws_m != std.u64.MAX {
+                return i + std.u64.trailing_zeros(ws_m ^ std.u64.MAX)
+            }
+            i += 64u64
+        }
+    }
+    while i < n {
+        let b = bs[i]
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Scans forward from `start` through unescaped printable ASCII string bytes (`0x20..=0x7F`,
+/// excluding `'"'` and `'\\'`), 64 bytes per iteration via AVX-512 `u8x64`.
+/// Returns the exact index of the first `'"'`, `'\\'`, control byte (`< 0x20`), non-ASCII byte
+/// (`>= 0x80`), or `bs.len()`.
+@overflow(wrap)
+pub fn scan_clean_ascii_str(bs: [u8], start: u64) -> u64 {
+    let n = bs.len()
+    let i = start
+    // Fast scalar probe for short JSON keys/strings (<= 16 bytes) so 3-8 byte keys avoid AVX-512 setup.
+    let probe_end = if i + 16u64 < n { i + 16u64 } else { n }
+    while i < probe_end {
+        let b = bs[i]
+        if b < 0x20u8 || b >= 0x80u8 || b == 34u8 || b == 92u8 {
+            return i
+        }
+        i += 1
+    }
+    if i + 64u64 <= n {
+        let q_v = std.simd.u8x64.splat(34u8)
+        let bs_v = std.simd.u8x64.splat(92u8)
+        while i + 64u64 <= n {
+            let v = std.simd.u8x64.load_slice(bs, i)
+            let ok_m: u64 = std.simd.boolx64.bitmask(std.simd.u8x64.in_range(v, 0x20u8, 0x7Fu8))
+            let bad_m: u64 = (ok_m ^ std.u64.MAX)
+                | std.simd.boolx64.bitmask(v == q_v)
+                | std.simd.boolx64.bitmask(v == bs_v)
+            if bad_m != 0u64 {
+                return i + std.u64.trailing_zeros(bad_m)
+            }
+            i += 64u64
+        }
+    }
+    while i < n {
+        let b = bs[i]
+        if b < 0x20u8 || b >= 0x80u8 || b == 34u8 || b == 92u8 {
+            return i
+        }
+        i += 1
+    }
+    i
+}
+
+/// Scans `bs[start..end]` through pure ASCII bytes (`0x00..=0x7F`) at 64 bytes/iter.
+/// Returns the index of the first byte `>= 0x80`, or `end`.
+@overflow(wrap)
+pub fn scan_ascii_prefix(bs: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i + 64u64 <= end {
+        let v = std.simd.u8x64.load_slice(bs, i)
+        let ascii_m: u64 = std.simd.boolx64.bitmask(std.simd.u8x64.in_range(v, 0x00u8, 0x7Fu8))
+        if ascii_m != std.u64.MAX {
+            return i + std.u64.trailing_zeros(ascii_m ^ std.u64.MAX)
+        }
+        i += 64u64
+    }
+    while i < end {
+        if bs[i] >= 0x80u8 {
+            return i
+        }
+        i += 1
+    }
+    end
+}
+
+/// Scans `bs[start..end]` for the first byte requiring JSON string escaping (`'"'`, `'\\'`, `< 0x20`).
+/// Returns the index of that byte, or `end` if the entire span can be copied verbatim.
+@overflow(wrap)
+pub fn scan_escape_needed(bs: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    if i + 64u64 <= end {
+        let q_v = std.simd.u8x64.splat(34u8)
+        let bs_v = std.simd.u8x64.splat(92u8)
+        while i + 64u64 <= end {
+            let v = std.simd.u8x64.load_slice(bs, i)
+            let ok_m: u64 = std.simd.boolx64.bitmask(std.simd.u8x64.in_range(v, 0x20u8, 0xFFu8))
+            let esc_m: u64 = (ok_m ^ std.u64.MAX)
+                | std.simd.boolx64.bitmask(v == q_v)
+                | std.simd.boolx64.bitmask(v == bs_v)
+            if esc_m != 0u64 {
+                return i + std.u64.trailing_zeros(esc_m)
+            }
+            i += 64u64
+        }
+    }
+    while i < end {
+        let b = bs[i]
+        if b < 0x20u8 || b == 34u8 || b == 92u8 {
+            return i
+        }
+        i += 1
+    }
+    end
+}
+
+/// Fast wrapping unsigned decimal integer scanner over `bs[pos..end]`.
+/// Returns `(value, next_pos)`.
+@inline(always)
+@overflow(wrap)
+pub fn parse_u64_fast(bs: [u8], pos: u64, end: u64) -> (u64, u64) {
+    let v: u64 = 0u64
+    let i = pos
+    while i < end {
+        let b = bs[i]
+        if b >= 48u8 && b <= 57u8 {
+            v = v * 10u64 + (b - 48u8).to_u64()
+            i += 1
+        } else {
+            break
+        }
+    }
+    (v, i)
+}
+
+/// Stage-1 AVX-512 (`u8x64`) simdjson-style structural bitmask indexer.
+/// Returns byte offsets (`u32`) of every structural token (`{`, `}`, `[`, `]`, `:`, `,`) outside
+/// strings plus every unescaped `"` string delimiter.
+/// Reusable by tape-backed JSON/LSP engines (requires `bs.len() <= u32.MAX`).
+@overflow(wrap)
+pub fn index_structural_tape(bs: [u8]) -> Vec<u32> {
+    let n = bs.len()
+    let q_v = std.simd.u8x64.splat(34u8)
+    let bs_v = std.simd.u8x64.splat(92u8)
+    let lb_v = std.simd.u8x64.splat(123u8)
+    let rb_v = std.simd.u8x64.splat(125u8)
+    let ls_v = std.simd.u8x64.splat(91u8)
+    let rs_v = std.simd.u8x64.splat(93u8)
+    let co_v = std.simd.u8x64.splat(58u8)
+    let cm_v = std.simd.u8x64.splat(44u8)
+
+    let tape: Vec<u32> = Vec.with_capacity(n / 6u64 + 16u64)
+    let in_str: u64 = 0u64
+    let prev_esc: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while pos + 64u64 <= n {
+        let v = std.simd.u8x64.load_slice(bs, pos)
+        let qm: u64 = std.simd.boolx64.bitmask(v == q_v)
+        let bsm: u64 = std.simd.boolx64.bitmask(v == bs_v)
+        let sm: u64 = std.simd.boolx64.bitmask(v == lb_v)
+            | std.simd.boolx64.bitmask(v == rb_v)
+            | std.simd.boolx64.bitmask(v == ls_v)
+            | std.simd.boolx64.bitmask(v == rs_v)
+            | std.simd.boolx64.bitmask(v == co_v)
+            | std.simd.boolx64.bitmask(v == cm_v)
+
+        // Fast path: no backslashes inside the 64-byte block and no carry-in escape.
+        let real_q: u64 = if bsm == 0u64 && prev_esc == 0u64 {
+            qm
+        } else {
+            let rq: u64 = 0u64
+            let esc = prev_esc
+            let k: u64 = 0u64
+            while k < 64u64 {
+                let bit = 1u64 << k
+                if esc != 0u64 {
+                    esc = 0u64
+                } else if (bsm & bit) != 0u64 {
+                    esc = 1u64
+                } else if (qm & bit) != 0u64 {
+                    rq = rq | bit
+                }
+                k += 1u64
+            }
+            prev_esc = esc
+            rq
+        }
+
+        // Branchless O(log 64) prefix-XOR over unescaped quote mask.
+        let str_mask = real_q
+        str_mask = str_mask ^ (str_mask << 1u64)
+        str_mask = str_mask ^ (str_mask << 2u64)
+        str_mask = str_mask ^ (str_mask << 4u64)
+        str_mask = str_mask ^ (str_mask << 8u64)
+        str_mask = str_mask ^ (str_mask << 16u64)
+        str_mask = str_mask ^ (str_mask << 32u64)
+        if in_str != 0u64 {
+            str_mask = str_mask ^ std.u64.MAX
+        }
+        in_str = str_mask >> 63u64
+
+        let active: u64 = (sm & (str_mask ^ std.u64.MAX)) | real_q
+        if active != 0u64 {
+            let need = std.u64.popcount(active)
+            if tape.len() + need > tape.cap() {
+                tape.reserve(need + 64u64)
+            }
+            let am = active
+            while am != 0u64 {
+                let bit = std.u64.trailing_zeros(am)
+                tape.push((pos + bit).to_u32())
+                am = std.u64.clear_lowest(am)
+            }
+        }
+        pos += 64u64
+    }
+    if pos < n {
+        tape.reserve(n - pos)
+        while pos < n {
+            let c = bs[pos]
+            if prev_esc != 0u64 {
+                prev_esc = 0u64
+            } else if c == 92u8 {
+                prev_esc = 1u64
+            } else if c == 34u8 {
+                in_str = 1u64 - in_str
+                tape.push(pos.to_u32())
+            } else if in_str == 0u64 && (c == 123u8 || c == 125u8 || c == 91u8 || c == 93u8 || c == 58u8 || c == 44u8) {
+                tape.push(pos.to_u32())
+            }
+            pos += 1u64
+        }
+    }
+    tape
+}

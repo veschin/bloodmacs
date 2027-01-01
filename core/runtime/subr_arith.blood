@@ -251,7 +251,6 @@ priv fn big_cmp_f64(b: runtime.value.BigInt, f: f64) -> Option<i32> {
     if b.neg != f_neg {
         return .Some(if b.neg { -1 } else { 1 })
     }
-    let abs_b = runtime.value.BigInt { neg: false, limbs: b.limbs.clone() }
     let mag_cmp: i32 = if exp_raw < 1023 {
         1
     } else {
@@ -261,11 +260,12 @@ priv fn big_cmp_f64(b: runtime.value.BigInt, f: f64) -> Option<i32> {
             let frac_bits = 52 - exp_unbiased
             let int_part = sig >> frac_bits
             let has_frac = (sig & ((1u64 << frac_bits) - 1)) != 0
-            let c = runtime.value.big_cmp(abs_b, runtime.value.big_from_u64(int_part, false))
+            let int_big = runtime.value.big_from_u64(int_part, false)
+            let c = runtime.value.big_cmp_mag_views(b.limbs.view_of(), int_big.limbs.view_of())
             if c != 0 { c } else if has_frac { -1 } else { 0 }
         } else {
             let f_big = runtime.value.big_shl(runtime.value.big_from_u64(sig, false), exp_unbiased - 52)
-            runtime.value.big_cmp(abs_b, f_big)
+            runtime.value.big_cmp_mag_views(b.limbs.view_of(), f_big.limbs.view_of())
         }
     }
     .Some(if b.neg { -mag_cmp } else { mag_cmp })
@@ -338,68 +338,161 @@ priv fn big_bit_len(b: runtime.value.BigInt) -> u64 {
     top * 32 + bits
 }
 
+/// Knuth Algorithm D (TAOCP Vol. 2, 4.3.1) in base 2^32.
+/// Requires normalized `a` (len `m`), `b` (len `n`) with `m >= n >= 2` and `b[n - 1] != 0`.
+/// Returns `(q, r)` with `a = q * b + r`, `0 <= r < b` (if `need_rem` is false, `r` is empty).
 @overflow(wrap)
-priv fn big_get_bit(b: runtime.value.BigInt, pos: u64) -> u64 {
-    let li = pos >> 5
-    if li >= b.limbs.len() { return 0 }
-    ((b.limbs[li] >> (pos & 31).to_u32()) & 1).to_u64()
-}
+priv fn limbs_divmod_knuth(a: [u32], b: [u32], need_rem: bool) -> (Vec<u32>, Vec<u32>) {
+    let m = a.len()
+    let n = b.len()
 
-priv fn limbs_cmp(a: [u32], b: [u32]) -> i32 {
-    if a.len() != b.len() {
-        return if a.len() < b.len() { -1 } else { 1 }
-    }
-    let i = a.len()
-    while i > 0 {
-        i -= 1
-        if a[i] != b[i] {
-            return if a[i] < b[i] { -1 } else { 1 }
-        }
-    }
-    0
-}
-
-@overflow(wrap)
-priv fn limbs_shl1_add(mut limbs: Vec<u32>, bit: u32) {
-    let carry: u64 = bit.to_u64()
-    for elem in mut limbs {
-        let v = (elem.to_u64() << 1) | carry
-        elem = (v & U32_MASK).to_u32()
-        carry = v >> 32
-    }
-    if carry != 0 {
-        limbs.push(carry.to_u32())
-    }
-}
-
-@overflow(wrap)
-priv fn limbs_sub_in_place(mut a: Vec<u32>, b: [u32]) {
-    let borrow: i64 = 0
-    for i in 0..a.len() {
-        let av: i64 = a[i].to_u64().to_i64()
-        let bv: i64 = if i < b.len() { b[i].to_u64().to_i64() } else { 0 }
-        let diff = av - bv - borrow
-        if diff < 0 {
-            a[i] = (diff + 4294967296).to_u32()
-            borrow = 1
+    // Exact O(1) sandwich-theorem fast path for quotient-only division when `m <= n + 1`:
+    // Since `a_hi * K <= A < (a_hi + 1) * K` and `b_hi * K <= B < (b_hi + 1) * K`,
+    // `floor(a_hi / (b_hi + 1)) <= floor(A / B) <= floor(a_hi / b_hi)` holds unconditionally.
+    // Whenever both bounds agree (99.999%+ for `pidigits` / equal-magnitude truncate), the exact
+    // quotient is known in O(1) with zero normalization shifts and zero limb-loop work!
+    if !need_rem && n >= 2 && m <= n + 1 {
+        let a_hi: u64 = if m == n {
+            (a[n - 1].to_u64() << 32) | a[n - 2].to_u64()
         } else {
-            a[i] = diff.to_u32()
-            borrow = 0
+            (a[n].to_u64() << 32) | a[n - 1].to_u64()
+        }
+        let b_hi: u64 = if m == n {
+            (b[n - 1].to_u64() << 32) | b[n - 2].to_u64()
+        } else {
+            b[n - 1].to_u64()
+        }
+        if b_hi > 0u64 && b_hi < std.u64.MAX {
+            let q_lo: u64 = a_hi / (b_hi + 1u64)
+            let q_hi: u64 = a_hi / b_hi
+            if q_lo == q_hi && q_lo <= 0xFFFFFFFFu64 {
+                let q_out: Vec<u32> = if q_lo == 0u64 {
+                    Vec.new()
+                } else {
+                    let vq: Vec<u32> = Vec.with_capacity(1)
+                    vq.push(q_lo.to_u32())
+                    vq
+                }
+                return (q_out, Vec.new())
+            }
         }
     }
-    normalize_limbs(mut a)
+
+    let shift: u32 = (std.u64.leading_zeros(b[n - 1].to_u64()) - 32).to_u32()
+
+    // Step D1: Normalize `v = b << shift` (len n) and `u = a << shift` (len m + 1).
+    let v: Vec<u32> = Vec.with_capacity(n)
+    let u: Vec<u32> = Vec.with_capacity(m + 1)
+    if shift == 0 {
+        for i in 0..n { v.push(b[i]) }
+        for i in 0..m { u.push(a[i]) }
+        u.push(0u32)
+    } else {
+        let rshift: u32 = 32 - shift
+        let carry_v: u32 = 0
+        for i in 0..n {
+            let w = b[i]
+            v.push((w << shift) | carry_v)
+            carry_v = w >> rshift
+        }
+        let carry_u: u32 = 0
+        for i in 0..m {
+            let w = a[i]
+            u.push((w << shift) | carry_u)
+            carry_u = w >> rshift
+        }
+        u.push(carry_u)
+    }
+
+    let q_len = m - n + 1
+    let q_limbs: Vec<u32> = Vec.filled(q_len, 0u32)
+    let v1: u64 = v[n - 1].to_u64()
+    let v2: u64 = v[n - 2].to_u64()
+
+    // Step D2: Loop j from m - n down to 0.
+    let j = q_len
+    while j > 0 {
+        j -= 1
+        let u_top: u64 = (u[j + n].to_u64() << 32) | u[j + n - 1].to_u64()
+        let u_j2: u64 = u[j + n - 2].to_u64()
+        let qhat: u64 = u_top / v1
+        let rhat: u64 = u_top % v1
+
+        // Step D3: Refine qhat (at most 2 iterations, overflow-proof).
+        while qhat >= 4294967296u64 || (qhat * v2) > ((rhat << 32) | u_j2) {
+            qhat -= 1
+            rhat += v1
+            if rhat >= 4294967296u64 { break }
+        }
+
+        // Step D4: Multiply and subtract u[j..=j+n] -= qhat * v[0..n].
+        let carry: u64 = 0
+        let borrow: i64 = 0
+        for i in 0..n {
+            let p: u64 = qhat * v[i].to_u64() + carry
+            carry = p >> 32
+            let p_lo: i64 = (p & U32_MASK).to_i64()
+            let diff: i64 = u[j + i].to_u64().to_i64() - p_lo - borrow
+            if diff < 0 {
+                u[j + i] = (diff + 4294967296i64).to_u32()
+                borrow = 1
+            } else {
+                u[j + i] = diff.to_u32()
+                borrow = 0
+            }
+        }
+        let top_diff: i64 = u[j + n].to_u64().to_i64() - carry.to_i64() - borrow
+
+        // Step D6: Add back if qhat was 1 too large (probability < 2 / 2^32).
+        if top_diff < 0 {
+            qhat -= 1
+            let add_carry: u64 = 0
+            for i in 0..n {
+                let s = u[j + i].to_u64() + v[i].to_u64() + add_carry
+                u[j + i] = (s & U32_MASK).to_u32()
+                add_carry = s >> 32
+            }
+            u[j + n] = ((top_diff + add_carry.to_i64()).to_u64() & U32_MASK).to_u32()
+        } else {
+            u[j + n] = top_diff.to_u32()
+        }
+
+        q_limbs[j] = qhat.to_u32()
+    }
+
+    normalize_limbs(mut q_limbs)
+    if !need_rem {
+        let empty_r: Vec<u32> = Vec.new()
+        return (q_limbs, empty_r)
+    }
+
+    // Step D8: Unnormalize remainder r = u[0..n] >> shift.
+    let r_limbs: Vec<u32> = Vec.with_capacity(n)
+    if shift == 0 {
+        for i in 0..n { r_limbs.push(u[i]) }
+    } else {
+        let rshift: u32 = 32 - shift
+        for i in 0..n {
+            let lo = u[i] >> shift
+            let hi: u32 = if i + 1 < n { u[i + 1] << rshift } else { 0u32 }
+            r_limbs.push(lo | hi)
+        }
+    }
+    normalize_limbs(mut r_limbs)
+    (q_limbs, r_limbs)
 }
 
 /// Exact truncated division & remainder for BigInt (`b` must be non-zero!).
 /// `a = q * b + r`, `|r| < |b|`, `r` matches dividend sign (`a.neg`).
 @overflow(wrap)
-priv fn big_divmod_trunc(a: runtime.value.BigInt, b: runtime.value.BigInt) -> BigDivMod {
+priv fn big_divmod_trunc_opt(a: runtime.value.BigInt, b: runtime.value.BigInt, need_rem: bool) -> BigDivMod {
     if a.limbs.is_empty() {
         return BigDivMod { q: runtime.value.big_zero(), r: runtime.value.big_zero() }
     }
-    let mc = limbs_cmp(a.limbs.view_of(), b.limbs.view_of())
+    let mc = runtime.value.big_cmp_mag_views(a.limbs.view_of(), b.limbs.view_of())
     if mc < 0 {
-        return BigDivMod { q: runtime.value.big_zero(), r: a.clone() }
+        let r = if need_rem { a.clone() } else { runtime.value.big_zero() }
+        return BigDivMod { q: runtime.value.big_zero(), r: r }
     }
     if mc == 0 {
         return BigDivMod {
@@ -410,9 +503,10 @@ priv fn big_divmod_trunc(a: runtime.value.BigInt, b: runtime.value.BigInt) -> Bi
     // Single-limb divisor fast path
     if b.limbs.len() == 1 {
         let d = b.limbs[0].to_u64()
-        let q_limbs: Vec<u32> = Vec.filled(a.limbs.len(), 0u32)
+        let na = a.limbs.len()
+        let q_limbs: Vec<u32> = Vec.filled(na, 0u32)
         let rem: u64 = 0
-        let i = a.limbs.len()
+        let i = na
         while i > 0 {
             i -= 1
             let cur = (rem << 32) | a.limbs[i].to_u64()
@@ -421,29 +515,123 @@ priv fn big_divmod_trunc(a: runtime.value.BigInt, b: runtime.value.BigInt) -> Bi
         }
         normalize_limbs(mut q_limbs)
         let q = runtime.value.BigInt { neg: (a.neg != b.neg) && !q_limbs.is_empty(), limbs: q_limbs }
-        let r = runtime.value.big_from_u64(rem, a.neg)
+        let r = if need_rem { runtime.value.big_from_u64(rem, a.neg) } else { runtime.value.big_zero() }
         return BigDivMod { q: q, r: r }
     }
-    // General multi-limb binary long division (0 allocs inside loop)
-    let nbits = big_bit_len(a)
-    let rem_limbs: Vec<u32> = Vec.with_capacity(b.limbs.len() + 2)
-    let q_limbs: Vec<u32> = Vec.filled(a.limbs.len(), 0u32)
-    let i = nbits
-    while i > 0 {
-        i -= 1
-        let bit = big_get_bit(a, i).to_u32()
-        limbs_shl1_add(mut rem_limbs, bit)
-        if limbs_cmp(rem_limbs.view_of(), b.limbs.view_of()) >= 0 {
-            limbs_sub_in_place(mut rem_limbs, b.limbs.view_of())
-            let wi = i >> 5
-            q_limbs[wi] = q_limbs[wi] | (1u32 << (i & 31).to_u32())
-        }
-    }
-    normalize_limbs(mut q_limbs)
-    normalize_limbs(mut rem_limbs)
+    // General multi-limb Knuth Algorithm D (base 2^32, 0 allocs inside loop)
+    let qr = limbs_divmod_knuth(a.limbs.view_of(), b.limbs.view_of(), need_rem)
+    let q_limbs = qr.0
+    let rem_limbs = qr.1
     let q = runtime.value.BigInt { neg: (a.neg != b.neg) && !q_limbs.is_empty(), limbs: q_limbs }
     let r = runtime.value.BigInt { neg: a.neg && !rem_limbs.is_empty(), limbs: rem_limbs }
     BigDivMod { q: q, r: r }
+}
+
+@overflow(wrap)
+priv fn big_divmod_trunc(a: runtime.value.BigInt, b: runtime.value.BigInt) -> BigDivMod {
+    big_divmod_trunc_opt(a, b, true)
+}
+
+/// Compares `q * bl` against `al` in a single bottom-up pass with zero heap allocations.
+/// Returns `-1` if `q * bl < al`, `0` if equal, `+1` if `q * bl > al`.
+@overflow(wrap)
+priv fn limbs_cmp_mul_u32(al: [u32], bl: [u32], q: u64) -> i32 {
+    let na = al.len()
+    let nb = bl.len()
+    let carry: u64 = 0
+    let cmp: i32 = 0
+    for i in 0..nb {
+        let p = bl[i].to_u64() * q + carry
+        let pl = (p & 4294967295u64).to_u32()
+        carry = p >> 32
+        let av: u32 = if i < na { al[i] } else { 0u32 }
+        if pl != av {
+            cmp = if pl < av { -1 } else { 1 }
+        }
+    }
+    let top_p = carry.to_u32()
+    let top_a: u32 = if nb < na { al[nb] } else { 0u32 }
+    if top_p != top_a {
+        cmp = if top_p < top_a { -1 } else { 1 }
+    }
+    for i in (nb + 1)..na {
+        if al[i] != 0u32 {
+            cmp = -1
+        }
+    }
+    cmp
+}
+
+/// Zero-allocation exact quotient `floor(|al| / |bl|)` when quotient fits in `u32` (`< 2^32`).
+/// Returns `.Some(q)` iff exact, `.None` if general multi-limb Knuth-D is needed.
+@overflow(wrap)
+priv fn limbs_div_small_q(al: [u32], bl: [u32]) -> Option<u64> {
+    let na = al.len()
+    let nb = bl.len()
+    if nb == 0 { return .None }
+    if na < nb { return .Some(0u64) }
+    if na > nb + 1 { return .None }
+    if nb == 1 {
+        let d = bl[0].to_u64()
+        let num = if na == 1 { al[0].to_u64() } else { (al[1].to_u64() << 32) | al[0].to_u64() }
+        if na == 2 && al[1].to_u64() >= d { return .None }
+        return .Some(num / d)
+    }
+    let q_est: u64 = if na == nb {
+        let a_top = (al[nb - 1].to_u64() << 32) | al[nb - 2].to_u64()
+        let b_top = (bl[nb - 1].to_u64() << 32) | bl[nb - 2].to_u64()
+        a_top / b_top
+    } else {
+        let b_hi = bl[nb - 1].to_u64()
+        if al[nb].to_u64() >= b_hi { return .None }
+        let a_top = (al[nb].to_u64() << 32) | al[nb - 1].to_u64()
+        let raw = a_top / b_hi
+        if raw > 4294967295u64 { 4294967295u64 } else { raw }
+    }
+    // Exact check: `q_est` is an upper bound (at most +2 above true q because b was truncated down).
+    let q = q_est
+    let c = limbs_cmp_mul_u32(al, bl, q)
+    while c > 0 && q > 0 {
+        q -= 1
+        c = limbs_cmp_mul_u32(al, bl, q)
+    }
+    if c > 0 { return .Some(0u64) }
+    // Verify `(q + 1) * bl > al` (guarantees exact floor quotient even when `q_est` was clamped).
+    if q < 4294967295u64 && limbs_cmp_mul_u32(al, bl, q + 1) <= 0 {
+        return .None
+    }
+    .Some(q)
+}
+
+/// Exact comparison of `2 * |r|` vs `|b|` with zero heap allocations.
+@overflow(wrap)
+priv fn limbs_cmp_2x(r: [u32], b: [u32]) -> i32 {
+    let nr = r.len()
+    let nb = b.len()
+    if nr == 0 {
+        return if nb == 0 { 0 } else { -1 }
+    }
+    let top_hi = r[nr - 1] >> 31
+    let r2_len = if top_hi != 0 { nr + 1 } else { nr }
+    if r2_len != nb {
+        return if r2_len < nb { -1 } else { 1 }
+    }
+    let i = r2_len
+    while i > 0 {
+        i -= 1
+        let rv: u32 = if i == nr {
+            top_hi
+        } else if i == 0 {
+            r[0] << 1
+        } else {
+            (r[i] << 1) | (r[i - 1] >> 31)
+        }
+        let bv = b[i]
+        if rv != bv {
+            return if rv < bv { -1 } else { 1 }
+        }
+    }
+    0
 }
 
 @overflow(wrap)
@@ -1165,11 +1353,19 @@ priv fn subr_logcount(vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime
         }
         return .Ok(runtime.value.mk_fix(count.to_i64()))
     }
-    let mag = runtime.value.BigInt { neg: false, limbs: b.limbs.clone() }
-    let target = runtime.value.big_sub(mag, runtime.value.big_from_u64(1, false))
+    // Zero-alloc popcount of `|b| - 1` (single streaming borrow pass).
     let count: u64 = 0
-    for i in 0..target.limbs.len() {
-        count += std.u64.popcount(target.limbs[i].to_u64())
+    let borrow: i64 = 1
+    for i in 0..b.limbs.len() {
+        let v: i64 = b.limbs[i].to_u64().to_i64() - borrow
+        let limb_u: u64 = if v < 0 {
+            borrow = 1
+            (v + 4294967296i64).to_u64()
+        } else {
+            borrow = 0
+            v.to_u64()
+        }
+        count += std.u64.popcount(limb_u)
     }
     .Ok(runtime.value.mk_fix(count.to_i64()))
 }
@@ -1313,6 +1509,44 @@ priv fn subr_round_int(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, mode:
             .Err(he) => runtime.control.sig_of_heap_err(he),
         }
     }
+    // 2-arg bignum `truncate` (mode == 0) zero-clone & zero-alloc small-quotient fast path (`pidigits`!)
+    if mode == 0 && runtime.value.is_veclike(a) && runtime.value.is_veclike(b) {
+        let ia = runtime.value.as_idx(a)
+        let ib = runtime.value.as_idx(b)
+        if ia < vm.veclikes.len() && ib < vm.veclikes.len() {
+            if ia == ib {
+                let is_nz: Option<bool> = match vm.veclikes[ia] {
+                    .Bignum(ba) => .Some(!ba.limbs.is_empty()),
+                    _ => .None,
+                }
+                if is_nz is .Some(nz) {
+                    if !nz { return .Signal { sym: runtime.symbol.SYM_ARITH_ERROR, data: runtime.value.V_NIL } }
+                    return .Ok(runtime.value.mk_fix(1))
+                }
+            } else {
+                let fast_q: Option<i64> = match vm.veclikes[ia] {
+                    .Bignum(ba) => match vm.veclikes[ib] {
+                        .Bignum(bb) => if bb.limbs.is_empty() {
+                            .Some(-4294967296i64)
+                        } else if limbs_div_small_q(ba.limbs.view_of(), bb.limbs.view_of()) is .Some(qm) {
+                            let signed_q = if ba.neg != bb.neg { -(qm.to_i64()) } else { qm.to_i64() }
+                            .Some(signed_q)
+                        } else {
+                            .None
+                        },
+                        _ => .None,
+                    },
+                    _ => .None,
+                }
+                if fast_q is .Some(qv) {
+                    if qv == -4294967296i64 {
+                        return .Signal { sym: runtime.symbol.SYM_ARITH_ERROR, data: runtime.value.V_NIL }
+                    }
+                    return .Ok(runtime.value.mk_fix(qv))
+                }
+            }
+        }
+    }
     // 2-arg float/mixed path (1:1 exact IEEE-754 + arbitrary-precision GNU Emacs floatfns.c!)
     let ba_big: runtime.value.BigInt = runtime.value.big_from_u64(0, false)
     let bb_big: runtime.value.BigInt = runtime.value.big_from_u64(0, false)
@@ -1402,9 +1636,9 @@ priv fn subr_round_int(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, mode:
         ba_big = ba
         bb_big = bb
     }
-    let dm = big_divmod_trunc(ba_big, bb_big)
+    let dm = big_divmod_trunc_opt(ba_big, bb_big, mode != 0)
     let BigDivMod { q, r } = move dm
-    if !r.limbs.is_empty() {
+    if mode != 0 && !r.limbs.is_empty() {
         let same_sign = ba_big.neg == bb_big.neg
         if mode == 1 {
             if !same_sign {
@@ -1415,10 +1649,7 @@ priv fn subr_round_int(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64, mode:
                 q = runtime.value.big_add(q, runtime.value.big_from_u64(1, false))
             }
         } else if mode == 3 {
-            let abs_r = runtime.value.BigInt { neg: false, limbs: r.limbs.clone() }
-            let abs_r2 = runtime.value.big_shl(abs_r, 1)
-            let abs_b = runtime.value.BigInt { neg: false, limbs: bb_big.limbs.clone() }
-            let cmp = runtime.value.big_cmp(abs_r2, abs_b)
+            let cmp = limbs_cmp_2x(r.limbs.view_of(), bb_big.limbs.view_of())
             let q_odd = !q.limbs.is_empty() && (q.limbs[0] & 1) != 0
             if cmp > 0 || (cmp == 0 && q_odd) {
                 if same_sign {

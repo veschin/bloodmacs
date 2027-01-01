@@ -6,6 +6,32 @@ pub const EQ8_NONE: u32 = 4294967295
 pub const HT_EMPTY: u8 = 0
 pub const HT_DELETED: u8 = 1
 
+// Lazy SoA JSON tape node tags (zero per-object HashTableData allocation on parse!)
+pub const JT_NULL: u8 = 0
+pub const JT_TRUE: u8 = 1
+pub const JT_FALSE: u8 = 2
+pub const JT_FIX: u8 = 3
+pub const JT_STR_RAW: u8 = 4
+pub const JT_VAL: u8 = 5
+pub const JT_OBJ: u8 = 6
+pub const JT_ARR: u8 = 7
+pub const JT_CACHE_NONE: u32 = 4294967295u32
+
+pub struct JsonTape {
+    pub alive: bool
+    pub null_obj: u64
+    pub false_obj: u64
+    pub src: Vec<u8>
+    pub tags: Vec<u8>
+    pub a: Vec<u32>
+    pub b: Vec<u32>
+    pub cache_idx: Vec<u32>
+    pub pairs: Vec<u32>
+    pub elems: Vec<u32>
+    pub pre_vals: Vec<u64>
+    pub container_vals: Vec<u64>
+}
+
 @derive(Copy, Eq, Show)
 pub enum HashTest {
     Eq
@@ -340,6 +366,238 @@ priv fn ht_slab_id(vm: runtime.gc.Vm, ht_val: u64) -> Result<u64, runtime.pool.H
     }
 }
 
+@overflow(wrap)
+priv fn json_tape_key_eq_bytes(vm: runtime.gc.Vm, ti: u64, knode: u64, kbs: [u8]) -> bool {
+    let tag = vm.json_tapes[ti].tags[knode]
+    if tag == JT_STR_RAW {
+        let ka = vm.json_tapes[ti].a[knode].to_u64()
+        let kb = vm.json_tapes[ti].b[knode].to_u64()
+        let klen = kb - ka
+        if klen != kbs.len() { return false }
+        return vm.json_tapes[ti].src.view_of()[ka..kb].eq(kbs)
+    }
+    if tag == JT_VAL {
+        let kv = vm.json_tapes[ti].pre_vals[vm.json_tapes[ti].a[knode].to_u64()]
+        if runtime.value.is_str(kv) {
+            let ksi = runtime.value.as_idx(kv)
+            if ksi < vm.strings.len() && vm.strings[ksi].alive {
+                return vm.str_bytes_view(ksi).eq(kbs)
+            }
+        }
+    }
+    false
+}
+
+/// Read-only fast lookup on a lazy `JsonObj`. Returns `V_UNBOUND` only when materializing
+/// an uncached string or container requires `mut vm`.
+@overflow(wrap)
+priv fn json_tape_get_readonly(vm: runtime.gc.Vm, tape_id: u32, node: u32, key: u64, default_val: u64) -> u64 {
+    if !runtime.value.is_str(key) {
+        return default_val
+    }
+    let ti = tape_id.to_u64()
+    if ti >= vm.json_tapes.len() || !vm.json_tapes[ti].alive { return runtime.value.V_UNBOUND }
+    let ni = node.to_u64()
+    let pstart = vm.json_tapes[ti].a[ni].to_u64()
+    let plen = vm.json_tapes[ti].b[ni].to_u64()
+    if plen == 0 { return default_val }
+    let ki = runtime.value.as_idx(key)
+    if ki >= vm.strings.len() || !vm.strings[ki].alive { return default_val }
+    let kbs = vm.str_bytes_view(ki)
+    let found_vn: u64 = std.u64.MAX
+    let j: u64 = 0
+    while j < plen {
+        let kn = vm.json_tapes[ti].pairs[pstart + j * 2].to_u64()
+        if json_tape_key_eq_bytes(vm, ti, kn, kbs) {
+            found_vn = vm.json_tapes[ti].pairs[pstart + j * 2 + 1].to_u64()
+            break
+        }
+        j += 1
+    }
+    if found_vn == std.u64.MAX { return default_val }
+    let vtag = vm.json_tapes[ti].tags[found_vn]
+    if vtag == JT_FIX {
+        let lo = vm.json_tapes[ti].a[found_vn].to_u64()
+        let hi = vm.json_tapes[ti].b[found_vn].to_u64()
+        return lo | (hi << 32)
+    }
+    if vtag == JT_NULL { return vm.json_tapes[ti].null_obj }
+    if vtag == JT_TRUE { return runtime.value.V_T }
+    if vtag == JT_FALSE { return vm.json_tapes[ti].false_obj }
+    if vtag == JT_VAL { return vm.json_tapes[ti].pre_vals[vm.json_tapes[ti].a[found_vn].to_u64()] }
+    if vtag == JT_OBJ || vtag == JT_ARR {
+        let cidx = vm.json_tapes[ti].cache_idx[found_vn]
+        if cidx != JT_CACHE_NONE {
+            let cv = vm.json_tapes[ti].container_vals[cidx.to_u64()]
+            if cv != runtime.value.V_UNBOUND { return cv }
+        }
+    }
+    runtime.value.V_UNBOUND
+}
+
+/// Materializes a single `JsonTape` node into a Lisp `Value = u64`.
+/// Container nodes (`JT_OBJ`, `JT_ARR`) are memoized in `tape.container_vals` for exact `eq` identity.
+@overflow(wrap)
+pub fn json_tape_materialize_node(mut vm: runtime.gc.Vm, tape_id: u32, node: u32) -> Result<u64, runtime.pool.HeapError> {
+    let ti = tape_id.to_u64()
+    let ni = node.to_u64()
+    let vtag = vm.json_tapes[ti].tags[ni]
+    if vtag == JT_FIX {
+        let lo = vm.json_tapes[ti].a[ni].to_u64()
+        let hi = vm.json_tapes[ti].b[ni].to_u64()
+        return .Ok(lo | (hi << 32))
+    }
+    if vtag == JT_NULL { return .Ok(vm.json_tapes[ti].null_obj) }
+    if vtag == JT_TRUE { return .Ok(runtime.value.V_T) }
+    if vtag == JT_FALSE { return .Ok(vm.json_tapes[ti].false_obj) }
+    if vtag == JT_VAL {
+        return .Ok(vm.json_tapes[ti].pre_vals[vm.json_tapes[ti].a[ni].to_u64()])
+    }
+    if vtag == JT_STR_RAW {
+        let sa = vm.json_tapes[ti].a[ni].to_u64()
+        let sb = vm.json_tapes[ti].b[ni].to_u64()
+        let slen = sb - sa
+        if slen <= 256u64 {
+            let sbuf: [u8; 256] = [0u8; 256]
+            let src_v = vm.json_tapes[ti].src.view_of()
+            for k in 0..slen {
+                sbuf[k] = src_v[sa + k]
+            }
+            return vm.alloc_bytes(sbuf[0..slen], true)
+        }
+        let copy_v = vm.json_tapes[ti].src.view_of()[sa..sb].to_vec()
+        return vm.alloc_vec_bytes(move copy_v, true)
+    }
+    if vtag == JT_OBJ {
+        let cidx = vm.json_tapes[ti].cache_idx[ni].to_u64()
+        let existing = vm.json_tapes[ti].container_vals[cidx]
+        if existing != runtime.value.V_UNBOUND { return .Ok(existing) }
+        let handle = vm.alloc_veclike(move runtime.pool.VecLikeData.JsonObj { tape: tape_id, node: node })?
+        vm.json_tapes[ti].container_vals[cidx] = handle
+        return .Ok(handle)
+    }
+    // JT_ARR: materialize Vector of child values (nested objects become lightweight JsonObj handles!)
+    let cidx = vm.json_tapes[ti].cache_idx[ni].to_u64()
+    let existing = vm.json_tapes[ti].container_vals[cidx]
+    if existing != runtime.value.V_UNBOUND { return .Ok(existing) }
+    let estart = vm.json_tapes[ti].a[ni].to_u64()
+    let elen = vm.json_tapes[ti].b[ni].to_u64()
+    let vec_out: Vec<u64> = Vec.with_capacity(elen)
+    for k in 0..elen {
+        let child_node = vm.json_tapes[ti].elems[estart + k]
+        let cv = json_tape_materialize_node(mut vm, tape_id, child_node)?
+        vec_out.push(cv)
+    }
+    let handle = vm.alloc_vector(move vec_out)?
+    vm.json_tapes[ti].container_vals[cidx] = handle
+    .Ok(handle)
+}
+
+@overflow(wrap)
+pub fn json_obj_get(mut vm: runtime.gc.Vm, tape_id: u32, node: u32, key: u64, default_val: u64) -> Result<u64, runtime.pool.HeapError> {
+    if !runtime.value.is_str(key) { return .Ok(default_val) }
+    let ti = tape_id.to_u64()
+    if ti >= vm.json_tapes.len() || !vm.json_tapes[ti].alive { return .Ok(default_val) }
+    let ni = node.to_u64()
+    let pstart = vm.json_tapes[ti].a[ni].to_u64()
+    let plen = vm.json_tapes[ti].b[ni].to_u64()
+    if plen == 0 { return .Ok(default_val) }
+    let ki = runtime.value.as_idx(key)
+    if ki >= vm.strings.len() || !vm.strings[ki].alive { return .Ok(default_val) }
+    let kbs = vm.str_bytes_view(ki)
+    let found_vn: u32 = 4294967295u32
+    let j: u64 = 0
+    while j < plen {
+        let kn = vm.json_tapes[ti].pairs[pstart + j * 2].to_u64()
+        if json_tape_key_eq_bytes(vm, ti, kn, kbs) {
+            found_vn = vm.json_tapes[ti].pairs[pstart + j * 2 + 1]
+            break
+        }
+        j += 1
+    }
+    if found_vn == 4294967295u32 { return .Ok(default_val) }
+    json_tape_materialize_node(mut vm, tape_id, found_vn)
+}
+
+pub fn json_obj_count(vm: runtime.gc.Vm, tape_id: u32, node: u32) -> u64 {
+    let ti = tape_id.to_u64()
+    let ni = node.to_u64()
+    if ti < vm.json_tapes.len() && vm.json_tapes[ti].alive && ni < vm.json_tapes[ti].b.len() {
+        vm.json_tapes[ti].b[ni].to_u64()
+    } else {
+        0u64
+    }
+}
+
+/// Promotes a single `VecLikeData.JsonObj` at `vm.veclikes[vi]` IN PLACE into a normal
+/// mutable `VecLikeData.HashTable(hid)` (`:test 'equal`), preserving exact `eq` object identity.
+@overflow(wrap)
+pub fn promote_json_obj_in_place(mut vm: runtime.gc.Vm, vi: u64) -> Result<u64, runtime.pool.HeapError> {
+    let pair_info: Option<(u32, u32)> = match vm.veclikes[vi] {
+        .HashTable(hid) => return .Ok(hid.to_u64()),
+        .JsonObj { tape, node } => .Some((tape, node)),
+        _ => .None,
+    }
+    let .Some(tn) = pair_info else {
+        return .Err(.TypeMismatch { expected: "hash-table-p", got: "non-hash-table" })
+    }
+    let tape_id = tn.0
+    let node = tn.1
+    let ti = tape_id.to_u64()
+    let ni = node.to_u64()
+    let pstart = vm.json_tapes[ti].a[ni].to_u64()
+    let plen = vm.json_tapes[ti].b[ni].to_u64()
+    let cap = next_pow2_ht(if plen < 6 { 8 } else { (plen * 5) / 4 + 2 })
+    let ht = HashTableData {
+        test_kind: .Equal,
+        weakness: .None,
+        is_custom: false,
+        ctrl: Vec.filled(cap, HT_EMPTY),
+        keys: Vec.filled(cap, runtime.value.V_NIL),
+        vals: Vec.filled(cap, runtime.value.V_NIL),
+        hashes: Vec.filled(cap, 0u64),
+        seq: Vec.filled(cap, 0u32),
+        next_seq: 1u32,
+        count: 0,
+        tombstones: 0,
+        mask: cap - 1,
+        max_entries: (cap * 4) / 5,
+        eq8_idx: EQ8_NONE,
+    }
+    let hid = vm.alloc_hash_table_slab_id_only(move ht)
+    let ht_val = runtime.value.mk_veclike(vi.to_u32())
+    vm.veclikes[vi] = runtime.pool.VecLikeData.HashTable(hid)
+    vm.vl_dirty_slots.push(vi.to_u32())
+    let rmark = vm.roots_stack.len()
+    vm.roots_stack.push(ht_val)
+    for j in 0..plen {
+        let kn = vm.json_tapes[ti].pairs[pstart + j * 2]
+        let vn = vm.json_tapes[ti].pairs[pstart + j * 2 + 1]
+        let kv = json_tape_materialize_node(mut vm, tape_id, kn)?
+        vm.roots_stack.push(kv)
+        let vv = json_tape_materialize_node(mut vm, tape_id, vn)?
+        let _ = vm.roots_stack.pop() ?? 0u64
+        let _ = puthash(mut vm, ht_val, kv, vv)?
+    }
+    vm.roots_stack.truncate(rmark)
+    .Ok(hid.to_u64())
+}
+
+pub fn ensure_ht_slab_id(mut vm: runtime.gc.Vm, ht_val: u64) -> Result<u64, runtime.pool.HeapError> {
+    if !runtime.value.is_veclike(ht_val) {
+        return .Err(.TypeMismatch { expected: "hash-table-p", got: "non-hash-table" })
+    }
+    let idx = runtime.value.as_idx(ht_val)
+    if idx >= vm.veclikes.len() {
+        return .Err(.InvalidArgument { what: "dead-hash-table" })
+    }
+    match vm.veclikes[idx] {
+        .HashTable(hid) => .Ok(hid.to_u64()),
+        .JsonObj { .. } => promote_json_obj_in_place(mut vm, idx),
+        _ => .Err(.TypeMismatch { expected: "hash-table-p", got: "non-hash-table" }),
+    }
+}
+
 pub fn make_hash_table(mut vm: runtime.gc.Vm, test_kind: HashTest, weakness: TableWeakness, init_cap: u64) -> Result<u64, runtime.pool.HeapError> {
     let is_eq = test_kind == .Eq
     // Default Emacs `:size` is 65; start compact at 8 slots (6 entries before grow, covering 98%+ of
@@ -398,6 +656,200 @@ pub fn make_hash_table(mut vm: runtime.gc.Vm, test_kind: HashTest, weakness: Tab
         eq8_idx: EQ8_NONE,
     }
     vm.alloc_hash_table_slab(move ht)
+}
+
+/// Computes `(sxhash_equal_hash, is_all_ascii)` for raw UTF-8 string bytes in a single 8B/4B/1B pass,
+/// bit-identical to `runtime.obarray.hash_bytes` + `sxhash_equal_rec`.
+@inline(always)
+@overflow(wrap)
+priv fn str_hash_and_ascii(kbs: [u8]) -> (u64, bool) {
+    let klen = kbs.len()
+    let h0: u64 = 14695981039346656037u64 ^ klen
+    let hi_or: u64 = 0u64
+    let hi_i: u64 = 0u64
+    while hi_i + 8 <= klen {
+        let w8 = std.bytes.load_u64_le(kbs, hi_i)
+        hi_or = hi_or | w8
+        let w0 = w8 & 0xFFFFFFFFu64
+        let w1 = w8 >> 32
+        h0 = (h0 ^ w0) * 11400714819323198485u64
+        h0 = (h0 ^ w1) * 11400714819323198485u64
+        hi_i += 8
+    }
+    if hi_i + 4 <= klen {
+        let w = std.bytes.load_u32_le(kbs, hi_i).to_u64()
+        hi_or = hi_or | w
+        h0 = (h0 ^ w) * 11400714819323198485u64
+        hi_i += 4
+    }
+    while hi_i < klen {
+        let b = kbs[hi_i].to_u64()
+        hi_or = hi_or | b
+        h0 = (h0 ^ b) * 1099511628211u64
+        hi_i += 1
+    }
+    h0 = h0 ^ (h0 >> 33)
+    let all_ascii = (hi_or & 0x8080808080808080u64) == 0u64
+    (h0, all_ascii)
+}
+
+/// Public helper returning the exact `sxhash_equal` hash for a multibyte UTF-8 JSON key string.
+@inline(always)
+@overflow(wrap)
+pub fn hash_json_key_bytes(raw: [u8]) -> u64 {
+    let ha = str_hash_and_ascii(raw)
+    if !ha.1 { hash_combine(ha.0, 4294967291) } else { ha.0 }
+}
+
+/// Fast byte-slice equality for two equal-length strings.
+@inline(always)
+priv fn str_bytes_eq_fast(sbs: [u8], kbs: [u8], klen: u64) -> bool {
+    if klen >= 8 {
+        if std.bytes.load_u64_le(sbs, klen - 8) != std.bytes.load_u64_le(kbs, klen - 8) {
+            return false
+        }
+        let j: u64 = 0
+        while j + 8 <= klen {
+            if std.bytes.load_u64_le(sbs, j) != std.bytes.load_u64_le(kbs, j) {
+                return false
+            }
+            j += 8
+        }
+        return true
+    }
+    if klen >= 4 {
+        return std.bytes.load_u32_le(sbs, 0) == std.bytes.load_u32_le(kbs, 0)
+            && std.bytes.load_u32_le(sbs, klen - 4) == std.bytes.load_u32_le(kbs, klen - 4)
+    }
+    let j: u64 = 0
+    while j < klen {
+        if sbs[j] != kbs[j] { return false }
+        j += 1
+    }
+    true
+}
+
+/// Allocates a compact small `.Equal` hash table optimized for JSON objects (<= 8 keys):
+/// - First 131,072 live objects share `vm.eq8_*` flat arenas (ZERO per-table Vec allocations!).
+/// - Overflow objects use owned 8-slot linear `ctrl`/`keys`/`vals` with empty `hashes`/`seq`.
+/// - Automatically promotes to full open-addressed `.Equal` table on > 8 keys or tombstone reuse.
+/// - 100% GC-traced (`gc.blood` scans `eq8_ctrl/keys/vals` or `ctrl/keys/vals`).
+pub fn make_json_hash_table(mut vm: runtime.gc.Vm) -> Result<u64, runtime.pool.HeapError> {
+    let eidx = vm.alloc_eq8_slot()
+    if eidx != EQ8_NONE {
+        let ht = HashTableData {
+            test_kind: .Equal,
+            weakness: .None,
+            is_custom: false,
+            ctrl: Vec.new(),
+            keys: Vec.new(),
+            vals: Vec.new(),
+            hashes: Vec.new(),
+            seq: Vec.new(),
+            next_seq: 0u32,
+            count: 0,
+            tombstones: 0,
+            mask: 7,
+            max_entries: 8,
+            eq8_idx: eidx,
+        }
+        match vm.alloc_hash_table_slab(move ht) {
+            .Ok(v) => return .Ok(v),
+            .Err(e) => {
+                vm.free_eq8_slots.push(eidx)
+                return .Err(e)
+            },
+        }
+    }
+    let ht = HashTableData {
+        test_kind: .Equal,
+        weakness: .None,
+        is_custom: false,
+        ctrl: Vec.filled(8, HT_EMPTY),
+        keys: Vec.filled(8, runtime.value.V_NIL),
+        vals: Vec.filled(8, runtime.value.V_NIL),
+        hashes: Vec.new(),
+        seq: Vec.new(),
+        next_seq: 0u32,
+        count: 0,
+        tombstones: 0,
+        mask: 7,
+        max_entries: 8,
+        eq8_idx: EQ8_NONE,
+    }
+    vm.alloc_hash_table_slab(move ht)
+}
+
+/// Promotes a linear compact `.Equal`/`Eql` table (either `eq8`-backed or `hashes.is_empty()`)
+/// into a full open-addressed table with `ctrl`/`keys`/`vals`/`hashes`/`seq`, preserving exact
+/// insertion order `0..count`.
+@inline(never)
+@overflow(wrap)
+priv fn ht_promote_linear_equal(mut vm: runtime.gc.Vm, hi: u64, min_cap: u64) {
+    let kind = vm.hash_tables[hi].test_kind
+    let cap = next_pow2_ht(min_cap)
+    let old_keys: Vec<u64> = Vec.with_capacity(vm.hash_tables[hi].count)
+    let old_vals: Vec<u64> = Vec.with_capacity(vm.hash_tables[hi].count)
+    let eidx = vm.hash_tables[hi].eq8_idx
+    if eidx != EQ8_NONE {
+        let base = eidx.to_u64() << 3
+        for j in 0..8u64 {
+            if vm.eq8_ctrl[base + j] >= 2 {
+                old_keys.push(vm.eq8_keys[base + j])
+                old_vals.push(vm.eq8_vals[base + j])
+            }
+            vm.eq8_ctrl[base + j] = HT_EMPTY
+            vm.eq8_keys[base + j] = runtime.value.V_NIL
+            vm.eq8_vals[base + j] = runtime.value.V_NIL
+        }
+        vm.hash_tables[hi].eq8_idx = EQ8_NONE
+        vm.free_eq8_slots.push(eidx)
+    } else {
+        let olen = vm.hash_tables[hi].ctrl.len()
+        for j in 0..olen {
+            if vm.hash_tables[hi].ctrl[j] >= 2 {
+                old_keys.push(vm.hash_tables[hi].keys[j])
+                old_vals.push(vm.hash_tables[hi].vals[j])
+            }
+        }
+    }
+    let n = old_keys.len()
+    let old_hashes: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        old_hashes.push(hash_key(vm, kind, old_keys[i]))
+    }
+    let nctrl: Vec<u8> = Vec.filled(cap, HT_EMPTY)
+    let nkeys: Vec<u64> = Vec.filled(cap, runtime.value.V_NIL)
+    let nvals: Vec<u64> = Vec.filled(cap, runtime.value.V_NIL)
+    let nhashes: Vec<u64> = Vec.filled(cap, 0u64)
+    let nseq: Vec<u32> = Vec.filled(cap, 0u32)
+    let nmask = cap - 1
+    let sq: u32 = 1
+    for i in 0..n {
+        let h = old_hashes[i]
+        let tag = ht_h2(h)
+        let slot = h & nmask
+        while nctrl[slot] != HT_EMPTY {
+            slot = (slot + 1) & nmask
+        }
+        nctrl[slot] = tag
+        nkeys[slot] = old_keys[i]
+        nvals[slot] = old_vals[i]
+        nhashes[slot] = h
+        nseq[slot] = sq
+        sq += 1
+    }
+    vm.hash_tables[hi].ctrl = move nctrl
+    vm.hash_tables[hi].keys = move nkeys
+    vm.hash_tables[hi].vals = move nvals
+    vm.hash_tables[hi].hashes = move nhashes
+    vm.hash_tables[hi].seq = move nseq
+    vm.hash_tables[hi].next_seq = sq
+    vm.hash_tables[hi].count = n
+    vm.hash_tables[hi].tombstones = 0
+    vm.hash_tables[hi].mask = nmask
+    vm.hash_tables[hi].max_entries = (cap * 4) / 5
+    vm.mark_ht_dirty(hi.to_u32())
 }
 
 /// Cold lazy materialization of `ht.seq` when an `Eq` table first inserts at `new_slot < ht.next_seq`.
@@ -559,11 +1011,33 @@ priv fn ht_rehash(mut ht: HashTableData, new_cap: u64, sp_on: bool, sp_tbl: [u64
 priv fn ht_probe_ro(vm: runtime.gc.Vm, hi: u64, key: u64) -> (bool, u64, u64) {
     let eidx = vm.hash_tables[hi].eq8_idx
     if eidx != EQ8_NONE {
-        let h = hash_key(vm, .Eq, key)
+        let kind = vm.hash_tables[hi].test_kind
+        let h = hash_key(vm, kind, key)
         let tag = ht_h2(h)
         let base = eidx.to_u64() << 3
         let ctrl = vm.eq8_ctrl.view_of()
         let keys = vm.eq8_keys.view_of()
+        if kind != .Eq {
+            let first_tomb: u64 = std.u64.MAX
+            let first_empty: u64 = std.u64.MAX
+            for j in 0..8u64 {
+                let c = ctrl[base + j]
+                if c == HT_EMPTY {
+                    first_empty = j
+                    break
+                }
+                if c == HT_DELETED {
+                    if first_tomb == std.u64.MAX { first_tomb = j }
+                } else if c == tag && (keys[base + j] == key || keys_match(vm, kind, keys[base + j], key)) {
+                    return (true, j, h)
+                }
+            }
+            if first_empty != std.u64.MAX {
+                let target = if first_tomb != std.u64.MAX { first_tomb } else { first_empty }
+                return (false, target, h)
+            }
+            return (false, if first_tomb != std.u64.MAX { first_tomb } else { 8u64 }, h)
+        }
         let slot = h & 7u64
         let first_tomb: u64 = std.u64.MAX
         let check_sp = vm.sympos_active()
@@ -590,6 +1064,28 @@ priv fn ht_probe_ro(vm: runtime.gc.Vm, hi: u64, key: u64) -> (bool, u64, u64) {
     let mask = vm.hash_tables[hi].mask
     let ctrl = vm.hash_tables[hi].ctrl.view_of()
     let keys = vm.hash_tables[hi].keys.view_of()
+    if kind != .Eq && vm.hash_tables[hi].hashes.is_empty() {
+        let cap = ctrl.len()
+        let first_tomb: u64 = std.u64.MAX
+        let first_empty: u64 = std.u64.MAX
+        for j in 0..cap {
+            let c = ctrl[j]
+            if c == HT_EMPTY {
+                first_empty = j
+                break
+            }
+            if c == HT_DELETED {
+                if first_tomb == std.u64.MAX { first_tomb = j }
+            } else if c == tag && (keys[j] == key || keys_match(vm, kind, keys[j], key)) {
+                return (true, j, h)
+            }
+        }
+        if first_empty != std.u64.MAX {
+            let target = if first_tomb != std.u64.MAX { first_tomb } else { first_empty }
+            return (false, target, h)
+        }
+        return (false, if first_tomb != std.u64.MAX { first_tomb } else { cap }, h)
+    }
     let slot = h & mask
     let first_tomb: u64 = std.u64.MAX
     if kind == .Eq {
@@ -635,6 +1131,7 @@ pub fn gethash_fast(vm: runtime.gc.Vm, ht_val: u64, key: u64, default_val: u64) 
     if vi >= vm.veclikes.len() { return runtime.value.V_UNBOUND }
     let hi: u64 = match vm.veclikes[vi] {
         .HashTable(hid) => hid.to_u64(),
+        .JsonObj { tape, node } => return json_tape_get_readonly(vm, tape, node, key, default_val),
         _ => return runtime.value.V_UNBOUND,
     }
     if vm.hash_tables[hi].is_custom { return runtime.value.V_UNBOUND }
@@ -683,36 +1180,64 @@ pub fn gethash_fast(vm: runtime.gc.Vm, ht_val: u64, key: u64, default_val: u64) 
         if ki < vm.strings.len() && vm.strings[ki].alive {
             let kbs = vm.str_bytes_view(ki)
             let klen = kbs.len()
-            // Single-pass 8B-load (2x 4B-chunk) hash + ASCII check (bit-identical hash, half the loads!)
-            let h0: u64 = 14695981039346656037u64 ^ klen
-            let hi_or: u64 = 0
-            let hi_i: u64 = 0
-            while hi_i + 8 <= klen {
-                let w8 = std.bytes.load_u64_le(kbs, hi_i)
-                hi_or = hi_or | w8
-                let w0 = w8 & 0xFFFFFFFFu64
-                let w1 = w8 >> 32
-                h0 = (h0 ^ w0) * 11400714819323198485u64
-                h0 = (h0 ^ w1) * 11400714819323198485u64
-                hi_i += 8
-            }
-            if hi_i + 4 <= klen {
-                let w = std.bytes.load_u32_le(kbs, hi_i).to_u64()
-                hi_or = hi_or | w
-                h0 = (h0 ^ w) * 11400714819323198485u64
-                hi_i += 4
-            }
-            while hi_i < klen {
-                let b = kbs[hi_i].to_u64()
-                hi_or = hi_or | b
-                h0 = (h0 ^ b) * 1099511628211u64
-                hi_i += 1
-            }
-            h0 = h0 ^ (h0 >> 33)
-            let k_all_ascii = !vm.strings[ki].multibyte || (hi_or & 0x8080808080808080u64) == 0
+            let ha = str_hash_and_ascii(kbs)
+            let k_all_ascii = !vm.strings[ki].multibyte || ha.1
             let kmb = vm.strings[ki].multibyte && !k_all_ascii
-            let h = if kmb { hash_combine(h0, 4294967291) } else { h0 }
+            let h = if kmb { hash_combine(ha.0, 4294967291) } else { ha.0 }
             let tag = ht_h2(h)
+            let eidx = vm.hash_tables[hi].eq8_idx
+            if eidx != EQ8_NONE {
+                let base = eidx.to_u64() << 3
+                let ctrl = vm.eq8_ctrl.view_of()
+                let keys = vm.eq8_keys.view_of()
+                let vals = vm.eq8_vals.view_of()
+                let has_tomb = vm.hash_tables[hi].tombstones > 0
+                for j in 0..8u64 {
+                    let c = ctrl[base + j]
+                    if c == HT_EMPTY {
+                        if !has_tomb { return default_val }
+                        break
+                    }
+                    if c == tag {
+                        let sk = keys[base + j]
+                        if sk == key { return vals[base + j] }
+                        if runtime.value.is_str(sk) {
+                            let ski = runtime.value.as_idx(sk)
+                            if ski < vm.strings.len() && vm.strings[ski].alive && vm.str_byte_len(ski) == klen {
+                                if str_bytes_eq_fast(vm.str_bytes_view(ski), kbs, klen) {
+                                    let smb = vm.strings[ski].multibyte && !k_all_ascii
+                                    if smb == kmb { return vals[base + j] }
+                                }
+                            }
+                        }
+                    }
+                }
+                return default_val
+            }
+            if vm.hash_tables[hi].hashes.is_empty() {
+                let ctrl = vm.hash_tables[hi].ctrl.view_of()
+                let keys = vm.hash_tables[hi].keys.view_of()
+                let vals = vm.hash_tables[hi].vals.view_of()
+                let cap = ctrl.len()
+                for j in 0..cap {
+                    let c = ctrl[j]
+                    if c == HT_EMPTY { return default_val }
+                    if c == tag {
+                        let sk = keys[j]
+                        if sk == key { return vals[j] }
+                        if runtime.value.is_str(sk) {
+                            let ski = runtime.value.as_idx(sk)
+                            if ski < vm.strings.len() && vm.strings[ski].alive && vm.str_byte_len(ski) == klen {
+                                if str_bytes_eq_fast(vm.str_bytes_view(ski), kbs, klen) {
+                                    let smb = vm.strings[ski].multibyte && !k_all_ascii
+                                    if smb == kmb { return vals[j] }
+                                }
+                            }
+                        }
+                    }
+                }
+                return default_val
+            }
             let mask = vm.hash_tables[hi].mask
             let ctrl = vm.hash_tables[hi].ctrl.view_of()
             let keys = vm.hash_tables[hi].keys.view_of()
@@ -728,35 +1253,7 @@ pub fn gethash_fast(vm: runtime.gc.Vm, ht_val: u64, key: u64, default_val: u64) 
                     if runtime.value.is_str(sk) {
                         let ski = runtime.value.as_idx(sk)
                         if ski < vm.strings.len() && vm.strings[ski].alive && vm.str_byte_len(ski) == klen {
-                            let sbs = vm.str_bytes_view(ski)
-                            let eq = true
-                            if klen >= 8 {
-                                if std.bytes.load_u64_le(sbs, klen - 8) != std.bytes.load_u64_le(kbs, klen - 8) {
-                                    eq = false
-                                } else {
-                                    let j: u64 = 0
-                                    while j + 8 <= klen {
-                                        if std.bytes.load_u64_le(sbs, j) != std.bytes.load_u64_le(kbs, j) {
-                                            eq = false
-                                            break
-                                        }
-                                        j += 8
-                                    }
-                                }
-                            } else if klen >= 4 {
-                                if std.bytes.load_u32_le(sbs, 0) != std.bytes.load_u32_le(kbs, 0)
-                                    || std.bytes.load_u32_le(sbs, klen - 4) != std.bytes.load_u32_le(kbs, klen - 4)
-                                {
-                                    eq = false
-                                }
-                            } else {
-                                let j: u64 = 0
-                                while j < klen {
-                                    if sbs[j] != kbs[j] { eq = false; break }
-                                    j += 1
-                                }
-                            }
-                            if eq {
+                            if str_bytes_eq_fast(vm.str_bytes_view(ski), kbs, klen) {
                                 // Since `sbs == kbs`, `sbs` is all-ASCII iff `k_all_ascii`!
                                 let smb = vm.strings[ski].multibyte && !k_all_ascii
                                 if smb == kmb { return vals[slot] }
@@ -901,6 +1398,10 @@ pub fn puthash_fast(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> u
     if vi >= vm.veclikes.len() { return runtime.value.V_UNBOUND }
     let hi: u64 = match vm.veclikes[vi] {
         .HashTable(hid) => hid.to_u64(),
+        .JsonObj { .. } => match promote_json_obj_in_place(mut vm, vi) {
+            .Ok(id) => id,
+            .Err(_) => return runtime.value.V_UNBOUND,
+        },
         _ => return runtime.value.V_UNBOUND,
     }
     let k_imm = (key & 3) == 2 || (key & 7) == 1 || ((key & 7) == 0 && key != runtime.value.V_UNBOUND)
@@ -912,6 +1413,12 @@ pub fn puthash_fast(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> u
     let allow_eq = !sp_on || ((key & 7) != 1 && (key & 7) != 5)
     let eidx = vm.hash_tables[hi].eq8_idx
     if eidx != EQ8_NONE {
+        if vm.hash_tables[hi].test_kind != .Eq {
+            return match puthash(mut vm, ht_val, key, val) {
+                .Ok(v) => v,
+                .Err(_) => runtime.value.V_UNBOUND,
+            }
+        }
         if allow_eq {
             let base = eidx.to_u64() << 3
             let h = hash_eq_u64(key)
@@ -995,7 +1502,7 @@ pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result
     if (!k_imm && !vm.is_live_val(key)) || (!v_imm && !vm.is_live_val(val)) {
         return .Err(.InvalidArgument { what: "dead-value" })
     }
-    let hi = ht_slab_id(vm, ht_val)?
+    let hi = ensure_ht_slab_id(mut vm, ht_val)?
     let probe = ht_probe_ro(vm, hi, key)
     let found = probe.0
     let target = probe.1
@@ -1007,6 +1514,34 @@ pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result
         let base = eidx.to_u64() << 3
         if found {
             vm.eq8_vals[base + target] = val
+            return .Ok(val)
+        }
+        if vm.hash_tables[hi].test_kind != .Eq {
+            let cnt = vm.hash_tables[hi].count
+            if vm.hash_tables[hi].tombstones == 0 && target < 8u64 {
+                vm.eq8_ctrl[base + target] = tag
+                vm.eq8_keys[base + target] = key
+                vm.eq8_vals[base + target] = val
+                vm.hash_tables[hi].next_seq = (target + 1).to_u32()
+                vm.hash_tables[hi].count = cnt + 1
+                vm.mark_ht_dirty(hi.to_u32())
+                return .Ok(val)
+            }
+            ht_promote_linear_equal(mut vm, hi, 16)
+            let nmask = vm.hash_tables[hi].mask
+            let slot = h & nmask
+            while vm.hash_tables[hi].ctrl[slot] != HT_EMPTY {
+                slot = (slot + 1) & nmask
+            }
+            vm.hash_tables[hi].ctrl[slot] = tag
+            vm.hash_tables[hi].keys[slot] = key
+            vm.hash_tables[hi].vals[slot] = val
+            vm.hash_tables[hi].hashes[slot] = h
+            let sq = vm.hash_tables[hi].next_seq
+            vm.hash_tables[hi].next_seq = sq + 1
+            if slot < vm.hash_tables[hi].seq.len() { vm.hash_tables[hi].seq[slot] = sq }
+            vm.hash_tables[hi].count += 1
+            vm.mark_ht_dirty(hi.to_u32())
             return .Ok(val)
         }
         let cnt = vm.hash_tables[hi].count
@@ -1030,6 +1565,36 @@ pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result
         return .Ok(val)
     }
     let is_eq = vm.hash_tables[hi].test_kind == .Eq
+    if !is_eq && vm.hash_tables[hi].hashes.is_empty() {
+        let cap = vm.hash_tables[hi].ctrl.len()
+        if cap == 8 && vm.hash_tables[hi].tombstones == 0 && target < 8u64 {
+            let cnt = vm.hash_tables[hi].count
+            vm.hash_tables[hi].ctrl[target] = tag
+            vm.hash_tables[hi].keys[target] = key
+            vm.hash_tables[hi].vals[target] = val
+            vm.hash_tables[hi].next_seq = (target + 1).to_u32()
+            vm.hash_tables[hi].count = cnt + 1
+            vm.mark_ht_dirty(hi.to_u32())
+            return .Ok(val)
+        }
+        let promote_cap = if cap < 8 { 16 } else { cap << 1 }
+        ht_promote_linear_equal(mut vm, hi, promote_cap)
+        let nmask = vm.hash_tables[hi].mask
+        let slot = h & nmask
+        while vm.hash_tables[hi].ctrl[slot] != HT_EMPTY {
+            slot = (slot + 1) & nmask
+        }
+        vm.hash_tables[hi].ctrl[slot] = tag
+        vm.hash_tables[hi].keys[slot] = key
+        vm.hash_tables[hi].vals[slot] = val
+        vm.hash_tables[hi].hashes[slot] = h
+        let sq = vm.hash_tables[hi].next_seq
+        vm.hash_tables[hi].next_seq = sq + 1
+        if slot < vm.hash_tables[hi].seq.len() { vm.hash_tables[hi].seq[slot] = sq }
+        vm.hash_tables[hi].count += 1
+        vm.mark_ht_dirty(hi.to_u32())
+        return .Ok(val)
+    }
     if vm.hash_tables[hi].count + vm.hash_tables[hi].tombstones >= vm.hash_tables[hi].max_entries {
         let cap = vm.hash_tables[hi].ctrl.len()
         let next_cap = if cap == 0 {
@@ -1087,9 +1652,63 @@ pub fn puthash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, val: u64) -> Result
     .Ok(val)
 }
 
+/// Fast-path insertion of a JSON string key with a precomputed `sxhash_equal` hash into a compact
+/// linear `.Equal` hash table (zero re-hashing, pointer-eq duplicate hit, automatic promotion > 8).
+@overflow(wrap)
+pub fn puthash_json_str(mut vm: runtime.gc.Vm, ht_val: u64, key: u64, key_hash: u64, val: u64) -> Result<u64, runtime.pool.HeapError> {
+    let hi = ht_slab_id(vm, ht_val)?
+    if vm.hash_tables[hi].tombstones == 0 && vm.hash_tables[hi].test_kind == .Equal {
+        let tag = ht_h2(key_hash)
+        let eidx = vm.hash_tables[hi].eq8_idx
+        if eidx != EQ8_NONE {
+            let cnt = vm.hash_tables[hi].count
+            let base = eidx.to_u64() << 3
+            for j in 0..cnt {
+                if vm.eq8_ctrl[base + j] == tag {
+                    let sk = vm.eq8_keys[base + j]
+                    if sk == key || vm.equal(sk, key) {
+                        vm.eq8_vals[base + j] = val
+                        return .Ok(val)
+                    }
+                }
+            }
+            if cnt < 8u64 {
+                vm.eq8_ctrl[base + cnt] = tag
+                vm.eq8_keys[base + cnt] = key
+                vm.eq8_vals[base + cnt] = val
+                vm.hash_tables[hi].next_seq = (cnt + 1).to_u32()
+                vm.hash_tables[hi].count = cnt + 1
+                vm.mark_ht_dirty(hi.to_u32())
+                return .Ok(val)
+            }
+        } else if vm.hash_tables[hi].hashes.is_empty() && vm.hash_tables[hi].ctrl.len() == 8 {
+            let cnt = vm.hash_tables[hi].count
+            for j in 0..cnt {
+                if vm.hash_tables[hi].ctrl[j] == tag {
+                    let sk = vm.hash_tables[hi].keys[j]
+                    if sk == key || vm.equal(sk, key) {
+                        vm.hash_tables[hi].vals[j] = val
+                        return .Ok(val)
+                    }
+                }
+            }
+            if cnt < 8u64 {
+                vm.hash_tables[hi].ctrl[cnt] = tag
+                vm.hash_tables[hi].keys[cnt] = key
+                vm.hash_tables[hi].vals[cnt] = val
+                vm.hash_tables[hi].next_seq = (cnt + 1).to_u32()
+                vm.hash_tables[hi].count = cnt + 1
+                vm.mark_ht_dirty(hi.to_u32())
+                return .Ok(val)
+            }
+        }
+    }
+    puthash(mut vm, ht_val, key, val)
+}
+
 @overflow(wrap)
 pub fn remhash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64) -> Result<bool, runtime.pool.HeapError> {
-    let hi = ht_slab_id(vm, ht_val)?
+    let hi = ensure_ht_slab_id(mut vm, ht_val)?
     let probe = ht_probe_ro(vm, hi, key)
     if !probe.0 { return .Ok(false) }
     let target = probe.1
@@ -1111,6 +1730,14 @@ pub fn remhash(mut vm: runtime.gc.Vm, ht_val: u64, key: u64) -> Result<bool, run
 }
 
 pub fn hash_table_count(vm: runtime.gc.Vm, ht_val: u64) -> Result<u64, runtime.pool.HeapError> {
+    if runtime.value.is_veclike(ht_val) {
+        let vi = runtime.value.as_idx(ht_val)
+        if vi < vm.veclikes.len() {
+            if vm.veclikes[vi] is .JsonObj { tape, node } {
+                return .Ok(json_obj_count(vm, tape, node))
+            }
+        }
+    }
     let hi = ht_slab_id(vm, ht_val)?
     .Ok(vm.hash_tables[hi].count)
 }
@@ -1210,7 +1837,7 @@ pub fn hash_table_entries(vm: runtime.gc.Vm, ht_val: u64) -> Result<Vec<(u64, u6
 }
 
 pub fn clrhash(mut vm: runtime.gc.Vm, ht_val: u64) -> Result<(), runtime.pool.HeapError> {
-    let hi = ht_slab_id(vm, ht_val)?
+    let hi = ensure_ht_slab_id(mut vm, ht_val)?
     let eidx = vm.hash_tables[hi].eq8_idx
     if eidx != EQ8_NONE {
         let base = eidx.to_u64() << 3
