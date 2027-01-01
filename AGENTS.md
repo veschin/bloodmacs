@@ -48,10 +48,11 @@ Every session in this repository — design, research, triage, or implementation
 6. **Adversarial Review & Decisive Execution:**
    - Challenge every hypothesis (both the owner's and your own) with concrete failure modes, edge cases, and hidden costs before endorsing it — and pair every real critique with a concrete path to solve it rather than passive pessimism.
    - Once design and domain truth are verified, cut waste with factual justification, ship genuinely unblocked value without unnecessary ceremony, hold downstream leaves until core contracts lock, and verify every result with live runnable checks.
-7. **Owner Communication Contract (Architect & Product Owner — Zero Code Dump):**
-   - The owner operates strictly as **System Architect & Product Owner**: the owner does **NOT** read source code and does **NOT** write code, and sets high-level architectural, modular, and product goals.
+7. **Owner Communication Contract (Product Owner & Architect-Project Manager — Chat Is 100% of What the Owner Sees):**
+   - The owner operates strictly as **Product Owner & Architect-Project Manager**: the owner does **NOT** read source code, does **NOT** write code, and **NEVER opens or reads agent-generated artifacts** (markdown docs, JSON dumps, audit reports, or diagrams on disk).
+   - **Your chat message is 100% of what the owner sees.** NEVER offload substance to file paths ("see details in file X") or expect the owner to click through reports to understand a decision, methodology, or result. Every reply MUST be completely self-contained, concise, and scannable in chat.
    - NEVER clutter replies to the owner with low-level code snippets, internal function/struct/variable names, C/Blood implementation trivia, or file-splitting refactoring details unless explicitly asked.
-   - Always communicate in **architectural and product terms**: module boundaries, clear inputs and outputs, data/control flow diagrams, observable behavior, user-facing capabilities, and measured metrics.
+   - Always communicate in **architectural and product terms**: module boundaries, clear inputs and outputs, visual flow/structure directly in chat, methodology, observable behavior, user-facing capabilities, concrete insights, and measured metrics.
 
 ---
 
