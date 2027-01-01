@@ -1,4 +1,8 @@
-# Isotope V5 Code-Driven Architecture Bake-Off Contract (Rev 2 — Closed-Loop W0 -> W1 -> Dynamic W2-W3)
+# Isotope V5 Code-Driven Architecture Bake-Off Contract (Rev 3 — 8-Stage Lifecycle + Closed-Loop W0 -> W1 -> Dynamic W2-W3)
+
+## 0. Mandatory 8-Stage Engineering Lifecycle (`AGENTS.md §0.0`)
+Every major V5 initiative and wave MUST follow the unbreakable 8-stage pipeline:
+1. Analytics (problem discovery & next steps) -> 2. Research -> 3. Solution Design (>=3-pass refinement loop) -> 4. Prototyping & Empirical Selection -> 5. Analytics (atomic task decomposition) -> 6. Implementation -> 7. Adversarial Review -> 8. Acceptance & Live Integration into the running project contour.
 
 ## 1. Zero Fantasy-Points Law
 Every Isotope architectural decision (system glue skeleton and every discovered domain module) MUST be selected by **compiling and running 2–3 genuinely distinct Blood 0.0.22 PoCs** under an identical harness against real recorded GNU Emacs 32.0.50 E2E fixture traces. Subjective LLM rubrics or prose-only scoring NEVER close a bake-off.

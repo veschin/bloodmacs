@@ -5,6 +5,21 @@
 
 ---
 
+## 0.0 Mandatory 8-Stage Engineering Lifecycle (Unbreakable Law)
+
+Every major task, subsystem, architectural change, or wave in this repository MUST pass strictly through all **8 stages in order** — NEVER skip a stage, NEVER jump straight from problem statement to implementation or task dumps, and NEVER select an approach without prototyping:
+
+1. **Analytics — Problem Discovery & Next Steps:** immerse into domain ground truth, verify real denominators (`numerator / true denominator`), isolate root causes and constraints, and define explicit next steps.
+2. **Research:** survey existing ecosystem tools, competitor solutions and their concrete failure modes, SOTA algorithms/data structures, and verified platform/toolchain constraints (`Blood 0.0.22`, pinned `GNU Emacs 32.0.50` build flags).
+3. **Solution Design (Mandatory >=3-Pass Refinement Loop):** architect clean boundaries, data ownership, failure paths, and 2–3 genuinely distinct candidate approaches through **at least 3 incremental critique-and-refine passes** before presenting or freezing.
+4. **Prototyping & Empirical Approach Selection:** compile and run real Blood 0.0.22 PoCs for competing approaches sequentially against real Open + Hidden Holdout E2E workloads; select the winner strictly by measured parity, latency, RAM, and syscall outputs (zero fantasy points).
+5. **Analytics — Atomic Task Decomposition:** slice ONLY the active wave into hyper-atomic, disjoint, context-rich tasks (`tasks/NN-*.toml`) with explicit verification gates, leaving downstream waves as iterative slicing gates waiting on measured outputs (`todo.py validate && audit-links` = `0`).
+6. **Implementation:** build cleanly atop locked contracts with zero stubs, zero `compat/` shims, zero unwired library graveyards, and strict sequential lowest-priority local builds.
+7. **Adversarial Review:** execute Zero-Trust review (two consecutive clean passes, failure/negative paths, whole-class defect sweep, anti-theater audit, and `AGENTS.md §0.2` postmortem update for any caught mistake).
+8. **Acceptance & Live Integration into the Running Project Contour:** close and accept ONLY when wired live into the real running system/pipeline (never left as an isolated artifact), all E2E/parity/fitness gates pass, branch is merged cleanly (`--no-ff`), and live verification output is recorded.
+
+---
+
 ## 0. Zero Trust & Non-Negotiable Integrity Gates
 
 Every file, module, change, doc line, or status claim in this repository MUST satisfy **Zero Trust**:

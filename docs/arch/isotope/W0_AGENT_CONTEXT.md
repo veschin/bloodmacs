@@ -26,6 +26,7 @@ Read this document in full before starting ANY V5 task. It provides the complete
   - `e2e_xray_out/doom_311_audit.yaml` — Load status, timings, and `1,438`-edge dependency graph of all 311 Doom packages.
 
 ## 3. Mandatory Engineering Laws for V5
+0. **Mandatory 8-Stage Engineering Lifecycle (`AGENTS.md §0.0`):** Every major task MUST strictly follow all 8 stages in order: (1) Analytics: problem discovery & next steps -> (2) Research -> (3) Solution design (>=3-pass refinement loop) -> (4) Prototyping & empirical selection -> (5) Analytics: atomic task decomposition -> (6) Implementation -> (7) Adversarial review -> (8) Acceptance & live integration into the running project contour.
 1. **Mandatory 3-Pass Design Refinement Loop:** Every design task (`01`, `02`, `03`, `09`, `12`, `13..16`) MUST execute at least 3 explicit critique-and-refine passes before closing — never settle for Pass 1.
 2. **Zero Fantasy Points:** Every architectural choice in W1..W3 is decided strictly by compiled Blood 0.0.22 PoCs benchmarked sequentially on Open + disjoint Hidden Holdout real E2E fixtures.
 3. **Closed-Loop Denominators:** Always report `numerator / real denominator` (`X/1,516` C-primitives, `X/305` Doom packages, `X/4` non-batch contours, `>=3 open + >=2 holdout` fixtures per discovered module).
