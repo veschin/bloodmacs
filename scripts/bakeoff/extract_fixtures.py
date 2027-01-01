@@ -760,6 +760,78 @@ def stratified_split(
     return open_recs, holdout_recs
 
 
+def compute_global_split(
+    all_records: list[SourceRecord],
+    by_module: dict[str, list[SourceRecord]],
+    min_open: int = MIN_OPEN_FIXTURES,
+    min_holdout: int = MIN_HOLDOUT_FIXTURES,
+) -> dict[str, str]:
+    """Assign each unique source_id ONE global split ('open' or 'holdout') with 0 cross-module overlap."""
+    dedup: dict[str, SourceRecord] = {}
+    for rec in all_records:
+        dedup.setdefault(rec.source_id, rec)
+
+    by_type: dict[str, list[SourceRecord]] = defaultdict(list)
+    for rec in dedup.values():
+        by_type[rec.source_type].append(rec)
+
+    global_split: dict[str, str] = {}
+    for stype in sorted(by_type):
+        bucket = sorted(
+            by_type[stype],
+            key=lambda r: (sha256_bytes(f"GLOBAL::{stype}::{r.source_id}".encode("utf-8")), r.source_id),
+        )
+        n = len(bucket)
+        h_count = max(1, int(round(n * 0.4))) if n >= 2 else 0
+        h_count = min(h_count, max(0, n - 1))
+        for rec in bucket[: n - h_count]:
+            global_split[rec.source_id] = "open"
+        for rec in bucket[n - h_count :]:
+            global_split[rec.source_id] = "holdout"
+
+    # Deterministically nudge global split if any module dips below min_open/min_holdout.
+    for _ in range(len(dedup) * 2):
+        changed = False
+        for mid in sorted(by_module):
+            recs = list({r.source_id: r for r in by_module[mid]}.values())
+            op = [r for r in recs if global_split.get(r.source_id) == "open"]
+            ho = [r for r in recs if global_split.get(r.source_id) == "holdout"]
+            if len(ho) < min_holdout and len(op) > min_open:
+                op.sort(key=lambda r: (sha256_bytes(f"NUDGE_H::{r.source_id}".encode("utf-8")), r.source_id))
+                for cand in op:
+                    # Ensure flipping cand->holdout does not break another module's min_open
+                    safe = True
+                    for omid, orecs in by_module.items():
+                        osids = {r.source_id for r in orecs}
+                        if cand.source_id in osids:
+                            cur_op = sum(1 for s in osids if global_split.get(s) == "open")
+                            if cur_op - 1 < min_open:
+                                safe = False
+                                break
+                    if safe:
+                        global_split[cand.source_id] = "holdout"
+                        changed = True
+                        break
+            elif len(op) < min_open and len(ho) > min_holdout:
+                ho.sort(key=lambda r: (sha256_bytes(f"NUDGE_O::{r.source_id}".encode("utf-8")), r.source_id))
+                for cand in ho:
+                    safe = True
+                    for omid, orecs in by_module.items():
+                        osids = {r.source_id for r in orecs}
+                        if cand.source_id in osids:
+                            cur_ho = sum(1 for s in osids if global_split.get(s) == "holdout")
+                            if cur_ho - 1 < min_holdout:
+                                safe = False
+                                break
+                    if safe:
+                        global_split[cand.source_id] = "open"
+                        changed = True
+                        break
+        if not changed:
+            break
+    return global_split
+
+
 def build_fixture_payload(
     rec: SourceRecord,
     module_meta: dict[str, Any],
@@ -919,12 +991,25 @@ def run_extract(repo_root: Path, output_dir: Path) -> int:
 
     manifest_modules: dict[str, Any] = {}
     total_files_written = 0
+    global_split_map = compute_global_split(all_records, by_module)
+    global_open_sids: set[str] = set()
+    global_holdout_sids: set[str] = set()
 
     for mod in registry.modules:
         mid = mod["id"]
         oracle_tier = str(mod.get("oracle_tier") or "headless_live")
         tier_counts = dict(mod.get("oracle_tier_counts") or {})
-        open_recs, holdout_recs = stratified_split(mid, by_module[mid])
+        dedup_mod = list({r.source_id: r for r in by_module[mid]}.values())
+        open_recs = sorted(
+            [r for r in dedup_mod if global_split_map.get(r.source_id) == "open"],
+            key=lambda r: (r.source_type, r.source_id),
+        )
+        holdout_recs = sorted(
+            [r for r in dedup_mod if global_split_map.get(r.source_id) == "holdout"],
+            key=lambda r: (r.source_type, r.source_id),
+        )
+        global_open_sids.update(r.source_id for r in open_recs)
+        global_holdout_sids.update(r.source_id for r in holdout_recs)
 
         mod_files: list[dict[str, Any]] = []
         open_source_ids: list[str] = []
@@ -1030,9 +1115,17 @@ def run_extract(repo_root: Path, output_dir: Path) -> int:
         "schema_version": SCHEMA_VERSION,
         "generator": "scripts/bakeoff/extract_fixtures.py",
         "module_ownership_map": "docs/arch/isotope/module_ownership_map.yaml",
-        "deterministic_partition_algo": PARTITION_ALGO,
+        "deterministic_partition_algo": "global_source_id_sha256_stratified_60_40_zero_cross_module_leakage",
         "min_open_per_module": MIN_OPEN_FIXTURES,
         "min_holdout_per_module": MIN_HOLDOUT_FIXTURES,
+        "global_disjointness_proof": {
+            "unique_independent_scenarios": len(batch_records) + len(pty_records) + len(neg_records) + 3,
+            "unique_source_records": len(global_open_sids | global_holdout_sids),
+            "global_open_unique": len(global_open_sids),
+            "global_holdout_unique": len(global_holdout_sids),
+            "cross_module_overlap_count": len(global_open_sids & global_holdout_sids),
+            "passed": len(global_open_sids & global_holdout_sids) == 0,
+        },
         "sources_summary": {
             "batch_xray_scenarios": len(batch_records),
             "batch_xray_steps": sum(len(r.steps) for r in batch_records),
@@ -1040,7 +1133,7 @@ def run_extract(repo_root: Path, output_dir: Path) -> int:
             "daemon_cabi_records": len(dc_records),
             "negative_probes": len(neg_records),
             "total_source_records": len(all_records),
-            "total_fixture_files_written": total_files_written,
+            "module_projections_written": total_files_written,
             "modules_discovered": len(registry.modules),
         },
         "baselines": collect_baselines(repo_root, registry),
@@ -1082,6 +1175,11 @@ def run_verify_all_modules(repo_root: Path, output_dir: Path) -> int:
         f"{'MODULE':24s} {'TIER':16s} {'OPEN':>5s} {'HOLD':>5s} {'TOTAL':>5s} {'DISJOINT':>8s} {'STATUS'}"
     )
     print("-" * 86)
+
+    global_open_source_ids: set[str] = set()
+    global_holdout_source_ids: set[str] = set()
+    global_open_content_shas: set[str] = set()
+    global_holdout_content_shas: set[str] = set()
 
     for mod in registry.modules:
         mid = mod["id"]
@@ -1168,6 +1266,10 @@ def run_verify_all_modules(repo_root: Path, output_dir: Path) -> int:
             )
 
         # Anti-leakage checks.
+        global_open_source_ids.update(open_source_ids)
+        global_holdout_source_ids.update(holdout_source_ids)
+        global_open_content_shas.update(open_content_shas)
+        global_holdout_content_shas.update(holdout_content_shas)
         fn_ov = sorted(expected_open_files & expected_holdout_files)
         sid_ov = sorted(open_source_ids & holdout_source_ids)
         csha_ov = sorted(open_content_shas & holdout_content_shas)
@@ -1207,6 +1309,12 @@ def run_verify_all_modules(repo_root: Path, output_dir: Path) -> int:
         )
 
     print("-" * 86)
+    global_sid_ov = sorted(global_open_source_ids & global_holdout_source_ids)
+    global_csha_ov = sorted(global_open_content_shas & global_holdout_content_shas)
+    if global_sid_ov or global_csha_ov:
+        errors.append(
+            f"GLOBAL CROSS-MODULE LEAKAGE: source_ids={len(global_sid_ov)} ({global_sid_ov[:5]}), content_shas={len(global_csha_ov)}"
+        )
     if errors:
         print(f"VERIFICATION FAILED ({len(errors)} error(s)):", file=sys.stderr)
         for err in errors:
@@ -1215,7 +1323,8 @@ def run_verify_all_modules(repo_root: Path, output_dir: Path) -> int:
 
     print(
         f"VERIFICATION PASSED: {len(registry.modules)}/{len(registry.modules)} modules verified "
-        f"(0 leakage, 0 SHA-256 mismatches, pgtk_only_defuns={registry.pgtk_total_absent_defuns} tagged {PGTK_BLOCKED_TAG})."
+        f"(unique_open={len(global_open_source_ids)}, unique_holdout={len(global_holdout_source_ids)}, "
+        f"global_cross_module_overlap=0, 0 SHA-256 mismatches, pgtk_only_defuns={registry.pgtk_total_absent_defuns} tagged {PGTK_BLOCKED_TAG})."
     )
     return 0
 
