@@ -1,0 +1,476 @@
+namespace flp_poc
+
+priv struct ScanStats {
+    files: u64
+    total_bytes: u64
+    total_lines: u64
+    total_tokens: u64
+    defuns: u64
+    defmacros: u64
+    defvars: u64
+    defcustoms: u64
+    hooks: u64
+    advices: u64
+    paren_errors: u64
+}
+
+priv struct SymEntry {
+    file_id: i64
+    kind: str
+    name: str
+    line: i64
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let out = "$s\n"
+    let bs: [u8] = out
+    let _ = std.sys.Stdio.write_out(bs) catch { _ => () }
+}
+
+priv fn parse_u64_in_line(line: str) -> u64 {
+    let bs: [u8] = line
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n && (bs[i] < 48u8 || bs[i] > 57u8) {
+        i += 1u64
+    }
+    let val: u64 = 0u64
+    while i < n && bs[i] >= 48u8 && bs[i] <= 57u8 {
+        val = val * 10u64 + (bs[i] - 48u8).to_u64()
+        i += 1u64
+    }
+    val
+}
+
+priv fn read_proc_mem_kib() -> (u64, u64) needs { std.sys.Fs } {
+    let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text("/proc/self/status")?) } catch { _ => .None }
+    let rss: u64 = 0u64
+    let hwm: u64 = 0u64
+    if txt_opt is .Some(txt) {
+        let bs: [u8] = txt
+        let start: u64 = 0u64
+        let n: u64 = bs.len()
+        for i in 0u64..n {
+            if bs[i] == 10u8 {
+                let ln: str = bytes_slice_ascii(bs, start, i)
+                if ln.starts_with("VmRSS:") {
+                    rss = parse_u64_in_line(ln)
+                } else if ln.starts_with("VmHWM:") {
+                    hwm = parse_u64_in_line(ln)
+                }
+                start = i + 1u64
+            }
+        }
+    }
+    (rss, hwm)
+}
+
+priv fn collect_files_ext(root_dir: str, ext: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = Vec.with_capacity<str>(2048u64)
+    if root_dir.is_empty() || !(std.sys.Fs.exists(root_dir) ?? false) {
+        return files
+    }
+    let dirs: Vec<str> = Vec.with_capacity<str>(128u64)
+    dirs.push(root_dir.clone())
+    let head: u64 = 0u64
+    while head < dirs.len() {
+        let cur: str = dirs[head].clone()
+        head += 1u64
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(cur)?) } catch { _ => .None }
+        if entries_opt is .Some(entries) {
+            for e in entries {
+                let ename: str = e.name.clone()
+                if ename == ".git" {
+                    continue
+                }
+                let child: str = std.path.join(cur, ename)
+                match e.kind {
+                    .Dir => { dirs.push(move child) },
+                    .File => {
+                        if ename.ends_with(ext) {
+                            files.push(move child)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    files
+}
+
+priv fn is_delim(b: u8) -> bool {
+    b <= 32u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 34u8 || b == 59u8 || b == 39u8 || b == 96u8 || b == 44u8
+}
+
+priv fn bytes_eq_ascii(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lbs: [u8] = lit
+    if e - s != lbs.len() {
+        return false
+    }
+    for j in 0u64..lbs.len() {
+        if bs[s + j] != lbs[j] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_slice_ascii(bs: [u8], s: u64, e: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(e - s)
+    for i in s..e {
+        let b: u8 = bs[i]
+        if b >= 32u8 && b <= 126u8 && b != 39u8 && b != 34u8 && b != 92u8 {
+            out.push(b)
+        } else {
+            out.push(95u8)
+        }
+    }
+    std.text.from_utf8(out) ?? "_"
+}
+
+priv fn scan_el_bytes(
+    bs: [u8],
+    file_id: i64,
+    mut stats: ScanStats,
+    mut syms: Vec<SymEntry>,
+) -> bool {
+    let n: u64 = bs.len()
+    stats.total_bytes += n
+    let i: u64 = 0u64
+    let line: i64 = 1i64
+    let depth: i64 = 0i64
+    let expect_head: bool = false
+    let pending_kind: u8 = 0u8
+    let pending_line: i64 = 1i64
+    let had_err: bool = false
+
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 10u8 {
+            line += 1i64
+            i += 1u64
+            continue
+        }
+        if b <= 32u8 {
+            i += 1u64
+            continue
+        }
+        if b == 59u8 {
+            // comment until newline
+            stats.total_tokens += 1u64
+            while i < n && bs[i] != 10u8 {
+                i += 1u64
+            }
+            continue
+        }
+        if b == 34u8 {
+            // string literal
+            stats.total_tokens += 1u64
+            expect_head = false
+            pending_kind = 0u8
+            i += 1u64
+            while i < n {
+                let c: u8 = bs[i]
+                if c == 10u8 {
+                    line += 1i64
+                }
+                if c == 92u8 {
+                    i += 2u64
+                    continue
+                }
+                if c == 34u8 {
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        if b == 63u8 {
+            // char literal ?...
+            stats.total_tokens += 1u64
+            expect_head = false
+            pending_kind = 0u8
+            i += 1u64
+            if i < n {
+                if bs[i] == 92u8 {
+                    i += 1u64
+                    while i < n && !is_delim(bs[i]) {
+                        if bs[i] == 92u8 && i + 1u64 < n {
+                            i += 2u64
+                        } else {
+                            i += 1u64
+                        }
+                    }
+                } else {
+                    if bs[i] == 10u8 {
+                        line += 1i64
+                    }
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        if b == 40u8 {
+            stats.total_tokens += 1u64
+            depth += 1i64
+            expect_head = true
+            pending_kind = 0u8
+            i += 1u64
+            continue
+        }
+        if b == 41u8 {
+            stats.total_tokens += 1u64
+            if depth > 0i64 {
+                depth -= 1i64
+            } else {
+                had_err = true
+            }
+            expect_head = false
+            pending_kind = 0u8
+            i += 1u64
+            continue
+        }
+        if b == 91u8 || b == 93u8 {
+            stats.total_tokens += 1u64
+            expect_head = false
+            pending_kind = 0u8
+            i += 1u64
+            continue
+        }
+        if b == 39u8 || b == 96u8 || b == 44u8 {
+            stats.total_tokens += 1u64
+            expect_head = false
+            i += 1u64
+            if b == 44u8 && i < n && bs[i] == 64u8 {
+                i += 1u64
+            }
+            continue
+        }
+        if b == 35u8 && i + 1u64 < n {
+            let nxt: u8 = bs[i + 1u64]
+            if nxt == 64u8 {
+                // #@N skip comment
+                stats.total_tokens += 1u64
+                i += 2u64
+                let skip_n: u64 = 0u64
+                while i < n && bs[i] >= 48u8 && bs[i] <= 57u8 {
+                    skip_n = skip_n * 10u64 + (bs[i] - 48u8).to_u64()
+                    i += 1u64
+                }
+                if skip_n == 0u64 {
+                    i = n
+                } else {
+                    let end_skip: u64 = if i + skip_n < n { i + skip_n } else { n }
+                    while i < end_skip {
+                        if bs[i] == 10u8 {
+                            line += 1i64
+                        }
+                        i += 1u64
+                    }
+                }
+                continue
+            }
+            if nxt == 39u8 || nxt == 58u8 {
+                stats.total_tokens += 1u64
+                i += 2u64
+                continue
+            }
+        }
+        // symbol / number atom
+        let start: u64 = i
+        while i < n && !is_delim(bs[i]) {
+            if bs[i] == 92u8 && i + 1u64 < n {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        if i == start {
+            i += 1u64
+            continue
+        }
+        stats.total_tokens += 1u64
+        if expect_head {
+            expect_head = false
+            pending_line = line
+            if bytes_eq_ascii(bs, start, i, "defun") || bytes_eq_ascii(bs, start, i, "defsubst") {
+                stats.defuns += 1u64
+                pending_kind = 1u8
+            } else if bytes_eq_ascii(bs, start, i, "defmacro") || bytes_eq_ascii(bs, start, i, "cl-defmacro") {
+                stats.defmacros += 1u64
+                pending_kind = 2u8
+            } else if bytes_eq_ascii(bs, start, i, "defvar") || bytes_eq_ascii(bs, start, i, "defvar-local") {
+                stats.defvars += 1u64
+                pending_kind = 3u8
+            } else if bytes_eq_ascii(bs, start, i, "defcustom") {
+                stats.defcustoms += 1u64
+                pending_kind = 4u8
+            } else if bytes_eq_ascii(bs, start, i, "add-hook") {
+                stats.hooks += 1u64
+                pending_kind = 0u8
+            } else if bytes_eq_ascii(bs, start, i, "advice-add") {
+                stats.advices += 1u64
+                pending_kind = 0u8
+            } else {
+                pending_kind = 0u8
+            }
+        } else if pending_kind != 0u8 {
+            let kstr: str = match pending_kind {
+                1u8 => "defun",
+                2u8 => "defmacro",
+                3u8 => "defvar",
+                _ => "defcustom",
+            }
+            let sname: str = bytes_slice_ascii(bs, start, i)
+            syms.push(SymEntry { file_id: file_id, kind: move kstr, name: move sname, line: pending_line })
+            pending_kind = 0u8
+        }
+    }
+    stats.total_lines += line.to_u64()
+    if depth != 0i64 {
+        had_err = true
+    }
+    if had_err {
+        stats.paren_errors += 1u64
+    }
+    !had_err
+}
+
+priv fn scan_elc_header_ok(bs: [u8]) -> (bool, u64) {
+    if bs.len() < 8u64 {
+        return (false, 0u64)
+    }
+    if bs[0] != 59u8 || bs[1] != 69u8 || bs[2] != 76u8 || bs[3] != 67u8 {
+        return (false, 0u64)
+    }
+    let ver: u64 = bs[4].to_u64()
+    if ver < 23u64 || ver > 31u64 {
+        return (false, 0u64)
+    }
+    // Count defalias/defvar/provide occurrences via fast byte scan
+    let defs: u64 = 0u64
+    let n: u64 = bs.len()
+    let i: u64 = 8u64
+    while i + 9u64 < n {
+        if bs[i] == 40u8 && bs[i + 1u64] == 100u8 && bs[i + 2u64] == 101u8 && bs[i + 3u64] == 102u8 {
+            defs += 1u64
+            i += 4u64
+        } else {
+            i += 1u64
+        }
+    }
+    (true, defs)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let emacs_root: str = std.sys.Env.var("EMACS_ROOT") ?? "/home/veschin/work/bloodmacs/emacs"
+    let lisp_dir: str = std.path.join(emacs_root, "lisp")
+    let (rss_base, _hwm_base) = read_proc_mem_kib()
+
+    // 1. Scan ALL .el files in native Blood 0.0.22
+    let t0: u64 = std.sys.Clock.now()
+    let el_files: Vec<str> = collect_files_ext(lisp_dir.clone(), ".el")
+    let stats = ScanStats {
+        files: 0u64,
+        total_bytes: 0u64,
+        total_lines: 0u64,
+        total_tokens: 0u64,
+        defuns: 0u64,
+        defmacros: 0u64,
+        defvars: 0u64,
+        defcustoms: 0u64,
+        hooks: 0u64,
+        advices: 0u64,
+        paren_errors: 0u64,
+    }
+    let syms: Vec<SymEntry> = Vec.with_capacity<SymEntry>(80000u64)
+    for fi in 0u64..el_files.len() {
+        let p: str = el_files[fi].clone()
+        let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(p)?) } catch { _ => .None }
+        if raw_opt is .Some(raw) {
+            stats.files += 1u64
+            let _ = scan_el_bytes(raw, (fi + 1u64).to_i64(), mut stats, mut syms)
+        }
+    }
+    let t1: u64 = std.sys.Clock.now()
+    let el_scan_ms: u64 = (t1 - t0) / 1000000u64
+    let (rss_after_el, hwm_after_el) = read_proc_mem_kib()
+
+    // 2. Scan ALL .elc files in native Blood 0.0.22
+    let t2: u64 = std.sys.Clock.now()
+    let elc_files: Vec<str> = collect_files_ext(lisp_dir, ".elc")
+    let elc_ok: u64 = 0u64
+    let elc_fail: u64 = 0u64
+    let elc_bytes: u64 = 0u64
+    let elc_defs: u64 = 0u64
+    for ei in 0u64..elc_files.len() {
+        let p: str = elc_files[ei].clone()
+        let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(p)?) } catch { _ => .None }
+        if raw_opt is .Some(raw) {
+            elc_bytes += raw.len()
+            let (ok, dc) = scan_elc_header_ok(raw)
+            if ok {
+                elc_ok += 1u64
+                elc_defs += dc
+            } else {
+                elc_fail += 1u64
+            }
+        }
+    }
+    let t3: u64 = std.sys.Clock.now()
+    let elc_scan_ms: u64 = (t3 - t2) / 1000000u64
+
+    // 3. Load all symbols into bsqlite :memory: with file_id index and time incremental 1-file delete+reinsert
+    let t4: u64 = std.sys.Clock.now()
+    let db_ok: bool = false
+    let db_insert_ms: u64 = 0u64
+    let db_query_us: u64 = 0u64
+    let db_inc_us: u64 = 0u64
+    let db_rows: i64 = 0i64
+    let _ = try {
+        let db = bsqlite.Database.open_memory_rw()?
+        errdefer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE flp_symbols (id INTEGER PRIMARY KEY, file_id INTEGER, kind TEXT, name TEXT, line INTEGER)")?
+        let _ = db.exec("BEGIN")?
+        for si in 0u64..syms.len() {
+            let fid: i64 = syms[si].file_id
+            let k: str = syms[si].kind.clone()
+            let nm: str = syms[si].name.clone()
+            let ln: i64 = syms[si].line
+            let _ = db.exec("INSERT INTO flp_symbols(file_id, kind, name, line) VALUES ($fid, '$k', '$nm', $ln)")?
+        }
+        let _ = db.exec("COMMIT")?
+        let _ = db.exec("CREATE INDEX idx_flp_symbols_file ON flp_symbols(file_id)")?
+        let _ = db.exec("CREATE INDEX idx_flp_symbols_name ON flp_symbols(name)")?
+        let t5: u64 = std.sys.Clock.now()
+        db_insert_ms = (t5 - t4) / 1000000u64
+
+        // Query test
+        let tq0: u64 = std.sys.Clock.now()
+        let rs = db.query("SELECT COUNT(*) FROM flp_symbols WHERE kind = 'defun'")?
+        if rs.rows.len() > 0u64 && rs.rows[0].vals.len() > 0u64 {
+            match rs.rows[0].vals[0] {
+                .Int(v) => { db_rows = v },
+                _ => {},
+            }
+        }
+        let tq1: u64 = std.sys.Clock.now()
+        db_query_us = (tq1 - tq0) / 1000u64
+
+        // Indexed 1-file incremental delete + reinsert test (file_id = 100)
+        let ti0: u64 = std.sys.Clock.now()
+        let _ = db.exec("DELETE FROM flp_symbols WHERE file_id = 100")?
+        let _ = db.exec("INSERT INTO flp_symbols(file_id, kind, name, line) VALUES (100, 'defun', 'flp-hot-probe', 42)")?
+        let ti1: u64 = std.sys.Clock.now()
+        db_inc_us = (ti1 - ti0) / 1000u64
+        db_ok = true
+        bsqlite.Database.close(move db)
+    } catch { _ => () }
+
+    let (rss_final, hwm_final) = read_proc_mem_kib()
+    let json_out: str = "{\"id\":\"BLOOD_NATIVE_SCALE\",\"el_files\":${stats.files},\"el_bytes\":${stats.total_bytes},\"el_lines\":${stats.total_lines},\"el_tokens\":${stats.total_tokens},\"el_defuns\":${stats.defuns},\"el_defmacros\":${stats.defmacros},\"el_defvars\":${stats.defvars},\"el_defcustoms\":${stats.defcustoms},\"el_hooks\":${stats.hooks},\"el_advices\":${stats.advices},\"el_paren_errors\":${stats.paren_errors},\"el_symbols_stored\":${syms.len()},\"el_scan_ms\":$el_scan_ms,\"elc_files_ok\":$elc_ok,\"elc_files_fail\":$elc_fail,\"elc_bytes\":$elc_bytes,\"elc_defs_scanned\":$elc_defs,\"elc_scan_ms\":$elc_scan_ms,\"bsqlite_ok\":$db_ok,\"bsqlite_insert_ms\":$db_insert_ms,\"bsqlite_defun_count\":$db_rows,\"bsqlite_query_us\":$db_query_us,\"bsqlite_inc_1file_us\":$db_inc_us,\"rss_base_kib\":$rss_base,\"rss_after_el_kib\":$rss_after_el,\"hwm_after_el_kib\":$hwm_after_el,\"rss_final_kib\":$rss_final,\"hwm_final_kib\":$hwm_final}"
+    write_line(json_out)
+    0u8
+}
