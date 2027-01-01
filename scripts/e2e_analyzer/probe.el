@@ -1,0 +1,293 @@
+;;; probe.el --- Zero-modification step-level E2E telemetry & contract probe -*- lexical-binding: t; -*-
+
+(require 'json)
+(require 'cl-lib)
+
+(defvar isotope-probe--after-change-count 0)
+(defvar isotope-probe--file-handler-count 0)
+
+(defun isotope-probe--after-change-hook (_beg _end _len)
+  (setq isotope-probe--after-change-count (1+ isotope-probe--after-change-count)))
+
+(defun isotope-probe--muc ()
+  "Return 7-element (conses floats vec-slots symbols str-chars intervals strings)."
+  (if (fboundp 'memory-use-counts)
+      (let ((m (memory-use-counts)))
+        (if (and (listp m) (= (length m) 7)) m '(0 0 0 0 0 0 0)))
+    '(0 0 0 0 0 0 0)))
+
+(defun isotope-probe--muc-delta (a b)
+  (cl-mapcar (lambda (x y) (max 0 (- y x))) a b))
+
+(defun isotope-probe--live-conses ()
+  "Safely query live cons count via garbage-collect if supported."
+  (condition-case nil
+      (let ((res (garbage-collect)))
+        (if (listp res)
+            (let ((cell (assq 'conses res)))
+              (if (and cell (numberp (nth 2 cell))) (nth 2 cell) -1))
+          -1))
+    (error -1)))
+
+(defun isotope-probe--scan-char-classes (&optional max-chars)
+  "Scan current buffer character encoding classes (ASCII vs UTF-8 vs raw bytes)."
+  (let* ((limit (min (point-max) (+ (point-min) (or max-chars 150000))))
+         (ascii 0)
+         (utf8 0)
+         (raw 0)
+         (total 0))
+    (save-excursion
+      (goto-char (point-min))
+      (while (< (point) limit)
+        (let ((ch (char-after (point))))
+          (setq total (1+ total))
+          (cond
+           ((< ch 128) (setq ascii (1+ ascii)))
+           ((>= ch #x3fff80) (setq raw (1+ raw)))
+           (t (setq utf8 (1+ utf8)))))
+        (forward-char 1)))
+    (list
+     (cons 'sampled_chars total)
+     (cons 'ascii_pct (if (> total 0) (/ (round (* 10000.0 (/ (float ascii) total))) 100.0) 100.0))
+     (cons 'utf8_non_ascii_pct (if (> total 0) (/ (round (* 10000.0 (/ (float utf8) total))) 100.0) 0.0))
+     (cons 'raw_non_utf8_count raw))))
+
+(defun isotope-probe--text-prop-stats (&optional max-runs)
+  "Count text-property interval runs and sample visible faces."
+  (let ((pos (point-min))
+        (end (point-max))
+        (runs 0)
+        (max-r (or max-runs 20000))
+        (non-nil-runs 0))
+    (while (and (< pos end) (< runs max-r))
+      (let ((next (or (next-property-change pos nil end) end)))
+        (when (text-properties-at pos)
+          (setq non-nil-runs (1+ non-nil-runs)))
+        (setq runs (1+ runs))
+        (setq pos next)))
+    (let ((covered (- pos (point-min))))
+      (list
+       (cons 'prop_runs runs)
+       (cons 'prop_non_nil_runs non-nil-runs)
+       (cons 'avg_run_chars (if (> runs 0) (/ (round (* 10.0 (/ (float covered) runs))) 10.0) 0.0))))))
+
+(defun isotope-probe--sample-faces (beg end max-samples)
+  "Return deterministic sample of (text . face) pairs in [beg, end]."
+  (let ((pos (max (point-min) beg))
+        (lim (min (point-max) end))
+        (out nil)
+        (n 0))
+    (while (and (< pos lim) (< n max-samples))
+      (let* ((face (get-text-property pos 'face))
+             (next (or (next-single-property-change pos 'face nil lim) lim)))
+        (when face
+          (let* ((raw-txt (buffer-substring-no-properties pos (min next (+ pos 24))))
+                 (txt (replace-regexp-in-string "[\n\r\t]+" " " raw-txt))
+                 (fname (cond
+                         ((symbolp face) (symbol-name face))
+                         ((and (listp face) (symbolp (car face))) (symbol-name (car face)))
+                         (t (format "%S" face)))))
+            (push (list (cons 'offset (- pos beg))
+                        (cons 'text txt)
+                        (cons 'face fname))
+                  out)
+            (setq n (1+ n))))
+        (setq pos next)))
+    (nreverse out)))
+
+(defun isotope-probe--buffer-snapshot (&optional face-beg face-end)
+  "Capture human-readable observable buffer state + data shape."
+  (let* ((pt (point))
+         (pmin (point-min))
+         (pmax (point-max))
+         (ctx-beg (max pmin (- pt 30)))
+         (ctx-end (min pmax (+ pt 50)))
+         (ctx (replace-regexp-in-string
+               "[\n\r\t]+" " "
+               (buffer-substring-no-properties ctx-beg ctx-end)))
+         (line-no (line-number-at-pos pt))
+         (col-no (current-column))
+         (ov-all (length (overlays-in pmin pmax)))
+         (ov-vp (length (overlays-in (max pmin (- pt 2000)) (min pmax (+ pt 2000)))))
+         (narrowed (not (and (= pmin 1) (= pmax (1+ (buffer-size))))))
+         (char-stats (isotope-probe--scan-char-classes 150000))
+         (prop-stats (isotope-probe--text-prop-stats 10000))
+         (faces (if (and face-beg face-end)
+                    (isotope-probe--sample-faces face-beg face-end 8)
+                  nil)))
+    (list
+     (cons 'contract
+           (list
+            (cons 'buffer_size (buffer-size))
+            (cons 'line_count (count-lines pmin pmax))
+            (cons 'point pt)
+            (cons 'line_col (list line-no col-no))
+            (cons 'narrowed (if narrowed t :json-false))
+            (cons 'narrow_bounds (list pmin pmax))
+            (cons 'context_around_point ctx)
+            (cons 'overlay_count ov-all)
+            (cons 'overlay_in_viewport ov-vp)
+            (cons 'visible_faces_sample (or faces (vector)))))
+     (cons 'data_shape
+           (append
+            (list
+             (cons 'multibyte (if enable-multibyte-characters t :json-false))
+             (cons 'overlay_count ov-all)
+             (cons 'overlay_in_viewport ov-vp))
+            char-stats
+            prop-stats)))))
+
+(defun isotope-probe--classify-fn (fname)
+  "Map an Emacs call frame name into one of 7 Isotope architecture domains."
+  (cond
+   ((or (string= fname "Automatic GC")
+        (string-match-p "^garbage-collect\\|^gc-" fname))
+    "gc_memory")
+   ((string-match-p "^byte-compile\\|^lap\\|^byte-optimize\\|^macroexpand\\|^read\\|^lread" fname)
+    "compiler_reader")
+   ((string-match-p "^font-lock\\|^c-\\|^cc-\\|^syntax-\\|^parse-partial-sexp\\|^jit-lock\\|^forward-comment\\|^scan-" fname)
+    "syntax_fontlock")
+   ((string-match-p "^re-search\\|^search-\\|^replace-\\|^string-match\\|^looking-at\\|^insert\\|^delete-\\|^buffer-\\|^sort-\\|^keep-lines\\|^overlay\\|^put-text-property\\|^set-text-properties\\|^narrow\\|^widen\\|^forward-line\\|^goto-char" fname)
+    "document_regex")
+   ((string-match-p "^redisplay\\|^posn-\\|^window-\\|^frame-\\|^line-move\\|^vertical-motion\\|^sit-for" fname)
+    "scene_redisplay")
+   ((string-match-p "^insert-file\\|^write-region\\|^find-file\\|^expand-file\\|^file-\\|^load\\|^call-process\\|^start-process\\|^encode-coding\\|^decode-coding" fname)
+    "os_vfs_io")
+   (t "execution_eval")))
+
+(defun isotope-probe--summarize-profiler-log (log)
+  "Aggregate Emacs profiler hash-table into Isotope domain percentages."
+  (let ((by-dom (make-hash-table :test 'equal))
+        (total 0)
+        (top-fns (make-hash-table :test 'equal)))
+    (when (hash-table-p log)
+      (maphash
+       (lambda (stack count)
+         (when (and (numberp count) (> count 0))
+           (setq total (+ total count))
+           (let* ((frames (append stack nil))
+                  (leaf nil)
+                  (chosen-dom "execution_eval"))
+             (dolist (f frames)
+               (let ((fn (cond
+                          ((symbolp f) (symbol-name f))
+                          ((stringp f) f)
+                          (t nil))))
+                 (when (and fn (not (string= fn "nil"))
+                            (not (string-prefix-p "isotope-probe" fn)))
+                   (unless leaf (setq leaf fn))
+                   (let ((d (isotope-probe--classify-fn fn)))
+                     (when (and (string= chosen-dom "execution_eval")
+                                (not (string= d "execution_eval")))
+                       (setq chosen-dom d))))))
+             (puthash chosen-dom (+ (gethash chosen-dom by-dom 0) count) by-dom)
+             (when leaf
+               (puthash leaf (+ (gethash leaf top-fns 0) count) top-fns)))))
+       log))
+    (let ((dom-alist nil)
+          (fn-list nil))
+      (maphash (lambda (k v)
+                 (push (cons k (if (> total 0)
+                                   (/ (round (* 1000.0 (/ (float v) total))) 10.0)
+                                 0.0))
+                       dom-alist))
+               by-dom)
+      (maphash (lambda (k v)
+                 (push (cons v k) fn-list))
+               top-fns)
+      (setq fn-list (sort fn-list (lambda (a b) (> (car a) (car b)))))
+      (let ((top5 (mapcar (lambda (x)
+                            (list (cons 'fn (cdr x))
+                                  (cons 'pct (if (> total 0)
+                                                 (/ (round (* 1000.0 (/ (float (car x)) total))) 10.0)
+                                               0.0))))
+                          (cl-subseq fn-list 0 (min 5 (length fn-list))))))
+        (list (cons 'total_samples total)
+              (cons 'by_domain_pct (or dom-alist (list (cons "unattributed" 100.0))))
+              (cons 'top_hotspots (or top5 (vector))))))))
+
+(defmacro isotope-run-step (step-id profile-p &rest body)
+  "Execute BODY as a measured E2E step and emit structured JSON line."
+  (let ((t0 (gensym "t0"))
+        (t1 (gensym "t1"))
+        (m0 (gensym "m0"))
+        (m1 (gensym "m1"))
+        (gc0 (gensym "gc0"))
+        (gct0 (gensym "gct0"))
+        (res (gensym "res"))
+        (cpu-sum (gensym "cpu"))
+        (mem-sum (gensym "mem")))
+    `(let ((isotope-probe--after-change-count 0)
+           (isotope-probe--file-handler-count 0)
+           (,cpu-sum nil)
+           (,mem-sum nil))
+       (when (and ,profile-p (fboundp 'profiler-start))
+         (require 'profiler nil t)
+         (condition-case nil (profiler-start 'cpu+mem) (error nil)))
+       (let* ((,gc0 gcs-done)
+              (,gct0 gc-elapsed)
+              (,m0 (isotope-probe--muc))
+              (,t0 (float-time))
+              (,res (progn ,@body))
+              (,t1 (float-time))
+              (,m1 (isotope-probe--muc))
+              (dt-ms (* 1000.0 (- ,t1 ,t0)))
+              (dgc (- gcs-done ,gc0))
+              (dgct-ms (* 1000.0 (- gc-elapsed ,gct0)))
+              (dm (isotope-probe--muc-delta ,m0 ,m1))
+              (conses (nth 0 dm))
+              (floats (nth 1 dm))
+              (vec-slots (nth 2 dm))
+              (syms (nth 3 dm))
+              (str-chars (nth 4 dm))
+              (intervals (nth 5 dm))
+              (strs (nth 6 dm))
+              (avg-str (if (> strs 0)
+                           (/ (round (* 10.0 (/ (float str-chars) strs))) 10.0)
+                         0.0)))
+         (when (and ,profile-p (fboundp 'profiler-stop))
+           (condition-case nil
+               (progn
+                 (setq ,cpu-sum (isotope-probe--summarize-profiler-log (profiler-cpu-log)))
+                 (setq ,mem-sum (isotope-probe--summarize-profiler-log (profiler-memory-log)))
+                 (profiler-stop))
+             (error nil)))
+         (let* ((contract-part (cdr (assq 'contract ,res)))
+                (data-part (cdr (assq 'data_shape ,res)))
+                (inv-part (cdr (assq 'invariants ,res)))
+                (payload
+                 (list
+                  (cons 'step_id ,step-id)
+                  (cons 'cost
+                        (append
+                         (list
+                          (cons 'wall_ms (/ (round (* 100.0 dt-ms)) 100.0))
+                          (cons 'gc_runs dgc)
+                          (cons 'gc_time_ms (/ (round (* 100.0 dgct-ms)) 100.0))
+                          (cons 'gc_share_pct (if (> dt-ms 0.01)
+                                                  (/ (round (* 1000.0 (/ dgct-ms dt-ms))) 10.0)
+                                                0.0)))
+                         (when ,cpu-sum (list (cons 'cpu_profile ,cpu-sum)))
+                         (when ,mem-sum (list (cons 'mem_profile ,mem-sum)))))
+                  (cons 'allocations
+                        (list
+                         (cons 'conses conses)
+                         (cons 'strings strs)
+                         (cons 'string_bytes str-chars)
+                         (cons 'avg_string_bytes avg-str)
+                         (cons 'vector_slots vec-slots)
+                         (cons 'symbols syms)
+                         (cons 'intervals intervals)
+                         (cons 'floats floats)))
+                  (cons 'data_shape (or data-part (list)))
+                  (cons 'invariants
+                        (append
+                         (list
+                          (cons 'after_change_hooks_fired isotope-probe--after-change-count)
+                          (cons 'file_name_handlers_fired isotope-probe--file-handler-count))
+                         inv-part))
+                  (cons 'contract (or contract-part (list))))))
+           (princ (concat "@@STEP@@" (json-encode payload) "\n")))))))
+
+(provide 'isotope-probe)
+;;; probe.el ends here
