@@ -334,6 +334,88 @@ priv fn subr_comp_release_ctxt(mut vm: runtime.gc.Vm, arg_len: u64) -> runtime.c
     .Ok(runtime.value.V_T)
 }
 
+@overflow(wrap)
+priv fn splitmix64(x0: u64) -> u64 {
+    let x = x0 + 0x9E3779B97F4A7C15u64
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9u64
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBu64
+    x ^ (x >> 31)
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    let hex: [u8; 16] = b"0123456789abcdef"
+    let shift: u64 = 60
+    loop {
+        let nibble = ((v >> shift) & 15u64)
+        out.push_byte(hex[nibble])
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+/// Atomically creates and writes a collision-free `.eln.tmp` file using `O_CREAT|O_EXCL`
+/// (`OpenHow.CreateNew`), mixing `std.perf.thread_id()`, monotonic nanoseconds, and caller entropy
+/// so parallel workers compiling `.eln` files never collide on temp names (PoC-Y B9).
+@overflow(wrap)
+priv fn create_unique_eln_tmp_and_write(
+    base_s: str,
+    eln_bytes: [u8],
+    entropy: u64
+) -> Result<str, std.sys.IoError> needs { std.sys.Fs } {
+    let tid = std.perf.thread_id()
+    let seed = std.perf.now_ns() ^ (tid * 0x9E3779B97F4A7C15u64) ^ entropy
+    let last_err: std.sys.IoError = std.sys.IoError { kind: .Other { code: 0i32 }, path: base_s.clone() }
+    let attempts: u64 = 0
+    while attempts < 64 {
+        seed = splitmix64(seed + attempts)
+        let name_b = std.bytes.Bytes.with_capacity(base_s.len() + 44)
+        let bbs: [u8] = base_s
+        name_b.push_bytes(bbs)
+        name_b.push_byte('.')
+        push_hex_u64(mut name_b, tid)
+        name_b.push_byte('-')
+        push_hex_u64(mut name_b, seed)
+        name_b.push_str(".eln.tmp")
+        let tmp_s = try {
+            name_b.to_str()?
+        } catch {
+            std.Malformed { .. } => "${base_s}.eln.tmp",
+        }
+        let open_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open(tmp_s.clone(), std.sys.OpenHow.CreateNew)?)
+        } catch {
+            std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind: kind, path: path }),
+        }
+        match move open_res {
+            .Ok(fd) => {
+                let write_res: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.write_all(fd, eln_bytes)?
+                    .Ok(())
+                } catch {
+                    std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind: kind, path: path }),
+                }
+                std.sys.Fs.close_quiet(move fd)
+                match move write_res {
+                    .Ok(_) => return .Ok(tmp_s),
+                    .Err(we) => {
+                        try { std.sys.Fs.remove(tmp_s)? } catch { std.sys.IoError { .. } => () }
+                        return .Err(we)
+                    },
+                }
+            },
+            .Err(oe) => {
+                last_err = oe
+                attempts += 1
+            },
+        }
+    }
+    .Err(last_err)
+}
+
+priv fn remove_tmp_quiet(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+}
+
 // 2202: (comp--compile-ctxt-to-file0 FILENAME)
 priv fn subr_comp_compile_ctxt_to_file0(
     mut vm: runtime.gc.Vm,
@@ -360,43 +442,27 @@ priv fn subr_comp_compile_ctxt_to_file0(
         .Err(ctrl) => return ctrl,
     }
 
-    // Atomic temp-file write + stale cleanup + rename (1:1 `comp.c:4910-4926`)
+    // Collision-free atomic `O_CREAT|O_EXCL` temp-file write + stale cleanup + rename (PoC-Y B9, `comp.c:4910-4926`)
     let base_s = if fname_s.ends_with(".eln") { strip_suffix(fname_s, 4) } else { fname_s.clone() }
-    let base_bs: [u8] = base_s
-    let base_v = match vm.alloc_bytes(base_bs, true) {
-        .Ok(v) => v,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    let suf_v = match vm.alloc_bytes(b".eln.tmp", false) {
-        .Ok(v) => v,
-        .Err(he) => return runtime.control.sig_of_heap_err(he),
-    }
-    let tmp_v: u64 = match runtime.obarray.intern_soft_str(vm, "make-temp-file") {
-        .Some(mtf_sym) => {
-            let mtf_args: [u64; 4] = [base_v, runtime.value.V_NIL, suf_v, runtime.value.V_NIL]
-            match runtime.eval.funcall(mut vm, mtf_sym, mtf_args) {
+    let entropy = vm.gc_epoch ^ vm.syms.len() ^ vm.mut_epoch ^ vm.host[0].native_comp.units.len()
+    let tmp_s = match create_unique_eln_tmp_and_write(base_s, eln_bytes.view_of(), entropy) {
+        .Ok(p) => p,
+        .Err(_) => {
+            let fallback_bs: [u8] = base_s
+            let fallback_v = match vm.alloc_bytes(fallback_bs, true) {
                 .Ok(v) => v,
-                other => return other,
+                .Err(_) => fname_v,
             }
-        },
-        .None => {
-            let fallback_s = "${base_s}.eln.tmp"
-            let fbs: [u8] = fallback_s
-            match vm.alloc_bytes(fbs, true) {
-                .Ok(v) => v,
-                .Err(he) => return runtime.control.sig_of_heap_err(he),
-            }
+            return signal_named_2(mut vm, "native-compiler-error", fname_v, fallback_v)
         },
     }
-    let tmp_s = core.host.extract_str(vm, tmp_v) ?? "${base_s}.eln.tmp"
-    let wrote_ok = try {
-        std.sys.Fs.write(tmp_s, eln_bytes)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !wrote_ok {
-        return signal_named_2(mut vm, "native-compiler-error", fname_v, tmp_v)
+    let tmp_bs: [u8] = tmp_s
+    let tmp_v = match vm.alloc_bytes(tmp_bs, true) {
+        .Ok(v) => v,
+        .Err(he) => {
+            remove_tmp_quiet(tmp_s)
+            return runtime.control.sig_of_heap_err(he)
+        },
     }
 
     if runtime.obarray.intern_soft_str(vm, "comp-clean-up-stale-eln") is .Some(clean_sym) {
@@ -416,19 +482,23 @@ priv fn subr_comp_compile_ctxt_to_file0(
                 let rargs: [u64; 2] = [fname_v, tmp_v]
                 match runtime.eval.funcall(mut vm, rep_sym, rargs) {
                     .Ok(_) => { replaced = true },
-                    other => return other,
+                    other => {
+                        remove_tmp_quiet(tmp_s)
+                        return other
+                    },
                 }
             }
         }
     }
     if !replaced {
         let ren_ok = try {
-            std.sys.Fs.rename(tmp_s, fname_s)?
+            std.sys.Fs.rename(tmp_s.clone(), fname_s)?
             true
         } catch {
             std.sys.IoError { .. } => false,
         }
         if !ren_ok {
+            remove_tmp_quiet(tmp_s)
             return signal_named_2(mut vm, "native-compiler-error", fname_v, tmp_v)
         }
     }
@@ -744,7 +814,12 @@ priv fn subr_comp_el_to_eln_filename(
             } else {
                 let dir_s = core.host.extract_str(vm, dir_v) ?? ""
                 let made = if !dir_s.is_empty() {
-                    try { std.sys.Fs.make_dir_all(dir_s)?; true } catch { std.sys.IoError { .. } => false }
+                    try {
+                        std.sys.Fs.make_dir_all(dir_s.clone())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => std.sys.Fs.exists(dir_s) ?? false,
+                    }
                 } else {
                     false
                 }

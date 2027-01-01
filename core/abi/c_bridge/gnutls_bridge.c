@@ -4,6 +4,7 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <time.h>
@@ -86,8 +87,9 @@ typedef intptr_t (*fn_gnutls_record_recv)(void *session, void *data, size_t data
 typedef size_t (*fn_gnutls_record_check_pending)(void *session);
 typedef int (*fn_gnutls_record_get_direction)(void *session);
 
+static pthread_once_t G_once = PTHREAD_ONCE_INIT;
+
 static struct {
-    int tried;
     int ok;
     void *dl;
 
@@ -167,14 +169,12 @@ static struct {
     fn_gnutls_record_get_direction record_get_direction;
 } G;
 
-static int ensure_gnutls(void) {
-    if (G.tried) return G.ok;
-    G.tried = 1;
+static void ensure_gnutls_once(void) {
     G.dl = dlopen("libgnutls.so.30", RTLD_LAZY | RTLD_LOCAL);
     if (!G.dl) G.dl = dlopen("libgnutls.so", RTLD_LAZY | RTLD_LOCAL);
     if (!G.dl) G.dl = dlopen("libgnutls.30.dylib", RTLD_LAZY | RTLD_LOCAL);
     if (!G.dl) G.dl = dlopen("libgnutls.dylib", RTLD_LAZY | RTLD_LOCAL);
-    if (!G.dl) return 0;
+    if (!G.dl) return;
 
 #define LOAD_GSYM(field, ty, name) do { G.field = (ty)dlsym(G.dl, name); } while (0)
     LOAD_GSYM(rnd, fn_gnutls_rnd, "gnutls_rnd");
@@ -254,7 +254,11 @@ static int ensure_gnutls(void) {
 #undef LOAD_GSYM
 
     G.ok = 1;
-    return 1;
+}
+
+static int ensure_gnutls(void) {
+    (void)pthread_once(&G_once, ensure_gnutls_once);
+    return G.ok;
 }
 
 /* =========================================================================

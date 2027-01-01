@@ -791,6 +791,7 @@ pub fn flush_batch_stdio(mut vm: runtime.gc.Vm) needs { abi.bridge.AbiBridge } {
     if vm.stdout_buf.is_empty() && vm.stderr_buf.is_empty() { return }
     if get_var_val(vm, "noninteractive") == runtime.value.V_NIL { return }
     if get_var_val(vm, "internal--pgtk-active") != runtime.value.V_NIL { return }
+    if get_var_val(vm, "internal--batch-worker-buffered") != runtime.value.V_NIL { return }
     if !vm.stdout_buf.is_empty() {
         let _ = abi.bridge.AbiBridge.write_fd(1i32, vm.stdout_buf.view_of())
         vm.stdout_buf.clear()
@@ -1542,7 +1543,7 @@ priv fn read_insert_slice_fd(
         if st.len > MAX_INSERT_STREAM_BYTES {
             return .Err(.Overflow)
         }
-        let into = if st.len >= 1048576 {
+        let into = if st.len >= 4096 {
             let rv = std.mem.take(mut spare)
             rv.clear()
             if rv.cap() < st.len {
@@ -1743,34 +1744,80 @@ priv fn subr_insert_file_contents(
         }
     }
 
-    let fd = match try std.sys.Fs.open(expanded, std.sys.OpenHow.Read) {
-        .Ok(f) => f,
-        .Err(e) => return sig_io_err(mut vm, "Opening input file", expanded, e),
-    }
-    let replace_non_if_reg = replace && !is_sym_named(vm, replace_v, "if-regular")
     let spare_vec = std.mem.take(mut vm.host[0].buffers.spare_gap_buf)
-    let read_pair_res = read_insert_slice_fd(
-        move fd,
-        visit,
-        beg_opt is .Some(_),
-        beg_opt ?? 0,
-        end_opt,
-        replace_non_if_reg,
-        mut spare_vec,
-    )
-    if !spare_vec.is_empty() || spare_vec.cap() >= 1048576 {
-        vm.host[0].buffers.spare_gap_buf = move spare_vec
+    let fast_pair_opt: Option<(Vec<u8>, i64)> = if beg_opt is .None && end_opt is .None {
+        let exp_bs: [u8] = expanded
+        let fsz: i64 = 0
+        let fms: i64 = 0
+        let r0 = abi.bridge.AbiBridge.read_file_into(exp_bs, mut spare_vec.view_of_mut(), mut fsz, mut fms)
+        if r0 >= 0 {
+            let n_read = r0.to_u64()
+            let out_v = if spare_vec.len() > n_read * 4 && spare_vec.len() >= 1048576 && n_read < 262144 {
+                // Keep a 50 MiB spare intact when reading a small file (<256 KiB): copy just `n_read` bytes.
+                spare_vec.view_of()[0..n_read].to_vec()
+            } else {
+                let taken = std.mem.take(mut spare_vec)
+                taken.truncate(n_read)
+                move taken
+            }
+            .Some((move out_v, fms))
+        } else if r0 == -2 && fsz > 0 && fsz.to_u64() <= MAX_INSERT_STREAM_BYTES {
+            let need = fsz.to_u64()
+            std.Vec.resize_u8(mut spare_vec, need, 0u8)
+            let r1 = abi.bridge.AbiBridge.read_file_into(exp_bs, mut spare_vec.view_of_mut(), mut fsz, mut fms)
+            if r1 >= 0 {
+                let taken = std.mem.take(mut spare_vec)
+                taken.truncate(r1.to_u64())
+                .Some((move taken, fms))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
     }
-    let read_pair = match read_pair_res {
-        .Ok(p) => p,
-        .Err(.Io(e)) => return sig_io_err(mut vm, "Read error", expanded, e),
-        .Err(.IsDir) => return sig_file_err2(mut vm, runtime.symbol.SYM_FILE_ERROR, "Read error", "Is a directory", expanded),
-        .Err(.NotRegular) => return sig_file_err(mut vm, runtime.symbol.SYM_FILE_ERROR, "not a regular file", expanded),
-        .Err(.NonRegularStart) => return sig_file_err(mut vm, runtime.symbol.SYM_FILE_ERROR, "can use a start position only in a regular file", expanded),
-        .Err(.Overflow) => return sig_err_msg(mut vm, "Maximum buffer size exceeded"),
+    let slice_vec: Vec<u8> = Vec.new()
+    let mtime_ns: i64 = 0
+    if fast_pair_opt is .Some(fp) {
+        slice_vec = move fp.0
+        mtime_ns = fp.1
+        if spare_vec.len() >= 4096 {
+            vm.host[0].buffers.spare_gap_buf = move spare_vec
+        }
+    } else {
+        let fd = match try std.sys.Fs.open(expanded, std.sys.OpenHow.Read) {
+            .Ok(f) => f,
+            .Err(e) => {
+                if spare_vec.len() >= 4096 { vm.host[0].buffers.spare_gap_buf = move spare_vec }
+                return sig_io_err(mut vm, "Opening input file", expanded, e)
+            },
+        }
+        let replace_non_if_reg = replace && !is_sym_named(vm, replace_v, "if-regular")
+        let read_pair_res = read_insert_slice_fd(
+            move fd,
+            visit,
+            beg_opt is .Some(_),
+            beg_opt ?? 0,
+            end_opt,
+            replace_non_if_reg,
+            mut spare_vec,
+        )
+        if !spare_vec.is_empty() || spare_vec.cap() >= 4096 {
+            vm.host[0].buffers.spare_gap_buf = move spare_vec
+        }
+        let read_pair = match read_pair_res {
+            .Ok(p) => p,
+            .Err(.Io(e)) => return sig_io_err(mut vm, "Read error", expanded, e),
+            .Err(.IsDir) => return sig_file_err2(mut vm, runtime.symbol.SYM_FILE_ERROR, "Read error", "Is a directory", expanded),
+            .Err(.NotRegular) => return sig_file_err(mut vm, runtime.symbol.SYM_FILE_ERROR, "not a regular file", expanded),
+            .Err(.NonRegularStart) => return sig_file_err(mut vm, runtime.symbol.SYM_FILE_ERROR, "can use a start position only in a regular file", expanded),
+            .Err(.Overflow) => return sig_err_msg(mut vm, "Maximum buffer size exceeded"),
+        }
+        slice_vec = move read_pair.0
+        mtime_ns = read_pair.1
     }
-    let slice_vec = read_pair.0
-    let mtime_ns = read_pair.1
 
     if visit {
         let cur = vm.host[0].buffers.current_buffer()
@@ -9199,6 +9246,45 @@ priv fn drain_callproc_pipes_poll(
     }
 }
 
+priv fn has_git_env_override(vm: runtime.gc.Vm) -> bool {
+    let pe = get_var_val(vm, "process-environment")
+    let slow = pe
+    let fast = pe
+    let step: u64 = 0
+    let g_b: u8 = 'G'
+    while runtime.value.is_cons(fast) {
+        let item = vm.car_fast(fast)
+        if core.host.extract_str(vm, item) is .Some(entry) {
+            let ebs: [u8] = entry
+            if ebs.len() >= 7 && ebs[0] == g_b {
+                if entry.starts_with("GIT_DIR=")
+                    || entry == "GIT_DIR"
+                    || entry.starts_with("GIT_WORK_TREE=")
+                    || entry == "GIT_WORK_TREE"
+                    || entry.starts_with("GIT_COMMON_DIR=")
+                    || entry == "GIT_COMMON_DIR"
+                    || entry.starts_with("GIT_NAMESPACE=")
+                    || entry == "GIT_NAMESPACE"
+                    || entry.starts_with("GIT_OBJECT_DIRECTORY=")
+                    || entry == "GIT_OBJECT_DIRECTORY"
+                    || entry.starts_with("GIT_ALTERNATE_OBJECT_DIRECTORIES=")
+                    || entry == "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+                    || entry.starts_with("GIT_CONFIG")
+                {
+                    return true
+                }
+            }
+        }
+        fast = vm.cdr_fast(fast)
+        step += 1
+        if (step & 1) == 0 && runtime.value.is_cons(slow) {
+            slow = vm.cdr_fast(slow)
+            if fast == slow { return false }
+        }
+    }
+    false
+}
+
 priv fn run_callproc_io(
     mut vm: runtime.gc.Vm,
     prog: str,
@@ -9240,6 +9326,26 @@ priv fn run_callproc_io(
     }
 
     let is_async_zero = runtime.value.is_fix(dest) && runtime.value.as_fix(dest) == 0
+
+    // Zero-fork pure-Blood fast path for strictly deterministic read-only git calls
+    // (rev-parse HEAD / --abbrev-ref HEAD / --is-inside-work-tree, symbolic-ref [--short] HEAD).
+    // Falls back immediately to real posix_spawnp git on any env override, worktree, error, or unknown flag.
+    if !is_async_zero
+        && stdin_bytes_opt is .None
+        && infile_opt is .None
+        && os_layer.git_fast.is_git_program(prog)
+        && os_layer.git_fast.is_git_abs_path(resolved_prog)
+        && os_layer.fileio.file_exists(resolved_prog)
+        && !has_git_env_override(vm)
+    {
+        if os_layer.git_fast.try_fast_git(cwd, args, false) is .Some(out_str) {
+            let out_bs: [u8] = out_str
+            let empty_bs: [u8] = b""
+            route_call_process_raw(mut vm, dest, out_bs, empty_bs)
+            return .Ok(runtime.value.mk_fix(0))
+        }
+    }
+
     let modes = classify_callproc_dest(vm, dest)
     let out_mode: i32 = if is_async_zero {
         if stdin_bytes_opt is .Some(_) { 0i32 } else { -1i32 }
@@ -13018,6 +13124,10 @@ priv fn temp_nonce_6(seed0: u64) -> str {
     let alpha: [u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
     let buf: Vec<u8> = Vec.with_capacity(6)
     let x = seed0 ^ (seed0 >> 30)
+    x = x * 0xbf58476d1ce4e5b9u64
+    x = x ^ (x >> 27)
+    x = x * 0x94d049bb133111ebu64
+    x = x ^ (x >> 31)
     for _ in 0..6 {
         x = x * 6364136223846793005u64 + 1442695040888963407u64
         let idx = ((x >> 33) % 62u64)
@@ -13051,7 +13161,8 @@ priv fn subr_make_temp_file_internal(
         Vec.new()
     }
 
-    let base_seed = std.perf.now_ns() ^ (vm.live_total * 2654435761u64) ^ (vm.syms.len() * 40503u64)
+    let tseed = std.sys.Fs.temp_seed(prefix)
+    let base_seed = tseed.1 ^ std.perf.now_ns() ^ (std.perf.thread_id() * 0x9E3779B97F4A7C15u64) ^ (tseed.0.to_u64() << 32) ^ (vm.live_total * 2654435761u64) ^ (vm.syms.len() * 40503u64)
     for attempt in 0..256 {
         let nonce = temp_nonce_6(base_seed ^ (attempt * 11400714819323198485u64))
         let cand = "${prefix}${nonce}${suffix}"

@@ -98,11 +98,11 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Verify zero regression on L3 500 KiB gap cliff and 28.75 MiB JSON viewport redisplay. (`TZ.md` FR-03, FR-04, FR-06, NFR-01, NFR-03, NFR-09, NFR-10).
 ## Stage D4-5
 
-- [ ] 39 D4.5: Close all 9 PoC-Y C-bridge thread-safety blockers (JIT slab, child env, dlopen, SQLite, SIGPIPE) -- `tasks/39-d4-5-c-bridge-thread-safety-poc-y-blockers.toml` -- G38 -> G39 -- inline fail_cases
+- [x] 39 D4.5: Close all 9 PoC-Y C-bridge thread-safety blockers (JIT slab, child env, dlopen, SQLite, SIGPIPE) -- `tasks/39-d4-5-c-bridge-thread-safety-poc-y-blockers.toml` -- G38 -> G39 -- inline fail_cases
   Bad paths: Concurrent 8-thread Vm execution triggers data race or crash in JIT slab, child env, dlopen, or SQLite bridge (`TZ.md` FR-05, FR-07, FR-10, NFR-01, NFR-05).
-- [ ] 40 D4.5: 8-core in-process compilation (.elc/.eln) and autoload scanning over shared read-only .bdmp -- `tasks/40-d4-5-8core-inprocess-shared-bdmp-compile-and-autoloads.toml` -- G38 -> G40 -- inline fail_cases
+- [x] 40 D4.5: 8-core in-process compilation (.elc/.eln) and autoload scanning over shared read-only .bdmp -- `tasks/40-d4-5-8core-inprocess-shared-bdmp-compile-and-autoloads.toml` -- G38 -> G40 -- inline fail_cases
   Bad paths: Parallel compilation produces non-deterministic or divergent .elc/loaddefs output or collides on temp files (`TZ.md` FR-02, FR-08, FR-09, NFR-01, NFR-03).
-- [ ] 41 D4.5: Built-in Zero-Fork Git fast path (rev-parse/symbolic-ref) and parallel file walk accelerator -- `tasks/41-d4-5-zero-fork-git-and-parallel-file-walk.toml` -- G38 -> G41 -- inline fail_cases
+- [x] 41 D4.5: Built-in Zero-Fork Git fast path (rev-parse/symbolic-ref) and parallel file walk accelerator -- `tasks/41-d4-5-zero-fork-git-and-parallel-file-walk.toml` -- G38 -> G41 -- inline fail_cases
   Bad paths: Zero-fork Git fast path returns wrong SHA-1 on packed-refs/detached HEAD or mishandles worktrees/GIT_DIR (`TZ.md` FR-05, FR-07, FR-09, NFR-01, NFR-03).
-- [ ] 42 WAVE-EXIT D4 FINAL: Full next-gen verification, snapshot_d4 Pareto gate, live bdoom sync A/B, and README sync -- `tasks/42-wave-exit-d4-final-nextgen-gate.toml` -- G39, G40, G41 -> G42 -- `scenarios/v4-d4-5-final-d4-gate.feature`
+- [x] 42 WAVE-EXIT D4 FINAL: Full next-gen verification, snapshot_d4 Pareto gate, live bdoom sync A/B, and README sync -- `tasks/42-wave-exit-d4-final-nextgen-gate.toml` -- G39, G40, G41 -> G42 -- `scenarios/v4-d4-5-final-d4-gate.feature`
   Bad paths: Zero hand-written slogans; every number in README.md and final report MUST come directly from d4_profile_final.json, snapshot_d4.json, and parity_report.sh. (`TZ.md` FR-01, FR-02, FR-03, FR-04, FR-05, FR-06, FR-07, FR-08, FR-09, FR-10, FR-11, FR-12, NFR-01, NFR-02, NFR-03, NFR-04, NFR-05, NFR-06, NFR-07, NFR-08, NFR-09, NFR-10).

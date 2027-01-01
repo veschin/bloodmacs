@@ -508,6 +508,37 @@ def run_real_workloads(tmp_dir: pathlib.Path, fixtures: dict[str, pathlib.Path],
     )
     _ab("pkg_24_files_bytecomp", "compiler_par", ["-Q", "--batch", "--eval", ev_bc], w_runs=runs)
 
+    # W7b: Standard Emacs CLI `-f batch-byte-compile` on 24 real emacs/lisp/emacs-lisp/*.el files (8-core PoolTasks)
+    el_comp_src = ROOT / "emacs/lisp/emacs-lisp"
+    el_comp_files = [p for p in sorted(el_comp_src.glob("*.el")) if "loaddefs" not in p.name][:24]
+    bbc_ora_dir = tmp_dir / "bbc_24_ora"
+    bbc_bm_dir = tmp_dir / "bbc_24_bm"
+    bbc_ora_dir.mkdir(exist_ok=True)
+    bbc_bm_dir.mkdir(exist_ok=True)
+    for pf in el_comp_files:
+        shutil.copy2(pf, bbc_ora_dir / pf.name)
+        shutil.copy2(pf, bbc_bm_dir / pf.name)
+    ora_bbc = run_isolated_wait4(
+        [str(ORA_BIN), "-Q", "--batch", "-L", str(bbc_ora_dir), "-f", "batch-byte-compile", *[str(bbc_ora_dir / pf.name) for pf in el_comp_files]],
+        runs=2, timeout=45.0,
+    )
+    bm_bbc = run_isolated_wait4(
+        [str(BM_BIN), "-Q", "--batch", "-L", str(bbc_bm_dir), "-f", "batch-byte-compile", *[str(bbc_bm_dir / pf.name) for pf in el_comp_files]],
+        runs=2, timeout=45.0,
+    )
+    ora_elcs = sum(1 for pf in el_comp_files if (bbc_ora_dir / (pf.name + "c")).exists())
+    bm_elcs = sum(1 for pf in el_comp_files if (bbc_bm_dir / (pf.name + "c")).exists())
+    rows.append({
+        "name": "pkg_24_batch_byte_compile",
+        "category": "compiler_par",
+        "comparable": True,
+        "ora": ora_bbc,
+        "bm": bm_bbc,
+        "time_ratio": _safe_ratio(bm_bbc["ms"], ora_bbc["ms"]),
+        "mem_ratio": _safe_ratio(bm_bbc["rss_mib"], ora_bbc["rss_mib"]),
+        "parity_ok": (ora_bbc["rc"] == 0 and bm_bbc["rc"] == 0 and ora_elcs == len(el_comp_files) and bm_elcs == len(el_comp_files)),
+    })
+
     # W8: Scan all 1,679 real emacs/lisp/*.el files (autoloads + provides)
     ev_1679 = (
         f'(let ((files (with-temp-buffer (insert-file-contents "{fixtures["el_list"]}") (split-string (buffer-string) "\\n" t))) '

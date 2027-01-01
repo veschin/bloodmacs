@@ -1,6 +1,625 @@
 namespace cli
 
-priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge, std.os.Libc } fails { std.sys.IoError } {
+priv const WORKER_HOST_DUMP_MAGIC: i64 = 0x424D48535432i64
+
+priv struct BatchFileOut {
+    pub file_idx: u64
+    pub failed: bool
+    pub stdout_bytes: Vec<u8>
+    pub stderr_bytes: Vec<u8>
+}
+
+priv struct BatchWorkerOut {
+    pub files: Vec<BatchFileOut>
+    pub load_err: Option<str>
+}
+
+priv struct BatchBcConfig {
+    pub bdmp_bytes: Vec<u8>
+    pub bdmp_path: str
+    pub dump_load_secs: f64
+    pub raw_args: Vec<str>
+    pub lp_prepend: Vec<str>
+    pub lp_append: Vec<str>
+    pub abs_files: Vec<str>
+    pub cwd_dir: str
+    pub tmp_dir: str
+    pub eln_dir_opt: Option<str>
+    pub ued_lisp: str
+    pub login_nm: str
+    pub full_nm: str
+    pub host_name: str
+    pub inv_dir: str
+    pub inv_nm: str
+    pub path_env: str
+    pub shell_opt: Option<str>
+    pub locale_opt: Option<str>
+    pub env_pairs: Vec<(str, str)>
+    pub module_assertions: bool
+    pub no_comp_spawn: bool
+    pub debug_init: bool
+}
+
+priv fn worker_is_host_dump_vec(vm: runtime.gc.Vm, v: u64) -> bool {
+    if !runtime.value.is_veclike(v) { return false }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return false }
+    match vm.veclikes[vi] {
+        .Vector(elems) => elems.len() == 4
+            && runtime.value.is_fix(elems[0])
+            && runtime.value.as_fix(elems[0]) == WORKER_HOST_DUMP_MAGIC,
+        .VectorArena { off, len } => {
+            if len != 4u32 { return false }
+            let e0 = vm.dump_vl_arena[off.to_u64()]
+            runtime.value.is_fix(e0) && runtime.value.as_fix(e0) == WORKER_HOST_DUMP_MAGIC
+        },
+        _ => false,
+    }
+}
+
+priv fn worker_extract_vec_elems(vm: runtime.gc.Vm, v: u64) -> Vec<u64> {
+    if !runtime.value.is_veclike(v) { return Vec.new() }
+    let vi = runtime.value.as_idx(v)
+    if vi >= vm.veclikes.len() { return Vec.new() }
+    match vm.veclikes[vi] {
+        .Vector(elems) => {
+            let out: Vec<u64> = Vec.with_capacity(elems.len())
+            for i in 0..elems.len() {
+                out.push(elems[i])
+            }
+            out
+        },
+        .VectorArena { off, len } => {
+            let o = off.to_u64()
+            let l = len.to_u64()
+            let out: Vec<u64> = Vec.with_capacity(l)
+            for i in 0..l {
+                out.push(vm.dump_vl_arena[o + i])
+            }
+            out
+        },
+        _ => Vec.new(),
+    }
+}
+
+/// Zero-`std.sys.Env` mirror of `core.host.sync_host_after_dump_load` safe inside `PoolTasks` workers.
+priv fn sync_worker_host_after_dump_load(
+    mut vm: runtime.gc.Vm,
+    dump_path: str,
+    load_secs: f64,
+    shell_opt: Option<str>,
+    locale_opt: Option<str>,
+) needs { std.sys.Fs } {
+    core.host.ensure_host(mut vm)
+    vm.host[0].loaded_from_dump = true
+    vm.host[0].dump_file_name = dump_path.clone()
+    vm.host[0].dump_load_time_s = load_secs
+    let _ = vm.host[0].buffers.get_buffer_create("*scratch*")
+    if runtime.obarray.intern_soft_str(vm, "global-map") is .Some(gs) {
+        if runtime.obarray.symbol_value(vm, gs) is .Ok(gv) {
+            vm.host[0].global_map = gv
+        }
+    }
+    let n = vm.root_len(.Globals)
+    for i in 0..n {
+        let rv = vm.root_get(.Globals, i)
+        if worker_is_host_dump_vec(vm, rv) {
+            let top = worker_extract_vec_elems(vm, rv)
+            if top.len() == 4 {
+                let cd = worker_extract_vec_elems(vm, top[1])
+                let j: u64 = 0
+                while j + 1 < cd.len() {
+                    if runtime.value.is_fix(cd[j]) {
+                        let sid = runtime.value.as_fix(cd[j])
+                        if sid >= 0 { vm.host[0].coding_plists.insert(sid.to_u32(), cd[j + 1]) }
+                    }
+                    j += 2
+                }
+                let cs = worker_extract_vec_elems(vm, top[2])
+                j = 0
+                while j + 1 < cs.len() {
+                    if runtime.value.is_fix(cs[j]) {
+                        let sid = runtime.value.as_fix(cs[j])
+                        if sid >= 0 { vm.host[0].charset_plists.insert(sid.to_u32(), cs[j + 1]) }
+                    }
+                    j += 2
+                }
+                let va = worker_extract_vec_elems(vm, top[3])
+                j = 0
+                while j + 1 < va.len() {
+                    if runtime.value.is_fix(va[j]) && runtime.value.is_fix(va[j + 1]) {
+                        let nsid = runtime.value.as_fix(va[j])
+                        let bsid = runtime.value.as_fix(va[j + 1])
+                        if nsid >= 0 && bsid >= 0 {
+                            let nu = nsid.to_u32()
+                            vm.host[0].var_aliases.insert(nu, bsid.to_u32())
+                            let nui = nu.to_u64()
+                            if nui < vm.syms.len() {
+                                vm.syms[nui].flags = vm.syms[nui].flags | runtime.symbol.SYM_VAR_ALIAS
+                            }
+                        }
+                    }
+                    j += 2
+                }
+            }
+            break
+        }
+    }
+    bind_special_var(mut vm, "dump-mode", runtime.value.V_NIL)
+    bind_special_var(mut vm, "bloodmacs--fobc-state", runtime.value.V_NIL)
+    bind_special_var(mut vm, "redisplay--inhibit-bidi", runtime.value.V_NIL)
+    if !vm.host.is_empty() {
+        vm.host[0].sym_cache.inited = false
+        vm.host[0].per_buffer_vars_ready = false
+    }
+    core.host.init_c_default_defvars(mut vm)
+    if shell_opt is .Some(sh_s) {
+        if alloc_lisp_str_auto(mut vm, sh_s) is .Some(sv) {
+            bind_special_var(mut vm, "shell-file-name", sv)
+        }
+    }
+    let alias_exists = std.sys.Fs.exists("/usr/share/X11/locale/locale.alias") ?? false
+    if alias_exists {
+        if vm.alloc_bytes(b"/usr/share/X11/locale/locale.alias", false) is .Ok(av) {
+            bind_special_var(mut vm, "locale-translation-file-name", av)
+        }
+    } else {
+        bind_special_var(mut vm, "locale-translation-file-name", runtime.value.V_NIL)
+    }
+    match locale_opt {
+        .Some(loc_s) => {
+            if alloc_lisp_str_auto(mut vm, loc_s) is .Some(lv) {
+                bind_special_var(mut vm, "woman-locale", lv)
+            }
+        },
+        .None => bind_special_var(mut vm, "woman-locale", runtime.value.V_NIL),
+    }
+    core.host.mark_c_validated_var_flags(mut vm)
+    core.host.ensure_sym_cache(mut vm)
+    core.host_libs_ext.init_main_thread(mut vm)
+    core.host_ui_comp.init_comp_vars(mut vm)
+}
+
+priv fn worker_eval_expr(
+    mut vm: runtime.gc.Vm,
+    src: [u8]
+) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let pos = skip_top_ws(src, 0)
+    if pos >= src.len() {
+        return .Ok(runtime.value.V_NIL)
+    }
+    match runtime.reader.read_from_bytes(mut vm, src, pos) {
+        .Ok(r) => runtime.eval.eval_with_lexical(mut vm, r.0, true),
+        .Err(e) => {
+            let msg = format_heap_err(e)
+            let mbs: [u8] = msg
+            let mv = match vm.alloc_bytes(mbs, true) {
+                .Ok(v) => v,
+                .Err(_) => runtime.value.V_NIL,
+            }
+            .Signal { sym: runtime.symbol.SYM_ERROR, data: mv }
+        },
+    }
+}
+
+priv fn run_batch_bc_worker(
+    wid: u64,
+    workers: u64,
+    cfg: BatchBcConfig
+) -> BatchWorkerOut needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    let empty_files: Vec<BatchFileOut> = Vec.new()
+    let (wvm, dump_aot_bytes) = match bootstrap.dump.load_vm_from_bytes_fast_with_aot(cfg.bdmp_bytes.view_of()) {
+        .Ok(pair) => pair,
+        .Err(de) => return BatchWorkerOut { files: empty_files, load_err: .Some(de.describe()) },
+    }
+    wvm.capture_stdio = true
+    sync_worker_host_after_dump_load(mut wvm, cfg.bdmp_path, cfg.dump_load_secs, cfg.shell_opt, cfg.locale_opt)
+    core.host_os.run_after_pdump_load_hook(mut wvm)
+    if !dump_aot_bytes.is_empty() {
+        wvm.pending_aot_bytes = move dump_aot_bytes
+    }
+    core.host_ui_treesit_dbus.init_session_vars(mut wvm)
+    if cfg.module_assertions {
+        core.host.enable_module_assertions(mut wvm)
+    }
+    if cfg.no_comp_spawn {
+        bind_special_var(mut wvm, "comp-no-spawn", runtime.value.V_T)
+    }
+    bind_special_var(mut wvm, "init-file-debug", if cfg.debug_init { runtime.value.V_T } else { runtime.value.V_NIL })
+    bind_special_var(mut wvm, "noninteractive", runtime.value.V_T)
+    bind_special_var(mut wvm, "internal--batch-worker-buffered", runtime.value.V_T)
+    if alloc_lisp_str_auto(mut wvm, cfg.cwd_dir) is .Some(cwd_v) {
+        bind_special_var(mut wvm, "default-directory", cwd_v)
+    }
+    init_per_buffer_c_vars(mut wvm)
+    if alloc_lisp_str_auto(mut wvm, cfg.tmp_dir) is .Some(tmp_v) {
+        bind_special_var(mut wvm, "temporary-file-directory", tmp_v)
+    }
+    if alloc_lisp_str_auto(mut wvm, cfg.ued_lisp) is .Some(ued_v) {
+        bind_special_var(mut wvm, "user-emacs-directory", ued_v)
+    }
+    // Bind a worker-unique `.eln` cache subdir so parallel workers never collide on temp files (PoC-Y B9).
+    if cfg.eln_dir_opt is .Some(base_eln) {
+        let tid = std.perf.thread_id()
+        let w_eln = "${base_eln}w-${tid}/"
+        if alloc_lisp_str_auto(mut wvm, w_eln) is .Some(ed_v) {
+            if wvm.alloc_cons(ed_v, runtime.value.V_NIL) is .Ok(ed_lp) {
+                bind_special_var(mut wvm, "native-comp-eln-load-path", ed_lp)
+            }
+        }
+    }
+    if make_command_line_args(mut wvm, cfg.raw_args.view_of()) is .Ok(cla_v) {
+        bind_special_var(mut wvm, "command-line-args", cla_v)
+    }
+    if runtime.obarray.intern_soft_str(wvm, "obarray") is .Some(ob_s) {
+        let cur_ob = match runtime.obarray.symbol_value(wvm, ob_s) {
+            .Ok(v) => v,
+            .Err(_) => runtime.value.V_NIL,
+        }
+        if cur_ob == runtime.value.V_NIL {
+            let gob = core.host.make_global_obarray_val(mut wvm)
+            bind_special_var(mut wvm, "obarray", gob)
+        }
+    }
+    core.host.ensure_host(mut wvm)
+    let mb_win_id = wvm.host[0].frame.windows.minibuf_id
+    let mb0_id = wvm.host[0].buffers.get_buffer_create(" *Minibuf-0*")
+    wvm.host[0].frame.windows.set_window_buffer(mb_win_id, mb0_id)
+    if !cfg.inv_dir.is_empty() {
+        if alloc_lisp_str_auto(mut wvm, cfg.inv_dir) is .Some(idv) {
+            bind_special_var(mut wvm, "invocation-directory", idv)
+        }
+    }
+    if !cfg.inv_nm.is_empty() {
+        if alloc_lisp_str_auto(mut wvm, cfg.inv_nm) is .Some(inv) {
+            bind_special_var(mut wvm, "invocation-name", inv)
+        }
+    }
+    wvm.host[0].user_name = cfg.login_nm.clone()
+    if alloc_lisp_str_auto(mut wvm, cfg.login_nm) is .Some(ulv) {
+        bind_special_var(mut wvm, "user-login-name", ulv)
+        bind_special_var(mut wvm, "user-real-login-name", ulv)
+    }
+    if alloc_lisp_str_auto(mut wvm, cfg.full_nm) is .Some(ufv) {
+        bind_special_var(mut wvm, "user-full-name", ufv)
+    }
+    if !cfg.host_name.is_empty() {
+        wvm.host[0].host_name = cfg.host_name.clone()
+        if alloc_lisp_str_auto(mut wvm, cfg.host_name) is .Some(hsv) {
+            bind_special_var(mut wvm, "system-name", hsv)
+        }
+    }
+    let env_strs: Vec<str> = Vec.with_capacity(cfg.env_pairs.len())
+    for ei in 0..cfg.env_pairs.len() {
+        env_strs.push("${cfg.env_pairs[ei].0}=${cfg.env_pairs[ei].1}")
+    }
+    if make_lisp_str_list(mut wvm, env_strs.view_of()) is .Ok(pe_v) {
+        bind_special_var(mut wvm, "process-environment", pe_v)
+        bind_special_var(mut wvm, "initial-environment", pe_v)
+    }
+    if !cfg.path_env.is_empty() {
+        let parts = cfg.path_env.split(":")
+        let ep_dirs: Vec<str> = Vec.with_capacity(parts.len())
+        for pi in 0..parts.len() {
+            let seg = parts[pi]
+            if seg.is_empty() { ep_dirs.push(".") } else { ep_dirs.push(seg.clone()) }
+        }
+        if make_lisp_str_list(mut wvm, ep_dirs.view_of()) is .Ok(ep_v) {
+            bind_special_var(mut wvm, "exec-path", ep_v)
+        }
+    }
+    bind_special_var(mut wvm, "custom-delayed-init-variables", runtime.value.V_T)
+    bind_special_var(mut wvm, "dump-mode", runtime.value.V_NIL)
+
+    // Apply identical `-L` `load-path` entries (prepend preserving CLI order, then append).
+    let splice_cell: u64 = runtime.value.V_NIL
+    for li in 0..cfg.lp_prepend.len() {
+        let _ = add_load_path(mut wvm, cfg.lp_prepend[li], mut splice_cell)
+    }
+    for li in 0..cfg.lp_append.len() {
+        let _ = add_load_path(mut wvm, ":${cfg.lp_append[li]}", mut splice_cell)
+    }
+    let _ = worker_eval_expr(mut wvm, b"(progn (require 'bytecomp) (setq attempt-stack-overflow-recovery nil attempt-orderly-shutdown-on-fatal-signal nil))")
+    wvm.stdout_buf.clear()
+    wvm.stderr_buf.clear()
+
+    let results: Vec<BatchFileOut> = Vec.new()
+    let total = cfg.abs_files.len()
+    let bbc_sym_opt = runtime.obarray.intern_soft_str(wvm, "batch-byte-compile-file")
+    let idx = wid
+    while idx < total {
+        let fpath = cfg.abs_files[idx]
+        wvm.stdout_buf.clear()
+        wvm.stderr_buf.clear()
+        let failed = false
+        match bbc_sym_opt {
+            .Some(bbc_sym) => {
+                if alloc_lisp_str_auto(mut wvm, fpath) is .Some(fv) {
+                    let args1: [u64; 1] = [fv]
+                    match runtime.eval.funcall(mut wvm, bbc_sym, args1) {
+                        .Ok(ret_v) => {
+                            if ret_v == runtime.value.V_NIL { failed = true }
+                        },
+                        .Exit(code) => {
+                            if code != 0u8 { failed = true }
+                        },
+                        .Signal { sym, data } => {
+                            let msg_bs = runtime.subr_data.format_signal_message(wvm, runtime.symbol.sym_val_of(sym), data)
+                            for mi in 0..msg_bs.len() {
+                                wvm.stderr_buf.push(msg_bs[mi])
+                            }
+                            wvm.stderr_buf.push('\n')
+                            failed = true
+                        },
+                        _ => { failed = true },
+                    }
+                } else {
+                    failed = true
+                }
+            },
+            .None => { failed = true },
+        }
+        let out_b: Vec<u8> = std.mem.take(mut wvm.stdout_buf)
+        let err_b: Vec<u8> = std.mem.take(mut wvm.stderr_buf)
+        results.push(BatchFileOut {
+            file_idx: idx,
+            failed: failed,
+            stdout_bytes: move out_b,
+            stderr_bytes: move err_b,
+        })
+        idx += workers
+    }
+    BatchWorkerOut { files: move results, load_err: .None }
+}
+
+priv fn dispatch_parallel_batch_bc_pool(
+    cfg: BatchBcConfig,
+    workers: u64
+) -> Vec<BatchWorkerOut> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
+    std.tasks.for_n_bounded(workers, workers) { wid =>
+        run_batch_bc_worker(wid, workers, cfg)
+    }
+}
+
+priv fn collect_parallel_batch_bc_plan(
+    opts: cli.args.CliOptions,
+    raw_args: [str],
+    cwd_dir: str
+) -> Option<(Vec<str>, Vec<str>, Vec<str>)> needs { std.sys.Fs } {
+    if !opts.batch || opts.dump_out is .Some(_) || opts.init_file is .Some(_) || opts.daemon_mode is .Some(_) {
+        return .None
+    }
+    let lp_prepend: Vec<str> = Vec.new()
+    let lp_append: Vec<str> = Vec.new()
+    let found_bbc = false
+    let bbc_rest_start: u64 = 0
+    for ai in 0..opts.actions.len() {
+        if found_bbc { return .None }
+        match opts.actions[ai] {
+            .AddLoadPath { dir, .. } => {
+                let dbs: [u8] = dir
+                if dbs.len() > 0 && dbs[0] == ':' {
+                    let tail: view str = dir[1..dbs.len()]
+                    let raw_d = tail.to_owned()
+                    let abs_d = if raw_d.starts_with("/") { raw_d } else { expand_rel_against(cwd_dir, raw_d) }
+                    lp_append.push(abs_d)
+                } else {
+                    let abs_d = if dir.starts_with("/") { dir.clone() } else { expand_rel_against(cwd_dir, dir) }
+                    lp_prepend.push(abs_d)
+                }
+            },
+            .Funcall { name, rest_start } => {
+                if name != "batch-byte-compile" { return .None }
+                found_bbc = true
+                bbc_rest_start = rest_start
+            },
+            _ => return .None,
+        }
+    }
+    if !found_bbc || bbc_rest_start >= raw_args.len() { return .None }
+    let abs_files: Vec<str> = Vec.new()
+    let after_dd = false
+    for ri in bbc_rest_start..raw_args.len() {
+        let a = raw_args[ri]
+        if !after_dd && a == "--" {
+            after_dd = true
+            continue
+        }
+        if !after_dd && a.starts_with("-") { return .None }
+        if !a.ends_with(".el") { return .None }
+        let abs_f = if a.starts_with("/") { a.clone() } else { expand_rel_against(cwd_dir, a) }
+        if !stat_is_file(abs_f) { return .None }
+        abs_files.push(abs_f)
+    }
+    if abs_files.len() < 4 { return .None }
+    .Some((lp_prepend, lp_append, abs_files))
+}
+
+priv fn try_parallel_batch_byte_compile(
+    opts: cli.args.CliOptions,
+    raw_args: [str]
+) -> Option<u8> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cwd_raw = try { std.sys.Fs.read_link("/proc/self/cwd")? } catch { std.sys.IoError { .. } => "." }
+    let cwd_dir = if cwd_raw.ends_with("/") { cwd_raw } else { "${cwd_raw}/" }
+    let .Some(plan) = collect_parallel_batch_bc_plan(opts, raw_args, cwd_dir) else {
+        return .None
+    }
+    let lp_prepend = plan.0
+    let lp_append = plan.1
+    let abs_files = plan.2
+
+    // Resolve `.bdmp` path once; fall back cleanly to single-threaded mode if unavailable.
+    let bdmp_path_opt: Option<str> = match opts.dump_file {
+        .Some(dp) => .Some(dp.clone()),
+        .None => {
+            let skip_auto = match std.sys.Env.var("BLOODMACS_NO_DUMP") {
+                .Some(v) => !v.is_empty() && v != "0",
+                .None => false,
+            }
+            if skip_auto {
+                .None
+            } else {
+                let exe_path = match try std.sys.Fs.read_link("/proc/self/exe") {
+                    .Ok(p) => p,
+                    .Err(_) => "",
+                }
+                let auto_p = if !exe_path.is_empty() { "${exe_path}.bdmp" } else { "" }
+                if !auto_p.is_empty() && stat_is_file(auto_p) {
+                    .Some(auto_p)
+                } else {
+                    .None
+                }
+            }
+        },
+    }
+    let .Some(bdmp_path) = bdmp_path_opt else { return .None }
+    let t0 = std.perf.now_ns()
+    let bdmp_bytes = match try std.sys.Fs.read(bdmp_path.clone()) {
+        .Ok(bs) => bs,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bloodmacs: could not load dump file \"${bdmp_path}\"")
+            return .Some(1u8)
+        },
+    }
+    let dump_load_secs = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
+
+    let tmp_raw = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let tmp_dir = if tmp_raw.ends_with("/") { tmp_raw } else { "${tmp_raw}/" }
+    let ued = resolve_user_emacs_dir(opts.init_directory)
+    let ued_lisp: str = match std.sys.Env.var("HOME") {
+        .Some(hm) => {
+            if !hm.is_empty() && hm != "/" {
+                let h_clean = if hm.ends_with("/") { hm.clone() } else { "${hm}/" }
+                if ued.starts_with(h_clean) {
+                    let tail: view str = ued[h_clean.len()..ued.len()]
+                    "~/${tail}"
+                } else {
+                    ued.clone()
+                }
+            } else {
+                ued.clone()
+            }
+        },
+        .None => ued.clone(),
+    }
+    let eln_dir_opt: Option<str> = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(xdg) => if !xdg.is_empty() { .Some("${ensure_trailing_slash(xdg)}bloodmacs/eln/") } else { .None },
+        .None => match std.sys.Env.var("HOME") {
+            .Some(hm) => if !hm.is_empty() { .Some("${ensure_trailing_slash(hm)}.cache/bloodmacs/eln/") } else { .None },
+            .None => .None,
+        },
+    }
+    let inv_dir: str = ""
+    let inv_nm: str = ""
+    match try std.sys.Fs.read_link("/proc/self/exe") {
+        .Ok(exe_full) => {
+            let ebs: [u8] = exe_full
+            let last_sl: u64 = 0
+            let has_sl = false
+            for ei in 0..ebs.len() {
+                if ebs[ei] == '/' { last_sl = ei; has_sl = true }
+            }
+            if has_sl {
+                let d_v: view str = exe_full[0..last_sl + 1]
+                let n_v: view str = exe_full[last_sl + 1..ebs.len()]
+                inv_dir = d_v.to_owned()
+                inv_nm = n_v.to_owned()
+            }
+        },
+        .Err(_) => (),
+    }
+    let login_nm = std.sys.Env.var("LOGNAME") ?? (std.sys.Env.var("USER") ?? "user")
+    let host_opt: Option<str> = try std.sys.Fs.read_text("/proc/sys/kernel/hostname")
+    let host_name: str = match host_opt {
+        .Some(hr) => hr.trim(),
+        .None => "",
+    }
+    let shell_opt: Option<str> = match std.sys.Env.var("ESHELL") {
+        .Some(v) => if !v.is_empty() { .Some(v) } else { std.sys.Env.var("SHELL") },
+        .None => std.sys.Env.var("SHELL"),
+    }
+    let locale_opt: Option<str> = match std.sys.Env.var("LC_ALL") {
+        .Some(v) => if !v.is_empty() { .Some(v) } else { .None },
+        .None => .None,
+    }
+    if locale_opt is .None { locale_opt = std.sys.Env.var("LC_MESSAGES") }
+    if locale_opt is .None { locale_opt = std.sys.Env.var("LC_CTYPE") }
+    if locale_opt is .None { locale_opt = std.sys.Env.var("LANG") }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let env_pairs = std.sys.Env.vars()
+    let raw_args_owned: Vec<str> = Vec.with_capacity(raw_args.len())
+    for ri in 0..raw_args.len() {
+        raw_args_owned.push(raw_args[ri].clone())
+    }
+    let n_files = abs_files.len()
+    let cfg = BatchBcConfig {
+        bdmp_bytes: move bdmp_bytes,
+        bdmp_path: bdmp_path.clone(),
+        dump_load_secs: dump_load_secs,
+        raw_args: move raw_args_owned,
+        lp_prepend: move lp_prepend,
+        lp_append: move lp_append,
+        abs_files: move abs_files,
+        cwd_dir: cwd_dir,
+        tmp_dir: tmp_dir,
+        eln_dir_opt: eln_dir_opt,
+        ued_lisp: ued_lisp,
+        login_nm: login_nm,
+        full_nm: "",
+        host_name: host_name,
+        inv_dir: inv_dir,
+        inv_nm: inv_nm,
+        path_env: path_env,
+        shell_opt: shell_opt,
+        locale_opt: locale_opt,
+        env_pairs: move env_pairs,
+        module_assertions: opts.module_assertions,
+        no_comp_spawn: opts.no_comp_spawn,
+        debug_init: opts.debug_init,
+    }
+    let pool_w = os_layer.scheduler.default_pool_width()
+    let eff_w = if n_files < pool_w { n_files } else { pool_w }
+    let safe_w = if eff_w == 0u64 { 1u64 } else { eff_w }
+    let worker_outs: Vec<BatchWorkerOut> = dispatch_parallel_batch_bc_pool(cfg, safe_w)
+
+    // Reorder outputs into exact original file order (zero interleaving on FD 1/2).
+    let ordered: Vec<Option<BatchFileOut>> = Vec.with_capacity(n_files)
+    for _ in 0..n_files {
+        ordered.push(.None)
+    }
+    for wi in 0..worker_outs.len() {
+        if worker_outs[wi].load_err is .Some(err_msg) {
+            std.sys.Stdio.eprintln("bloodmacs: could not load dump file \"${bdmp_path}\": ${err_msg}")
+            return .Some(1u8)
+        }
+    }
+    for wout in move worker_outs {
+        for f in move wout.files {
+            let f_idx = f.file_idx
+            if f_idx < n_files {
+                let _ = try std.Vec.replace(mut ordered, f_idx, .Some(move f))
+            }
+        }
+    }
+    let any_failed = false
+    for item in move ordered {
+        match move item {
+            .Some(res) => {
+                if !res.stdout_bytes.is_empty() {
+                    std.sys.Stdio.write_out(res.stdout_bytes.view_of())?
+                }
+                if !res.stderr_bytes.is_empty() {
+                    std.sys.Stdio.write_err_bytes(res.stderr_bytes.view_of())?
+                }
+                if res.failed { any_failed = true }
+            },
+            .None => { any_failed = true },
+        }
+    }
+    .Some(if any_failed { 1u8 } else { 0u8 })
+}
+
+priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, abi.bridge.AbiBridge, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     let raw_args = std.os.args()
     if is_invoked_as_emacsclient() {
         let rc = cli.daemon.run_emacsclient(raw_args)
@@ -48,6 +667,15 @@ priv fn run_cli_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std
         .None => default_cpu,
     }
     let _ = abi.bridge.AbiBridge.apply_resource_limits(max_mem_mib, max_cpu_sec)
+
+    // Fast 8-core in-process shared-`.bdmp` path for `-f batch-byte-compile` with >= 4 independent `.el` files.
+    // Falls back cleanly to standard single-threaded execution when ineligible or no `.bdmp` is available.
+    if try_parallel_batch_byte_compile(opts, raw_args)? is .Some(par_rc) {
+        if std.sys.Env.var("LLVM_PROFILE_FILE") is .None {
+            std.os.exit(par_rc)
+        }
+        return par_rc
+    }
 
     // Load verified `.bdmp` image: explicit `--dump-file` (exit 1 on error),
     // or auto-discovered `<exe>.bdmp` (skipped when `--dump-out` or `BLOODMACS_NO_DUMP=1`;

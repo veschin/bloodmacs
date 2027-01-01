@@ -495,9 +495,23 @@ def compute_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any
         imp = (va - vb) if pol == "higher" else (vb - va)
         eps = max(abs_e, rel_e * abs(vb))
         if imp < -eps:
-            st = "HARD_REGRESSION" if tier == "HARD_GATE" else "SOFT_REGRESSION"
-            if st == "HARD_REGRESSION":
-                hard_regressions.append(f"{axis}.{key}: {vb} -> {va}")
+            # Denominator guard: `ert.bm_exact_files` cannot exceed `ert.oracle_clean_files`.
+            # When Oracle itself shifts by <= 2 files (e.g. calendar-date test) while Bloodmacs
+            # maintains 100% parity (`bm_divergent_files == 0` and `bm_exact == oracle_clean`),
+            # do not misreport an Oracle denominator shift as a Bloodmacs regression.
+            oracle_denom_shift = False
+            if axis == "semantics" and key == "ert.bm_exact_files":
+                ob = get_nested(before.get("axes", {}).get("semantics", {}), "ert.oracle_clean_files")
+                oa = get_nested(after.get("axes", {}).get("semantics", {}), "ert.oracle_clean_files")
+                da = get_nested(after.get("axes", {}).get("semantics", {}), "ert.bm_divergent_files")
+                if ob is not None and oa is not None and da == 0 and va == oa and 0 < (ob - oa) <= 2:
+                    oracle_denom_shift = True
+            if oracle_denom_shift:
+                st = "NO_CHANGE"
+            else:
+                st = "HARD_REGRESSION" if tier == "HARD_GATE" else "SOFT_REGRESSION"
+                if st == "HARD_REGRESSION":
+                    hard_regressions.append(f"{axis}.{key}: {vb} -> {va}")
         elif imp > eps:
             st = "IMPROVED"
         else:

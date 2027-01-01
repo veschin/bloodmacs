@@ -1,0 +1,527 @@
+namespace os_layer.git_fast
+
+// Conservative, zero-false-positive pure-Blood fast path for read-only git calls
+// invoked repeatedly via `call-process` (`doom sync`, `straight.el`, `vc-git`, `magit`).
+//
+// Supported exact forms (with zero or more leading `-C <dir>` flags):
+//   - git [-C <dir>] rev-parse HEAD
+//   - git [-C <dir>] rev-parse --abbrev-ref HEAD
+//   - git [-C <dir>] rev-parse --is-inside-work-tree
+//   - git [-C <dir>] symbolic-ref HEAD
+//   - git [-C <dir>] symbolic-ref --short HEAD
+//
+// Returns `.None` (falling back to real OS `git` via `posix_spawnp`) on ANY ambiguity,
+// env override, `.git` file (worktree/submodule), reftable repo, corrupt/chained ref,
+// unborn branch for `--abbrev-ref`, detached HEAD for `symbolic-ref`, missing ref,
+// or unrecognized flag/argument.
+
+priv enum RefLookup {
+    Found { sha: str }
+    Corrupt
+    Missing
+}
+
+priv enum ReadBytesRes {
+    Data { bytes: Vec<u8> }
+    NotFound
+    OtherErr
+}
+
+priv fn read_bytes_res(path: str) -> ReadBytesRes needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(v) => .Data { bytes: v },
+        .Err(e) => {
+            if e.kind is .NotFound {
+                .NotFound
+            } else {
+                .OtherErr
+            }
+        },
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn trim_ascii_bounds(bs: [u8]) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = bs.len()
+    while lo < hi && is_ascii_ws(bs[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_ws(bs[hi - 1u64]) {
+        hi -= 1u64
+    }
+    (lo, hi)
+}
+
+priv fn is_hex_lower_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_hex40_lower_slice(bs: [u8], off: u64) -> bool {
+    if off + 40u64 > bs.len() {
+        return false
+    }
+    for i in 0..40u64 {
+        if !is_hex_lower_byte(bs[off + i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_eq(bs: [u8], off: u64, expected: [u8]) -> bool {
+    let elen = expected.len()
+    if off + elen > bs.len() {
+        return false
+    }
+    for i in 0..elen {
+        if bs[off + i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_starts_with(bs: [u8], off: u64, hi: u64, prefix: [u8]) -> bool {
+    let plen = prefix.len()
+    if hi < off || (hi - off) < plen {
+        return false
+    }
+    for i in 0..plen {
+        if bs[off + i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_range_to_str(bs: [u8], lo: u64, hi: u64) -> str {
+    std.text.from_utf8_lossy(bs[lo..hi])
+}
+
+priv fn has_nul(s: str) -> bool {
+    let bs: [u8] = s
+    std.bytes.find_byte(bs, 0u64, bs.len(), 0u8) < bs.len()
+}
+
+/// Returns `true` when `prog` is `"git"` or ends with `"/git"`.
+pub fn is_git_program(prog: str) -> bool {
+    if prog == "git" {
+        return true
+    }
+    let bs: [u8] = prog
+    let n = bs.len()
+    n > 4u64
+        && bs[n - 4u64] == '/'
+        && bs[n - 3u64] == 'g'
+        && bs[n - 2u64] == 'i'
+        && bs[n - 1u64] == 't'
+}
+
+/// Returns `true` when `prog` is an absolute path ending with `"/git"`.
+pub fn is_git_abs_path(prog: str) -> bool {
+    let bs: [u8] = prog
+    let n = bs.len()
+    n > 4u64
+        && bs[0] == '/'
+        && bs[n - 4u64] == '/'
+        && bs[n - 3u64] == 'g'
+        && bs[n - 2u64] == 'i'
+        && bs[n - 1u64] == 't'
+}
+
+priv fn strip_trailing_slashes(path: str) -> str {
+    let bs: [u8] = path
+    let n = bs.len()
+    if n == 0u64 {
+        return ""
+    }
+    while n > 1u64 && bs[n - 1u64] == '/' {
+        n -= 1u64
+    }
+    let trimmed: view str = path[0..n]
+    trimmed.to_owned()
+}
+
+priv fn join_path(base: str, rel: str) -> str {
+    let rbs: [u8] = rel
+    if rbs.len() > 0u64 && rbs[0] == '/' {
+        return rel.clone()
+    }
+    let clean_base = strip_trailing_slashes(base)
+    if clean_base.is_empty() {
+        return rel.clone()
+    }
+    if clean_base == "/" {
+        return "/${rel}"
+    }
+    "${clean_base}/${rel}"
+}
+
+priv fn dot_git_path(repo: str) -> Option<str> {
+    if repo.is_empty() || has_nul(repo) {
+        return .None
+    }
+    let clean = strip_trailing_slashes(repo)
+    if clean == "/" {
+        .Some("/.git")
+    } else {
+        .Some("${clean}/.git")
+    }
+}
+
+priv fn is_valid_git_dir(dot_git: str) -> bool needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.lstat(dot_git) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    let ok_dir = if st.kind is .Dir {
+        true
+    } else if st.kind is .Symlink {
+        // Symlinked `.git` directory is allowed; regular `.git` file (worktree/submodule) is rejected.
+        match os_layer.fileio.file_stat(dot_git) {
+            .Ok(st2) => st2.kind is .Dir,
+            .Err(_) => false,
+        }
+    } else {
+        false
+    }
+    if !ok_dir {
+        return false
+    }
+    // Reject experimental reftable repos so real OS git handles them.
+    let reftable_p = "${dot_git}/reftable"
+    if (try std.sys.Fs.lstat(reftable_p)) is .Ok(_) {
+        return false
+    }
+    true
+}
+
+priv fn is_safe_ref_rel(ref_rel: str) -> bool {
+    let bs: [u8] = ref_rel
+    let n = bs.len()
+    let refs_pfx: [u8] = b"refs/"
+    if n <= 5u64 || !slice_starts_with(bs, 0u64, n, refs_pfx) {
+        return false
+    }
+    if ref_rel == "refs/heads/.invalid" {
+        return false
+    }
+    if bs[n - 1u64] == '/' || bs[n - 1u64] == '.' {
+        return false
+    }
+    for i in 0..n {
+        let c = bs[i]
+        if c <= 32u8 || c == 127u8 || c == '\\' || c == ':' || c == '~' || c == '^' || c == '?' || c == '*' || c == '[' {
+            return false
+        }
+        if i + 1u64 < n {
+            let nc = bs[i + 1u64]
+            if (c == '.' && nc == '.') || (c == '/' && nc == '/') || (c == '@' && nc == '{') {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn resolve_loose_ref(dot_git: str, ref_rel: str) -> RefLookup needs { std.sys.Fs } {
+    let loose_p = "${dot_git}/${ref_rel}"
+    match read_bytes_res(loose_p) {
+        .NotFound => .Missing,
+        .OtherErr => .Corrupt,
+        .Data { bytes } => {
+            let bs: [u8] = bytes.view_of()
+            let bounds = trim_ascii_bounds(bs)
+            let lo = bounds.0
+            let hi = bounds.1
+            if (hi - lo) == 40u64 && is_hex40_lower_slice(bs, lo) {
+                .Found { sha: bytes_range_to_str(bs, lo, hi) }
+            } else {
+                // Corrupt loose ref or chained symbolic ref: fall back to real OS git.
+                .Corrupt
+            }
+        },
+    }
+}
+
+priv fn resolve_packed_ref(dot_git: str, ref_rel: str) -> Option<str> needs { std.sys.Fs } {
+    let packed_p = "${dot_git}/packed-refs"
+    let raw: Vec<u8> = match read_bytes_res(packed_p) {
+        .Data { bytes } => bytes,
+        .NotFound | .OtherErr => return .None,
+    }
+    let bs: [u8] = raw.view_of()
+    let n = bs.len()
+    let rbs: [u8] = ref_rel
+    let want_len = 41u64 + rbs.len()
+    let nl_b: u8 = 10u8
+    let cr_b: u8 = 13u8
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(bs, pos, n, nl_b)
+        let line_end = if nl > pos && bs[nl - 1u64] == cr_b { nl - 1u64 } else { nl }
+        let llen = line_end - pos
+        // Exact match only: `<40-hex-lower> <ref_rel>`, skipping `#` comments and `^` peeled lines.
+        if llen == want_len
+            && bs[pos] != 35u8
+            && bs[pos] != 94u8
+            && bs[pos + 40u64] == 32u8
+            && is_hex40_lower_slice(bs, pos)
+            && slice_eq(bs, pos + 41u64, rbs)
+        {
+            return .Some(bytes_range_to_str(bs, pos, pos + 40u64))
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+    }
+    .None
+}
+
+priv fn resolve_ref_sha(dot_git: str, ref_rel: str) -> Option<str> needs { std.sys.Fs } {
+    match resolve_loose_ref(dot_git, ref_rel) {
+        .Found { sha } => .Some(sha),
+        .Corrupt => .None,
+        .Missing => resolve_packed_ref(dot_git, ref_rel),
+    }
+}
+
+priv fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn slice_eq_ascii_ci(bs: [u8], lo: u64, hi: u64, lower_lit: [u8]) -> bool {
+    let plen = lower_lit.len()
+    if hi < lo || (hi - lo) != plen {
+        return false
+    }
+    for i in 0..plen {
+        if to_ascii_lower_byte(bs[lo + i]) != lower_lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slice_starts_with_ascii_ci(bs: [u8], lo: u64, hi: u64, lower_pfx: [u8]) -> bool {
+    let plen = lower_pfx.len()
+    if hi < lo || (hi - lo) < plen {
+        return false
+    }
+    for i in 0..plen {
+        if to_ascii_lower_byte(bs[lo + i]) != lower_pfx[i] {
+            return false
+        }
+    }
+    true
+}
+
+// Conservative check on `.git/config` for `--is-inside-work-tree`:
+// returns `false` if any `bare` setting is not explicitly `false`, or if `worktree`
+// or `[include` directives appear (falling back to real OS git).
+priv fn config_allows_worktree_fast(dot_git: str) -> bool needs { std.sys.Fs } {
+    let cfg_p = "${dot_git}/config"
+    let raw: Vec<u8> = match read_bytes_res(cfg_p) {
+        .Data { bytes } => bytes,
+        .NotFound => return true,
+        .OtherErr => return false,
+    }
+    let bs: [u8] = raw.view_of()
+    let n = bs.len()
+    let nl_b: u8 = 10u8
+    let eq_b: u8 = '='
+    let inc_pfx: [u8] = b"[include"
+    let bare_k: [u8] = b"bare"
+    let wt_k: [u8] = b"worktree"
+    let false_v: [u8] = b"false"
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(bs, pos, n, nl_b)
+        let lo = pos
+        let hi = nl
+        while lo < hi && is_ascii_ws(bs[lo]) { lo += 1u64 }
+        while hi > lo && is_ascii_ws(bs[hi - 1u64]) { hi -= 1u64 }
+        if lo < hi && bs[lo] != 35u8 && bs[lo] != 59u8 {
+            if slice_starts_with_ascii_ci(bs, lo, hi, inc_pfx) {
+                return false
+            }
+            let eq_pos = std.bytes.find_byte(bs, lo, hi, eq_b)
+            let klo = lo
+            let khi = if eq_pos < hi { eq_pos } else { hi }
+            while khi > klo && is_ascii_ws(bs[khi - 1u64]) { khi -= 1u64 }
+            if slice_eq_ascii_ci(bs, klo, khi, wt_k) {
+                return false
+            }
+            if slice_eq_ascii_ci(bs, klo, khi, bare_k) {
+                if eq_pos >= hi {
+                    return false
+                }
+                let vlo = eq_pos + 1u64
+                let vhi = hi
+                while vlo < vhi && is_ascii_ws(bs[vlo]) { vlo += 1u64 }
+                if !slice_eq_ascii_ci(bs, vlo, vhi, false_v) {
+                    return false
+                }
+            }
+        }
+        pos = if nl < n { nl + 1u64 } else { n }
+    }
+    true
+}
+
+priv fn resolve_is_inside_work_tree(dot_git: str) -> Option<str> needs { std.sys.Fs } {
+    let head_p = "${dot_git}/HEAD"
+    match try std.sys.Fs.lstat(head_p) {
+        .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    let obj_p = "${dot_git}/objects"
+    let obj_st = match os_layer.fileio.file_stat(obj_p) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    if !(obj_st.kind is .Dir) {
+        return .None
+    }
+    if !config_allows_worktree_fast(dot_git) {
+        return .None
+    }
+    .Some("true\n")
+}
+
+priv enum GitFastCmd {
+    RevParseHead
+    RevParseAbbrevHead
+    RevParseInsideWorkTree
+    SymbolicRefHead
+    SymbolicRefShortHead
+}
+
+priv fn read_head_bytes(dot_git: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match read_bytes_res("${dot_git}/HEAD") {
+        .Data { bytes } => .Some(bytes),
+        .NotFound | .OtherErr => .None,
+    }
+}
+
+/// Attempts to answer a strictly pure read-only `git` invocation directly from `.git/`.
+/// Returns `.Some(stdout)` (with trailing `'\n'`) on 100% deterministic exit-0 parity,
+/// or `.None` to fall back to real OS `git`.
+pub fn try_fast_git(cwd: str, args: [str], has_git_env: bool) -> Option<str> needs { std.sys.Fs } {
+    if has_git_env || cwd.is_empty() {
+        return .None
+    }
+    let repo = cwd.clone()
+    let idx: u64 = 0u64
+    let alen = args.len()
+    while idx < alen && args[idx] == "-C" {
+        if idx + 1u64 >= alen {
+            return .None
+        }
+        if args[idx + 1u64].is_empty() || has_nul(args[idx + 1u64]) {
+            return .None
+        }
+        repo = join_path(repo, args[idx + 1u64])
+        idx += 2u64
+    }
+    let rem = alen - idx
+    let cmd_opt: Option<GitFastCmd> = if rem == 2u64 {
+        if args[idx] == "rev-parse" && args[idx + 1u64] == "HEAD" {
+            .Some(.RevParseHead)
+        } else if args[idx] == "rev-parse" && args[idx + 1u64] == "--is-inside-work-tree" {
+            .Some(.RevParseInsideWorkTree)
+        } else if args[idx] == "symbolic-ref" && args[idx + 1u64] == "HEAD" {
+            .Some(.SymbolicRefHead)
+        } else {
+            .None
+        }
+    } else if rem == 3u64 {
+        if args[idx] == "rev-parse" && args[idx + 1u64] == "--abbrev-ref" && args[idx + 2u64] == "HEAD" {
+            .Some(.RevParseAbbrevHead)
+        } else if args[idx] == "symbolic-ref" && args[idx + 1u64] == "--short" && args[idx + 2u64] == "HEAD" {
+            .Some(.SymbolicRefShortHead)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(cmd) = cmd_opt else { return .None }
+    let .Some(dot_git) = dot_git_path(repo) else { return .None }
+    if !is_valid_git_dir(dot_git) {
+        return .None
+    }
+    if cmd is .RevParseInsideWorkTree {
+        return resolve_is_inside_work_tree(dot_git)
+    }
+    let .Some(raw_head) = read_head_bytes(dot_git) else { return .None }
+    let hbs: [u8] = raw_head.view_of()
+    let bounds = trim_ascii_bounds(hbs)
+    let lo = bounds.0
+    let hi = bounds.1
+    let ref_pfx: [u8] = b"ref: "
+    let heads_pfx: [u8] = b"ref: refs/heads/"
+    match cmd {
+        .RevParseHead => {
+            if slice_starts_with(hbs, lo, hi, ref_pfx) {
+                let ref_rel = bytes_range_to_str(hbs, lo + 5u64, hi).trim()
+                if !is_safe_ref_rel(ref_rel) {
+                    return .None
+                }
+                match resolve_ref_sha(dot_git, ref_rel) {
+                    .Some(sha) => .Some("${sha}\n"),
+                    .None => .None,
+                }
+            } else if (hi - lo) == 40u64 && is_hex40_lower_slice(hbs, lo) {
+                let sha = bytes_range_to_str(hbs, lo, hi)
+                .Some("${sha}\n")
+            } else {
+                .None
+            }
+        },
+        .RevParseAbbrevHead => {
+            if slice_starts_with(hbs, lo, hi, heads_pfx) {
+                let ref_rel = bytes_range_to_str(hbs, lo + 5u64, hi).trim()
+                let branch = bytes_range_to_str(hbs, lo + 16u64, hi).trim()
+                if branch.is_empty() || !is_safe_ref_rel(ref_rel) {
+                    return .None
+                }
+                // Unborn branch fails exit 128 in real git; verify ref resolves to a commit SHA first.
+                if resolve_ref_sha(dot_git, ref_rel) is .None {
+                    return .None
+                }
+                .Some("${branch}\n")
+            } else if (hi - lo) == 40u64 && is_hex40_lower_slice(hbs, lo) {
+                .Some("HEAD\n")
+            } else {
+                .None
+            }
+        },
+        .SymbolicRefHead => {
+            if slice_starts_with(hbs, lo, hi, ref_pfx) {
+                let ref_rel = bytes_range_to_str(hbs, lo + 5u64, hi).trim()
+                if !is_safe_ref_rel(ref_rel) {
+                    return .None
+                }
+                .Some("${ref_rel}\n")
+            } else {
+                .None
+            }
+        },
+        .SymbolicRefShortHead => {
+            if slice_starts_with(hbs, lo, hi, heads_pfx) {
+                let ref_rel = bytes_range_to_str(hbs, lo + 5u64, hi).trim()
+                let branch = bytes_range_to_str(hbs, lo + 16u64, hi).trim()
+                if branch.is_empty() || !is_safe_ref_rel(ref_rel) {
+                    return .None
+                }
+                .Some("${branch}\n")
+            } else {
+                .None
+            }
+        },
+        .RevParseInsideWorkTree => .None,
+    }
+}
