@@ -820,6 +820,46 @@ pub fn BufferTable.goto_char(mut table: BufferTable, charpos: u64) -> u64 {
     pos
 }
 
+/// Counts `'\n'` bytes in logical `[b_from .. b_to)` of the current buffer using AVX-512
+/// over both gap segments with zero gap movement and zero heap allocations.
+@overflow(wrap)
+pub fn BufferTable.count_lines(table: BufferTable, b_from: u64, b_to: u64) -> u64 {
+    if !has_live_current(table) { return 0 }
+    let ti = table.text_buf_id(table.current_buf).to_u64()
+    table.bufs[ti].gap.count_newlines_range(b_from, b_to)
+}
+
+/// Returns the 1-based line number of `pos_byte` in the current buffer using AVX-512
+/// over both gap segments (matching `line-number-at-pos` narrowing semantics, zero gap moves).
+@overflow(wrap)
+pub fn BufferTable.line_number_at_pos(table: BufferTable, pos_byte: u64, absolute: bool) -> u64 {
+    if !has_live_current(table) { return 1 }
+    let ci = table.current_buf.to_u64()
+    let ti = table.text_buf_id(table.current_buf).to_u64()
+    let begv_b = table.bufs[ci].begv_byte
+    let zv_b = table.bufs[ci].zv_byte
+    let start_b: u64 = if absolute { 0u64 } else { begv_b }
+    let end_b: u64 = if absolute {
+        pos_byte
+    } else if pos_byte < begv_b {
+        begv_b
+    } else if pos_byte > zv_b {
+        zv_b
+    } else {
+        pos_byte
+    }
+    1u64 + table.bufs[ti].gap.count_newlines_range(start_b, end_b)
+}
+
+/// Finds the first line-start occurrence of `needle` (e.g. `^*` or `^;`) in `[b_from .. b_to)`
+/// of the current buffer using AVX-512 `u8x64` over both gap segments with zero gap movement.
+@overflow(wrap)
+pub fn BufferTable.find_line_start_byte(table: BufferTable, b_from: u64, b_to: u64, needle: u8) -> u64 {
+    if !has_live_current(table) { return b_to }
+    let ti = table.text_buf_id(table.current_buf).to_u64()
+    table.bufs[ti].gap.find_line_start_byte(b_from, b_to, needle)
+}
+
 /// Moves point forward `n` lines (backward if `n < 0`) within `[begv, zv]`,
 /// returning remaining unmoved lines (1:1 with GNU Emacs 32.0.50 `forward-line`).
 @overflow(wrap)
@@ -1163,7 +1203,10 @@ pub fn BufferTable.buffer_substring_vec(table: BufferTable, start_char: u64, end
     } else {
         table.bufs[ti].gap.charpos_to_bytepos(b)
     }
-    let out = std.bytes.Bytes.with_capacity(if b_to > b_from { b_to - b_from } else { 0 })
+    if b_from >= b_to {
+        return .Ok(Vec.new())
+    }
+    let out = std.bytes.Bytes.with_capacity(b_to - b_from)
     table.bufs[ti].gap.copy_range(b_from, b_to, mut out)
     .Ok(std.bytes.Bytes.into_vec(move out))
 }
@@ -2072,8 +2115,9 @@ pub fn BufferTable.kill_all_local_variables(mut table: BufferTable) {
 }
 
 /// Inserts an owned raw `Vec<u8>` into the current buffer at point.
-/// Fast-paths empty unibyte buffers with zero-copy adoption into `GapBuf` (0 copies, 0 extra page faults),
-/// falling back cleanly to `insert` for non-empty or multibyte buffers.
+/// Fast-paths empty buffers (both unibyte and multibyte ASCII/UTF-8/raw-byte) with zero-copy
+/// adoption into `GapBuf` (0 copies, 0 zero-fill page faults), falling back cleanly to `insert`
+/// for non-empty or indirect buffers.
 pub fn BufferTable.insert_owned_raw(mut table: BufferTable, move raw: Vec<u8>) -> Result<(), BufferError> {
     if !has_live_current(table) { return .Err(.NoBuffer) }
     if raw.is_empty() { return .Ok(()) }
@@ -2082,22 +2126,43 @@ pub fn BufferTable.insert_owned_raw(mut table: BufferTable, move raw: Vec<u8>) -
     if table.bufs[ci].read_only {
         return .Err(.ReadOnly { name: table.bufs[ci].name.clone() })
     }
-    if table.bufs[ci].base_buf == BUF_NONE && !table.bufs[ci].gap.multibyte && table.bufs[ci].gap.len_bytes() == 0 {
+    if table.bufs[ci].base_buf == BUF_NONE && table.bufs[ci].gap.len_bytes() == 0 {
         let n = raw.len()
-        table.bufs[ci].gap.adopt_unibyte_vec(move raw)
+        let is_mb = table.bufs[ci].gap.multibyte
+        let char_count: u64 = if !is_mb {
+            n
+        } else {
+            let view = raw.view_of()
+            if editor.simd_index.is_ascii_avx512(view, 0u64, n) {
+                n
+            } else {
+                let is_utf8: bool = try {
+                    std.bytes.validate_utf8(view)?
+                    true
+                } catch {
+                    std.Malformed { .. } => false,
+                }
+                if is_utf8 {
+                    editor.simd_index.count_utf8_chars_avx512(view, 0u64, n)
+                } else {
+                    editor.gap.count_mb_chars_slice(view)
+                }
+            }
+        }
+        table.bufs[ci].gap.adopt_raw_bytes(move raw, is_mb, char_count)
         table.bufs[ci].invalidate_ts_edits()
         table.bufs[ci].begv_char = 1
         table.bufs[ci].begv_byte = 0
-        table.bufs[ci].zv_char = n + 1
+        table.bufs[ci].zv_char = char_count + 1
         table.bufs[ci].zv_byte = n
-        table.bufs[ci].pt_char = n + 1
+        table.bufs[ci].pt_char = char_count + 1
         table.bufs[ci].pt_byte = n
-        table.bufs[ci].modiff = modiff_incr(table.bufs[ci].modiff, n)
+        table.bufs[ci].modiff = modiff_incr(table.bufs[ci].modiff, char_count)
         table.bufs[ci].chars_modiff = table.bufs[ci].modiff
         table.bufs[ci].modified = true
-        table.markers.on_insert(cur, 0, n, n)
+        table.markers.on_insert(cur, 0, n, char_count)
         if !table.excursion_stack.is_empty() {
-            table.adjust_excursions_insert(cur, 0, n, n, false)
+            table.adjust_excursions_insert(cur, 0, n, char_count, false)
         }
         return .Ok(())
     }

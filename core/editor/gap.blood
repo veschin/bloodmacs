@@ -49,23 +49,30 @@ pub fn GapBuf.with_capacity(cap: u64, multibyte: bool) -> GapBuf {
     }
 }
 
-/// Zero-copy adoption of an owned raw byte `Vec<u8>` as the backing storage of an empty unibyte `GapBuf`
-/// (1:1 with GNU Emacs `insert-file-contents-literally` direct buffer load, 0 copies, 0 extra page faults).
-pub fn GapBuf.adopt_unibyte_vec(mut g: GapBuf, move raw: Vec<u8>) {
+/// Zero-copy adoption of an owned raw byte `Vec<u8>` as the backing storage of an empty `GapBuf`
+/// (0 copies, 0 zero-fill page faults). Caller guarantees `char_count` matches `multibyte` decoding.
+pub fn GapBuf.adopt_raw_bytes(mut g: GapBuf, move raw: Vec<u8>, multibyte: bool, char_count: u64) {
     let n = raw.len()
     g.buf = move raw
     g.gap_start = n
     g.gap_end = n
-    g.multibyte = false
-    g.total_chars = n
-    g.cached_charpos = 1
-    g.cached_bytepos = 0
+    g.multibyte = multibyte
+    g.total_chars = char_count
+    g.cached_charpos = if n == 0 { 1 } else { char_count + 1 }
+    g.cached_bytepos = n
     g.line_starts.clear()
     g.line_cache_valid = false
     g.last_line_byte = 0
     g.last_line_idx = 0
     g.mb_ck_byte.clear()
     g.mb_ck_char.clear()
+}
+
+/// Zero-copy adoption of an owned raw byte `Vec<u8>` as the backing storage of an empty unibyte `GapBuf`
+/// (1:1 with GNU Emacs `insert-file-contents-literally` direct buffer load, 0 copies, 0 extra page faults).
+pub fn GapBuf.adopt_unibyte_vec(mut g: GapBuf, move raw: Vec<u8>) {
+    let n = raw.len()
+    g.adopt_raw_bytes(move raw, false, n)
 }
 
 /// Commits an in-place write to `g.buf[0..n]` without reallocating or freeing `g.buf`.
@@ -279,14 +286,52 @@ priv fn safe_window_end(g: GapBuf, pos: u64) -> u64 {
     w
 }
 
+/// Counts exact Emacs multibyte characters in a contiguous raw byte slice `src`.
+@overflow(wrap)
+pub fn count_mb_chars_slice(src: [u8]) -> u64 {
+    let len = src.len()
+    let p: u64 = 0
+    let count: u64 = 0
+    while p < len {
+        if src[p] < 128u8 {
+            p += 1
+        } else {
+            p += mb_char_len_at(src, len, 0, len, p)
+        }
+        count += 1
+    }
+    count
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn slice_is_ascii(src: [u8]) -> bool {
-    let acc: u8 = 0u8
-    for i in 0..src.len() {
-        acc |= src[i]
+    editor.simd_index.is_ascii_avx512(src, 0u64, src.len())
+}
+
+/// Replaces an empty buffer's backing storage with a copy of `src` plus a small trailing gap,
+/// avoiding a full-size zero-fill `resize_u8` before overwriting every byte.
+@inline(never)
+@overflow(wrap)
+priv fn replace_empty_from_slice(mut g: GapBuf, src: [u8], char_count: u64) {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n + DEFAULT_GAP_SIZE)
+    out.push_bytes(src)
+    let v = std.bytes.Bytes.into_vec(move out)
+    std.Vec.resize_u8(mut v, n + DEFAULT_GAP_SIZE, 0u8)
+    g.buf = move v
+    g.gap_start = n
+    g.gap_end = n + DEFAULT_GAP_SIZE
+    g.total_chars = char_count
+    g.cached_bytepos = n
+    g.cached_charpos = char_count + 1
+    g.line_cache_valid = false
+    g.last_line_byte = 0
+    g.last_line_idx = 0
+    if !g.mb_ck_byte.is_empty() {
+        g.mb_ck_byte.clear()
+        g.mb_ck_char.clear()
     }
-    (acc & 128u8) == 0u8
 }
 
 // =========================================================================
@@ -362,6 +407,10 @@ pub fn GapBuf.insert_bytes(mut g: GapBuf, byte_pos: u64, src: [u8]) {
 
     // Fast path 1: unibyte buffer (every byte is 1 char).
     if !g.multibyte {
+        if old_len == 0 && n >= 4096 {
+            replace_empty_from_slice(mut g, src, n)
+            return
+        }
         if pos != g.gap_start { g.move_gap_to(pos) }
         if g.gap_end - g.gap_start < n {
             ensure_gap(mut g, n)
@@ -378,6 +427,10 @@ pub fn GapBuf.insert_bytes(mut g: GapBuf, byte_pos: u64, src: [u8]) {
 
     // Fast path 2: multibyte buffer + pure ASCII payload not splitting a continuation sequence.
     if slice_is_ascii(src) {
+        if old_len == 0 && n >= 4096 {
+            replace_empty_from_slice(mut g, src, n)
+            return
+        }
         if pos != g.gap_start { g.move_gap_to(pos) }
         let split_cont = g.gap_end < g.buf.len() && is_cont(g.buf[g.gap_end])
         if !split_cont {
@@ -404,6 +457,13 @@ pub fn GapBuf.insert_bytes(mut g: GapBuf, byte_pos: u64, src: [u8]) {
             if !g.mb_ck_byte.is_empty() { invalidate_mb_ck_from(mut g, pos) }
             return
         }
+    }
+
+    // Fast path 3: empty multibyte buffer + large non-ASCII payload (avoid full zero-fill).
+    if old_len == 0 && n >= 4096 {
+        let new_c = count_mb_chars_slice(src)
+        replace_empty_from_slice(mut g, src, new_c)
+        return
     }
 
     // General multibyte/raw-byte path: exact O(n) boundary-window character delta.
@@ -1010,8 +1070,8 @@ pub fn GapBuf.bytepos_to_charpos_cached(mut g: GapBuf, bytepos: u64) -> u64 {
 // High-Speed `forward_line` (SIMD `std.bytes.find_byte` + Lazy Line Cache)
 // =========================================================================
 
-/// Finds first `'\n'` in logical `[from .. limit_end)` using SIMD `std.bytes.find_byte`,
-/// returning its logical byte offset or `limit_end` if not found.
+/// Finds first `'\n'` in logical `[from .. limit_end)` using AVX-512 `u8x64` over both gap
+/// segments (0 gap moves), returning its logical byte offset or `limit_end` if not found.
 @inline(always)
 @overflow(wrap)
 priv fn find_nl_forward(g: GapBuf, from: u64, limit_end: u64) -> u64 {
@@ -1020,7 +1080,7 @@ priv fn find_nl_forward(g: GapBuf, from: u64, limit_end: u64) -> u64 {
     let gs = g.gap_start
     if from < gs {
         let first_end = if limit_end < gs { limit_end } else { gs }
-        let hit = std.bytes.find_byte(raw, from, first_end, '\n')
+        let hit = editor.simd_index.find_byte_avx512(raw, from, first_end, '\n')
         if hit < first_end {
             return hit
         }
@@ -1029,58 +1089,53 @@ priv fn find_nl_forward(g: GapBuf, from: u64, limit_end: u64) -> u64 {
         }
         let shift = g.gap_end - gs
         let p_end = limit_end + shift
-        let hit2 = std.bytes.find_byte(raw, g.gap_end, p_end, '\n')
+        let hit2 = editor.simd_index.find_byte_avx512(raw, g.gap_end, p_end, '\n')
         return hit2 - shift
     }
     let shift = g.gap_end - gs
-    let hit = std.bytes.find_byte(raw, from + shift, limit_end + shift, '\n')
+    let hit = editor.simd_index.find_byte_avx512(raw, from + shift, limit_end + shift, '\n')
     hit - shift
 }
 
-/// Finds the last `'\n'` in `raw[lo .. hi)` using 128-byte/iter AVX2 SIMD (`std.simd.u8x32`).
-/// Returns `hi` if not found.
+/// Finds the `n`-th (1-based) `'\n'` in logical `[from .. limit_end)` using AVX-512 popcount
+/// skipping across both gap segments (0 gap moves). Returns `(nl_bytepos, n)` or `(limit_end, found)`.
+@inline(always)
+@overflow(wrap)
+priv fn find_nth_nl_forward(g: GapBuf, from: u64, limit_end: u64, n: u64) -> (u64, u64) {
+    if n == 0 || from >= limit_end { return (limit_end, 0) }
+    let raw = g.buf.view_of()
+    let gs = g.gap_start
+    let shift = g.gap_end - gs
+    let found: u64 = 0
+    if from < gs {
+        let first_end = if limit_end < gs { limit_end } else { gs }
+        let r1 = editor.simd_index.find_nth_newline_avx512(raw, from, first_end, n)
+        if r1.1 == n {
+            return r1
+        }
+        found = r1.1
+        if limit_end <= gs {
+            return (limit_end, found)
+        }
+        let p_end = limit_end + shift
+        let r2 = editor.simd_index.find_nth_newline_avx512(raw, g.gap_end, p_end, n - found)
+        if r2.1 == n - found {
+            return (r2.0 - shift, n)
+        }
+        return (limit_end, found + r2.1)
+    }
+    let r = editor.simd_index.find_nth_newline_avx512(raw, from + shift, limit_end + shift, n)
+    if r.1 == n {
+        return (r.0 - shift, n)
+    }
+    (limit_end, r.1)
+}
+
+/// Finds the last `'\n'` in `raw[lo .. hi)` using 64-byte AVX-512 SIMD. Returns `hi` if not found.
 @inline(always)
 @overflow(wrap)
 priv fn rfind_nl_slice(raw: [u8], lo: u64, hi: u64) -> u64 {
-    let nl: u8 = '\n'
-    let nl_v = std.simd.u8x32.splat(nl)
-    let p = hi
-    while p >= lo + 128 {
-        let b3 = p - 32
-        let b2 = p - 64
-        let b1 = p - 96
-        let b0 = p - 128
-        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, b3) == nl_v)
-        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, b2) == nl_v)
-        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, b1) == nl_v)
-        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, b0) == nl_v)
-        if (m0 | m1 | m2 | m3) != 0u32 {
-            let base = if m3 != 0u32 { b3 } else if m2 != 0u32 { b2 } else if m1 != 0u32 { b1 } else { b0 }
-            let q = base + 32
-            while q > base {
-                q -= 1
-                if raw[q] == nl { return q }
-            }
-        }
-        p = b0
-    }
-    while p >= lo + 32 {
-        let b = p - 32
-        let m = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(raw, b) == nl_v)
-        if m != 0u32 {
-            let q = p
-            while q > b {
-                q -= 1
-                if raw[q] == nl { return q }
-            }
-        }
-        p = b
-    }
-    while p > lo {
-        p -= 1
-        if raw[p] == nl { return p }
-    }
-    hi
+    editor.simd_index.find_prev_newline_avx512(raw, lo, hi)
 }
 
 /// Finds last `'\n'` strictly before `pos` in logical `[limit_start .. pos)`.
@@ -1092,18 +1147,14 @@ priv fn find_nl_backward(g: GapBuf, limit_start: u64, pos: u64) -> u64 {
     let raw = g.buf.view_of()
     let gs = g.gap_start
     let shift = g.gap_end - gs
-
-    // Search post-gap tail `[max(limit_start, gs) .. pos)` first.
     if pos > gs {
         let low = if limit_start > gs { limit_start } else { gs }
-        let p_low = low + shift
         let p_hi = pos + shift
-        let hit = rfind_nl_slice(raw, p_low, p_hi)
+        let hit = rfind_nl_slice(raw, low + shift, p_hi)
         if hit < p_hi {
             return hit - shift
         }
     }
-    // Search pre-gap head `[limit_start .. min(pos, gs))`.
     if limit_start < gs {
         let high = if pos < gs { pos } else { gs }
         let hit2 = rfind_nl_slice(raw, limit_start, high)
@@ -1114,19 +1165,41 @@ priv fn find_nl_backward(g: GapBuf, limit_start: u64, pos: u64) -> u64 {
     NL_NOT_FOUND
 }
 
+/// Finds the `n`-th (1-based) `'\n'` scanning backward from `pos` down to `limit_start`
+/// across both gap segments (0 gap moves). Returns `(nl_bytepos, n)` or `(NL_NOT_FOUND, found)`.
+@inline(always)
+@overflow(wrap)
+priv fn find_prev_nth_nl_backward(g: GapBuf, limit_start: u64, pos: u64, n: u64) -> (u64, u64) {
+    if n == 0 || pos <= limit_start { return (NL_NOT_FOUND, 0) }
+    let raw = g.buf.view_of()
+    let gs = g.gap_start
+    let shift = g.gap_end - gs
+    let found: u64 = 0
+    if pos > gs {
+        let low = if limit_start > gs { limit_start } else { gs }
+        let p_hi = pos + shift
+        let r1 = editor.simd_index.find_prev_nth_newline_avx512(raw, low + shift, p_hi, n)
+        if r1.1 == n {
+            return (r1.0 - shift, n)
+        }
+        found = r1.1
+    }
+    if limit_start < gs {
+        let high = if pos < gs { pos } else { gs }
+        let rem = n - found
+        let r2 = editor.simd_index.find_prev_nth_newline_avx512(raw, limit_start, high, rem)
+        if r2.1 == rem {
+            return (r2.0, n)
+        }
+        found += r2.1
+    }
+    (NL_NOT_FOUND, found)
+}
+
 /// Scans newlines in physical slice `[phys_from .. phys_to)` and appends logical line starts.
 @overflow(wrap)
 priv fn scan_nl_chunk(raw: [u8], phys_from: u64, phys_to: u64, shift: u64, mut out: Vec<u64>) {
-    if phys_from >= phys_to { return }
-    let est = ((phys_to - phys_from) >> 5) + 4
-    out.reserve(est)
-    let p = phys_from
-    while p < phys_to {
-        let hit = std.bytes.find_byte(raw, p, phys_to, '\n')
-        if hit >= phys_to { break }
-        out.push((hit - shift) + 1)
-        p = hit + 1
-    }
+    editor.simd_index.build_line_starts_avx512(raw, phys_from, phys_to, shift, mut out)
 }
 
 /// Builds the newline line-start offset index in a single SIMD pass across the two gap halves.
@@ -1212,22 +1285,16 @@ pub fn GapBuf.forward_line_in_range(g: GapBuf, from_byte: u64, n: i64, limit_sta
     }
 
     if n > 0 {
-        let p = start
-        let rem = n
-        while rem > 0 && p < hi {
-            let nl = find_nl_forward(g, p, hi)
-            if nl < hi {
-                p = nl + 1
-                rem -= 1
-            } else {
-                p = hi
-                break
-            }
+        let nu = n.to_u64()
+        let hit = find_nth_nl_forward(g, start, hi, nu)
+        if hit.1 == nu {
+            return (hit.0 + 1, 0)
         }
-        if rem != 0 && lo < hi && p != start && g.byte_at(p - 1) != '\n' {
+        let rem = (nu - hit.1).to_i64()
+        if rem != 0 && lo < hi && hi != start && g.byte_at(hi - 1) != '\n' {
             rem -= 1
         }
-        return (p, rem)
+        return (hi, rem)
     }
 
     if n == 0 {
@@ -1241,24 +1308,17 @@ pub fn GapBuf.forward_line_in_range(g: GapBuf, from_byte: u64, n: i64, limit_sta
     // n < 0: need to cross `1 + |n|` newlines backward (1st gets to BOL of current line).
     let back = 0u64 - n.to_u64()
     let max_possible = start - lo
-    let p = start
-    let found: u64 = 0
-    // Cap loop iterations by `max_possible` so `back + 1` never overflows even for i64.MIN.
-    while p > lo {
-        let nl = find_nl_backward(g, lo, p)
-        if nl == NL_NOT_FOUND {
-            return (lo, n + found.to_i64())
-        }
-        found += 1
-        if found > back {
-            return (nl + 1, 0)
-        }
-        if found > max_possible {
-            return (lo, n + found.to_i64())
-        }
-        p = nl
+    // Avoid `back + 1` overflow even for i64.MIN: at most `max_possible` newlines can exist.
+    if back >= max_possible {
+        let found = g.count_newlines_range(lo, start)
+        return (lo, n + found.to_i64())
     }
-    (lo, n + found.to_i64())
+    let need = back + 1
+    let r = find_prev_nth_nl_backward(g, lo, start, need)
+    if r.1 == need {
+        return (r.0 + 1, 0)
+    }
+    (lo, n + r.1.to_i64())
 }
 
 /// Moves `n` lines from `from_byte` within the full buffer `[0 .. len_bytes]`.
@@ -1323,32 +1383,80 @@ pub fn GapBuf.forward_line_cached(mut g: GapBuf, from_byte: u64, n: i64, limit_s
     g.forward_line_in_range(from_byte, n, limit_start, limit_end)
 }
 
-/// Counts `'\n'` bytes in `[b_from .. b_to)` directly across the gap with 0 allocations.
+/// Counts `'\n'` bytes in `[b_from .. b_to)` directly across the 2 gap segments using AVX-512
+/// with zero gap movement and zero heap allocations.
 @overflow(wrap)
 pub fn GapBuf.count_newlines_range(g: GapBuf, b_from: u64, b_to: u64) -> u64 {
-    let len = g.len_bytes()
-    let lo = if b_from > len { len } else { b_from }
-    let hi = if b_to > len { len } else { b_to }
-    if lo >= hi { return 0 }
-    let gs = g.gap_start
-    let ge = g.gap_end
+    let v = g.accessible_view(b_from, b_to)
+    if v.total_len == 0 { return 0 }
     let bs = g.buf.view_of()
-    let count: u64 = 0
-    if lo < gs {
-        let p1_end = if hi < gs { hi } else { gs }
-        for i in lo..p1_end {
-            if bs[i] == 10u8 { count += 1 }
-        }
-    }
-    if hi > gs {
-        let p2_lo = if lo > gs { ge + (lo - gs) } else { ge }
-        let p2_hi = ge + (hi - gs)
-        let lim = if p2_hi <= bs.len() { p2_hi } else { bs.len() }
-        for i in p2_lo..lim {
-            if bs[i] == 10u8 { count += 1 }
-        }
+    let count = editor.simd_index.count_newlines_avx512(bs, v.seg1_lo, v.seg1_hi)
+    if v.seg2_hi > v.seg2_lo {
+        count += editor.simd_index.count_newlines_avx512(bs, v.seg2_lo, v.seg2_hi)
     }
     count
+}
+
+/// Counts UTF-8 characters (`(b & 0xC0) != 0x80`) in `[b_from .. b_to)` across both gap segments
+/// using AVX-512 `u8x64` with zero gap movement and zero heap allocations.
+@overflow(wrap)
+pub fn GapBuf.count_utf8_chars_range(g: GapBuf, b_from: u64, b_to: u64) -> u64 {
+    let v = g.accessible_view(b_from, b_to)
+    if v.total_len == 0 { return 0 }
+    if !g.multibyte || g.total_chars == g.len_bytes() {
+        return v.total_len
+    }
+    let bs = g.buf.view_of()
+    let count = editor.simd_index.count_utf8_chars_avx512(bs, v.seg1_lo, v.seg1_hi)
+    if v.seg2_hi > v.seg2_lo {
+        count += editor.simd_index.count_utf8_chars_avx512(bs, v.seg2_lo, v.seg2_hi)
+    }
+    count
+}
+
+/// Returns the beginning-of-line logical byte offset for `byte_pos` within `[limit_start .. len]`.
+@overflow(wrap)
+pub fn GapBuf.line_start_pos(g: GapBuf, byte_pos: u64, limit_start: u64) -> u64 {
+    let len = g.len_bytes()
+    let lo = if limit_start > len { len } else { limit_start }
+    let pos = if byte_pos < lo { lo } else if byte_pos > len { len } else { byte_pos }
+    let nl = find_nl_backward(g, lo, pos)
+    if nl == NL_NOT_FOUND { lo } else { nl + 1 }
+}
+
+/// Returns the end-of-line logical byte offset for `byte_pos` within `[0 .. limit_end]`.
+@overflow(wrap)
+pub fn GapBuf.line_end_pos(g: GapBuf, byte_pos: u64, limit_end: u64) -> u64 {
+    let len = g.len_bytes()
+    let hi = if limit_end > len { len } else { limit_end }
+    let pos = if byte_pos > hi { hi } else { byte_pos }
+    find_nl_forward(g, pos, hi)
+}
+
+/// Finds the first line-start occurrence of `needle` (e.g. `^*` or `^;`) in logical `[b_from .. b_to)`
+/// across both gap segments using AVX-512 `u8x64` with zero gap movement.
+/// Returns its logical byte offset, or `hi` (clamped `b_to`) if not found.
+@overflow(wrap)
+pub fn GapBuf.find_line_start_byte(g: GapBuf, b_from: u64, b_to: u64, needle: u8) -> u64 {
+    let len = g.len_bytes()
+    let hi = if b_to > len { len } else { b_to }
+    let lo = if b_from > hi { hi } else { b_from }
+    if lo >= hi { return hi }
+    let v = g.accessible_view(lo, hi)
+    let bs = g.buf.view_of()
+    let prev_bol = lo == 0 || g.byte_at(lo - 1) == 10u8
+    let hit1 = editor.simd_index.find_line_start_byte_avx512(bs, v.seg1_lo, v.seg1_hi, needle, prev_bol)
+    if hit1 < v.seg1_hi {
+        return lo + (hit1 - v.seg1_lo)
+    }
+    if v.seg2_hi > v.seg2_lo {
+        let prev_bol2 = if v.seg1_hi > v.seg1_lo { bs[v.seg1_hi - 1] == 10u8 } else { prev_bol }
+        let hit2 = editor.simd_index.find_line_start_byte_avx512(bs, v.seg2_lo, v.seg2_hi, needle, prev_bol2)
+        if hit2 < v.seg2_hi {
+            return lo + v.len1 + (hit2 - v.seg2_lo)
+        }
+    }
+    hi
 }
 
 /// Zero-move 2-segment view of `[begv_b .. zv_b)` inside `GapBuf.buf` (48 bytes, `@derive(Copy)`).
@@ -1432,7 +1540,7 @@ pub fn GapSliceView.byte_at(v: GapSliceView, raw: [u8], rel: u64) -> u8 {
     }
 }
 
-/// Zero-move AVX2 byte presence test over logical `[rel_lo .. rel_hi)` across both gap segments.
+/// Zero-move AVX-512 byte presence test over logical `[rel_lo .. rel_hi)` across both gap segments.
 pub fn GapSliceView.contains_byte_range(
     v: GapSliceView,
     raw: [u8],
@@ -1447,7 +1555,7 @@ pub fn GapSliceView.contains_byte_range(
         let e1 = if hi < v.len1 { hi } else { v.len1 }
         let p_lo = v.seg1_lo + lo
         let p_hi = v.seg1_lo + e1
-        if std.bytes.find_byte(raw, p_lo, p_hi, needle) < p_hi {
+        if editor.simd_index.find_byte_avx512(raw, p_lo, p_hi, needle) < p_hi {
             return true
         }
     }
@@ -1456,14 +1564,14 @@ pub fn GapSliceView.contains_byte_range(
         let e2 = hi - v.len1
         let p_lo = v.seg2_lo + s2
         let p_hi = v.seg2_lo + e2
-        if std.bytes.find_byte(raw, p_lo, p_hi, needle) < p_hi {
+        if editor.simd_index.find_byte_avx512(raw, p_lo, p_hi, needle) < p_hi {
             return true
         }
     }
     false
 }
 
-/// Zero-move AVX2 2-byte presence test (e.g. ASCII case-folded pair) across both gap segments.
+/// Zero-move AVX-512 2-byte presence test (e.g. ASCII case-folded pair) across both gap segments.
 pub fn GapSliceView.contains_byte2_range(
     v: GapSliceView,
     raw: [u8],
@@ -1479,7 +1587,7 @@ pub fn GapSliceView.contains_byte2_range(
         let e1 = if hi < v.len1 { hi } else { v.len1 }
         let p_lo = v.seg1_lo + lo
         let p_hi = v.seg1_lo + e1
-        if std.bytes.find_byte2(raw, p_lo, p_hi, a, b) < p_hi {
+        if editor.simd_index.find_byte2_avx512(raw, p_lo, p_hi, a, b) < p_hi {
             return true
         }
     }
@@ -1488,7 +1596,7 @@ pub fn GapSliceView.contains_byte2_range(
         let e2 = hi - v.len1
         let p_lo = v.seg2_lo + s2
         let p_hi = v.seg2_lo + e2
-        if std.bytes.find_byte2(raw, p_lo, p_hi, a, b) < p_hi {
+        if editor.simd_index.find_byte2_avx512(raw, p_lo, p_hi, a, b) < p_hi {
             return true
         }
     }
