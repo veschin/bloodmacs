@@ -6775,11 +6775,13 @@ priv fn fast_reject_byte(
     }
 }
 
-priv fn convert_str_match_to_chars(md: editor.regex.MatchData, bs: [u8], multibyte: bool) -> editor.regex.MatchData {
+priv fn convert_str_match_to_chars(mut vm: runtime.gc.Vm, md: editor.regex.MatchData, si: u64, multibyte: bool) -> editor.regex.MatchData {
     let n = md.num_groups
     let starts: Vec<u64> = Vec.with_capacity(n)
     let ends: Vec<u64> = Vec.with_capacity(n)
-    let ascii = !multibyte || is_ascii_slice(bs)
+    let blen = vm.str_byte_len(si)
+    let ascii = !multibyte
+        || (vm.str_idx_id == si && vm.str_idx_gc_epoch == vm.gc_epoch && vm.str_idx_clen == blen)
     for i in 0..n {
         let s = md.starts[i]
         let e = md.ends[i]
@@ -6790,8 +6792,8 @@ priv fn convert_str_match_to_chars(md: editor.regex.MatchData, bs: [u8], multiby
             starts.push(s)
             ends.push(e)
         } else {
-            starts.push(str_bytepos_to_charpos(bs, true, s))
-            ends.push(str_bytepos_to_charpos(bs, true, e))
+            starts.push(vm.str_byte_to_char_cached(si, s))
+            ends.push(vm.str_byte_to_char_cached(si, e))
         }
     }
     editor.regex.MatchData { num_groups: n, starts: starts, ends: ends }
@@ -7001,13 +7003,21 @@ pub fn fast_string_match(
 
     let start_b: u64 = if start_v != runtime.value.V_NIL {
         if !runtime.value.is_fix(start_v) { return core.host.wrong_type(start_v) }
-        let slen = str_char_len(vm.str_bytes_view(si), mb)
         let raw_i = runtime.value.as_fix(start_v)
-        let eff = if raw_i < 0 { slen.to_i64() + raw_i } else { raw_i }
-        if eff < 0 || eff > slen.to_i64() {
-            return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: start_v }
+        let eff_u: u64 = if raw_i < 0 {
+            let slen = vm.str_char_len_cached(si)
+            let eff = slen.to_i64() + raw_i
+            if eff < 0 || eff > slen.to_i64() {
+                return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: start_v }
+            }
+            eff.to_u64()
+        } else {
+            raw_i.to_u64()
         }
-        str_charpos_to_bytepos(vm.str_bytes_view(si), mb, eff.to_u64())
+        match vm.str_char_to_byte_cached(si, eff_u) {
+            .Some(b) => b,
+            .None => return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: start_v },
+        }
     } else {
         0
     }
@@ -7166,13 +7176,7 @@ pub fn fast_string_match(
                                 let cpos: u64 = if !mb {
                                     bpos
                                 } else {
-                                    let cnt: u64 = 0
-                                    let bi: u64 = 0
-                                    while bi < bpos {
-                                        if (sbs[bi] & 0xC0u8) != 0x80u8 { cnt += 1 }
-                                        bi += 1
-                                    }
-                                    cnt
+                                    vm.str_byte_to_char_cached(si, bpos)
                                 }
                                 return .Ok(runtime.value.mk_fix(cpos.to_i64()))
                             }
@@ -7250,19 +7254,18 @@ pub fn fast_string_match(
                 return signal_err_msg(mut vm, "error", msg)
             },
         }
-        let out_ctrl = match start_opt {
+        vm.strings[si].bytes = move str_bytes
+        return match start_opt {
             .Some(bpos) => {
-                let cpos = if !mb || bpos == 0 || text.unicode_props.is_all_ascii(str_bytes.view_of()[0..bpos]) {
+                let cpos = if !mb || bpos == 0 {
                     bpos
                 } else {
-                    str_bytepos_to_charpos(str_bytes.view_of(), mb, bpos)
+                    vm.str_byte_to_char_cached(si, bpos)
                 }
                 runtime.control.Control.Ok(runtime.value.mk_fix(cpos.to_i64()))
             },
             .None => runtime.control.Control.Ok(runtime.value.V_NIL),
         }
-        vm.strings[si].bytes = move str_bytes
-        return out_ctrl
     }
     let res_raw = vm.host[0].regex_cache.exec_slot_forward(
         slot,
@@ -7288,7 +7291,7 @@ pub fn fast_string_match(
     }
     match res {
         .Some(md) => {
-            let char_md = convert_str_match_to_chars(md, vm.str_bytes_view(si), mb)
+            let char_md = convert_str_match_to_chars(mut vm, md, si, mb)
             let start_pos = char_md.starts[0]
             vm.host[0].match_data = .Some(char_md)
             vm.host[0].last_match_str = str_v
@@ -10065,24 +10068,14 @@ pub fn dispatch(
             } else { 0u64 }
             let ni = runtime.value.as_idx(nv)
             let hi = runtime.value.as_idx(hv)
-            let n_bs = vm.str_bytes_view(ni)
-            let h_bs = vm.str_bytes_view(hi)
             let n_mb = vm.strings[ni].multibyte
             let h_mb = vm.strings[hi].multibyte
-            let start_b: u64 = if !h_mb {
-                if start_c > h_bs.len() { return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: hv } }
-                start_c
-            } else {
-                let bpos: u64 = 0
-                let ccnt: u64 = 0
-                while bpos < h_bs.len() && ccnt < start_c {
-                    let step = text.unicode_props.decode_emacs_char(h_bs, bpos).1
-                    bpos += if step > 0 { step } else { 1 }
-                    ccnt += 1
-                }
-                if ccnt < start_c { return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: hv } }
-                bpos
+            let start_b: u64 = match vm.str_char_to_byte_cached(hi, start_c) {
+                .Some(b) => b,
+                .None => return .Signal { sym: runtime.symbol.SYM_ARGS_OUT_OF_RANGE, data: hv },
             }
+            let n_bs = vm.str_bytes_view(ni)
+            let h_bs = vm.str_bytes_view(hi)
             if n_bs.is_empty() { return .Ok(runtime.value.mk_fix(start_c.to_i64())) }
             let needle_conv: Vec<u8> = Vec.new()
             let use_conv = false
@@ -10123,14 +10116,7 @@ pub fn dispatch(
             let hit_c: u64 = if !h_mb {
                 hit
             } else {
-                let bpos = start_b
-                let ccnt = start_c
-                while bpos < hit {
-                    let step = text.unicode_props.decode_emacs_char(h_bs, bpos).1
-                    bpos += if step > 0 { step } else { 1 }
-                    ccnt += 1
-                }
-                ccnt
+                vm.str_byte_to_char_cached(hi, hit)
             }
             .Ok(runtime.value.mk_fix(hit_c.to_i64()))
         },
