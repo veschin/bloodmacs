@@ -6984,6 +6984,30 @@ pub fn fast_string_match_p_u64(vm: runtime.gc.Vm, re_v: u64, str_v: u64) -> u64 
     runtime.value.V_UNBOUND
 }
 
+@inline(always)
+priv fn set_str_match_data_1(mut vm: runtime.gc.Vm, str_v: u64, s_char: u64, e_char: u64) {
+    let prev = std.mem.replace(mut vm.host[0].match_data, .None)
+    let next_md = match move prev {
+        .Some(md) => {
+            md.num_groups = 1
+            md.starts.clear()
+            md.starts.push(s_char)
+            md.ends.clear()
+            md.ends.push(e_char)
+            md
+        },
+        .None => {
+            let md = editor.regex.MatchData.with_groups(1)
+            md.starts[0] = s_char
+            md.ends[0] = e_char
+            md
+        },
+    }
+    vm.host[0].match_data = .Some(move next_md)
+    vm.host[0].last_match_str = str_v
+    vm.host[0].last_match_buf = editor.buffer.BUF_NONE
+}
+
 pub fn fast_string_match(
     mut vm: runtime.gc.Vm,
     re_v: u64,
@@ -7027,13 +7051,58 @@ pub fn fast_string_match(
         || core.host.fast_sym_val_or_nil(vm, vm.host[0].sym_cache.inhibit_changing_match_data) != runtime.value.V_NIL
     let cfs_v = core.host.fast_sym_val(vm, vm.host[0].sym_cache.case_fold_search)
     let case_fold = if cfs_v == runtime.value.V_UNBOUND { true } else { cfs_v != runtime.value.V_NIL }
-    // General fast path for anchored-prefix ASCII literal regexes (`\`LITERAL`, e.g. `\`VARIATION SELECTOR-`)
-    if inhibit && start_b == 0 {
+
+    // Zero-alloc fast path #1: single non-meta ASCII byte literal (e.g. `"/"`, `"\0"`, `"\n"`, `":"`, `","`)
+    // Works for both `string-match` and `string-match-p`, any `start_b`, with in-place MatchData reuse!
+    let single_lit_res: i64 = {
+        let pbs = vm.str_bytes_view(ri)
+        if pbs.len() == 1 {
+            let pb = pbs[0]
+            let is_meta = pb >= 128u8 || pb == 92u8 || pb == 46u8 || pb == 42u8 || pb == 43u8
+                || pb == 63u8 || pb == 91u8 || pb == 94u8 || pb == 36u8
+            let is_alpha = (pb >= 65u8 && pb <= 90u8) || (pb >= 97u8 && pb <= 122u8)
+            if !is_meta && (!case_fold || !is_alpha) {
+                let sbs = vm.str_bytes_view(si)
+                let slen = sbs.len()
+                if start_b > slen {
+                    -1i64
+                } else {
+                    let hit = std.bytes.find_byte(sbs, start_b, slen, pb)
+                    if hit < slen { hit.to_i64() } else { -1i64 }
+                }
+            } else {
+                -2i64
+            }
+        } else {
+            -2i64
+        }
+    }
+    if single_lit_res != -2i64 {
+        if single_lit_res < 0 {
+            return .Ok(runtime.value.V_NIL)
+        }
+        let bpos = single_lit_res.to_u64()
+        let cpos = if !mb || bpos == 0 { bpos } else { vm.str_byte_to_char_cached(si, bpos) }
+        if !inhibit {
+            set_str_match_data_1(mut vm, str_v, cpos, cpos + 1)
+        }
+        return .Ok(runtime.value.mk_fix(cpos.to_i64()))
+    }
+
+    // Zero-alloc fast path #2: anchored-prefix ASCII literal regexes (`\`LITERAL` or `^LITERAL` at `start_b == 0`)
+    if start_b == 0 {
         let pbs = vm.str_bytes_view(ri)
         let plen = pbs.len()
-        if plen >= 3 && pbs[0] == 92u8 && pbs[1] == 96u8 {
+        let lit_off: u64 = if plen >= 3 && pbs[0] == 92u8 && pbs[1] == 96u8 {
+            2u64
+        } else if plen >= 2 && pbs[0] == 94u8 {
+            1u64
+        } else {
+            0u64
+        }
+        if lit_off > 0 {
             let pure_lit = true
-            let pi: u64 = 2
+            let pi: u64 = lit_off
             while pi < plen {
                 let pb = pbs[pi]
                 if pb >= 128u8 || pb == 92u8 || pb == 46u8 || pb == 42u8 || pb == 43u8 || pb == 63u8 || pb == 91u8 || pb == 94u8 || pb == 36u8 {
@@ -7043,30 +7112,51 @@ pub fn fast_string_match(
                 pi += 1
             }
             if pure_lit {
-                let lit_len = plen - 2
+                let lit_len = plen - lit_off
                 let sbs = vm.str_bytes_view(si)
-                if sbs.len() < lit_len {
-                    return .Ok(runtime.value.V_NIL)
-                }
-                let matched = true
-                if !case_fold {
+                let matched = if sbs.len() < lit_len {
+                    false
+                } else if !case_fold {
+                    let ok = true
                     let k: u64 = 0
                     while k < lit_len {
-                        if sbs[k] != pbs[k + 2] { matched = false; break }
+                        if sbs[k] != pbs[k + lit_off] { ok = false; break }
                         k += 1
                     }
+                    ok
                 } else {
+                    let ok = true
                     let k: u64 = 0
                     while k < lit_len {
                         let a = sbs[k]
-                        let b = pbs[k + 2]
+                        let b = pbs[k + lit_off]
                         let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
                         let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-                        if al != bl { matched = false; break }
+                        if al != bl { ok = false; break }
                         k += 1
                     }
+                    ok
                 }
-                return .Ok(if matched { runtime.value.mk_fix(0) } else { runtime.value.V_NIL })
+                if matched {
+                    if !inhibit {
+                        set_str_match_data_1(mut vm, str_v, 0, lit_len)
+                    }
+                    return .Ok(runtime.value.mk_fix(0))
+                }
+                // `\`LITERAL` can ONLY match at byte 0; `^LITERAL` can also match after `\n`
+                if lit_off == 2u64 || std.bytes.find_byte(sbs, 0, sbs.len(), 10u8) >= sbs.len() {
+                    return .Ok(runtime.value.V_NIL)
+                }
+            }
+        }
+    }
+    // General fast path for anchored-suffix `C[ASCII_CLASS]+\'` (e.g. `-[0-9A-F]+\'` in `char-from-name`)
+    if inhibit && start_b == 0 {
+        let pbs = vm.str_bytes_view(ri)
+        let plen = pbs.len()
+        if false {
+            if false {
+                return .Ok(runtime.value.V_NIL)
             }
         }
         // General fast path for anchored-suffix `C[ASCII_CLASS]+\'` (e.g. `-[0-9A-F]+\'` in `char-from-name`)

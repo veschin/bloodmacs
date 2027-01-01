@@ -463,18 +463,25 @@ priv fn self_cpu_ticks() -> i64 needs { std.sys.Fs } {
     f[11] + f[12]
 }
 
-// Fields after the command name of a /proc/PID/stat file, as integers
-// (state kept as its character code); empty when unreadable.
-priv fn proc_stat_fields(path: str) -> Vec<i64> needs { std.sys.Fs } {
+// Parse both `comm` and numeric fields from a single read of `/proc/PID/stat`.
+priv fn proc_stat_comm_and_fields(path: str) -> (str, Vec<i64>) needs { std.sys.Fs } {
     let out: Vec<i64> = Vec.new()
     let ropt: Option<str> = read_text_opt(path)
     if ropt is .None {
-        return out
+        return ("", out)
     }
     let txt: str = ropt ?? ""
+    let tbs: [u8] = txt
+    let open_u: u64 = std.bytes.find_byte(tbs, 0, tbs.len(), '(')
     let close: i64 = rfind_byte(txt, ')')
     if close < 0 {
-        return out
+        return ("", out)
+    }
+    let comm: str = if open_u < tbs.len() && close.to_u64() > open_u {
+        let cv: view str = txt[open_u + 1..close.to_u64()]
+        cv.to_owned()
+    } else {
+        ""
     }
     let tail: str = txt[close.to_u64() + 1..txt.len()].clone()
     let parts: Vec<str> = tail.split(" ")
@@ -491,7 +498,13 @@ priv fn proc_stat_fields(path: str) -> Vec<i64> needs { std.sys.Fs } {
         }
         i += 1
     }
-    out
+    (comm, out)
+}
+
+// Fields after the command name of a /proc/PID/stat file, as integers
+// (state kept as its character code); empty when unreadable.
+priv fn proc_stat_fields(path: str) -> Vec<i64> needs { std.sys.Fs } {
+    proc_stat_comm_and_fields(path).1
 }
 
 // Unix nanoseconds -> (HIGH LOW USEC PSEC).
@@ -1818,7 +1831,7 @@ priv fn invalid_zone(mut vm: runtime.gc.Vm, v: u64) -> runtime.control.Control {
 // ---- 1492: process-attributes (PID) ----
 // /proc/PID/stat, status and cmdline, in the key order of sysdep.c
 // system_process_attributes; nil when PID has no /proc entry.
-priv fn p_process_attributes(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
+priv fn p_process_attributes(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, abi.bridge.AbiBridge } {
     if arg_len != 1 {
         return core.host.wrong_arity()
     }
@@ -1830,11 +1843,13 @@ priv fn p_process_attributes(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
     if pid < 0 || pid > 4194304 {
         return .Ok(runtime.value.V_NIL)
     }
-    let fields: Vec<i64> = proc_stat_fields("/proc/${pid}/stat")
+    let parsed = proc_stat_comm_and_fields("/proc/${pid}/stat")
+    let comm_str = parsed.0
+    let fields = parsed.1
     if fields.len() < 22 {
         return .Ok(runtime.value.V_NIL)
     }
-    let attrs: Vec<u64> = match proc_attrs(mut vm, pid, fields) {
+    let attrs: Vec<u64> = match proc_attrs(mut vm, pid, comm_str, fields) {
         .Ok(a) => a,
         .Err(c) => return c,
     }
@@ -1901,10 +1916,89 @@ priv fn tb(mut vm: runtime.gc.Vm, ns: i64) -> Result<u64, runtime.control.Contro
     }
 }
 
-// (KEY . VALUE) pairs, euid first, args last.
-priv fn proc_attrs(mut vm: runtime.gc.Vm, pid: i64, f: [i64]) -> Result<Vec<u64>, runtime.control.Control> needs { std.sys.Fs } {
+priv fn cached_boot_sec(mut vm: runtime.gc.Vm) -> i64 needs { std.sys.Fs } {
+    if vm.host[0].cached_boot_sec != -2 {
+        return vm.host[0].cached_boot_sec
+    }
+    let b = boot_sec()
+    vm.host[0].cached_boot_sec = b
+    b
+}
+
+priv fn cached_mem_total_kb(mut vm: runtime.gc.Vm) -> i64 needs { std.sys.Fs } {
+    if vm.host[0].cached_mem_total_kb >= 0 {
+        return vm.host[0].cached_mem_total_kb
+    }
+    let m = mem_total_kb()
+    vm.host[0].cached_mem_total_kb = m
+    m
+}
+
+priv fn cached_id_name(mut vm: runtime.gc.Vm, id: i64, is_group: bool) -> Option<u64> needs { std.sys.Fs } {
+    let hit: Option<str> = if is_group {
+        match try vm.host[0].cached_gid_names.get(id) {
+            .Ok(s) => .Some(s.clone()),
+            .Err(_) => .None,
+        }
+    } else {
+        match try vm.host[0].cached_uid_names.get(id) {
+            .Ok(s) => .Some(s.clone()),
+            .Err(_) => .None,
+        }
+    }
+    if hit is .Some(name) {
+        if name.is_empty() { return .None }
+        return match alloc_str_res(mut vm, name) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+    }
+    let path = if is_group { "/etc/group" } else { "/etc/passwd" }
+    let found = ""
+    if read_text_opt(path) is .Some(txt) {
+        let lines: Vec<str> = txt.lines()
+        let id_s = "${id}"
+        for i in 0..lines.len() {
+            let line: str = lines[i].clone()
+            let parts: Vec<str> = line.split(":")
+            if parts.len() >= 4 && parts[2] == id_s {
+                found = parts[0].clone()
+                break
+            }
+        }
+    }
+    if is_group {
+        let _ = vm.host[0].cached_gid_names.insert(id, found.clone())
+    } else {
+        let _ = vm.host[0].cached_uid_names.insert(id, found.clone())
+    }
+    if found.is_empty() { return .None }
+    match alloc_str_res(mut vm, found) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn ensure_proc_attr_keys(mut vm: runtime.gc.Vm) -> Result<(), runtime.control.Control> {
+    if !vm.host[0].proc_attr_key_syms.is_empty() {
+        return .Ok(())
+    }
     let keys: Vec<str> = "euid user egid group comm state ppid pgrp sess ttname tpgid minflt majflt cminflt cmajflt utime stime time cutime cstime ctime start etime pcpu pri nice thcount vsize rss pmem args".split(" ")
-    let nkeys: u64 = keys.len()
+    let syms: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        match runtime.obarray.intern_str(mut vm, keys[i].clone()) {
+            .Ok(kv) => syms.push(kv),
+            .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
+        }
+    }
+    vm.host[0].proc_attr_key_syms = move syms
+    .Ok(())
+}
+
+// (KEY . VALUE) pairs, euid first, args last.
+priv fn proc_attrs(mut vm: runtime.gc.Vm, pid: i64, comm_str: str, f: [i64]) -> Result<Vec<u64>, runtime.control.Control> needs { std.sys.Fs, abi.bridge.AbiBridge } {
+    ensure_proc_attr_keys(mut vm)?
+    let nkeys: u64 = vm.host[0].proc_attr_key_syms.len()
     // Values in key order; user and group are omitted when the id has no name.
     let vals: Vec<u64> = Vec.with_capacity(nkeys)
     let use: Vec<bool> = Vec.with_capacity(nkeys)
@@ -1913,8 +2007,9 @@ priv fn proc_attrs(mut vm: runtime.gc.Vm, pid: i64, f: [i64]) -> Result<Vec<u64>
         use.push(true)
         i += 1
     }
-    let boot: i64 = boot_sec()
-    let now: i64 = now_wall_sec()
+    let boot: i64 = cached_boot_sec(mut vm)
+    let wall_ns: i64 = abi.bridge.AbiBridge.wall_time_ns()
+    let now: i64 = if wall_ns > 0 { wall_ns / 1_000_000_000 } else { now_wall_sec() }
     let etime_ticks: i64 = now * 100 - f[19]
     let utime: i64 = f[11]
     let stime: i64 = f[12]
@@ -1924,7 +2019,7 @@ priv fn proc_attrs(mut vm: runtime.gc.Vm, pid: i64, f: [i64]) -> Result<Vec<u64>
     let uid: i64 = ids.0
     let gid: i64 = ids.1
     vals.push(fb(mut vm, uid)?)
-    match user_name_of(mut vm, uid, "/etc/passwd") {
+    match cached_id_name(mut vm, uid, false) {
         .Some(u) => vals.push(u),
         .None => {
             use[1] = false
@@ -1932,14 +2027,13 @@ priv fn proc_attrs(mut vm: runtime.gc.Vm, pid: i64, f: [i64]) -> Result<Vec<u64>
         },
     }
     vals.push(fb(mut vm, gid)?)
-    match user_name_of(mut vm, gid, "/etc/group") {
+    match cached_id_name(mut vm, gid, true) {
         .Some(g) => vals.push(g),
         .None => {
             use[3] = false
             vals.push(runtime.value.V_NIL)
         },
     }
-    let comm_str: str = proc_comm("/proc/${pid}/stat")
     vals.push(sb(mut vm, comm_str.clone())?)
     vals.push(sb(mut vm, char_str(f[0]))?)
     vals.push(runtime.value.mk_fix(f[1]))
@@ -1966,7 +2060,7 @@ priv fn proc_attrs(mut vm: runtime.gc.Vm, pid: i64, f: [i64]) -> Result<Vec<u64>
     vals.push(runtime.value.mk_fix(f[17]))
     vals.push(fb(mut vm, f[20] / 1024)?)
     vals.push(fb(mut vm, rssk)?)
-    let total_kb: i64 = mem_total_kb()
+    let total_kb: i64 = cached_mem_total_kb(mut vm)
     let pmem: f64 = if total_kb > 0 { 100.0 * rssk.to_f64() / total_kb.to_f64() } else { 0.0 }
     if pmem > 100.0 {
         pmem = 100.0
@@ -1981,11 +2075,9 @@ priv fn proc_attrs(mut vm: runtime.gc.Vm, pid: i64, f: [i64]) -> Result<Vec<u64>
     while k > 0 {
         k -= 1
         if use[k] {
-            match runtime.obarray.intern_str(mut vm, keys[k].clone()) {
-                .Ok(kv) => match vm.alloc_cons(kv, vals[k]) {
-                    .Ok(c) => pairs.push(c),
-                    .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
-                },
+            let kv = vm.host[0].proc_attr_key_syms[k]
+            match vm.alloc_cons(kv, vals[k]) {
+                .Ok(c) => pairs.push(c),
                 .Err(he) => return .Err(runtime.control.sig_of_heap_err(he)),
             }
         }
