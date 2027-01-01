@@ -582,7 +582,13 @@ _u_: half page up     _l_: goto line 500     _n_: narrow defun      _x_: exit-bl
                      (transient-current-command 'w4-03-xdisp-inspector)
                      (transient-current-suffixes transient--suffixes))
                  (sort (copy-sequence (transient-args 'w4-03-xdisp-inspector)) #'string<)))
-         (setq hint-line (substring-no-properties (transient--format-hint)))
+         ;; `transient--format-hint' compares `transient-show-menu' numerically
+         ;; (`<= transient-show-menu 0'), assuming callers only invoke it when
+         ;; `transient-show-menu' is nil or a delay number rather than t.
+         (setq hint-line
+               (substring-no-properties
+                (let ((transient-show-menu 0.4))
+                  (transient--format-hint))))
 
          ;; Mutate infix objects programmatically, including triggering :incompatible unset
          (let ((scope-obj (cl-find-if (lambda (o) (eq (oref o command) 'w4-03-tr--scope))

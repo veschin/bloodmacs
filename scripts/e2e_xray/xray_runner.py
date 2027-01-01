@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -20,7 +21,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 ORACLE_BIN = REPO_ROOT / "artifacts" / "oracle" / "install" / "bin" / "emacs"
 BLOODMACS_BIN = REPO_ROOT / "artifacts" / "tools" / "bloodmacs"
 SCENARIO_EL = REPO_ROOT / "scripts" / "e2e_xray" / "e2e_magit_dev_session.el"
+OWNERSHIP_MAP_YAML = REPO_ROOT / "docs" / "arch" / "isotope" / "module_ownership_map.yaml"
 OUT_DIR = REPO_ROOT / "e2e_xray_out"
+
+_OWNERSHIP_CACHE: dict[str, Any] | None = None
+_ELISP_PREFIX_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9]*?)(?:--|-)[^-\s]")
 
 
 def run_wait4(cmd: list[str], env: dict[str, str], timeout: float = 35.0) -> dict[str, Any]:
@@ -88,7 +93,7 @@ def run_strace_full(binary: Path, scenario_el: Path, env: dict[str, str]) -> dic
         env2["XRAY_MODE"] = "clean"
         out_file = Path(td) / "strace.txt"
         cmd = [strace_bin, "-f", "-c", "-o", str(out_file), str(binary), "-Q", "--batch", "-l", str(scenario_el)]
-        subprocess.run(cmd, cwd=str(REPO_ROOT), env=env2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+        subprocess.run(cmd, cwd=str(REPO_ROOT), env=env2, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
         if not out_file.exists():
             return {"available": False}
         cats = {"fs_meta_open": 0, "io_read_write": 0, "mem_mmap_brk": 0, "proc_fork_exec": 0, "poll_wait": 0, "other": 0}
@@ -129,33 +134,116 @@ def run_strace_full(binary: Path, scenario_el: Path, env: dict[str, str]) -> dic
         }
 
 
+def _load_ownership_map() -> dict[str, Any]:
+    """Load deterministic D4 primitive->module map and module metadata from YAML."""
+    global _OWNERSHIP_CACHE
+    if _OWNERSHIP_CACHE is not None:
+        return _OWNERSHIP_CACHE
+    if not OWNERSHIP_MAP_YAML.exists():
+        raise FileNotFoundError(
+            f"Missing D4 ownership map: {OWNERSHIP_MAP_YAML}. "
+            "Generate it with: python3 scripts/e2e_xray/audit_module_completeness.py --generate --strict"
+        )
+    doc = yaml.safe_load(OWNERSHIP_MAP_YAML.read_text(encoding="utf-8"))
+    p2m: dict[str, str] = doc.get("primitive_to_module") or {}
+    meta: dict[str, dict[str, Any]] = {}
+    for m in doc.get("modules") or []:
+        meta[m["id"]] = {
+            "layer": int(m["layer"]),
+            "leaf_ffi": bool(m.get("leaf_ffi", False)),
+            "kernel_group": m.get("kernel_group"),
+            "xc_guard": m.get("xc_guard"),
+            "oracle_tier": m.get("oracle_tier"),
+        }
+    _OWNERSHIP_CACHE = {"p2m": p2m, "meta": meta}
+    return _OWNERSHIP_CACHE
+
+
 def classify_entity(name: str) -> str:
-    """Map an Elisp/C symbol or operation to a logical Isotope Data Entity (NOT 1985 C-files)."""
-    n = name.lower()
-    if any(k in n for k in ("automatic gc", "garbage-collect", "gc-")):
-        return "ElispHeap_GC"
-    if any(k in n for k in ("call_process", "start_process", "call-process", "start-process", "process-file", "magit-git", "magit-process", "magit-run")):
-        return "Subprocess_Git"
-    if any(k in n for k in ("insert_file", "write_region", "expand_file", "file_exists", "file_attributes", "file-", "load", "require", "find-file")):
-        return "VFS_Files_Loader"
-    if any(k in n for k in ("parse_partial_sexp", "parse-partial-sexp", "syntax", "font-lock", "c-font", "c-neutralize", "c-after-change", "c-forward", "c-mode", "c-common")):
-        return "Syntax_FontLock"
-    if any(k in n for k in ("re_search", "re-search", "looking_at", "looking-at", "string_match", "string-match", "match-data", "replace_match", "replace-match", "search-")):
-        return "Regex_Search"
-    if any(k in n for k in ("overlay", "magit-section")):
-        return "Overlays_Sections"
-    if any(k in n for k in ("text_prop", "text-prop", "next_prop", "put-text", "get-text", "add-text", "interval")):
-        return "TextProperties"
-    if any(k in n for k in ("insert", "delete_region", "delete-char", "buffer-", "narrow", "widen", "goto-char", "forward-line", "set_marker", "marker")):
-        return "BufferText_Markers"
-    if any(k in n for k in ("byte-compile", "macroexpand", "read")):
-        return "Reader_Compiler"
-    return "ElispVM_Eval"
+    """Deterministically attribute a C primitive via D4 ownership map; label Elisp explicitly."""
+    ownership = _load_ownership_map()
+    p2m: dict[str, str] = ownership["p2m"]
+    clean = name.strip()
+    if not clean:
+        return "ElispRuntime"
+
+    # Explicit profiler GC phase marker (exact match, no substring guessing).
+    if clean in ("Automatic GC", "garbage-collect"):
+        return "Core_Values_GC"
+
+    # Exact lookup against lisp_name, C F* func, S* subr struct, and GC watchers.
+    if clean in p2m:
+        return p2m[clean]
+    if clean.endswith(")") and "(" in clean:
+        head = clean.split("(", 1)[0].strip()
+        if head in p2m:
+            return p2m[head]
+
+    # Normalized C-symbol lookup (hyphen -> underscore) without substring heuristics.
+    norm = clean.replace("-", "_")
+    for candidate in (norm, f"F{norm}", f"S{norm}"):
+        if candidate in p2m:
+            return p2m[candidate]
+
+    # Non-primitive Elisp-level symbols: transparent prefix labeling, never silent Eval fallback.
+    if clean.startswith("#<") or clean.startswith("(") or clean == "lambda":
+        return "ElispRuntime"
+    m = _ELISP_PREFIX_RE.match(clean)
+    if m:
+        return f"ElispPackage:{m.group(1).lower()}"
+    return "ElispRuntime"
 
 
-def build_data_coupling_graph(steps: list[dict[str, Any]]) -> dict[str, Any]:
-    """Synthesize logical Data-Entity Coupling Graph from call-edges + per-step op mixes."""
-    edge_weights: dict[tuple[str, str], dict[str, float]] = {}
+def _classify_boundary(
+    a: str,
+    b: str,
+    meta: dict[str, dict[str, Any]],
+    score: float,
+    ops_cooccur: int,
+    syscall_summary: dict[str, Any] | None,
+) -> str:
+    """Classify coupling boundary from D4 module metadata and measured syscall/co-occur metrics."""
+    ma = meta.get(a)
+    mb = meta.get(b)
+    if ma is None or mb is None:
+        return "ELISP_TO_PRIMITIVE_EDGE" if (ma is not None or mb is not None) else "ELISP_INTER_PACKAGE"
+
+    if ma["leaf_ffi"] or mb["leaf_ffi"]:
+        return "FFI_BOUNDARY"
+
+    cats = (syscall_summary or {}).get("by_category") or {}
+    proc_calls = int(cats.get("proc_fork_exec", 0))
+    fs_meta_calls = int(cats.get("fs_meta_open", 0))
+    if proc_calls > 0 and (ma["xc_guard"] == "XC-04" or mb["xc_guard"] == "XC-04"):
+        return "OS_SYSCALL_BOUNDARY"
+
+    same_kernel = (
+        ma["kernel_group"] is not None
+        and ma["kernel_group"] == mb["kernel_group"]
+    )
+    if fs_meta_calls > 0 and not same_kernel:
+        # High filesystem metadata density relative to co-occurring hot ops indicates OS boundary.
+        if (fs_meta_calls / max(ops_cooccur, 1)) >= 0.5 and (
+            (ma["layer"] == 2 and ma["kernel_group"] is None)
+            or (mb["layer"] == 2 and mb["kernel_group"] is None)
+        ):
+            return "OS_SYSCALL_BOUNDARY"
+
+    layer_gap = abs(ma["layer"] - mb["layer"])
+    if same_kernel or (score >= 30.0 and ops_cooccur >= 1000 and layer_gap <= 1):
+        return "TIGHT_SAME_ISOTOPE_KERNEL"
+    if layer_gap >= 2 or ops_cooccur < 500:
+        return "LOOSE_OR_ASYNC_BOUNDARY"
+    return "MEDIUM_MODULE_INTERFACE"
+
+
+def build_data_coupling_graph(
+    steps: list[dict[str, Any]],
+    syscall_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Synthesize D4 Data-Entity Coupling Graph from exact ownership lookup + measured metrics."""
+    meta: dict[str, dict[str, Any]] = _load_ownership_map()["meta"]
+    edge_weights: dict[tuple[str, str], dict[str, Any]] = {}
 
     for st in steps:
         sid = st["step_id"]
@@ -195,12 +283,9 @@ def build_data_coupling_graph(steps: list[dict[str, Any]]) -> dict[str, Any]:
     edges_out = []
     for (a, b), w in edge_weights.items():
         score = round(w["cpu_pct_sum"] + w["mem_pct_sum"] + (w["ops_cooccur"] / 500.0), 1)
-        if ("Subprocess_Git" in (a, b)) or ("VFS_Files_Loader" in (a, b) and w["ops_cooccur"] < 500):
-            coupling = "LOOSE_OR_ASYNC_BOUNDARY"
-        elif score >= 30.0 or w["ops_cooccur"] >= 1000:
-            coupling = "TIGHT_SAME_ISOTOPE_KERNEL"
-        else:
-            coupling = "MEDIUM_MODULE_INTERFACE"
+        coupling = _classify_boundary(
+            a, b, meta, score, int(w["ops_cooccur"]), syscall_summary
+        )
         edges_out.append({
             "entities": f"{a} <-> {b}",
             "coupling_class": coupling,
@@ -212,6 +297,8 @@ def build_data_coupling_graph(steps: list[dict[str, Any]]) -> dict[str, Any]:
         })
     edges_out.sort(key=lambda x: -x["coupling_score"])
     return {
+        "attribution_source": "docs/arch/isotope/module_ownership_map.yaml",
+        "attribution_mode": "exact_d4_primitive_lookup_no_fallback",
         "tight_kernel_edges": [e for e in edges_out if e["coupling_class"] == "TIGHT_SAME_ISOTOPE_KERNEL"][:10],
         "clean_module_or_async_boundaries": [e for e in edges_out if e["coupling_class"] != "TIGHT_SAME_ISOTOPE_KERNEL"][:10],
     }
@@ -370,7 +457,7 @@ def record_full_xray(name: str, binary: Path, scenario_el: Path, runs_clean: int
             if edge["to"] not in lst:
                 lst.append(edge["to"])
 
-    coupling_graph = build_data_coupling_graph(steps)
+    coupling_graph = build_data_coupling_graph(steps, syscall_summary=syscalls)
 
     return {
         "engine": name,
@@ -476,6 +563,8 @@ def main() -> None:
             "peak_rss_mb": (oracle.get("os_rusage") or {}).get("peak_rss_mb"),
         }, indent=2))
         print(f"[validate:{scen_id}] VERDICT={val['verdict']} issues={val['issues']} steps={val['quality_metrics']['steps_count']} ops={val['quality_metrics']['total_ops']} conses={val['quality_metrics']['total_conses']}", flush=True)
+        if val["verdict"] != "PASS" and not args.with_bloodmacs:
+            sys.exit(1)
 
     if args.with_bloodmacs and oracle["exit_code"] == 0:
         cand = record_full_xray("bloodmacs_v1", BLOODMACS_BIN, scen_path, runs_clean=1, with_profiler=False, with_strace=False)
