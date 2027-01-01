@@ -152,14 +152,31 @@ priv fn push_down(mut tree: OverlayTree, u: u32) {
 }
 
 /// Pushes down all pending lazy shifts along the path from `root` to `u`.
+/// Zero heap allocations in the common case (`!tree.has_lazy` or AVL height <= 64).
 priv fn push_down_path(mut tree: OverlayTree, u: u32) {
-    let path: Vec<u32> = Vec.with_capacity(64)
+    if !tree.has_lazy || u == NONE { return }
+    let path: [u32; 64] = [0u32; 64]
+    let depth: u64 = 0
     let cur = u
-    while cur != NONE {
-        path.push(cur)
+    while cur != NONE && depth < 64 {
+        path[depth] = cur
+        depth += 1
         cur = tree.nodes[cur.to_u64()].parent
     }
-    let i = path.len()
+    if cur != NONE {
+        // Unreachable for AVL trees with < 2^44 nodes; keep safe heap fallback.
+        let heap_path: Vec<u32> = Vec.with_capacity(128)
+        while cur != NONE {
+            heap_path.push(cur)
+            cur = tree.nodes[cur.to_u64()].parent
+        }
+        let hi = heap_path.len()
+        while hi > 0 {
+            hi -= 1
+            push_down(mut tree, heap_path[hi])
+        }
+    }
+    let i = depth
     while i > 0 {
         i -= 1
         push_down(mut tree, path[i])
@@ -402,8 +419,11 @@ priv fn is_live_id(tree: OverlayTree, id: u32) -> bool {
     id != NONE && id.to_u64() < tree.nodes.len() && tree.nodes[id.to_u64()].alive
 }
 
-/// Computes the total ancestor lazy shift above `id` in `O(log N)` without mutating `tree`.
+/// Computes the total ancestor lazy shift above `id` in `O(log N)` without mutating `tree`
+/// (`O(1)` when `!tree.has_lazy`).
+@inline(always)
 priv fn ancestor_shift(tree: OverlayTree, id: u32) -> i64 {
+    if !tree.has_lazy { return 0 }
     let shift: i64 = 0
     let p = tree.nodes[id.to_u64()].parent
     while p != NONE {
@@ -544,6 +564,17 @@ pub fn overlay_put(mut vm: runtime.gc.Vm, mut tree: OverlayTree, id: u32, prop: 
         cur = vm.cons_cell_fast(rest).cdr
     }
     let old = tree.nodes[ii].props
+    let cv = vm.alloc_cons_fast(val, old)
+    if cv != runtime.value.V_UNBOUND {
+        let ck = vm.alloc_cons_fast(prop, cv)
+        if ck != runtime.value.V_UNBOUND {
+            tree.nodes[ii].props = ck
+            if tree.nodes[ii].evaporate && tree.nodes[ii].start == tree.nodes[ii].end {
+                delete_overlay(mut tree, id)
+            }
+            return .Ok(())
+        }
+    }
     let c_val = vm.alloc_cons(val, old)?
     let c_key = vm.alloc_cons(prop, c_val)?
     tree.nodes[ii].props = c_key
@@ -677,6 +708,80 @@ priv fn overlays_in_rec(
     }
 }
 
+/// Register-only traversal for `!tree.has_lazy && beg < end && !inc_eof`.
+priv fn overlays_in_fast_rec(
+    nodes: [OverlayNode],
+    idx: u32,
+    beg: u64,
+    end: u64,
+    min_left_start: u64,
+    mut out: Vec<u32>,
+) {
+    let cur = idx
+    while true {
+        let u = cur.to_u64()
+        let u_start = nodes[u].start
+        if u_start < min_left_start {
+            let right_id = nodes[u].right
+            if right_id != NONE {
+                cur = right_id
+                continue
+            }
+            return
+        }
+        let left_id = nodes[u].left
+        if left_id != NONE && nodes[left_id.to_u64()].max_end >= beg {
+            overlays_in_fast_rec(nodes, left_id, beg, end, min_left_start, mut out)
+        }
+        if u_start >= end {
+            return
+        }
+        let u_end = nodes[u].end
+        if if u_start < u_end { beg < u_end } else { beg <= u_start } {
+            out.push(cur)
+        }
+        let right_id = nodes[u].right
+        if right_id != NONE && nodes[right_id.to_u64()].max_end >= beg {
+            cur = right_id
+        } else {
+            return
+        }
+    }
+}
+
+priv fn overlays_in_nolazy_rec(
+    nodes: [OverlayNode],
+    idx: u32,
+    beg: u64,
+    end: u64,
+    beg_lt_end: bool,
+    inc_eof: bool,
+    buf_z: u64,
+    mut out: Vec<u32>,
+) {
+    let u = idx.to_u64()
+    let left_id = nodes[u].left
+    if left_id != NONE && nodes[left_id.to_u64()].max_end >= beg {
+        overlays_in_nolazy_rec(nodes, left_id, beg, end, beg_lt_end, inc_eof, buf_z, mut out)
+    }
+    let u_start = nodes[u].start
+    let u_end = nodes[u].end
+    let hit = if u_start < u_end {
+        beg < u_end && u_start < end
+    } else {
+        beg <= u_start && u_start <= end && (u_start < end || !beg_lt_end || (inc_eof && u_start == buf_z))
+    }
+    if hit {
+        out.push(idx)
+    }
+    let right_id = nodes[u].right
+    if right_id != NONE && (if beg_lt_end { u_start < end || (inc_eof && u_start <= end) } else { u_start <= beg }) {
+        if nodes[right_id.to_u64()].max_end >= beg {
+            overlays_in_nolazy_rec(nodes, right_id, beg, end, beg_lt_end, inc_eof, buf_z, mut out)
+        }
+    }
+}
+
 /// Zero-allocation variant reusing caller-owned `out` scratch buffer.
 pub fn overlays_in_z_scratch(
     tree: OverlayTree,
@@ -692,7 +797,32 @@ pub fn overlays_in_z_scratch(
     let nodes = tree.nodes.view_of()
     if nodes[tree.root.to_u64()].max_end < beg { return }
     let inc_eof = buf_z > 0 && end >= buf_z
-    overlays_in_rec(nodes, tree.root, 0, beg, end, beg < end, inc_eof, buf_z, mut out)
+    if !tree.has_lazy {
+        if beg < end && !inc_eof {
+            let min_left_start: u64 = if beg > tree.max_span { beg - tree.max_span } else { 0 }
+            let cur = tree.root
+            while cur != NONE {
+                let u = cur.to_u64()
+                let u_start = nodes[u].start
+                if u_start < min_left_start {
+                    cur = nodes[u].right
+                    continue
+                }
+                if u_start >= end {
+                    cur = nodes[u].left
+                    continue
+                }
+                break
+            }
+            if cur != NONE {
+                overlays_in_fast_rec(nodes, cur, beg, end, min_left_start, mut out)
+            }
+        } else {
+            overlays_in_nolazy_rec(nodes, tree.root, beg, end, beg < end, inc_eof, buf_z, mut out)
+        }
+    } else {
+        overlays_in_rec(nodes, tree.root, 0, beg, end, beg < end, inc_eof, buf_z, mut out)
+    }
 }
 
 /// Direct single-pass handle-emitting variant of `overlays_in_rec`:
@@ -1094,8 +1224,92 @@ pub fn on_delete(mut tree: OverlayTree, start: u64, end: u64) {
     }
 }
 
+@derive(Copy, Eq)
+priv struct ReplaceItem {
+    id: u32
+    new_start: u64
+    new_end: u64
+    evaporate_del: bool
+}
+
+priv fn replace_walk(
+    mut tree: OverlayTree,
+    u: u32,
+    from: u64,
+    to: u64,
+    del_chars: u64,
+    ins_chars: u64,
+    delta: i64,
+    mut reinsert: Vec<ReplaceItem>,
+) {
+    if u == NONE { return }
+    let ui = u.to_u64()
+    if tree.nodes[ui].max_end < from { return }
+    push_down(mut tree, u)
+
+    let u_start = tree.nodes[ui].start
+    let l = tree.nodes[ui].left
+    let r = tree.nodes[ui].right
+
+    // Entire node and right subtree lie strictly past `to`: shift right subtree lazily in O(1)!
+    if u_start > to {
+        let ns = add_pos(u_start, delta)
+        let ne = add_pos(tree.nodes[ui].end, delta)
+        tree.nodes[ui].start = ns
+        tree.nodes[ui].end = ne
+        if r != NONE {
+            apply_shift(mut tree, r, delta)
+        }
+        if l != NONE {
+            replace_walk(mut tree, l, from, to, del_chars, ins_chars, delta, mut reinsert)
+        }
+        update_node(mut tree, u)
+        return
+    }
+
+    if l != NONE {
+        replace_walk(mut tree, l, from, to, del_chars, ins_chars, delta, mut reinsert)
+    }
+    if r != NONE {
+        replace_walk(mut tree, r, from, to, del_chars, ins_chars, delta, mut reinsert)
+    }
+
+    let u_end = tree.nodes[ui].end
+    let fa = tree.nodes[ui].front_advance
+    let ra = tree.nodes[ui].rear_advance
+    let ns = if u_start > to || (u_start == to && (del_chars > 0 || fa)) {
+        add_pos(u_start, delta)
+    } else if u_start > from && u_start < to {
+        if fa { from + ins_chars } else { from }
+    } else {
+        u_start
+    }
+    let ne = if u_end > to || (u_end == to && (del_chars > 0 || ra)) {
+        add_pos(u_end, delta)
+    } else if u_end > from && u_end < to {
+        if ra { from + ins_chars } else { from }
+    } else {
+        u_end
+    }
+    let fne = if ne < ns { ns } else { ne }
+    if ns != u_start || (tree.nodes[ui].evaporate && ns == fne && (ns != u_start || fne != u_end)) {
+        reinsert.push(ReplaceItem {
+            id: u,
+            new_start: ns,
+            new_end: fne,
+            evaporate_del: tree.nodes[ui].evaporate && ns == fne,
+        })
+    } else if fne != u_end {
+        tree.nodes[ui].end = fne
+        let sp = fne - u_start
+        if sp > tree.max_span { tree.max_span = sp }
+    }
+    update_node(mut tree, u)
+}
+
 /// Atomically adjusts all overlays for replacing `[from, to)` with `ins_chars`
-/// (1:1 GNU Emacs `insdel.c:adjust_overlays_for_replace`).
+/// (1:1 GNU Emacs `insdel.c:adjust_overlays_for_replace`) in `O(log N + k_affected)` using lazy
+/// subtree shifts instead of scanning every overlay in the buffer.
 pub fn on_replace_range(mut tree: OverlayTree, from: u64, to: u64, ins_chars: u64) {
     if tree.root == NONE { return }
     let del_chars = if to > from { to - from } else { 0 }
@@ -1108,44 +1322,27 @@ pub fn on_replace_range(mut tree: OverlayTree, from: u64, to: u64, ins_chars: u6
         return
     }
     let delta = ins_chars.to_i64() - del_chars.to_i64()
-    let ids: Vec<u32> = Vec.with_capacity(16)
-    let n = tree.nodes.len()
-    for i in 0..n {
-        if tree.nodes[i].alive {
-            ids.push(i.to_u32())
-        }
+    if delta == 0 && tree.nodes[tree.root.to_u64()].max_end <= from {
+        return
     }
-    for k in 0..ids.len() {
-        let id = ids[k]
-        let ii = id.to_u64()
-        if !tree.nodes[ii].alive { continue }
-        let .Some(s) = overlay_start(tree, id) else { continue }
-        let .Some(e) = overlay_end(tree, id) else { continue }
-        if e < from { continue }
-        let fa = tree.nodes[ii].front_advance
-        let ra = tree.nodes[ii].rear_advance
-        let ns = if s > to || (s == to && (del_chars > 0 || fa)) {
-            (s.to_i64() + delta).to_u64()
-        } else if s > from && s < to {
-            if fa { from + ins_chars } else { from }
-        } else {
-            s
+    let reinsert: Vec<ReplaceItem> = Vec.with_capacity(8)
+    replace_walk(mut tree, tree.root, from, to, del_chars, ins_chars, delta, mut reinsert)
+    for k in 0..reinsert.len() {
+        let item = reinsert[k]
+        if !tree.nodes[item.id.to_u64()].alive { continue }
+        if item.evaporate_del {
+            delete_overlay(mut tree, item.id)
+            continue
         }
-        let ne = if e > to || (e == to && (del_chars > 0 || ra)) {
-            (e.to_i64() + delta).to_u64()
-        } else if e > from && e < to {
-            if ra { from + ins_chars } else { from }
-        } else {
-            e
-        }
-        let fne = if ne < ns { ns } else { ne }
-        if ns != s || fne != e {
-            if tree.nodes[ii].evaporate && ns == fne {
-                delete_overlay(mut tree, id)
-            } else {
-                let _ = move_overlay(mut tree, id, ns, fne)
-            }
-        }
+        unlink_node(mut tree, item.id)
+        let ii = item.id.to_u64()
+        tree.nodes[ii].start = item.new_start
+        tree.nodes[ii].end = item.new_end
+        tree.nodes[ii].max_end = item.new_end
+        tree.nodes[ii].lazy = 0
+        let sp = item.new_end - item.new_start
+        if sp > tree.max_span { tree.max_span = sp }
+        insert_existing_node(mut tree, item.id)
     }
 }
 

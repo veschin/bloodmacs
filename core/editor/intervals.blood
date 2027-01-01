@@ -137,6 +137,18 @@ priv fn plist_lookup(vm: runtime.gc.Vm, plist: u64, prop: u64) -> Option<u64> {
 pub fn plists_eq(vm: runtime.gc.Vm, p1: u64, p2: u64) -> bool {
     if p1 == p2 { return true }
     if p1 == runtime.value.V_NIL || p2 == runtime.value.V_NIL { return false }
+    // Fast O(1) path for 1-entry plists (dominant case in font-lock and org-fold-core).
+    if valid_cons(vm, p1) && valid_cons(vm, p2) {
+        let c1 = vm.cons_cell_fast(p1)
+        let c2 = vm.cons_cell_fast(p2)
+        if valid_cons(vm, c1.cdr) && valid_cons(vm, c2.cdr) {
+            let v1 = vm.cons_cell_fast(c1.cdr)
+            let v2 = vm.cons_cell_fast(c2.cdr)
+            if v1.cdr == runtime.value.V_NIL && v2.cdr == runtime.value.V_NIL {
+                return c1.car == c2.car && v1.car == v2.car
+            }
+        }
+    }
     let cur1 = p1
     while valid_cons(vm, cur1) {
         let cell = vm.cons_cell_fast(cur1)
@@ -290,11 +302,22 @@ priv fn is_nil_or_single_key(vm: runtime.gc.Vm, plist: u64, prop: u64) -> bool {
 }
 
 /// Functional / copy-on-write plist key removal removing ALL occurrences of `prop`
-/// and propagating `HeapError` on OOM.
+/// and propagating `HeapError` on OOM. Zero heap allocations when `plist` is empty,
+/// is a single `(prop val)` pair, or does not contain `prop`.
 priv fn plist_remove_cow(mut vm: runtime.gc.Vm, plist: u64, prop: u64) -> Result<u64, runtime.pool.HeapError> {
+    if plist == runtime.value.V_NIL { return .Ok(runtime.value.V_NIL) }
+    // Fast single-entry `(prop val)` -> `nil` path (0 allocs).
+    if valid_cons(vm, plist) {
+        let c0 = vm.cons_cell_fast(plist)
+        if valid_cons(vm, c0.cdr) {
+            let v0 = vm.cons_cell_fast(c0.cdr)
+            if v0.cdr == runtime.value.V_NIL {
+                return .Ok(if c0.car == prop { runtime.value.V_NIL } else { plist })
+            }
+        }
+    }
+    // Pre-scan without allocating so misses cost zero heap allocations.
     let found = false
-    let kept_keys: Vec<u64> = Vec.with_capacity(8)
-    let kept_vals: Vec<u64> = Vec.with_capacity(8)
     let cur = plist
     while valid_cons(vm, cur) {
         let cell = vm.cons_cell_fast(cur)
@@ -303,13 +326,78 @@ priv fn plist_remove_cow(mut vm: runtime.gc.Vm, plist: u64, prop: u64) -> Result
         let val_cell = vm.cons_cell_fast(rest)
         if cell.car == prop {
             found = true
-        } else {
+            break
+        }
+        cur = val_cell.cdr
+    }
+    if !found { return .Ok(plist) }
+    let kept_keys: Vec<u64> = Vec.with_capacity(8)
+    let kept_vals: Vec<u64> = Vec.with_capacity(8)
+    cur = plist
+    while valid_cons(vm, cur) {
+        let cell = vm.cons_cell_fast(cur)
+        let rest = cell.cdr
+        if !valid_cons(vm, rest) { break }
+        let val_cell = vm.cons_cell_fast(rest)
+        if cell.car != prop {
             kept_keys.push(cell.car)
             kept_vals.push(val_cell.car)
         }
         cur = val_cell.cdr
     }
+    let acc: u64 = runtime.value.V_NIL
+    let i = kept_keys.len()
+    while i > 0 {
+        i -= 1
+        let cv = vm.alloc_cons(kept_vals[i], acc)?
+        acc = vm.alloc_cons(kept_keys[i], cv)?
+    }
+    .Ok(acc)
+}
+
+@inline(always)
+priv fn props_list_contains(props_list: [u64], key: u64) -> bool {
+    for k in 0..props_list.len() {
+        if props_list[k] == key { return true }
+    }
+    false
+}
+
+/// Functional / copy-on-write removal of ALL keys in `props_list` in a single pass.
+/// Zero heap allocations on `V_NIL`, misses, or when all entries are removed.
+priv fn plist_remove_many_cow(mut vm: runtime.gc.Vm, plist: u64, props_list: [u64]) -> Result<u64, runtime.pool.HeapError> {
+    if plist == runtime.value.V_NIL || props_list.is_empty() { return .Ok(plist) }
+    let found = false
+    let keep_count: u64 = 0
+    let cur = plist
+    while valid_cons(vm, cur) {
+        let cell = vm.cons_cell_fast(cur)
+        let rest = cell.cdr
+        if !valid_cons(vm, rest) { break }
+        let val_cell = vm.cons_cell_fast(rest)
+        if props_list_contains(props_list, cell.car) {
+            found = true
+        } else {
+            keep_count += 1
+        }
+        cur = val_cell.cdr
+    }
     if !found { return .Ok(plist) }
+    if keep_count == 0 { return .Ok(runtime.value.V_NIL) }
+    let kept_keys: Vec<u64> = Vec.with_capacity(keep_count)
+    let kept_vals: Vec<u64> = Vec.with_capacity(keep_count)
+    cur = plist
+    while valid_cons(vm, cur) {
+        let cell = vm.cons_cell_fast(cur)
+        let rest = cell.cdr
+        if !valid_cons(vm, rest) { break }
+        let val_cell = vm.cons_cell_fast(rest)
+        if !props_list_contains(props_list, cell.car) {
+            kept_keys.push(cell.car)
+            kept_vals.push(val_cell.car)
+        }
+        cur = val_cell.cdr
+    }
     let acc: u64 = runtime.value.V_NIL
     let i = kept_keys.len()
     while i > 0 {
@@ -934,7 +1022,8 @@ pub fn put_text_property(mut vm: runtime.gc.Vm, mut tree: IntervalTree, start: u
 }
 
 /// Removes text property `prop` from all characters in `[min(start,end), max(start,end))`,
-/// coalescing adjacent equal plists and preserving tree invariants even on OOM.
+/// coalescing adjacent equal plists (with batched `pending_len` updates) and preserving tree
+/// invariants even on OOM.
 pub fn remove_text_property(mut vm: runtime.gc.Vm, mut tree: IntervalTree, start: u64, end: u64, prop: u64) -> Result<(), runtime.pool.HeapError> {
     if tree.root == NONE { return .Ok(()) }
     let tot = tree.total_len()
@@ -944,14 +1033,69 @@ pub fn remove_text_property(mut vm: runtime.gc.Vm, mut tree: IntervalTree, start
     let e = if hi > tot + 1 { tot + 1 } else { hi }
     if s >= e { return .Ok(()) }
 
-    let first = split_at(mut tree, s)
-    if first == NONE { return .Ok(()) }
+    let loc = find_pos(tree, s)
+    if loc.node == NONE { return .Ok(()) }
+    // Fast single-interval path: 1 `find_pos`, instant no-op exit when `prop` absent.
+    if e <= loc.end {
+        let ui = loc.node.to_u64()
+        let old_p = tree.nodes[ui].props
+        let new_p = plist_remove_cow(mut vm, old_p, prop)?
+        if new_p == old_p {
+            tree.last_node = loc.node
+            tree.last_start = loc.start
+            tree.last_end = loc.end
+            return .Ok(())
+        }
+        let first = if s == loc.start {
+            loc.node
+        } else {
+            let left_len = s - loc.start
+            let right_len = tree.nodes[ui].len - left_len
+            tree.nodes[ui].len = left_len
+            update_ancestors_len(mut tree, loc.node)
+            insert_after(mut tree, loc.node, right_len, old_p)
+        }
+        let fi = first.to_u64()
+        let span = e - s
+        let split_right = tree.nodes[fi].len > span
+        let after = if split_right {
+            let tail_len = tree.nodes[fi].len - span
+            tree.nodes[fi].len = span
+            update_ancestors_len(mut tree, first)
+            insert_after(mut tree, first, tail_len, old_p)
+        } else {
+            next_node(tree, first)
+        }
+        tree.nodes[first.to_u64()].props = new_p
+        if s == loc.start || !split_right {
+            coalesce_boundaries(vm, mut tree, first, first, after)
+        } else {
+            tree.last_node = first
+            tree.last_start = s
+            tree.last_end = e
+        }
+        return .Ok(())
+    }
+
+    let first = if s == loc.start {
+        loc.node
+    } else {
+        let ui = loc.node.to_u64()
+        let left_len = s - loc.start
+        let right_len = tree.nodes[ui].len - left_len
+        let props = tree.nodes[ui].props
+        tree.nodes[ui].len = left_len
+        update_ancestors_len(mut tree, loc.node)
+        insert_after(mut tree, loc.node, right_len, props)
+    }
     let after = split_at(mut tree, e)
 
     let prev: u32 = NONE
+    let prev_props: u64 = runtime.value.V_UNBOUND
     let cur: u32 = first
     let last_in: u64 = runtime.value.V_UNBOUND
     let last_out: u64 = runtime.value.V_NIL
+    let pending_len: u64 = 0
 
     while cur != after && cur != NONE {
         let old_p = tree.nodes[cur.to_u64()].props
@@ -965,22 +1109,35 @@ pub fn remove_text_property(mut vm: runtime.gc.Vm, mut tree: IntervalTree, start
                     np
                 },
                 .Err(err) => {
+                    if prev != NONE && pending_len > 0 {
+                        tree.nodes[prev.to_u64()].len += pending_len
+                        update_ancestors_len(mut tree, prev)
+                    }
                     coalesce_boundaries(vm, mut tree, first, prev, after)
                     return .Err(err)
                 },
             }
         }
         tree.nodes[cur.to_u64()].props = new_p
-        if prev != NONE && plists_eq(vm, tree.nodes[prev.to_u64()].props, new_p) {
+        if prev != NONE && (prev_props == new_p || plists_eq(vm, prev_props, new_p)) {
             let nxt = next_node(tree, cur)
-            tree.nodes[prev.to_u64()].len += tree.nodes[cur.to_u64()].len
-            update_ancestors_len(mut tree, prev)
+            pending_len += tree.nodes[cur.to_u64()].len
             delete_node(mut tree, cur)
             cur = nxt
         } else {
+            if prev != NONE && pending_len > 0 {
+                tree.nodes[prev.to_u64()].len += pending_len
+                update_ancestors_len(mut tree, prev)
+                pending_len = 0
+            }
             prev = cur
+            prev_props = new_p
             cur = next_node(tree, cur)
         }
+    }
+    if prev != NONE && pending_len > 0 {
+        tree.nodes[prev.to_u64()].len += pending_len
+        update_ancestors_len(mut tree, prev)
     }
 
     coalesce_boundaries(vm, mut tree, first, prev, after)
@@ -1066,6 +1223,106 @@ pub fn text_properties_at(tree: IntervalTree, pos: u64) -> u64 {
     tree.nodes[loc.node.to_u64()].props
 }
 
+@derive(Copy)
+priv struct TextgetCtx {
+    prop: u64
+    alias_list: u64
+    cat_key: u64
+    default_val: u64
+}
+
+/// Resolves `char-property-alias-alist`, `category`, and `default-text-properties` ONCE
+/// before scanning intervals so `next/previous-single-property-change` never hash the obarray
+/// inside their per-interval loop.
+priv fn build_textget_ctx(vm: runtime.gc.Vm, prop: u64) -> TextgetCtx {
+    let alias_list = runtime.value.V_NIL
+    if runtime.obarray.intern_soft_str(vm, "char-property-alias-alist") is .Some(cpaa_sym) {
+        if runtime.symbol.sym_id_of(cpaa_sym) is .Some(csid0) {
+            let ci0 = csid0.to_u64()
+            if ci0 < vm.syms.len() && (vm.syms[ci0].flags & runtime.symbol.SYM_BOUND) != 0 {
+                let cur = vm.syms[ci0].val
+                let g: u64 = 0
+                while valid_cons(vm, cur) && g < 256 {
+                    g += 1
+                    let cell = vm.cons_cell_fast(cur)
+                    if valid_cons(vm, cell.car) {
+                        let entry = vm.cons_cell_fast(cell.car)
+                        if entry.car == prop {
+                            alias_list = entry.cdr
+                            break
+                        }
+                    }
+                    cur = cell.cdr
+                }
+            }
+        }
+    }
+    let cat_key = runtime.obarray.intern_soft_str(vm, "category") ?? runtime.value.V_UNBOUND
+    let default_val = runtime.value.V_NIL
+    if runtime.obarray.intern_soft_str(vm, "default-text-properties") is .Some(dtp_sym) {
+        if runtime.symbol.sym_id_of(dtp_sym) is .Some(dsid) {
+            let di = dsid.to_u64()
+            if di < vm.syms.len() && (vm.syms[di].flags & runtime.symbol.SYM_BOUND) != 0 {
+                let def_props = vm.syms[di].val
+                if valid_cons(vm, def_props) {
+                    default_val = plist_get(vm, def_props, prop)
+                }
+            }
+        }
+    }
+    TextgetCtx {
+        prop: prop,
+        alias_list: alias_list,
+        cat_key: cat_key,
+        default_val: default_val,
+    }
+}
+
+priv fn textget_with_ctx(vm: runtime.gc.Vm, props: u64, ctx: TextgetCtx) -> u64 {
+    if props == runtime.value.V_NIL {
+        return ctx.default_val
+    }
+    if plist_lookup(vm, props, ctx.prop) is .Some(direct) {
+        return direct
+    }
+    if valid_cons(vm, ctx.alias_list) {
+        let ac = ctx.alias_list
+        let ag: u64 = 0
+        while valid_cons(vm, ac) && ag < 64 {
+            ag += 1
+            let acell = vm.cons_cell_fast(ac)
+            let av = plist_get(vm, props, acell.car)
+            if av != runtime.value.V_NIL {
+                return av
+            }
+            ac = acell.cdr
+        }
+    }
+    if ctx.cat_key != runtime.value.V_UNBOUND && ctx.prop != ctx.cat_key {
+        let cat_val = plist_get(vm, props, ctx.cat_key)
+        if runtime.symbol.sym_id_of(cat_val) is .Some(csid) {
+            let csi = csid.to_u64()
+            if csi < vm.syms.len() && vm.syms[csi].plist != runtime.value.V_NIL {
+                let cpl = vm.syms[csi].plist
+                let cv = plist_get(vm, cpl, ctx.prop)
+                if cv != runtime.value.V_NIL { return cv }
+                if valid_cons(vm, ctx.alias_list) {
+                    let ac = ctx.alias_list
+                    let ag: u64 = 0
+                    while valid_cons(vm, ac) && ag < 64 {
+                        ag += 1
+                        let acell = vm.cons_cell_fast(ac)
+                        let av = plist_get(vm, cpl, acell.car)
+                        if av != runtime.value.V_NIL { return av }
+                        ac = acell.cdr
+                    }
+                }
+            }
+        }
+    }
+    ctx.default_val
+}
+
 /// Returns the value of `prop` from interval plist `props`, or `V_NIL` if absent.
 /// 1:1 GNU Emacs `intervals.c:textget` / `lookup_char_property`: checks direct `props`
 /// (returning explicit `nil` values immediately without fallback), `char-property-alias-alist`,
@@ -1075,80 +1332,9 @@ pub fn textget(vm: runtime.gc.Vm, props: u64, prop: u64) -> u64 {
         if plist_lookup(vm, props, prop) is .Some(direct) {
             return direct
         }
-        // 1:1 GNU Emacs `textprop.c:lookup_char_property`: check `char-property-alias-alist`.
-        let alias_list = runtime.value.V_NIL
-        if runtime.obarray.intern_soft_str(vm, "char-property-alias-alist") is .Some(cpaa_sym) {
-            if runtime.symbol.sym_id_of(cpaa_sym) is .Some(csid0) {
-                let ci0 = csid0.to_u64()
-                if ci0 < vm.syms.len() && (vm.syms[ci0].flags & runtime.symbol.SYM_BOUND) != 0 {
-                    let cur = vm.syms[ci0].val
-                    let g: u64 = 0
-                    while valid_cons(vm, cur) && g < 256 {
-                        g += 1
-                        let cell = vm.cons_cell_fast(cur)
-                        if valid_cons(vm, cell.car) {
-                            let entry = vm.cons_cell_fast(cell.car)
-                            if entry.car == prop {
-                                alias_list = entry.cdr
-                                break
-                            }
-                        }
-                        cur = cell.cdr
-                    }
-                }
-            }
-        }
-        if valid_cons(vm, alias_list) {
-            let ac = alias_list
-            let ag: u64 = 0
-            while valid_cons(vm, ac) && ag < 64 {
-                ag += 1
-                let acell = vm.cons_cell_fast(ac)
-                let av = plist_get(vm, props, acell.car)
-                if av != runtime.value.V_NIL {
-                    return av
-                }
-                ac = acell.cdr
-            }
-        }
-        if runtime.obarray.intern_soft_str(vm, "category") is .Some(cat_key) {
-            if prop != cat_key {
-                let cat_val = plist_get(vm, props, cat_key)
-                if runtime.symbol.sym_id_of(cat_val) is .Some(csid) {
-                    let csi = csid.to_u64()
-                    if csi < vm.syms.len() && vm.syms[csi].plist != runtime.value.V_NIL {
-                        let cpl = vm.syms[csi].plist
-                        let cv = plist_get(vm, cpl, prop)
-                        if cv != runtime.value.V_NIL { return cv }
-                        if valid_cons(vm, alias_list) {
-                            let ac = alias_list
-                            let ag: u64 = 0
-                            while valid_cons(vm, ac) && ag < 64 {
-                                ag += 1
-                                let acell = vm.cons_cell_fast(ac)
-                                let av = plist_get(vm, cpl, acell.car)
-                                if av != runtime.value.V_NIL { return av }
-                                ac = acell.cdr
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
-    // 1:1 GNU Emacs `intervals.c:1742`: fall back directly to `plist_get(Vdefault_text_properties, prop)`.
-    if runtime.obarray.intern_soft_str(vm, "default-text-properties") is .Some(dtp_sym) {
-        if runtime.symbol.sym_id_of(dtp_sym) is .Some(dsid) {
-            let di = dsid.to_u64()
-            if di < vm.syms.len() && (vm.syms[di].flags & runtime.symbol.SYM_BOUND) != 0 {
-                let def_props = vm.syms[di].val
-                if valid_cons(vm, def_props) {
-                    return plist_get(vm, def_props, prop)
-                }
-            }
-        }
-    }
-    runtime.value.V_NIL
+    let ctx = build_textget_ctx(vm, prop)
+    textget_with_ctx(vm, props, ctx)
 }
 
 pub fn get_text_property(vm: runtime.gc.Vm, tree: IntervalTree, pos: u64, prop: u64) -> u64 {
@@ -1177,9 +1363,12 @@ pub fn next_single_property_change(vm: runtime.gc.Vm, tree: IntervalTree, pos: u
     if loc.node == NONE {
         return if has_limit { .Some(limit) } else { .None }
     }
-    let start_val = textget(vm, tree.nodes[loc.node.to_u64()].props, prop)
+    let ctx = build_textget_ctx(vm, prop)
+    let start_props = tree.nodes[loc.node.to_u64()].props
+    let start_val = textget_with_ctx(vm, start_props, ctx)
     let cur = loc.node
     let cur_end = loc.end
+    let last_props = start_props
 
     while true {
         if cur_end >= eff_limit {
@@ -1189,9 +1378,13 @@ pub fn next_single_property_change(vm: runtime.gc.Vm, tree: IntervalTree, pos: u
         if nxt == NONE {
             return if has_limit { .Some(limit) } else { .None }
         }
-        let nxt_val = textget(vm, tree.nodes[nxt.to_u64()].props, prop)
-        if nxt_val != start_val {
-            return .Some(cur_end)
+        let nxt_props = tree.nodes[nxt.to_u64()].props
+        if nxt_props != last_props {
+            let nxt_val = textget_with_ctx(vm, nxt_props, ctx)
+            if nxt_val != start_val {
+                return .Some(cur_end)
+            }
+            last_props = nxt_props
         }
         cur = nxt
         cur_end += tree.nodes[nxt.to_u64()].len
@@ -1219,9 +1412,12 @@ pub fn previous_single_property_change(vm: runtime.gc.Vm, tree: IntervalTree, po
     if loc.node == NONE {
         return if has_limit { .Some(limit) } else { .None }
     }
-    let start_val = textget(vm, tree.nodes[loc.node.to_u64()].props, prop)
+    let ctx = build_textget_ctx(vm, prop)
+    let start_props = tree.nodes[loc.node.to_u64()].props
+    let start_val = textget_with_ctx(vm, start_props, ctx)
     let cur = loc.node
     let cur_start = loc.start
+    let last_props = start_props
 
     while true {
         if cur_start <= eff_limit {
@@ -1231,9 +1427,13 @@ pub fn previous_single_property_change(vm: runtime.gc.Vm, tree: IntervalTree, po
         if prv == NONE {
             return if has_limit { .Some(limit) } else { .None }
         }
-        let prv_val = textget(vm, tree.nodes[prv.to_u64()].props, prop)
-        if prv_val != start_val {
-            return .Some(cur_start)
+        let prv_props = tree.nodes[prv.to_u64()].props
+        if prv_props != last_props {
+            let prv_val = textget_with_ctx(vm, prv_props, ctx)
+            if prv_val != start_val {
+                return .Some(cur_start)
+            }
+            last_props = prv_props
         }
         cur = prv
         cur_start -= tree.nodes[prv.to_u64()].len
@@ -2021,8 +2221,9 @@ pub fn add_face_text_property(
     .Ok(changed)
 }
 
-/// Removes all properties listed in `props_list` from `[start, end)`, returning `true` iff any
-/// property was actually present and removed (1:1 `textprop.c:Fremove_list_of_text_properties`).
+/// Removes all properties listed in `props_list` from `[start, end)` in a single pass
+/// (with batched `pending_len` coalescing), returning `true` iff any property was actually
+/// present and removed (1:1 `textprop.c:Fremove_list_of_text_properties`).
 pub fn remove_list_of_text_properties(
     mut vm: runtime.gc.Vm,
     mut tree: IntervalTree,
@@ -2031,6 +2232,32 @@ pub fn remove_list_of_text_properties(
     props_list: [u64],
 ) -> Result<bool, runtime.pool.HeapError> {
     if tree.root == NONE || props_list.is_empty() { return .Ok(false) }
+    if props_list.len() == 1 {
+        let tot1 = tree.total_len()
+        let lo1 = if start <= end { start } else { end }
+        let hi1 = if start <= end { end } else { start }
+        let s1 = if lo1 < 1 { 1 } else { lo1 }
+        let e1 = if hi1 > tot1 + 1 { tot1 + 1 } else { hi1 }
+        if s1 >= e1 { return .Ok(false) }
+        let loc1 = find_pos(tree, s1)
+        if loc1.node == NONE { return .Ok(false) }
+        let scan1 = loc1.node
+        let sp1 = loc1.start
+        let hit1 = false
+        let key0 = props_list[0]
+        while scan1 != NONE && sp1 < e1 {
+            let p1 = tree.nodes[scan1.to_u64()].props
+            if p1 != runtime.value.V_NIL && plist_lookup(vm, p1, key0) is .Some(_) {
+                hit1 = true
+                break
+            }
+            sp1 += tree.nodes[scan1.to_u64()].len
+            scan1 = next_node(tree, scan1)
+        }
+        if !hit1 { return .Ok(false) }
+        remove_text_property(mut vm, mut tree, s1, e1, key0)?
+        return .Ok(true)
+    }
     let tot = tree.total_len()
     let lo = if start <= end { start } else { end }
     let hi = if start <= end { end } else { start }
@@ -2060,9 +2287,107 @@ pub fn remove_list_of_text_properties(
     }
     if !any_found { return .Ok(false) }
 
-    for k in 0..props_list.len() {
-        remove_text_property(mut vm, mut tree, s, e, props_list[k])?
+    // Single-interval fast path: 0 extra `find_pos`, 1 split pair at most.
+    if e <= loc.end {
+        let ui = loc.node.to_u64()
+        let old_p = tree.nodes[ui].props
+        let new_p = plist_remove_many_cow(mut vm, old_p, props_list)?
+        if new_p == old_p { return .Ok(false) }
+        let first = if s == loc.start {
+            loc.node
+        } else {
+            let left_len = s - loc.start
+            let right_len = tree.nodes[ui].len - left_len
+            tree.nodes[ui].len = left_len
+            update_ancestors_len(mut tree, loc.node)
+            insert_after(mut tree, loc.node, right_len, old_p)
+        }
+        let fi = first.to_u64()
+        let span = e - s
+        let split_right = tree.nodes[fi].len > span
+        let after = if split_right {
+            let tail_len = tree.nodes[fi].len - span
+            tree.nodes[fi].len = span
+            update_ancestors_len(mut tree, first)
+            insert_after(mut tree, first, tail_len, old_p)
+        } else {
+            next_node(tree, first)
+        }
+        tree.nodes[first.to_u64()].props = new_p
+        if s == loc.start || !split_right {
+            coalesce_boundaries(vm, mut tree, first, first, after)
+        } else {
+            tree.last_node = first
+            tree.last_start = s
+            tree.last_end = e
+        }
+        return .Ok(true)
     }
+
+    let first = if s == loc.start {
+        loc.node
+    } else {
+        let ui = loc.node.to_u64()
+        let left_len = s - loc.start
+        let right_len = tree.nodes[ui].len - left_len
+        let props = tree.nodes[ui].props
+        tree.nodes[ui].len = left_len
+        update_ancestors_len(mut tree, loc.node)
+        insert_after(mut tree, loc.node, right_len, props)
+    }
+    let after = split_at(mut tree, e)
+
+    let prev: u32 = NONE
+    let prev_props: u64 = runtime.value.V_UNBOUND
+    let cur: u32 = first
+    let last_in: u64 = runtime.value.V_UNBOUND
+    let last_out: u64 = runtime.value.V_NIL
+    let pending_len: u64 = 0
+
+    while cur != after && cur != NONE {
+        let old_p = tree.nodes[cur.to_u64()].props
+        let new_p = if old_p == last_in {
+            last_out
+        } else {
+            match plist_remove_many_cow(mut vm, old_p, props_list) {
+                .Ok(np) => {
+                    last_in = old_p
+                    last_out = np
+                    np
+                },
+                .Err(err) => {
+                    if prev != NONE && pending_len > 0 {
+                        tree.nodes[prev.to_u64()].len += pending_len
+                        update_ancestors_len(mut tree, prev)
+                    }
+                    coalesce_boundaries(vm, mut tree, first, prev, after)
+                    return .Err(err)
+                },
+            }
+        }
+        tree.nodes[cur.to_u64()].props = new_p
+        if prev != NONE && (prev_props == new_p || plists_eq(vm, prev_props, new_p)) {
+            let nxt = next_node(tree, cur)
+            pending_len += tree.nodes[cur.to_u64()].len
+            delete_node(mut tree, cur)
+            cur = nxt
+        } else {
+            if prev != NONE && pending_len > 0 {
+                tree.nodes[prev.to_u64()].len += pending_len
+                update_ancestors_len(mut tree, prev)
+                pending_len = 0
+            }
+            prev = cur
+            prev_props = new_p
+            cur = next_node(tree, cur)
+        }
+    }
+    if prev != NONE && pending_len > 0 {
+        tree.nodes[prev.to_u64()].len += pending_len
+        update_ancestors_len(mut tree, prev)
+    }
+
+    coalesce_boundaries(vm, mut tree, first, prev, after)
     .Ok(true)
 }
 

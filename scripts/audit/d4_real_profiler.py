@@ -577,7 +577,7 @@ def run_ui_stalls(tmp_dir: pathlib.Path, fixtures: dict[str, pathlib.Path]) -> l
     # S2: Synchronous UI freeze duration during org-overview (z m) on 250k-line Org file in live -nw PTY
     marker_f = tmp_dir / "zm_stall.txt"
     ev_zm = (
-        f'(progn (require \'org) (find-file "{fixtures["org_250k"]}") (org-mode) (redisplay t) '
+        f'(progn (require \'org) (let ((large-file-warning-threshold nil)) (find-file "{fixtures["org_250k"]}")) (org-mode) (redisplay t) '
         f'(let ((t0 (float-time))) (org-overview) (redisplay t) '
         f'(let ((dt (* 1000.0 (- (float-time) t0)))) '
         f'(with-temp-file "{marker_f}" (insert (format "%.2f" dt))))) (kill-emacs 0))'

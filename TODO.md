@@ -90,11 +90,11 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Conduct explicit RETRO checking live bdoom -nw peak RAM and startup latency before proceeding to Wave D4.4. (`TZ.md` FR-01, FR-02, FR-03, FR-05, FR-09, FR-10, NFR-01, NFR-03, NFR-05, NFR-09, NFR-10).
 ## Stage D4-4
 
-- [ ] 36 D4.4: AVX-512 (u8x64) structural line/heading/UTF-8 index over 2-segment gap buffer with 8-core rebuild -- `tasks/36-d4-4-avx512-structural-buffer-line-heading-index.toml` -- G35 -> G36 -- inline fail_cases
+- [x] 36 D4.4: AVX-512 (u8x64) structural line/heading/UTF-8 index over 2-segment gap buffer with 8-core rebuild -- `tasks/36-d4-4-avx512-structural-buffer-line-heading-index.toml` -- G35 -> G36 -- inline fail_cases
   Bad paths: Buffer edit leaves stale line/heading index or moves the gap on scan (`TZ.md` FR-03, NFR-01, NFR-03, NFR-05).
-- [ ] 37 D4.4: AVX-512 search acceleration and O(N^2) overlay/interval elimination for instant 250k-line z m -- `tasks/37-d4-4-avx512-search-and-fast-overlay-interval-zm-folding.toml` -- G35 -> G37 -- inline fail_cases
+- [x] 37 D4.4: AVX-512 search acceleration and O(N^2) overlay/interval elimination for instant 250k-line z m -- `tasks/37-d4-4-avx512-search-and-fast-overlay-interval-zm-folding.toml` -- G35 -> G37 -- inline fail_cases
   Bad paths: 250k-line org-overview (z m) still exhibits O(N^2) multi-second freeze (`TZ.md` FR-03, FR-04, FR-06, NFR-01, NFR-03).
-- [ ] 38 WAVE-EXIT D4.4 + RETRO: Verify AVX-512 buffer engine, instant 250k-line z m, and zero regressions -- `tasks/38-wave-exit-d4-4-avx512-buffer-zm-gate.toml` -- G36, G37 -> G38 -- `scenarios/v4-d4-4-avx512-buffer-zm-gate.feature`
+- [x] 38 WAVE-EXIT D4.4 + RETRO: Verify AVX-512 buffer engine, instant 250k-line z m, and zero regressions -- `tasks/38-wave-exit-d4-4-avx512-buffer-zm-gate.toml` -- G36, G37 -> G38 -- `scenarios/v4-d4-4-avx512-buffer-zm-gate.feature`
   Bad paths: Verify zero regression on L3 500 KiB gap cliff and 28.75 MiB JSON viewport redisplay. (`TZ.md` FR-03, FR-04, FR-06, NFR-01, NFR-03, NFR-09, NFR-10).
 ## Stage D4-5
 
