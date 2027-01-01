@@ -80,13 +80,13 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Sequential release build ONLY (BLOOD_JOBS=4 BLOOD_THREADS=4 nice -n 19); verify hot loop overhead < 2% and live PTY C-g aborts in < 20 ms. (`TZ.md` FR-01, FR-02, FR-05, FR-06, FR-07, FR-12, NFR-01, NFR-03, NFR-05, NFR-09, NFR-10).
 ## Stage D4-3
 
-- [ ] 32 D4.3: Auto-GC in hot loops, Cons slab hysteresis fix, and zero-copy Unix LF file loading -- `tasks/32-d4-3-auto-gc-loop-hygiene-and-zero-copy-file-open.toml` -- G31 -> G32 -- inline fail_cases
+- [x] 32 D4.3: Auto-GC in hot loops, Cons slab hysteresis fix, and zero-copy Unix LF file loading -- `tasks/32-d4-3-auto-gc-loop-hygiene-and-zero-copy-file-open.toml` -- G31 -> G32 -- inline fail_cases
   Bad paths: Auto-GC fails to fire during tight allocating loops or 50 MiB Unix file open still copies buffer 5x (`TZ.md` FR-01, FR-03, FR-05, NFR-01, NFR-03, NFR-05).
-- [ ] 33 D4.3: Lazy AVX-512 (u8x64) structural tape + SoA JSON/LSP engine with transparent Elisp facade -- `tasks/33-d4-3-lazy-avx512-soa-json-lsp-engine.toml` -- G31 -> G33 -- inline fail_cases
+- [x] 33 D4.3: Lazy AVX-512 (u8x64) structural tape + SoA JSON/LSP engine with transparent Elisp facade -- `tasks/33-d4-3-lazy-avx512-soa-json-lsp-engine.toml` -- G31 -> G33 -- inline fail_cases
   Bad paths: Lazy JSON facade breaks puthash/maphash/equal semantics or still allocates > 65 MiB on 10 MiB LSP JSON (`TZ.md` FR-01, FR-09, FR-10, NFR-01, NFR-03, NFR-05).
-- [ ] 34 D4.3: Fast bignum arithmetic (pidigits), closures (map-closure), and records/structs (dhrystone, pack-unpack) -- `tasks/34-d4-3-bignum-closure-and-record-vm-hotspots.toml` -- G31 -> G34 -- inline fail_cases
+- [x] 34 D4.3: Fast bignum arithmetic (pidigits), closures (map-closure), and records/structs (dhrystone, pack-unpack) -- `tasks/34-d4-3-bignum-closure-and-record-vm-hotspots.toml` -- G31 -> G34 -- inline fail_cases
   Bad paths: pidigits still times out or dhrystone/map-closure/pack-unpack remain slower than Oracle Emacs 32 (`TZ.md` FR-01, FR-02, NFR-01, NFR-03).
-- [ ] 35 WAVE-EXIT D4.3 + RETRO: Verify Auto-GC RAM fix, lazy AVX-512 JSON/LSP, and 14/14 elisp-benchmarks < 1.0x -- `tasks/35-wave-exit-d4-3-memory-json-vm-gate.toml` -- G32, G33, G34 -> G35 -- `scenarios/v4-d4-3-memory-json-vm-gate.feature`
+- [x] 35 WAVE-EXIT D4.3 + RETRO: Verify Auto-GC RAM fix, lazy AVX-512 JSON/LSP, and 14/14 elisp-benchmarks < 1.0x -- `tasks/35-wave-exit-d4-3-memory-json-vm-gate.toml` -- G32, G33, G34 -> G35 -- `scenarios/v4-d4-3-memory-json-vm-gate.feature`
   Bad paths: Conduct explicit RETRO checking live bdoom -nw peak RAM and startup latency before proceeding to Wave D4.4. (`TZ.md` FR-01, FR-02, FR-03, FR-05, FR-09, FR-10, NFR-01, NFR-03, NFR-05, NFR-09, NFR-10).
 ## Stage D4-4
 

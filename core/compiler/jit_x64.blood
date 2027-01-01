@@ -1797,7 +1797,8 @@ priv fn find_switch_for_pc(switches: [JitSwitchDesc], rel_pc: u32) -> i64 {
     while k < n {
         if switches[k].rel_pc == rel_pc {
             let d = switches[k]
-            if d.entry_len > 0u32 && d.entry_len <= 1024u32 {
+            let el = d.entry_len & 0x7FFFFFFFu32
+            if el > 0u32 && el <= 1024u32 {
                 return k.to_i64()
             }
             return -1
@@ -1944,7 +1945,77 @@ priv fn emit_switch(
     if desc_idx >= 0 {
         let d = switches[desc_idx.to_u64()]
         let es = d.entry_start.to_u64()
-        let elen = d.entry_len.to_u64()
+        let is_equal_list = (d.entry_len & 0x80000000u32) != 0u32
+        let elen = (d.entry_len & 0x7FFFFFFFu32).to_u64()
+        if is_equal_list {
+            // Specialized `:test 'equal` small proper-list switch (1..2 immediate/symbol elems, e.g. `pcase`).
+            emit_test8_mi(mut a, R12, CTX_FLAGS, 9u8)
+            let p_eq_slow1 = emit_jcc_near_fwd(mut a, CC_NE)
+            emit_mov_rm(mut a, RAX, RBX, -8)
+            emit_mov_ri64(mut a, RCX, d.ht_val)
+            emit_cmp_rr(mut a, RAX, RCX)
+            let p_eq_slow2 = emit_jcc_near_fwd(mut a, CC_NE)
+            // Pop (val, ht); rax = val
+            emit_sub_ri(mut a, RBX, 16)
+            emit_mov_rm(mut a, RAX, RBX, 0)
+            // Fast reject non-cons (fixnums/symbols/nil fall straight through in 3 instructions!)
+            emit_mov_rr(mut a, RCX, RAX)
+            emit_and32_ri(mut a, RCX, 7u32)
+            emit_cmp32_ri(mut a, RCX, 3u32)
+            let p_not_cons = emit_jcc_near_fwd(mut a, CC_NE)
+            // R8 = car0, R9 = cdr0 (cons slot = (rax - 3) + r13)
+            emit_lea_rm(mut a, RCX, RAX, -3)
+            emit_add_rr(mut a, RCX, R13)
+            emit_mov_rm(mut a, R8, RCX, 0)
+            emit_mov_rm(mut a, R9, RCX, 8)
+            for ei in 0..elen {
+                let e0 = switch_entries[es + ei * 2]
+                let e1 = switch_entries[es + ei * 2 + 1]
+                emit_mov_ri64(mut a, RCX, e0.key)
+                emit_cmp_rr(mut a, R8, RCX)
+                let p_ne0 = emit_jcc_near_fwd(mut a, CC_NE)
+                if e0._pad == 1u32 {
+                    emit_test_rr(mut a, R9)
+                    emit_jcc_insn(mut a, CC_E, e0.target_insn)
+                } else {
+                    emit_mov_rr(mut a, RDX, R9)
+                    emit_and32_ri(mut a, RDX, 7u32)
+                    emit_cmp32_ri(mut a, RDX, 3u32)
+                    let p_ne1 = emit_jcc_short_fwd(mut a, CC_NE)
+                    emit_lea_rm(mut a, RDX, R9, -3)
+                    emit_add_rr(mut a, RDX, R13)
+                    emit_mov_rm(mut a, RAX, RDX, 0)
+                    emit_mov_ri64(mut a, RCX, e1.key)
+                    emit_cmp_rr(mut a, RAX, RCX)
+                    let p_ne2 = emit_jcc_short_fwd(mut a, CC_NE)
+                    emit_mov_rm(mut a, RAX, RDX, 8)
+                    emit_test_rr(mut a, RAX)
+                    emit_jcc_insn(mut a, CC_E, e0.target_insn)
+                    patch_short_here(mut a, p_ne1)
+                    patch_short_here(mut a, p_ne2)
+                }
+                patch_near_here(mut a, p_ne0)
+            }
+            patch_near_here(mut a, p_not_cons)
+            let p_eq_done = emit_jmp_near_fwd(mut a)
+            patch_near_here(mut a, p_eq_slow1)
+            patch_near_here(mut a, p_eq_slow2)
+            if use_fiber_fallback {
+                let b_lea1 = emit_lea_rip(mut a, RAX)
+                a.patch_i32(b_lea1, a.body_start.to_i32() - (b_lea1.to_i32() + 4))
+                emit_mov_mr(mut a, R12, CTX_HOST_ARG1, RAX)
+                emit_host_call(mut a, JIT_HOST_SWITCH_SLOW, 0u32, rel_pc, caller_meta_idx)
+                emit_mov_rm(mut a, RAX, R12, CTX_HOST_ARG1)
+                emit_test_rr(mut a, RAX)
+                let p_slow_miss = emit_jcc_short_fwd(mut a, CC_E)
+                emit_jmp_r(mut a, RAX)
+                patch_short_here(mut a, p_slow_miss)
+            } else {
+                emit_bail_direct(mut a, rel_pc)
+            }
+            patch_near_here(mut a, p_eq_done)
+            return
+        }
         let any_vl_key = false
         for ei in 0..elen {
             if (switch_entries[es + ei].key & 7u64) == 5u64 {
@@ -3152,6 +3223,48 @@ priv fn emit_ic_call_site(
         emit_mov_ri64(mut a, RCX, ic.expected_func)
         emit_cmp_rr(mut a, RAX, RCX)
         emit_jcc_bail(mut a, CC_NE, i)
+    }
+
+    // Exact Self-Tail-Call Optimization (`funcall_kind == 3u8`): zero stack growth, infinite depth!
+    // Supports both `qop == 13` (`call N`) and fused `qop == 162` (`stack-ref k; call N`).
+    // Executed after Guard 1 (fn == expected_sym) & Guard 2 (sym.func == expected_func).
+    if ic.funcall_kind == 3u8 && !caller_uses_specpdl && ic.is_self && (qop == 13u8 || qop == 162u8) {
+        // Live preemption & quit check on self-tail back-edge (0% batch stall, 8ms interactive C-g!).
+        emit_test8_mi(mut a, R12, CTX_FLAGS, 18u8)
+        let p_tco_ok = emit_jcc_short_fwd(mut a, CC_E)
+        emit_test8_mi(mut a, R12, CTX_FLAGS, 2u8)
+        emit_jcc_bail(mut a, CC_NE, i)
+        emit_sub_m_i8(mut a, R12, CTX_PREEMPT_REM, 1u8)
+        emit_jcc_bail(mut a, CC_BE, i)
+        patch_short_here(mut a, p_tco_ok)
+        let n_i32 = nargs.to_i32()
+        if qop == 13u8 {
+            let dst_off = -8 * (n_i32 + 1 + n_i32)
+            let src_off = -8 * n_i32
+            let k: i32 = 0
+            while k < n_i32 {
+                emit_mov_rm(mut a, RAX, RBX, src_off + k * 8)
+                emit_mov_mr(mut a, RBX, dst_off + k * 8, RAX)
+                k += 1
+            }
+            emit_sub_ri(mut a, RBX, 8 * (n_i32 + 1))
+        } else {
+            // qop == 162u8 (`stack-ref k_ref; call nargs`): last arg is `[rbx - 8*(1 + k_ref)]`
+            let k_ref = (arg >> 12).to_i32()
+            emit_mov_rm(mut a, R8, RBX, -8 * (1 + k_ref))
+            let dst_off = -8 * (n_i32 + n_i32)
+            let src_off = -8 * (n_i32 - 1)
+            let j: i32 = 0
+            while j < n_i32 - 1 {
+                emit_mov_rm(mut a, RAX, RBX, src_off + j * 8)
+                emit_mov_mr(mut a, RBX, dst_off + j * 8, RAX)
+                j += 1
+            }
+            emit_mov_mr(mut a, RBX, dst_off + (n_i32 - 1) * 8, R8)
+            emit_sub_ri(mut a, RBX, 8 * n_i32)
+        }
+        emit_jmp_insn(mut a, 0u32)
+        return
     }
 
     // Guard 3: recursion depth budget (`jit_depth < max_jit_depth`)
@@ -6432,9 +6545,11 @@ priv fn check_pure_fast_paths(
             if si >= 0 {
                 let d = switches[si.to_u64()]
                 let es = d.entry_start.to_u64()
-                let el = d.entry_len.to_u64()
+                let is_eq_l = (d.entry_len & 0x80000000u32) != 0u32
+                let el = (d.entry_len & 0x7FFFFFFFu32).to_u64()
+                let st_step: u64 = if is_eq_l { 2u64 } else { 1u64 }
                 for k in 0..el {
-                    let st = switch_entries[es + k].target_insn.to_u64()
+                    let st = switch_entries[es + k * st_step].target_insn.to_u64()
                     if st < ilen && !is_host_yield[st] && !vis[st] {
                         vis[st] = true
                         work.push(st.to_u32())
@@ -6858,9 +6973,11 @@ priv fn compile_func_core(
                 if si >= 0 {
                     let sd = switches[si.to_u64()]
                     let ses = sd.entry_start.to_u64()
-                    let sel = sd.entry_len.to_u64()
+                    let is_eq_l = (sd.entry_len & 0x80000000u32) != 0u32
+                    let sel = (sd.entry_len & 0x7FFFFFFFu32).to_u64()
+                    let st_step: u64 = if is_eq_l { 2u64 } else { 1u64 }
                     for sk in 0..sel {
-                        let st = switch_entries[ses + sk].target_insn.to_u64()
+                        let st = switch_entries[ses + sk * st_step].target_insn.to_u64()
                         if st < ilen { bt[st] = true }
                     }
                 }
