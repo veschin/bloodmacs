@@ -1,14 +1,14 @@
-Feature: V5 Wave W2 Core Bottleneck Module Bake-Offs Gate (Document, Memory, VFS/Git)
+Feature: V5 Wave W2 Strict 8-Stage Per-Module Blood 0.0.22 Code Bake-Offs Gate
 
   @bad @P0 @W2
-  Scenario: Reject candidates overfitting open fixtures or regressing on holdout E2E traces
-    Given competing Blood 0.0.22 PoCs for Document/Syntax/Search, Memory/Values/Strings, and VFS/Loader/Git are built atop the winning W1 glue skeleton
-    When any candidate diverges from GNU Emacs 32.0.50 contract on open or hidden holdout fixtures, or suffers catastrophic regression on stress fixtures (3 MiB single-line JSON, 4000 overlays, raw bytes, 305-pkg lookup)
-    Then scripts/bakeoff/judge.py disqualifies the failing candidate and records exact failure diagnostics
-    And invariant: Wave W3 remains blocked until all three bottleneck winners are empirically locked
+  Scenario: Reject module candidates skipping research critique, overfitting open fixtures, or regressing on holdout traces
+    Given Wave W2 iteratively slices 8-stage bake-offs for EVERY module discovered in docs/arch/isotope/module_ownership_map.yaml atop W1's locked glue skeleton
+    When any module skips adversarial research critique or any candidate diverges from GNU Emacs 32.0.50 contract on open or hidden holdout fixtures or fails stress/negative checks
+    Then scripts/bakeoff/judge.py disqualifies the failing candidate and blocks Wave W3
+    And invariant: every discovered module must have an empirically won Blood 0.0.22 PoC (zero fantasy points)
 
   @happy @P0 @W2
-  Scenario: Lock empirically measured winners for Document, Memory, and VFS/Git modules
-    Given all 9 competing Blood 0.0.22 PoCs across Document (3), Memory (3), and VFS/Git (3) are sequentially compiled and judged on open + holdout real E2E fixtures
-    When W2_doc_verdict.yaml, W2_mem_verdict.yaml, and W2_vfs_verdict.yaml are verified at RETRO-2
-    Then all three winners pass 100% open+holdout parity with measured speed/RAM/syscall wins over GNU Emacs 32.0.50 and unlock Wave W3
+  Scenario: Lock empirically measured Blood 0.0.22 winners for all W0-discovered modules
+    Given all competing Blood 0.0.22 PoCs across all W0-discovered modules compile and run sequentially on open + disjoint hidden holdout E2E fixtures
+    When every per-module verdict passes Stage 7 adversarial review and blocking RETRO gates every 2-3 battles
+    Then all module winners achieve 100% open+holdout parity with measured speed/RAM/syscall wins over GNU Emacs 32.0.50 and unlock Wave W3

@@ -1,8 +1,8 @@
-Feature: V5 Wave W4 Integrated Vertical Slice Prototype and Final Architecture Sign-Off Gate
+Feature: V5 Wave W3-W4 Integrated Vertical Slice Prototype & Final Evidence-Only Architecture Sign-Off Gate
 
   @bad @P0 @W4
-  Scenario: Reject final Isotope architecture sign-off if vertical slice fails E2E parity or uses unmeasured claims
-    Given all winning branches from W1..W3 are assembled into rnd/isotope_bakeoff/integrated_slice/
+  Scenario: Reject final Isotope architecture sign-off if vertical slice fails E2E parity or cites unmeasured claims
+    Given all empirically won branches from W1..W2 are assembled into rnd/isotope_bakeoff/integrated_slice/ via the 8-stage lifecycle
     When the integrated prototype fails any E2E parity check against GNU Emacs 32.0.50, or FINAL_ARCHITECTURE.md cites unmeasured fantasy scores instead of observed PoC tables, or production code was modified
     Then EPIC-EXIT V5 FINAL fails and blocks sign-off
     And invariant: core/, cli/, bootstrap/, compiler/, vm/, emacs/, artifacts/oracle/ remain unmodified

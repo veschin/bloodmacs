@@ -1,33 +1,32 @@
-# Isotope — V5 Closed-Loop Iterative Architecture & Code Bake-Offs Index
+# Isotope — V5 Strict 8-Stage Lifecycle & Code Bake-Offs Index
 
 1. **Read first (empty-session entrypoint — zero prior chat history required):**
-   - [AGENTS.md](AGENTS.md) (Zero-Trust contract, **§0.2 Living Postmortem & Recurring Failure Modes**, Mandatory 3-Pass Design Loop, Blood 0.0.22 taboos, Owner communication rules).
+   - [AGENTS.md](AGENTS.md) (Zero-Trust contract, **§0.0 Mandatory 8-Stage Engineering Lifecycle** including Adversarial Research Critique, **§0.2 Living Postmortem**, Blood 0.0.22 taboos, Owner communication rules).
    - [docs/arch/isotope/W0_AGENT_CONTEXT.md](docs/arch/isotope/W0_AGENT_CONTEXT.md) (Complete Fresh-Agent Onboarding Dossier: product mission, exact Oracle binary build flags, all existing scripts & measured baseline artifacts).
-   - [docs/contracts/isotope-bakeoff.md](docs/contracts/isotope-bakeoff.md) (Zero Fantasy-Points law, Open+Holdout fixture split, hard drop-in disqualification, closed-loop denominators).
-   - [TZ.md](TZ.md) (`FR-01..15`, `NFR-01..12`), [TODO.md](TODO.md) (generated from atomic `tasks/01..16-*.toml`), [card.json](card.json).
+   - [docs/contracts/isotope-bakeoff.md](docs/contracts/isotope-bakeoff.md) (8-Stage law, Adversarial Research Critique law, Zero Fantasy-Points law, Open+Holdout fixture split, hard drop-in disqualification).
+   - [TZ.md](TZ.md) (`FR-01..15`, `NFR-01..12`), [TODO.md](TODO.md) (generated from atomic `tasks/01..12-*.toml`), [card.json](card.json).
 
-2. **Active Wave `W0` (`01..12`) — Concrete Hyper-Atomic Discovery, Coverage Closure & Bake-Off Harness:**
-   - **Batch `W0-B1` (Parallel Discovery):**
-     - `01` (`probe`, `architect-neon`): Bottom-up 100% ownership audit of all `1,516` GNU Emacs 32 C-primitives + `73` active C-files + live coupling graph (3-pass refined, `0` orphans) -> `docs/arch/isotope/module_ownership_map.yaml`.
-     - `02` (`probe`, `architect-neon`): Real coverage denominator & blind-spot gap analyzer (`X/1,516` C-primitives dynamically hit, `155/305` Doom packages, missing non-batch contours, per-module fixture counts) -> `e2e_xray_out/coverage_gaps.yaml`.
-   - **Mid-Wave Gate `03` (`RETRO-W0A`):** 3-pass audit of module map (`0` orphans) and coverage gaps BEFORE launching parallel E2E expansion.
-   - **Batch `W0-B2` (5 Parallel Atomic E2E Expansion Tasks, 100% Disjoint Files):**
-     - `04` (`impl`, `worker`): Fix `w4_03` + expand uncovered GNU Emacs 32 core C-primitive families (threads, timers, coding/Mule, kbd-macros, network/TLS/zlib, `treesit`).
-     - `05` (`impl`, `worker`): Expand uncovered Doom package clusters via upstream test/command mining to `>= 85%` of `305` working Doom packages.
-     - `06` (`impl`, `worker`): Interactive `80x24` PTY E2E suite (`evil`, `vertico`/`isearch`, interactive `magit`, multi-window split/scroll, `C-g`) reusing `MiniVT100`.
-     - `07` (`impl`, `worker`): Live `--daemon` + `emacsclient` & real compiled `emacs-module.h` v32 `.so` C-ABI E2E suite.
-     - `08` (`impl`, `worker`): Negative, durability & adversarial failure-path E2E suite (read-only FS, raw/corrupt encoding, killed subprocess, stack overflow, invalid `.elc`, mid-loop `C-g`).
-   - **Mid-Wave Gate `09` (`RETRO-W0B`):** Re-aggregate `GLOBAL_ARCHITECTURE_ATLAS` + verify all denominator thresholds met (`>=85%` Doom, core primitives closed, all 4 non-batch contours 3x deterministic PASS) BEFORE freezing fixtures.
-   - **Batch `W0-B3` (2 Parallel Atomic Harness Tasks):**
-     - `10` (`impl`, `worker`): Extract SHA-256 pinned disjoint **Open** (`>=3/module`) + **Hidden Holdout** (`>=2/module`) real E2E fixtures for EVERY discovered module + GNU Emacs 32 & Bloodmacs v1 baselines.
-     - `11` (`impl`, `architect-neon`): Build `--planted-bad` calibrated sequential Blood 0.0.22 Bake-Off Judge (`scripts/bakeoff/judge.py`) + shared harness (`rnd/isotope_bakeoff/common/`).
-   - **Wave Exit Gate `12` (`WAVE-EXIT W0`):** Final 3-pass audit of all W0 deliverables + owner acceptance before slicing Wave W1.
+2. **Active Wave `W0` (`01..08`) — Strictly Follows All 8 Engineering Stages (Zero Pre-Baked Guesses):**
+   - **Stage 1 — Analytics (`W0-S1`):**
+     - `01` (`probe`, `architect-neon`): Problem discovery, baseline denominator audit (`33` traces, `155/305` Doom pkgs, `1,516` C-primitives, missing contours), known vs unknown blind-spot taxonomy & research agenda -> `docs/arch/isotope/w0_stage1_analytics.{yaml,md}`.
+   - **Stage 2 — Research + Mandatory Adversarial Research Critique (`W0-S2` -> `04`):**
+     - `02` (`probe`, `worker`): Research Track A — Systematic methods for discovering blind spots in GNU Emacs 32 & user packages (C-level coverage/instrumentation, Elisp dynamic/static tracing, upstream test/manual mining, differential/fault-injection matrices) -> `docs/arch/isotope/research/w0_blindspot_discovery_research.md`.
+     - `03` (`probe`, `worker`): Research Track B — Bottom-up 100% decomposition & cross-cutting layer detection methods for all `1,516` active Linux C-primitives & `73` active C-files -> `docs/arch/isotope/research/w0_module_decomposition_research.md`.
+     - `04` (`gate`/`retro`, `architect-neon`): **Adversarial Research Critique & Breakdown (`RETRO`)** — 5-point stress test of EVERY researched method (false negatives, false positives/theater, verified host feasibility, side-effect/contamination risk, meta-blind-spot check) with explicit Kill / Keep / Combine verdicts -> `docs/arch/isotope/verdicts/W0_stage2_research_critique.{yaml,md}`.
+   - **Stage 3 — Solution Design (`W0-S3`):**
+     - `05` (`probe`, `architect-neon`): Mandatory >=3-pass architectural design of the W0 discovery, decomposition, fixture & judge system + concrete specs of 2–3 genuinely distinct competing discovery/decomposition pipelines + planted blind-spot calibration benchmark -> `docs/arch/isotope/w0_stage3_solution_design.md`.
+   - **Stage 4 — Prototyping & Empirical Approach Selection (`W0-S4`):**
+     - `06` (`impl`, `architect-neon`): Build & benchmark 2–3 competing discovery/decomposition PoCs sequentially (`nice -n 19`) against real pinned GNU Emacs 32.0.50 + existing `33` traces + planted ground-truth blind spots (`rnd/isotope_bakeoff/w0_discovery_pocs/`) -> select empirical winner (`docs/arch/isotope/verdicts/W0_stage4_poc_selection.yaml`).
+   - **Stage 5 — Analytics: Atomic Task Decomposition (`07`, Iterative Slicing Gate for W0 Stages 6–7):**
+     - `07` (`gate`/`retro`, `architect-neon`): Driven strictly by Stage 4's empirical winner (`W0_stage4_poc_selection.yaml`), execute a 3-pass decomposition slicing W0 **Stage 6 (Implementation)** & **Stage 7 (Adversarial Review)** into concrete hyper-atomic tasks (winning discovery pipeline, 100% bottom-up module map, exact gap-driven E2E expansion waves derived from discovered blind spots, Open+Holdout fixtures, calibrated Blood 0.0.22 Judge, 2-pass review) and re-link `08` (`WAVE-EXIT W0`) to depend on them.
+   - **Stage 8 — Acceptance & Live Integration (`08`, `WAVE-EXIT W0`):**
+     - `08` (`gate`/`wave_exit`, `architect-neon`): Final acceptance & live integration of W0 into the running project contour (`0` orphan C-primitives, empirically discovered blind spots closed, disjoint Open+Holdout fixtures, calibrated Judge passing `--planted-bad`, Stage 7 review clean, merged `--no-ff`).
 
-3. **Iterative Downstream Wave-Slicing Gates (`13..16`, Zero Pre-Baked Assumptions):**
-   - `13` (`W1-SLICE`, waits on `G12`): Iteratively slice & execute Wave W1 (System Integration Glue, Built-In Observability & `(N+1)` Extensibility Blood 0.0.22 PoC Bake-Off) using W0's measured module map & traces.
-   - `14` (`W2-SLICE`, waits on `G13`): Iteratively slice & execute Wave W2 (Per-Module Blood 0.0.22 Code Bake-Offs + `RETRO` every 2–3 battles) using W1's locked glue skeleton & W0's discovered module map.
-   - `15` (`W3-SLICE`, waits on `G14`): Iteratively slice & execute Wave W3 (Integrated Vertical Slice Prototype with all empirically won branches & live tracer against GNU Emacs 32 E2E oracle).
-   - `16` (`EPIC-EXIT V5 FINAL`, waits on `G15`): Publish final evidence-only Isotope Architecture, audited C4/D2 diagrams, and ADRs citing exclusively measured PoC tables.
+3. **Iterative Downstream Wave-Slicing Gates (`09..12` — Each Enforces All 8 Stages):**
+   - `09` (`W1-SLICE`, waits on `G08`): Full 8-Stage Lifecycle for Wave W1 (System Glue, Built-In Observability & `(N+1)` Extension Blood 0.0.22 PoC Bake-Off).
+   - `10` (`W2-SLICE`, waits on `G09`): Full 8-Stage Lifecycle for Wave W2 (Per-Module Blood 0.0.22 Code Bake-Offs across all W0-discovered modules).
+   - `11` (`W3-SLICE`, waits on `G10`): Full 8-Stage Lifecycle for Wave W3 (Integrated Vertical Slice Prototype with all empirically won branches & live tracer).
+   - `12` (`EPIC-EXIT V5 FINAL`, waits on `G11`): Final evidence-only Isotope Architecture, audited C4/D2 diagrams, and ADRs wired into the live project contour.
 
 4. **Immutable Archives & Read-Only Inputs:**
    - Archives: `archive/v1-pre-redesign`, `archive/v2-w0-w3`, `archive/v3-d1-d4`, `archive/v4-as-is-e2e-xray`, `artifacts/audit/v3_passports.tar.gz`.
