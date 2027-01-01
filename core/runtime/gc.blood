@@ -182,6 +182,13 @@ pub struct Vm {
     pub bt_frames: Vec<BtFrame>
     pub bt_args: Vec<u64>
 
+    // Single-entry string char<->byte index cache (mirrors GNU Emacs character.c:string_char_to_byte)
+    pub str_idx_id: u64
+    pub str_idx_gc_epoch: u64
+    pub str_idx_clen: u64
+    pub str_idx_cpos: u64
+    pub str_idx_bpos: u64
+
     // Unified Emacs host state (buffers, overlays, windows, frames, timers, file handlers) — len 0 until first host subr
     pub host: Vec<core.host.HostState>
 }
@@ -303,6 +310,11 @@ pub fn Vm.new(capacity: u64) -> Vm {
         aot_elc_vi_ends: Vec.new(),
         bt_frames: Vec.new(),
         bt_args: Vec.new(),
+        str_idx_id: std.u64.MAX,
+        str_idx_gc_epoch: 0,
+        str_idx_clen: std.u64.MAX,
+        str_idx_cpos: 0,
+        str_idx_bpos: 0,
         host: Vec.new(),
     }
     runtime.obarray.init_core_symbols(mut vm)
@@ -523,6 +535,261 @@ pub fn Vm.str_byte_at(vm: Vm, si: u64, pos: u64) -> u8 {
         return vm.dump_str_arena[off.to_u64() + pos]
     }
     vm.strings[si].bytes[pos]
+}
+
+@inline(always)
+priv fn step_back_emacs_char(bs: [u8], pos: u64) -> u64 {
+    if pos == 0 { return 0 }
+    if bs[pos - 1] < 128u8 { return pos - 1 }
+    let cand = pos - 1
+    let back: u64 = 0
+    while cand > 0 && back < 4 && (bs[cand] & 192u8) == 128u8 {
+        cand -= 1
+        back += 1
+    }
+    let step = text.unicode_props.decode_emacs_char(bs, cand).1
+    if step == pos - cand { cand } else { pos - 1 }
+}
+
+priv fn mb_advance_chars_from(bs: [u8], start_b: u64, count: u64) -> Option<u64> {
+    if count == 0 { return .Some(start_b) }
+    let n = bs.len()
+    if count > n - start_b { return .None }
+    let end = start_b + count
+    let acc: u8 = 0
+    for i in start_b..end {
+        acc = acc | bs[i]
+    }
+    if acc < 128u8 { return .Some(end) }
+    let pos = start_b
+    let rem = count
+    while rem > 0 {
+        if pos >= n { return .None }
+        if bs[pos] < 128u8 {
+            pos += 1
+        } else {
+            let step = text.unicode_props.decode_emacs_char(bs, pos).1
+            pos += if step > 0 { step } else { 1 }
+        }
+        rem -= 1
+    }
+    .Some(pos)
+}
+
+priv fn mb_retreat_chars_from(bs: [u8], start_b: u64, count: u64) -> u64 {
+    if count == 0 || start_b == 0 { return start_b }
+    if start_b >= count {
+        let lo = start_b - count
+        let acc: u8 = 0
+        for i in lo..start_b {
+            acc = acc | bs[i]
+        }
+        if acc < 128u8 { return lo }
+    }
+    let pos = start_b
+    let rem = count
+    while rem > 0 && pos > 0 {
+        pos = step_back_emacs_char(bs, pos)
+        rem -= 1
+    }
+    pos
+}
+
+priv fn mb_count_chars_range(bs: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    if lo >= hi { return (0, lo) }
+    let acc: u8 = 0
+    for i in lo..hi {
+        acc = acc | bs[i]
+    }
+    if acc < 128u8 { return (hi - lo, hi) }
+    let pos = lo
+    let cnt: u64 = 0
+    while pos < hi {
+        if bs[pos] < 128u8 {
+            pos += 1
+            cnt += 1
+        } else {
+            let d = text.unicode_props.decode_emacs_char(bs, pos).1
+            let step = if d > 0 { d } else { 1 }
+            if pos + step > hi { break }
+            pos += step
+            cnt += 1
+        }
+    }
+    (cnt, pos)
+}
+
+/// Amortized O(1) cached character length for string `si` (mirrors GNU Emacs `SCHARS`).
+pub fn Vm.str_char_len_cached(mut vm: Vm, si: u64) -> u64 {
+    let blen = vm.str_byte_len(si)
+    if !vm.strings[si].multibyte || blen == 0 { return blen }
+    let hit = vm.str_idx_id == si && vm.str_idx_gc_epoch == vm.gc_epoch
+    if hit && vm.str_idx_clen != std.u64.MAX {
+        return vm.str_idx_clen
+    }
+    let base_c: u64 = if hit && vm.str_idx_bpos <= blen { vm.str_idx_cpos } else { 0 }
+    let base_b: u64 = if hit && vm.str_idx_bpos <= blen { vm.str_idx_bpos } else { 0 }
+    let tail = {
+        let bs = vm.str_bytes_view(si)
+        mb_count_chars_range(bs, base_b, blen).0
+    }
+    let clen = base_c + tail
+    vm.str_idx_id = si
+    vm.str_idx_gc_epoch = vm.gc_epoch
+    vm.str_idx_clen = clen
+    if !hit {
+        vm.str_idx_cpos = 0
+        vm.str_idx_bpos = 0
+    }
+    clen
+}
+
+/// Amortized O(1) cached char-index -> byte-index conversion for string `si`
+/// (mirrors GNU Emacs `character.c:string_char_to_byte`, eliminating O(N^2) multibyte scans).
+pub fn Vm.str_char_to_byte_cached(mut vm: Vm, si: u64, target_c: u64) -> Option<u64> {
+    let blen = vm.str_byte_len(si)
+    if !vm.strings[si].multibyte {
+        return if target_c <= blen { .Some(target_c) } else { .None }
+    }
+    if target_c == 0 { return .Some(0) }
+    if target_c > blen { return .None }
+    let hit = vm.str_idx_id == si && vm.str_idx_gc_epoch == vm.gc_epoch
+    if hit {
+        if vm.str_idx_clen == blen {
+            return .Some(target_c)
+        }
+        if vm.str_idx_clen != std.u64.MAX {
+            if target_c > vm.str_idx_clen { return .None }
+            if target_c == vm.str_idx_clen { return .Some(blen) }
+        }
+        if target_c == vm.str_idx_cpos {
+            return .Some(vm.str_idx_bpos)
+        }
+    }
+    // Choose closest anchor: 0, cached cursor, or cached end (clen, blen).
+    let anchor_c: u64 = 0
+    let anchor_b: u64 = 0
+    let best_dist = target_c
+    if hit {
+        let cur_c = vm.str_idx_cpos
+        let cur_b = vm.str_idx_bpos
+        let d_cur = if target_c >= cur_c { target_c - cur_c } else { cur_c - target_c }
+        if d_cur < best_dist {
+            best_dist = d_cur
+            anchor_c = cur_c
+            anchor_b = cur_b
+        }
+        if vm.str_idx_clen != std.u64.MAX {
+            let d_end = vm.str_idx_clen - target_c
+            if d_end < best_dist {
+                best_dist = d_end
+                anchor_c = vm.str_idx_clen
+                anchor_b = blen
+            }
+        }
+    }
+    let res_opt: Option<u64> = {
+        let bs = vm.str_bytes_view(si)
+        if target_c >= anchor_c {
+            mb_advance_chars_from(bs, anchor_b, target_c - anchor_c)
+        } else {
+            .Some(mb_retreat_chars_from(bs, anchor_b, anchor_c - target_c))
+        }
+    }
+    match res_opt {
+        .Some(res_b) => {
+            if !hit {
+                vm.str_idx_id = si
+                vm.str_idx_gc_epoch = vm.gc_epoch
+                vm.str_idx_clen = std.u64.MAX
+            }
+            vm.str_idx_cpos = target_c
+            vm.str_idx_bpos = res_b
+            if res_b == blen {
+                vm.str_idx_clen = target_c
+            }
+            .Some(res_b)
+        },
+        .None => .None,
+    }
+}
+
+/// Amortized O(1) cached byte-index -> char-index conversion for string `si`
+/// (mirrors GNU Emacs `character.c:string_byte_to_char`).
+pub fn Vm.str_byte_to_char_cached(mut vm: Vm, si: u64, target_b_in: u64) -> u64 {
+    let blen = vm.str_byte_len(si)
+    let target_b = if target_b_in > blen { blen } else { target_b_in }
+    if !vm.strings[si].multibyte || target_b == 0 { return target_b }
+    let hit = vm.str_idx_id == si && vm.str_idx_gc_epoch == vm.gc_epoch
+    if hit {
+        if vm.str_idx_clen == blen {
+            return target_b
+        }
+        if target_b == vm.str_idx_bpos {
+            return vm.str_idx_cpos
+        }
+        if target_b == blen && vm.str_idx_clen != std.u64.MAX {
+            return vm.str_idx_clen
+        }
+    }
+    let anchor_c: u64 = 0
+    let anchor_b: u64 = 0
+    let best_dist = target_b
+    if hit {
+        let cur_b = vm.str_idx_bpos
+        let cur_c = vm.str_idx_cpos
+        let d_cur = if target_b >= cur_b { target_b - cur_b } else { cur_b - target_b }
+        if d_cur < best_dist {
+            best_dist = d_cur
+            anchor_c = cur_c
+            anchor_b = cur_b
+        }
+        if vm.str_idx_clen != std.u64.MAX {
+            let d_end = blen - target_b
+            if d_end < best_dist {
+                best_dist = d_end
+                anchor_c = vm.str_idx_clen
+                anchor_b = blen
+            }
+        }
+    }
+    let out: (u64, u64) = {
+        let bs = vm.str_bytes_view(si)
+        if target_b >= anchor_b {
+            let r = mb_count_chars_range(bs, anchor_b, target_b)
+            (anchor_c + r.0, r.1)
+        } else {
+            // Walk backward from anchor_b to target_b
+            let acc: u8 = 0
+            for i in target_b..anchor_b {
+                acc = acc | bs[i]
+            }
+            if acc < 128u8 {
+                (anchor_c - (anchor_b - target_b), target_b)
+            } else {
+                let p = anchor_b
+                let c = anchor_c
+                while p > target_b && p > 0 {
+                    p = step_back_emacs_char(bs, p)
+                    c -= 1
+                }
+                (c, p)
+            }
+        }
+    }
+    let res_c = out.0
+    let res_b = out.1
+    if !hit {
+        vm.str_idx_id = si
+        vm.str_idx_gc_epoch = vm.gc_epoch
+        vm.str_idx_clen = std.u64.MAX
+    }
+    vm.str_idx_cpos = res_c
+    vm.str_idx_bpos = res_b
+    if res_b == blen {
+        vm.str_idx_clen = res_c
+    }
+    res_c
 }
 
 @inline(always)
@@ -3648,6 +3915,9 @@ pub fn Vm.note_veclike_mut(mut vm: Vm, vi: u64) {
 
 @inline(always)
 pub fn Vm.note_str_mut(mut vm: Vm, si: u64) {
+    if vm.str_idx_id == si {
+        vm.str_idx_id = std.u64.MAX
+    }
     if vm.bc_watched_str.get(si) {
         vm.mut_epoch += 1
     }
@@ -3698,6 +3968,7 @@ priv fn record_gc_stats_elisp(mut vm: Vm, elapsed_ns: u64) {
 pub fn Vm.gc_collect(mut vm: Vm) -> GcStats {
     let gc_t0 = std.perf.now_ns()
     vm.gc_epoch += 1
+    vm.str_idx_id = std.u64.MAX
     if !vm.host.is_empty() {
         vm.host[0].regex_cache.str_epoch += 1
     }
@@ -4560,6 +4831,7 @@ pub fn Vm.compact_pools_for_dump(mut vm: Vm) {
         vm.free_strings.clear()
         vm.stats.live_strings = vm.strings.len()
         vm.bc_watched_str.reset(vm.strings.len())
+        vm.str_idx_id = std.u64.MAX
         let rehash_s = rewrite_all_tagged_refs(mut vm, runtime.value.TAG_STR, sremap.view_of())
         vm.gc_epoch += 1
         vm.mut_epoch += 1
