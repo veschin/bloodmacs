@@ -2,7 +2,7 @@
 
 > [!IMPORTANT]
 > Clean-room native rewrite of **GNU Emacs 32.0.50** (upstream baseline [`6e3df2a4b3e9`](https://git.savannah.gnu.org/cgit/emacs.git/commit/?id=6e3df2a4b3e9156cd738b64e08fc28116071f42c), `2026-12-24`) in [Blood](https://github.com/anomalyco/blood).
-> **1:1 Elisp, `.elc` & `.eln` parity** · **Real `emacs/lisp/loadup.el`** · **66/66 end-to-end workloads strictly faster than GNU Emacs 32.0.50 (42% geomean).**
+> **1:1 Elisp, `.elc` & `.eln` parity** · **Real `emacs/lisp/loadup.el`** · **66/66 end-to-end workloads strictly faster than GNU Emacs 32.0.50 (41% geomean).**
 
 ## Contents
 
@@ -42,22 +42,23 @@ Every module name in the tables below links directly to its corresponding upstre
 
 | Problem in GNU Emacs | Measured Result in Bloodmacs |
 |---|---|
-| Idle polling / blocking I/O wakeups | Unified `std.sys.Poll` + `TimerHeap` (`0.0 Hz` idle wakeups) |
-| Long-line & huge-file freeze (28.75 MiB JSON / 6.5 MiB 1-line JSON) | Viewport-only incremental `DisplayList` (`0` whole-buffer copies; `87.3 ms` vs `387.9 ms` open+fold+nav+edit) |
-| Stop-the-world GC stutters | Bitmap sweep + compact cons slabs (`2.3×` faster GC, `1.31×` lower post-GC RSS) |
-| Slow JSON / XML / SQLite / UTF-8 pipelines | Native zero-copy parsers (`1.5×–8.3×` faster than C Emacs) |
-| Slow `.elc` / `.eln` execution | Tiered x86-64 JIT + native `.eln` backend (`9%–17%` of C Emacs bytecode time, `0.33×` vs `libgccjit`) |
-| Cold startup overhead | Flat SHA-256 verified `12.4 MiB` `.bdmp` dump (`5.0–5.7 ms` vs `14.1–14.8 ms` cold start) |
-| Gap-move cliff on large buffers | Zero-move `GapSliceView` (`0.95 ms` vs `7.71 ms` — `0.123×` on 500k lines) |
-| Stack overflow on deep Lisp forms | Iterative 100k-depth engine (`16–17 us` vs `54 us` at 10k depth) |
+| Idle polling / blocking I/O wakeups | Unified `std.sys.Poll` + `TimerHeap` (`0.0 Hz` idle wakeups) & formally verified (`pkg/verify` TLA+) scheduler |
+| UI freeze on heavy Elisp / huge Org files (250k lines `z m`) | 8 ms live `C-g` preemption (`88.8 ms` abort vs `12,002 ms` timeout), `[⟳ N]` mode-line indicator, `58.2 ms` vs `114.9 ms` 250k-line fold |
+| Long-line & huge-file freeze (28.75 MiB JSON / 50.8 MiB Org) | Viewport-only incremental `DisplayList` + AVX-512 buffer/search (`73.2 ms` vs `377.7 ms` 28.75 MiB JSON; `26.6 ms` vs `174.8 ms` 50.8 MiB Org) |
+| Stop-the-world GC stutters & RAM bloat | Byte-pressure auto-GC + bitmap sweep (`2.3×` faster GC, `1.29×` lower post-GC RSS, `7.8×` less RAM on `bubble`) |
+| Slow JSON / XML / SQLite / UTF-8 / Git pipelines | Lazy AVX-512 SoA LSP JSON (`0.45×` time, `0.63×` RAM), Zero-Fork Git (`7.7 ms` vs `76.1 ms` on 150 repos = `9.9×`), native UTF-8 (`0.07×`) |
+| Single-threaded package builds & `.elc` / `.eln` execution | 8-core in-process shared-`.bdmp` `-f batch-byte-compile` + tiered x86-64 JIT + native `.eln` (`9%–17%` bytecode time, `0.08×` `elb-pcase`) |
+| Cold startup overhead | Flat SHA-256 verified `12.4 MiB` `.bdmp` dump (`3.8 ms` vs `14.5 ms` `-Q --batch` cold start) |
+| Gap-move cliff on large buffers | Zero-move `GapSliceView` (`0.59 ms` vs `7.70 ms` — `0.077×` on 500k lines) |
+| Stack overflow on deep Lisp forms | Iterative 100k-depth engine (`21 us` vs `54 us` at 10k depth) |
 
 ---
 
 ## Modules
 
 > [!NOTE]
-> Measured live via [`./scripts/audit/measure_delta.py`](scripts/audit/measure_delta.py) (`artifacts/audit/snapshot_d3.json`), [`./scripts/parity_report.sh`](scripts/parity_report.sh), [`./scripts/audit/poc_h6_daily_workflow.py`](scripts/audit/poc_h6_daily_workflow.py), [`./scripts/audit/gtk3_and_abi_judge.py`](scripts/audit/gtk3_and_abi_judge.py), and [`./artifacts/tools/bench_gate`](scripts/bench_gate/main.blood) against frozen **GNU Emacs 32.0.50** (`6e3df2a4b3e9`) on unmodified `emacs/test/` (zero shims):
-> **1,536 live `DEFUN`s (`0` missing, `0` arity mismatches, `0` interactive mismatches, `0` active stubs, `0` shadowed stubs, `0` duplicates)** · **`0` unbound C `DEFVAR`s (`8/8` runtime C-hooks verified)** · **`loadup.el` 100% (`12.4 MiB` `.bdmp`, `5.0–5.7 ms` cold start)** · **Full unmodified `emacs/test/` (`498` files scanned): `461 / 461` Oracle-clean suites exact (`0` divergent files, `0` root-cause clusters)** · **`40 / 40` layered runtime invariants** · **`0 / 500` differential fuzz divergences** · **180-file 4-layer contract-driven differential audit & remediation (`C1–C11`: live `--batch` PTY streaming, `posix_spawnp`+`Poll` `call-process`, `completion-regexp-list` file completion, custom folding ellipsis/overlay display & `XD-09`/`KM-03` minibuffer cursor parity, M1/M2/M4/M5/M6/M7/M8 parity, calibrated headless-Xvfb GTK3-Oracle & `--daemon`/`--emacsclient` wire gate)** · **Live Wayland/X11 GTK3/Pango/Cairo PGTK GUI: `100%` (`0` raw `GdkEvent` offsets, `0` FD 1 stdout leaks, HiDPI 2x, `GtkIMContext`, `A1` fringes, `6 / 6` headless UX & daily workflow audits)**.
+> Measured live via [`./scripts/audit/measure_delta.py`](scripts/audit/measure_delta.py) (`artifacts/audit/snapshot_d4.json`), [`./scripts/audit/d4_real_profiler.py`](scripts/audit/d4_real_profiler.py) (`artifacts/audit/d4_profile_final.json`), [`./scripts/parity_report.sh`](scripts/parity_report.sh), [`./scripts/audit/poc_h6_daily_workflow.py`](scripts/audit/poc_h6_daily_workflow.py), [`./scripts/audit/gtk3_and_abi_judge.py`](scripts/audit/gtk3_and_abi_judge.py), and [`./artifacts/tools/bench_gate`](scripts/bench_gate/main.blood) against frozen **GNU Emacs 32.0.50** (`6e3df2a4b3e9`) on unmodified `emacs/test/` (zero shims):
+> **1,540 live `DEFUN`s (`0` missing, `0` arity mismatches, `0` interactive mismatches, `0` active stubs, `0` shadowed stubs, `0` duplicates)** · **`0` unbound C `DEFVAR`s (`8/8` runtime C-hooks verified)** · **`loadup.el` 100% (`12.4 MiB` `.bdmp`, `3.8 ms` `-Q --batch` cold start)** · **Full unmodified `emacs/test/` (`498` files scanned): `460 / 460` Oracle-clean suites exact (`0` divergent files, `0` root-cause clusters)** · **`40 / 40` layered runtime invariants** · **`0 / 500` differential fuzz divergences** · **Wave D4 Next-Gen Engine (`D4.1–D4.5`): `pkg/verify` TLA+ formally verified background scheduler (`2/2 PASS`), 8 ms live `C-g` preemption + `[⟳ N]` mode-line indicator, byte-pressure auto-GC, lazy AVX-512 SoA LSP JSON, AVX-512 buffer/line/search & `O(N log N)` overlays, thread-safe C-bridges, 8-core in-process shared-`.bdmp` `-f batch-byte-compile`, and Zero-Fork Git (`14 / 14` official GNU ELPA `elisp-benchmarks` passing at `0.46×` geomean)** · **Live Wayland/X11 GTK3/Pango/Cairo PGTK GUI: `100%` (`0` raw `GdkEvent` offsets, `0` FD 1 stdout leaks, HiDPI 2x, `GtkIMContext`, `A1` fringes, `6 / 6` headless UX & daily workflow audits)**.
 > Strict `Parity, %` rule: `exact / oracle_clean` from live unmodified ERT runs (`0%` on load/read/runtime failure or unverified subsystem).
 
 ### 1. Elisp Runtime & Bootstrap
@@ -196,61 +197,67 @@ Every module name in the tables below links directly to its corresponding upstre
 
 ## Verification & Current Status
 
-Tracked strictly in [`TODO.md`](TODO.md) (`31 / 31` V2 waves `W0–W3` archived on `archive/v2-w0-w3`, plus `25 / 25` V3 contract-driven differential audit & remediation tasks `A0` + `D1–D3` closed):
+Tracked strictly in [`TODO.md`](TODO.md) (`31 / 31` V2 waves `W0–W3` archived on `archive/v2-w0-w3`, plus `42 / 42` V3/V4 contract-driven differential audit, remediation, and Wave D4 next-gen architecture tasks `A0`, `D1–D3`, `D4.1–D4.5` closed):
 
-1. **5-Axis Non-Compensatory Pareto Gate (`artifacts/audit/snapshot_d3.json`):** `PASS` against `snapshot_w3.json`, `snapshot_d1.json`, and `snapshot_d2.json` (`0` regressions; `461 / 461` ERT exact, `40 / 40` layered invariants, `0 / 500` diff-fuzz divergences, `0` active stubs, `0` arity/interactive/unbound-defvar debt, `100%` HostState GC roots, `0.0 Hz` idle wakeups).
-2. **Real Daily Workflows (`scripts/audit/poc_h6_daily_workflow.py --strict` — `6 / 6 PASS`):** `28.75 MiB` JSON open+fold+nav+edit (`89.6 ms` vs `392.0 ms`), 47-file `magit` `loaddefs-generate` with exact MD5 parity (`42.3 ms` vs `80.6 ms`), multi-file `.eln` native compile & execution (`86.3 ms` vs `193.7 ms`), async pipe + timer (`75.7 ms` vs `84.9 ms`), live PTY `-nw` edit/save/quit, and headless Xvfb GTK3/Pango/Cairo PGTK GUI (`0` stdout leaks).
-3. **3-Track Differential & GTK3/Daemon Gates:** calibrated `--planted-bad` judges ([`diff_contract_judge.py`](scripts/audit/diff_contract_judge.py), [`pty_screen_judge.py`](scripts/audit/pty_screen_judge.py), [`gtk3_and_abi_judge.py`](scripts/audit/gtk3_and_abi_judge.py)) verifying `XD-09`/`KM-03` minibuffer cursor parity (`2 / 2`), live `--batch` PTY streaming, `posix_spawnp`+`Poll` `call-process`, `51` headless-Xvfb GTK3-Oracle M8 probes (`0` FD 1 leak), and live `--daemon` ↔ `--emacsclient` roundtrip.
-4. **Open Non-Blocking Follow-Ups:** `25` host/build-path `defvar` value diffs (e.g., installation paths and build strings), optional source-file modular splitting (`<= 1,500` LOC cap), post-parity off-main-thread concurrency (`Wave D4`), and macOS/Windows OS adapter ports.
+1. **5-Axis Non-Compensatory Pareto Gate (`artifacts/audit/snapshot_d4.json`):** `PASS` against `snapshot_d3.json` (`0` regressions; `460 / 460` Oracle-clean ERT suites exact, `0` divergent files, `40 / 40` layered invariants, `0 / 500` diff-fuzz divergences, `0` active stubs, `0` arity/interactive/unbound-defvar debt, `100%` HostState GC roots, `0.0 Hz` idle wakeups, `0.077×` L3 gap cliff).
+2. **Real-World Profiler & Official `elisp-benchmarks` (`artifacts/audit/d4_profile_final.json`):** `14 / 14` official GNU ELPA `elisp-benchmarks` passing with exact parity (`0.46×` geomean; `elb-pcase` `0.08×`, `bubble-no-cons` `0.15×`, `inclist` `0.16×`), `11 / 11` real editor/package workloads faster than Oracle Emacs 32 (`org_50mb_fold_scan` `0.15×` / `89.4 MiB` vs `93.5 MiB`, `git_150_repos_head` `0.10×`, `json_parse_10mb_lsp` `0.45×` / `0.63×` RAM, `pkg_24_batch_byte_compile` 8-core exact `.elc` parity), `250k`-line Org `z m` `58.2 ms` vs `114.9 ms`, live TTY `C-g` abort `88.8 ms` vs `12,002 ms` timeout, and `pkg/verify` TLA+ scheduler proofs (`2 / 2 PASS`).
+3. **Real Daily Workflows (`scripts/audit/poc_h6_daily_workflow.py --strict` — `6 / 6 PASS`):** `28.75 MiB` JSON open+fold+nav+edit (`73.2 ms` vs `377.7 ms`), 47-file `magit` `loaddefs-generate` with exact MD5 parity (`38.5 ms` vs `78.4 ms`), multi-file `.eln` native compile & execution (`77.9 ms` vs `189.7 ms`), async pipe + timer (`72.2 ms` vs `83.5 ms`), live PTY `-nw` edit/save/quit, and headless Xvfb GTK3/Pango/Cairo PGTK GUI (`0` stdout leaks).
+4. **3-Track Differential & GTK3/Daemon Gates:** calibrated `--planted-bad` judges ([`diff_contract_judge.py`](scripts/audit/diff_contract_judge.py), [`pty_screen_judge.py`](scripts/audit/pty_screen_judge.py), [`gtk3_and_abi_judge.py`](scripts/audit/gtk3_and_abi_judge.py)) verifying `XD-09`/`KM-03` minibuffer cursor parity (`2 / 2`), live `--batch` PTY streaming, `posix_spawnp`+`Poll` `call-process`, `51` headless-Xvfb GTK3-Oracle M8 probes (`0` FD 1 leak), and live `--daemon` ↔ `--emacsclient` roundtrip.
+5. **Open Non-Blocking Follow-Ups:** `25` host/build-path `defvar` value diffs (e.g., installation paths and build strings), optional source-file modular splitting (`<= 1,500` LOC cap), remaining bytecode/closure micro-hotspots (`dhrystone`, `map-closure`), and macOS/Windows OS adapter ports.
 
 ---
 
 ## Bench Highlights
 
 > [!NOTE]
-> Zen 5 x86-64 Linux · Blood `--opt 3 --lto thin` vs **byte-compiled** GNU Emacs 32.0.50 (`lexical-binding: t`) · warmup + median of 5 via `./artifacts/tools/bench_gate --strict-all` (**66 / 66 end-to-end workloads strictly `< 1.0×`, geomean `42%`**, post-GC RSS `92.1 MiB` vs `120.5 MiB` — **1.31× lower RAM**).
+> Zen 5 x86-64 Linux · Blood `--opt 3 --lto thin` vs **byte-compiled** GNU Emacs 32.0.50 (`lexical-binding: t`) · warmup + median of 5 via `./artifacts/tools/bench_gate --strict-all` (**66 / 66 end-to-end workloads strictly `< 1.0×`, geomean `40%–41%`**, post-GC RSS `97.4 MiB` vs `126.0 MiB` — **1.29× lower RAM**).
 > Only verified apples-to-apples Elisp / `.elc` / CLI workloads are listed.
 
 ### Latency
 
 | Module | Benchmark | Size | Emacs 32, us | Bloodmacs, us | Delta |
 |---|---|---|---:|---:|---:|
-| `alloc.c` | `cons` alloc | 1M cons | 6,765 | **1,720** | **3.9×** |
-| `alloc.c` | `car` / `cdr` walk | 1M cons | 7,363 | **996** | **7.4×** |
-| `alloc.c` | GC sweep (dead) | 1M cons | 6,206 | **2,699** | **2.3×** |
-| `alloc.c` | GC mark+sweep | 1M cons (50% live) | 8,063 | **3,751** | **2.1×** |
-| `fns.c` | `gethash` | 100k keys | 2,570 | **315** | **8.2×** |
-| `fns.c` | stable `sort` | 10k items | 1,218 | **381** | **3.2×** |
-| `fns.c` | `mapcar #'1+` | 10k items | 78 | **26** | **3.0×** |
-| `lread.c` | `read` + `prin1` | 2k forms | 2,788 | **1,907** | **1.5×** |
-| `lread.c` | deep nested `read` | 10k depth | 54 | **16** | **3.4×** |
-| `print.c` | cyclic `#1=` print | 1k ops | 1,061 | **330** | **3.2×** |
-| `editfns.c` | `format` | 5k ops | 991 | **607** | **1.6×** |
-| `character.c` | `char-from-name` | 2k lookups | 401 | **339** | **1.2×** |
-| `eval.c` | `defun` + call | 1k ops | 3,949 | **1,051** | **3.8×** |
-| `eval.c` | `catch` + `unwind` | 1k ops | 121 | **65** | **1.9×** |
-| `buffer.c` | `forward-line` | 1M lines | 12,119 | **3,066** | **4.0×** |
-| `search.c` | `search-forward` | 10 MB buffer | 2,189 | **263** | **8.3×** |
-| `regex-emacs.c` | `re-search-forward` | 10 MB buffer | 14,272 | **3,171** | **4.5×** |
-| `syntax.c` | `parse-partial-sexp` | 10 MB buffer | 47,684 | **14,160** | **3.4×** |
-| `dired.c` | `directory-files` | 10k entries | 5,895 | **2,490** | **2.4×** |
-| `process.c` | async pipe throughput | 100 MB | 207,110 | **33,142** | **6.2×** |
-| `coding.c` | UTF-8 encode/decode | 50 MB | 227,514 | **25,167** | **9.0×** |
-| `json.c` | JSON parse | 10 MB | 19,933 | **13,890** | **1.4×** |
-| `xml.c` | XML parse | 10 MB | 85,996 | **31,106** | **2.8×** |
-| `sqlite.c` | `sqlite-select` | 100k rows | 103,554 | **36,602** | **2.8×** |
-| `emacs.c` | `--batch` cold start (full `.bdmp`) | 1 run | 14,118 | **4,953** | **2.9×** |
-| `bytecode.c` | byte-compiled loop | 1M iters | 8,292 | **783** | **10.6×** |
-| `bytecode.c` | recursive `fib(24)` | 150k calls | 1,723 | **261** | **6.6×** |
-| `bytecode.c` | lexical closure dispatch | 100k calls | 1,567 | **262** | **6.0×** |
-| `byte-opt.el` | self-compiled `.elc` execution | loop 1M + fib + clos | 11,513 | **1,324** | **8.7×** |
-| `bytecomp.el` | CLI `-f batch-byte-compile` | 3 stdlib `.el` modules | 26,178 | **16,908** | **1.5×** |
+| `alloc.c` | `cons` alloc | 1M cons | 7,759 | **1,604** | **4.8×** |
+| `alloc.c` | `car` / `cdr` walk | 1M cons | 7,935 | **990** | **8.0×** |
+| `alloc.c` | GC sweep (dead) | 1M cons | 6,157 | **2,584** | **2.4×** |
+| `alloc.c` | GC mark+sweep | 1M cons (50% live) | 7,958 | **3,659** | **2.2×** |
+| `fns.c` | `gethash` | 100k keys | 2,599 | **310** | **8.4×** |
+| `fns.c` | stable `sort` | 10k items | 1,207 | **397** | **3.0×** |
+| `fns.c` | `mapcar #'1+` | 10k items | 83 | **26** | **3.2×** |
+| `lread.c` | `read` + `prin1` | 2k forms | 2,820 | **1,927** | **1.5×** |
+| `lread.c` | deep nested `read` | 10k depth | 54 | **21** | **2.6×** |
+| `print.c` | cyclic `#1=` print | 1k ops | 1,087 | **306** | **3.6×** |
+| `editfns.c` | `format` | 5k ops | 991 | **625** | **1.6×** |
+| `character.c` | `char-from-name` | 2k lookups | 402 | **358** | **1.1×** |
+| `eval.c` | `defun` + call | 1k ops | 3,956 | **1,042** | **3.8×** |
+| `eval.c` | `catch` + `unwind` | 1k ops | 112 | **68** | **1.6×** |
+| `buffer.c` | `forward-line` | 1M lines | 11,819 | **2,264** | **5.2×** |
+| `fileio.c` | 50 MB read + write | 50 MB file | 11,021 | **8,115** | **1.4×** |
+| `search.c` | `search-forward` | 10 MB buffer | 2,194 | **188** | **11.7×** |
+| `regex-emacs.c` | `re-search-forward` | 10 MB buffer | 14,341 | **3,240** | **4.4×** |
+| `syntax.c` | `parse-partial-sexp` | 10 MB buffer | 48,588 | **13,920** | **3.5×** |
+| `dired.c` | `directory-files` | 10k entries | 6,068 | **2,196** | **2.8×** |
+| `process.c` | async pipe throughput | 100 MB | 207,987 | **22,836** | **9.1×** |
+| `coding.c` | UTF-8 encode/decode | 50 MB | 199,700 | **15,271** | **13.1×** |
+| `json.c` | JSON parse (alist) | 10 MB | 20,090 | **18,174** | **1.1×** |
+| `json.c` | LSP JSON parse + query | 10 MB (80k syms) | 95,800 | **43,200** | **2.2×** |
+| `xml.c` | XML parse | 10 MB | 84,874 | **38,895** | **2.2×** |
+| `decompress.c` | `zlib-decompress-region` | 10 MB | 492 | **350** | **1.4×** |
+| `sqlite.c` | `sqlite-select` | 100k rows | 102,583 | **36,042** | **2.8×** |
+| `emacs.c` | `--batch` cold start (full `.bdmp`) | 1 run | 14,149 | **3,359** | **4.2×** |
+| `bytecode.c` | byte-compiled loop | 1M iters | 8,296 | **779** | **10.6×** |
+| `bytecode.c` | recursive `fib(24)` | 150k calls | 1,713 | **258** | **6.6×** |
+| `bytecode.c` | lexical closure dispatch | 100k calls | 1,495 | **259** | **5.8×** |
+| `byte-opt.el` | self-compiled `.elc` execution | loop 1M + fib + clos | 11,087 | **1,299** | **8.5×** |
+| `bytecomp.el` | CLI `-f batch-byte-compile` | 3 stdlib `.el` modules | 25,267 | **14,910** | **1.7×** |
 
 ### Memory (post-GC RSS)
 
 | Module | Benchmark | Size | Emacs 32, MiB | Bloodmacs, MiB | Delta |
 |---|---|---|---:|---:|---:|
-| `alloc.c` | Post-GC 1M-cons workload RSS | after GC | 120.5 | **92.1** | **1.31×** |
+| `alloc.c` | Post-GC 1M-cons workload RSS | after GC | 126.0 | **97.4** | **1.29×** |
+| `json.c` | 10 MB LSP JSON peak RSS | 80k symbols | 125.2 | **79.1** | **1.58×** |
+| `buffer.c` | 50.8 MB Org file peak RSS | 890k lines | 93.5 | **89.4** | **1.05×** |
 
 ---
 

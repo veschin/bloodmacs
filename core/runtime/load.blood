@@ -362,13 +362,29 @@ priv fn member_has(vm: runtime.gc.Vm, item: u64, list: u64) -> bool {
 }
 
 priv fn list_count_str(vm: runtime.gc.Vm, list: u64, target: str) -> u32 {
+    let target_bs: [u8] = target
+    let tlen = target_bs.len()
     let slow = list
     let fast = list
     let step: u64 = 0
     let count: u32 = 0
     while runtime.value.is_cons(fast) {
-        if extract_lisp_str(vm, vm.car_fast(fast)) is .Some(s) {
-            if s == target { count += 1 }
+        let item = vm.car_fast(fast)
+        if runtime.value.is_str(item) {
+            let si = runtime.value.as_idx(item)
+            if si < vm.strings.len() && vm.strings[si].alive {
+                let sbs = vm.str_bytes_view(si)
+                if sbs.len() == tlen {
+                    let matched = true
+                    for bi in 0..tlen {
+                        if sbs[bi] != target_bs[bi] {
+                            matched = false
+                            break
+                        }
+                    }
+                    if matched { count += 1 }
+                }
+            }
         }
         fast = vm.cdr_fast(fast)
         step += 1
@@ -1233,16 +1249,24 @@ priv fn find_candidate_in_base(base: str, suffixes: [str], prefer_newer: bool) -
         }
         return .None
     }
+    // Single `stat()` per suffix: track best mtime directly instead of re-statting both `cand` and `prev` (3x fewer syscalls).
     let best: Option<str> = .None
+    let best_mtime_ns: i64 = 0
     for suf in suffixes {
         let cand = if suf.is_empty() { base.clone() } else { "${base}${suf}" }
-        if !is_loadable_file(cand) { continue }
+        let st_opt: Option<std.sys.Stat> = match stat_follow_symlink(cand.clone()) {
+            .Ok(s) => .Some(s),
+            .Err(_) => .None,
+        }
+        let .Some(st) = st_opt else { continue }
+        if st.kind is .Dir { continue }
         let replace = match best {
             .None => true,
-            .Some(prev) => is_strictly_newer(cand, prev),
+            .Some(_) => st.modified.ns > best_mtime_ns,
         }
         if replace {
             best = .Some(cand)
+            best_mtime_ns = st.modified.ns
         }
     }
     best
@@ -3658,10 +3682,38 @@ priv fn subr_locate_file(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> 
         }
     }
 
+    let cand_buf = std.bytes.Bytes.with_capacity(filename.len() + 96)
+    let fn_bs: [u8] = filename
+    let check_dir_once = suffixes.len() >= 3 && (pred_v == runtime.value.V_NIL || is_simple_pred)
     for dir in dirs {
-        let base = if dir.is_empty() { "${filename}" } else { join_dir_file(dir, filename) }
+        if check_dir_once && !dir.is_empty() {
+            let dir_ok = match stat_follow_symlink(dir) {
+                .Ok(st) => st.kind is .Dir,
+                .Err(_) => false,
+            }
+            if !dir_ok { continue }
+        }
+        let dir_bs: [u8] = dir
+        let need_slash = !dir_bs.is_empty() && dir_bs[dir_bs.len() - 1] != '/'
         for suf in suffixes {
-            let cand = "${base}${suf}"
+            cand_buf.clear()
+            if !dir_bs.is_empty() {
+                cand_buf.push_bytes(dir_bs)
+                if need_slash { cand_buf.push_byte('/') }
+            }
+            cand_buf.push_bytes(fn_bs)
+            if !suf.is_empty() {
+                let sbs: [u8] = suf
+                cand_buf.push_bytes(sbs)
+            }
+            let cand = try {
+                cand_buf.to_str()?
+            } catch {
+                std.Malformed { .. } => {
+                    let base = if dir.is_empty() { filename.clone() } else { join_dir_file(dir, filename) }
+                    "${base}${suf}"
+                },
+            }
             let matched = if pred_v == runtime.value.V_NIL {
                 is_loadable_file(cand)
             } else if is_simple_pred {
@@ -4027,8 +4079,7 @@ priv fn subr_file_name_nondirectory(mut vm: runtime.gc.Vm, arg_base: u64, arg_le
 priv fn subr_file_truename(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
     if arg_len < 1 || arg_len > 3 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(path) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
-    let expanded = expand_file_path(vm, path, .None)
+    let expanded = match extract_expanded_fs_path_fast(mut vm, v, false) { .Ok(s) => s, .Err(c) => return c }
     let had_trailing = expanded.len() > 1 && expanded.ends_with("/")
     let resolved = match try std.sys.Fs.resolve(expanded) {
         .Ok(r) => r,
@@ -4067,8 +4118,7 @@ priv fn subr_file_truename(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -
 priv fn subr_raw_directory_files(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
     if arg_len != 1 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(dir) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
-    let expanded = expand_file_path(vm, dir, .None)
+    let expanded = match extract_expanded_fs_path_fast(mut vm, v, false) { .Ok(s) => s, .Err(c) => return c }
     let entries = match try std.sys.Fs.list(expanded) {
         .Ok(es) => es,
         .Err(_) => {
@@ -4183,8 +4233,7 @@ priv fn sig_file_already_exists(mut vm: runtime.gc.Vm, op: str, path: str) -> ru
 priv fn subr_file_writable_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs, std.sys.Process, abi.bridge.AbiBridge } {
     if arg_len != 1 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(path) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
-    let expanded = expand_file_path(vm, path, .None)
+    let expanded = match extract_expanded_fs_path_fast(mut vm, v, false) { .Ok(s) => s, .Err(c) => return c }
     match stat_follow_symlink(expanded) {
         .Ok(st) => {
             // Check POSIX write permission bits (0o222 == 146)
@@ -4206,8 +4255,7 @@ priv fn subr_file_writable_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64)
 priv fn subr_file_symlink_p(mut vm: runtime.gc.Vm, arg_base: u64, arg_len: u64) -> runtime.control.Control needs { std.sys.Fs } {
     if arg_len != 1 { return sig_arity() }
     let v = vm.arg_stack[arg_base]
-    let .Some(path) = extract_lisp_str(vm, v) else { return sig_wrong_type_pred(mut vm, "stringp", v) }
-    let expanded = expand_file_path(vm, path, .None)
+    let expanded = match extract_expanded_fs_path_fast(mut vm, v, false) { .Ok(s) => s, .Err(c) => return c }
     match try std.sys.Fs.lstat(expanded) {
         .Ok(st) => {
             if st.kind is .Symlink {

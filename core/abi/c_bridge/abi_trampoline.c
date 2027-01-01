@@ -23,8 +23,10 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -275,7 +277,23 @@ typedef struct BmFiber {
 static _Thread_local BmFiber bm_fibers[BM_MAX_FIBERS];
 static _Thread_local BmFiber *bm_entering_fiber = NULL;
 static _Thread_local int bm_in_gc_finalizer = 0;
-static int bm_module_assertions = 0;
+static _Atomic int bm_module_assertions = 0;
+static pthread_mutex_t g_dlopen_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_umask_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_sigpipe_once = PTHREAD_ONCE_INIT;
+
+static void bm_ignore_sigpipe_once(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGPIPE, &sa, NULL);
+}
+
+static inline void bm_ensure_sigpipe_ignored(void) {
+    (void)pthread_once(&g_sigpipe_once, bm_ignore_sigpipe_once);
+}
 
 static void bm_abort_assertion(const char *msg) {
     fprintf(stderr, "Emacs module assertion: %s\n", msg);
@@ -332,14 +350,14 @@ static inline void bm_enter_fiber(BmFiber *f) {
  * ========================================================================= */
 
 static inline BmFiber *env_fiber(struct bm_emacs_env_32 *env) {
-    if (bm_module_assertions && bm_in_gc_finalizer > 0) {
+    if (atomic_load_explicit(&bm_module_assertions, memory_order_relaxed) && bm_in_gc_finalizer > 0) {
         bm_abort_assertion("Module function called during garbage collection");
     }
     return (BmFiber *)env->private_members;
 }
 
 static struct bm_emacs_env_32 *v_get_environment(struct bm_emacs_runtime *rt) {
-    if (bm_module_assertions && bm_in_gc_finalizer > 0) {
+    if (atomic_load_explicit(&bm_module_assertions, memory_order_relaxed) && bm_in_gc_finalizer > 0) {
         bm_abort_assertion("Module function called during garbage collection");
     }
     BmFiber *f = (BmFiber *)rt->private_members;
@@ -891,6 +909,7 @@ int32_t bm_abi_dlopen(
     memcpy(cpath, path_bytes, path_len);
     cpath[path_len] = '\0';
 
+    pthread_mutex_lock(&g_dlopen_mu);
     dlerror();
     void *h = dlopen(cpath, RTLD_NOW | RTLD_LOCAL);
     if (cpath != stack_path) free(cpath);
@@ -904,6 +923,7 @@ int32_t bm_abi_dlopen(
         } else if (out_err_len) {
             *out_err_len = 0;
         }
+        pthread_mutex_unlock(&g_dlopen_mu);
         return -1;
     }
 
@@ -911,6 +931,7 @@ int32_t bm_abi_dlopen(
     void *gpl = dlsym(h, "plugin_is_GPL_compatible");
     if (!gpl) {
         dlclose(h);
+        pthread_mutex_unlock(&g_dlopen_mu);
         return -2;
     }
 
@@ -918,8 +939,10 @@ int32_t bm_abi_dlopen(
     void *init = dlsym(h, "emacs_module_init");
     if (!init) {
         dlclose(h);
+        pthread_mutex_unlock(&g_dlopen_mu);
         return -3;
     }
+    pthread_mutex_unlock(&g_dlopen_mu);
 
     if (out_handle) *out_handle = (uint64_t)(uintptr_t)h;
     if (out_gpl) *out_gpl = (uint64_t)(uintptr_t)gpl;
@@ -942,7 +965,7 @@ void bm_abi_call_finalizer(uint64_t fn_ptr, uint64_t data_ptr) {
 }
 
 void bm_abi_set_assertions(int32_t enabled) {
-    bm_module_assertions = (enabled != 0) ? 1 : 0;
+    atomic_store_explicit(&bm_module_assertions, (enabled != 0) ? 1 : 0, memory_order_relaxed);
 }
 
 void bm_abi_assert_non_live_value(uint64_t total_vals, uint64_t num_envs) {
@@ -1196,7 +1219,7 @@ int32_t bm_abi_poll_read_fd(
 int32_t bm_abi_write_fd(int32_t fd, const uint8_t *buf, size_t len) {
     if (fd < 0) return -EBADF;
     if (len == 0) return 0;
-    void (*old_sig)(int) = signal(SIGPIPE, SIG_IGN);
+    bm_ensure_sigpipe_ignored();
     size_t off = 0;
     int32_t rc = 0;
     while (off < len) {
@@ -1215,7 +1238,6 @@ int32_t bm_abi_write_fd(int32_t fd, const uint8_t *buf, size_t len) {
         rc = e > 0 ? -e : -1;
         break;
     }
-    signal(SIGPIPE, old_sig);
     return rc;
 }
 
@@ -1250,9 +1272,9 @@ int32_t bm_abi_open_serial(
  * `stderr_mode`: 0 = mix with stdout, 1 = separate pipe ( ignored if existing_err_wfd >= 0 ), 2 = use existing_err_wfd.
  * Returns: 0 on success, -errno on parent resource error (e.g. -EMFILE), -(10000 + child_errno) on child execvp failure.
  */
-static char *g_child_env_blob = NULL;
-static size_t g_child_env_len = 0;
-static char **g_child_envp = NULL;
+static _Thread_local char *g_child_env_blob = NULL;
+static _Thread_local size_t g_child_env_len = 0;
+static _Thread_local char **g_child_envp = NULL;
 
 void bm_abi_set_child_env(const uint8_t *blob, size_t len) {
     if (g_child_envp) {
@@ -1550,8 +1572,19 @@ int32_t bm_abi_kill_pid(int32_t pid, int32_t sig) {
 }
 
 void bm_abi_strerror(int32_t err_num, uint8_t *buf, size_t cap, uint64_t *out_len) {
-    const char *msg = strerror(err_num);
-    if (!msg || !buf || cap == 0) {
+    if (!buf || cap == 0) {
+        if (out_len) *out_len = 0;
+        return;
+    }
+    char tmp[256];
+    tmp[0] = '\0';
+#if defined(_GNU_SOURCE) && defined(__GLIBC__)
+    const char *msg = strerror_r(err_num, tmp, sizeof(tmp));
+#else
+    int rc = strerror_r(err_num, tmp, sizeof(tmp));
+    const char *msg = (rc == 0) ? tmp : "Unknown error";
+#endif
+    if (!msg) {
         if (out_len) *out_len = 0;
         return;
     }
@@ -2684,7 +2717,7 @@ int32_t bm_abi_write_file_slices(
     memcpy(cpath, path_bytes, path_len);
     cpath[path_len] = '\0';
 
-    int fd = open(cpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    int fd = open(cpath, O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
     if (cpath != stack_path) free(cpath);
     if (fd < 0) {
         int e = errno;
@@ -2709,11 +2742,74 @@ int32_t bm_abi_write_file_slices(
         close(fd);
         return e > 0 ? -e : -1;
     }
+    if (ftruncate(fd, (off_t)(head_len + tail_len)) != 0) {
+        int e = errno;
+        if (e != EINVAL && e != EROFS) {
+            close(fd);
+            return e > 0 ? -e : -1;
+        }
+    }
     if (close(fd) != 0) {
         int e = errno;
         return e > 0 ? -e : -1;
     }
     return 0;
+}
+
+/* Zero-copy regular-file reader directly into caller-owned buffer `dst[0..dst_cap]`.
+ * Returns:
+ *   >= 0 : exact bytes read (`*out_size` = st_size, `*out_mtime_ns` = mtime ns)
+ *   -2   : regular file larger than `dst_cap` (`*out_size` set to required size)
+ *   -1   : non-regular, empty, or error (caller falls back to full `std.sys.Fs` path) */
+int64_t bm_abi_read_file_into(
+    const uint8_t *path_bytes,
+    size_t path_len,
+    uint8_t *dst,
+    size_t dst_cap,
+    int64_t *out_size,
+    int64_t *out_mtime_ns
+) {
+    char stack_path[1024];
+    char *cpath = stack_path;
+    if (path_len + 1 > sizeof(stack_path)) {
+        cpath = (char *)malloc(path_len + 1);
+        if (!cpath) return -1;
+    }
+    memcpy(cpath, path_bytes, path_len);
+    cpath[path_len] = '\0';
+
+    int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+    if (cpath != stack_path) free(cpath);
+    if (fd < 0) return -1;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return -1;
+    }
+    int64_t fsz = (int64_t)st.st_size;
+    if (out_size) *out_size = fsz;
+    if (out_mtime_ns) {
+        *out_mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+    }
+    if ((size_t)fsz > dst_cap) {
+        close(fd);
+        return -2;
+    }
+    size_t off = 0;
+    size_t want = (size_t)fsz;
+    while (off < want) {
+        size_t rem = want - off;
+        size_t chunk = rem > 524288 ? 524288 : rem;
+        ssize_t n = read(fd, dst + off, chunk);
+        if (n > 0) { off += (size_t)n; continue; }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return (int64_t)off;
 }
 
 int32_t bm_abi_set_nonblock(int32_t fd) {
@@ -2729,10 +2825,9 @@ int32_t bm_abi_set_nonblock(int32_t fd) {
 int32_t bm_abi_write_fd_nb(int32_t fd, const uint8_t *buf, size_t len) {
     if (fd < 0) return -EBADF;
     if (len == 0) return 0;
-    void (*old_sig)(int) = signal(SIGPIPE, SIG_IGN);
+    bm_ensure_sigpipe_ignored();
     ssize_t w = write(fd, buf, len);
     int e = errno;
-    signal(SIGPIPE, old_sig);
     if (w > 0) return (int32_t)w;
     if (w == 0) return 0;
     if (e == EINTR || e == EAGAIN || e == EWOULDBLOCK) return 0;
@@ -3172,27 +3267,31 @@ typedef int (*bm_inflate_fn)(BmZStream *, int);
 typedef int (*bm_inflateEnd_fn)(BmZStream *);
 typedef const char *(*bm_zlibVersion_fn)(void);
 
+static pthread_once_t bm_libz_once = PTHREAD_ONCE_INIT;
 static int bm_libz_state = 0; /* 0=uninit, 1=ok, -1=unavailable */
 static bm_inflateInit2_fn bm_z_init2 = NULL;
 static bm_inflate_fn bm_z_inflate = NULL;
 static bm_inflateEnd_fn bm_z_end = NULL;
 static const char *bm_z_ver = NULL;
 
-static int bm_libz_ensure(void) {
-    if (bm_libz_state != 0) return bm_libz_state == 1;
+static void bm_libz_init_once(void) {
     void *h = dlopen("libz.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!h) { bm_libz_state = -1; return 0; }
+    if (!h) { bm_libz_state = -1; return; }
     bm_z_init2 = (bm_inflateInit2_fn)dlsym(h, "inflateInit2_");
     bm_z_inflate = (bm_inflate_fn)dlsym(h, "inflate");
     bm_z_end = (bm_inflateEnd_fn)dlsym(h, "inflateEnd");
     bm_zlibVersion_fn vfn = (bm_zlibVersion_fn)dlsym(h, "zlibVersion");
     if (!bm_z_init2 || !bm_z_inflate || !bm_z_end || !vfn) {
         bm_libz_state = -1;
-        return 0;
+        return;
     }
     bm_z_ver = vfn();
     bm_libz_state = 1;
-    return 1;
+}
+
+static int bm_libz_ensure(void) {
+    (void)pthread_once(&bm_libz_once, bm_libz_init_once);
+    return bm_libz_state == 1;
 }
 
 /* Streaming single-pass libz inflate into a C malloc buffer (zero memset, zero restart!).
@@ -3558,10 +3657,12 @@ typedef struct BmJitSlab {
     struct BmJitSlab *next;
 } BmJitSlab;
 
+static pthread_mutex_t bm_jit_slab_mu = PTHREAD_MUTEX_INITIALIZER;
 static BmJitSlab *bm_jit_cur_slab = NULL;
 static BmJitSlab *bm_jit_all_slabs = NULL;
 static int bm_jit_memfd_disabled = 0;
 
+/* Caller must hold bm_jit_slab_mu. */
 static BmJitSlab *bm_jit_new_dual_slab(size_t slab_sz) {
 #if defined(__linux__) && defined(MFD_CLOEXEC)
     if (bm_jit_memfd_disabled) return NULL;
@@ -3611,6 +3712,7 @@ uint64_t bm_abi_jit_alloc(const uint8_t *code, uint64_t len) {
     size_t aligned = (size_t)((len + 15ULL) & ~15ULL);
 
     if (aligned <= BM_JIT_SLAB_SIZE) {
+        pthread_mutex_lock(&bm_jit_slab_mu);
         if (!bm_jit_cur_slab || bm_jit_cur_slab->used + aligned > bm_jit_cur_slab->size) {
             BmJitSlab *fresh = bm_jit_new_dual_slab((size_t)BM_JIT_SLAB_SIZE);
             if (fresh) {
@@ -3621,16 +3723,22 @@ uint64_t bm_abi_jit_alloc(const uint8_t *code, uint64_t len) {
             size_t off = bm_jit_cur_slab->used;
             memcpy(bm_jit_cur_slab->rw_base + off, code, (size_t)len);
             bm_jit_cur_slab->used = off + aligned;
-            return (uint64_t)(uintptr_t)(bm_jit_cur_slab->rx_base + off);
+            uint64_t rx_ptr = (uint64_t)(uintptr_t)(bm_jit_cur_slab->rx_base + off);
+            pthread_mutex_unlock(&bm_jit_slab_mu);
+            return rx_ptr;
         }
+        pthread_mutex_unlock(&bm_jit_slab_mu);
     } else {
         size_t big_sz = (size_t)((aligned + 4095ULL) & ~4095ULL);
+        pthread_mutex_lock(&bm_jit_slab_mu);
         BmJitSlab *big = bm_jit_new_dual_slab(big_sz);
         if (big) {
-            memcpy(big->rw_base, code, (size_t)len);
             big->used = aligned;
+            pthread_mutex_unlock(&bm_jit_slab_mu);
+            memcpy(big->rw_base, code, (size_t)len);
             return (uint64_t)(uintptr_t)big->rx_base;
         }
+        pthread_mutex_unlock(&bm_jit_slab_mu);
     }
 
     /* Seccomp / non-Linux fallback: strict W^X anonymous mmap + mprotect */
@@ -3648,12 +3756,19 @@ uint64_t bm_abi_jit_alloc(const uint8_t *code, uint64_t len) {
 void bm_abi_jit_free(uint64_t ptr, uint64_t len) {
     if (ptr == 0 || len == 0) return;
     uintptr_t p = (uintptr_t)ptr;
+    int in_slab = 0;
+    pthread_mutex_lock(&bm_jit_slab_mu);
     for (BmJitSlab *s = bm_jit_all_slabs; s != NULL; s = s->next) {
         uintptr_t base = (uintptr_t)s->rx_base;
         if (p >= base && p < base + s->size) {
-            /* Safe no-op for slab-owned pointers: prevents UAF during active JIT fibers */
-            return;
+            in_slab = 1;
+            break;
         }
+    }
+    pthread_mutex_unlock(&bm_jit_slab_mu);
+    if (in_slab) {
+        /* Safe no-op for slab-owned pointers: prevents UAF during active JIT fibers */
+        return;
     }
     size_t sz = (size_t)((len + 4095ULL) & ~4095ULL);
     munmap((void *)p, sz);
@@ -4179,7 +4294,10 @@ int32_t bm_abi_statvfs(const uint8_t *path, uint64_t path_len,
 }
 
 uint32_t bm_abi_set_umask(uint32_t mask) {
-    return (uint32_t)umask((mode_t)(mask & 0777u));
+    pthread_mutex_lock(&g_umask_mu);
+    uint32_t prev = (uint32_t)umask((mode_t)(mask & 0777u));
+    pthread_mutex_unlock(&g_umask_mu);
+    return prev;
 }
 
 int32_t bm_abi_daemon_fork(void) {
@@ -4248,6 +4366,7 @@ typedef struct {
     uint32_t value_id;
 } BmTsQueryPredicateStep;
 
+static pthread_once_t bm_ts_once = PTHREAD_ONCE_INIT;
 static int bm_ts_loaded = 0;
 static void *bm_ts_handle = NULL;
 static void *(*p_ts_parser_new)(void) = NULL;
@@ -4308,8 +4427,7 @@ static void (*p_ts_query_cursor_exec)(void *, const void *, BmTsNode) = NULL;
 static void (*p_ts_query_cursor_set_byte_range)(void *, uint32_t, uint32_t) = NULL;
 static bool (*p_ts_query_cursor_next_match)(void *, BmTsQueryMatch *) = NULL;
 
-static int bm_ts_ensure(void) {
-    if (bm_ts_loaded != 0) return bm_ts_loaded > 0 ? 1 : 0;
+static void bm_ts_init_once(void) {
     const char *cands[] = {
         "libtree-sitter.so.0.26",
         "libtree-sitter.so.0.25",
@@ -4323,7 +4441,7 @@ static int bm_ts_ensure(void) {
     }
     if (!bm_ts_handle) {
         bm_ts_loaded = -1;
-        return 0;
+        return;
     }
 #define TS_SYM(var, name) do { *(void **)(&(var)) = dlsym(bm_ts_handle, name); } while (0)
     TS_SYM(p_ts_parser_new, "ts_parser_new");
@@ -4386,10 +4504,14 @@ static int bm_ts_ensure(void) {
 #undef TS_SYM
     if (!p_ts_parser_new || !p_ts_tree_root_node || !p_ts_query_new) {
         bm_ts_loaded = -1;
-        return 0;
+        return;
     }
     bm_ts_loaded = 1;
-    return 1;
+}
+
+static int bm_ts_ensure(void) {
+    (void)pthread_once(&bm_ts_once, bm_ts_init_once);
+    return bm_ts_loaded > 0 ? 1 : 0;
 }
 
 static void bm_copy_cstr(const char *s, uint8_t *dst, uint64_t cap, uint64_t *out_len) {
@@ -4460,21 +4582,27 @@ int32_t bm_abi_ts_load_language(
     char pbuf[4096], sbuf[512];
     memcpy(pbuf, lib_path, (size_t)lib_len); pbuf[lib_len] = '\0';
     memcpy(sbuf, sym_name, (size_t)sym_len); sbuf[sym_len] = '\0';
+    pthread_mutex_lock(&g_dlopen_mu);
+    dlerror();
     void *h = dlopen(pbuf, RTLD_LAZY | RTLD_LOCAL);
     if (!h) {
         const char *e = dlerror();
         bm_copy_cstr(e ? e : "Cannot open shared object", err_buf, err_cap, err_len);
+        pthread_mutex_unlock(&g_dlopen_mu);
         return -1;
     }
     typedef const void *(*lang_fn_t)(void);
     lang_fn_t fn = NULL;
+    dlerror();
     *(void **)(&fn) = dlsym(h, sbuf);
     if (!fn) {
         const char *e = dlerror();
         bm_copy_cstr(e ? e : "Cannot find language symbol", err_buf, err_cap, err_len);
         dlclose(h);
+        pthread_mutex_unlock(&g_dlopen_mu);
         return -2;
     }
+    pthread_mutex_unlock(&g_dlopen_mu);
     const void *lang = fn();
     if (!lang) {
         bm_copy_cstr("Language function returned NULL", err_buf, err_cap, err_len);
@@ -4972,6 +5100,7 @@ typedef struct {
     void *pad3;
 } BmDBusMessageIter;
 
+static pthread_once_t bm_dbus_once = PTHREAD_ONCE_INIT;
 static int bm_dbus_loaded = 0;
 static void *bm_dbus_handle = NULL;
 static void (*p_dbus_get_version)(int *, int *, int *) = NULL;
@@ -5024,8 +5153,7 @@ static void (*p_dbus_message_iter_get_basic)(BmDBusMessageIter *, void *) = NULL
 static void (*p_dbus_message_iter_recurse)(BmDBusMessageIter *, BmDBusMessageIter *) = NULL;
 static uint32_t (*p_dbus_message_iter_next)(BmDBusMessageIter *) = NULL;
 
-static int bm_dbus_ensure(void) {
-    if (bm_dbus_loaded != 0) return bm_dbus_loaded > 0 ? 1 : 0;
+static void bm_dbus_init_once(void) {
     const char *cands[] = { "libdbus-1.so.3", "libdbus-1.so", NULL };
     for (int i = 0; cands[i]; i++) {
         bm_dbus_handle = dlopen(cands[i], RTLD_LAZY | RTLD_LOCAL);
@@ -5033,7 +5161,7 @@ static int bm_dbus_ensure(void) {
     }
     if (!bm_dbus_handle) {
         bm_dbus_loaded = -1;
-        return 0;
+        return;
     }
 #define DB_SYM(var, name) do { *(void **)(&(var)) = dlsym(bm_dbus_handle, name); } while (0)
     DB_SYM(p_dbus_get_version, "dbus_get_version");
@@ -5088,10 +5216,14 @@ static int bm_dbus_ensure(void) {
 #undef DB_SYM
     if (!p_dbus_get_version || !p_dbus_error_init || !p_dbus_bus_get) {
         bm_dbus_loaded = -1;
-        return 0;
+        return;
     }
     bm_dbus_loaded = 1;
-    return 1;
+}
+
+static int bm_dbus_ensure(void) {
+    (void)pthread_once(&bm_dbus_once, bm_dbus_init_once);
+    return bm_dbus_loaded > 0 ? 1 : 0;
 }
 
 int32_t bm_abi_dbus_available(uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
@@ -5468,8 +5600,8 @@ static void bm_dbus_encode_iter(BmDBusMessageIter *it, BmDbusOut *o, int depth) 
     }
 }
 
-static uint64_t bm_dbus_pending_conn = 0;
-static void *bm_dbus_pending_msg = NULL;
+static _Thread_local uint64_t bm_dbus_pending_conn = 0;
+static _Thread_local void *bm_dbus_pending_msg = NULL;
 
 int32_t bm_abi_dbus_pop_message(
     uint64_t conn, int32_t timeout_ms,

@@ -3,6 +3,8 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,11 +60,12 @@ typedef int (*fn_load_extension)(sqlite3 *, const char *, const char *, char **)
 typedef int (*fn_db_config)(sqlite3 *, int, ...);
 typedef void (*fn_free)(void *);
 
+static pthread_once_t S_once = PTHREAD_ONCE_INIT;
+
 static struct {
-    int tried;
     int ok;
     void *dl;
-    int mem_seq;
+    _Atomic uint64_t mem_seq;
     fn_libversion libversion;
     fn_open_v2 open_v2;
     fn_close_v2 close_v2;
@@ -95,13 +98,11 @@ static struct {
     fn_free free_fn;
 } S;
 
-static int ensure_sqlite(void) {
-    if (S.tried) return S.ok;
-    S.tried = 1;
+static void ensure_sqlite_once(void) {
     S.dl = dlopen("libsqlite3.so.0", RTLD_LAZY | RTLD_LOCAL);
     if (!S.dl) S.dl = dlopen("libsqlite3.so", RTLD_LAZY | RTLD_LOCAL);
     if (!S.dl) S.dl = dlopen("libsqlite3.dylib", RTLD_LAZY | RTLD_LOCAL);
-    if (!S.dl) return 0;
+    if (!S.dl) return;
 
 #define LOAD_SYM(field, name) do { S.field = (typeof(S.field))dlsym(S.dl, name); } while (0)
     LOAD_SYM(libversion, "sqlite3_libversion");
@@ -142,6 +143,10 @@ static int ensure_sqlite(void) {
             S.column_int64 && S.column_double && S.column_text && S.column_blob &&
             S.column_bytes && S.bind_null && S.bind_int64 && S.bind_double &&
             S.bind_text && S.bind_blob) ? 1 : 0;
+}
+
+static int ensure_sqlite(void) {
+    (void)pthread_once(&S_once, ensure_sqlite_once);
     return S.ok;
 }
 
@@ -172,6 +177,7 @@ typedef struct {
     uint64_t lru_tick;
 } bm_stmt_cache_slot;
 
+static pthread_mutex_t bm_stmt_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 static bm_stmt_cache_slot bm_stmt_cache[BM_STMT_CACHE_SIZE];
 static uint64_t bm_stmt_cache_clock = 0;
 
@@ -185,6 +191,7 @@ static uint64_t bm_fnv1a64(const uint8_t *p, uint64_t n) {
 }
 
 static void bm_stmt_cache_invalidate_db(sqlite3 *db) {
+    pthread_mutex_lock(&bm_stmt_cache_mu);
     for (int i = 0; i < BM_STMT_CACHE_SIZE; i++) {
         if (bm_stmt_cache[i].db == db && bm_stmt_cache[i].stmt) {
             if (!bm_stmt_cache[i].in_use) {
@@ -198,9 +205,11 @@ static void bm_stmt_cache_invalidate_db(sqlite3 *db) {
             bm_stmt_cache[i].sql_hash = 0;
         }
     }
+    pthread_mutex_unlock(&bm_stmt_cache_mu);
 }
 
 static void bm_stmt_cache_detach_stmt(sqlite3_stmt *stmt) {
+    pthread_mutex_lock(&bm_stmt_cache_mu);
     for (int i = 0; i < BM_STMT_CACHE_SIZE; i++) {
         if (bm_stmt_cache[i].stmt == stmt) {
             bm_stmt_cache[i].db = NULL;
@@ -208,9 +217,11 @@ static void bm_stmt_cache_detach_stmt(sqlite3_stmt *stmt) {
             bm_stmt_cache[i].in_use = 0;
             bm_stmt_cache[i].sql_len = 0;
             bm_stmt_cache[i].sql_hash = 0;
+            pthread_mutex_unlock(&bm_stmt_cache_mu);
             return;
         }
     }
+    pthread_mutex_unlock(&bm_stmt_cache_mu);
 }
 
 /* Returns 1 if query is a simple cacheable DML/query statement (SELECT/WITH/INSERT/UPDATE/DELETE),
@@ -269,7 +280,8 @@ int64_t bm_abi_sqlite_open(const uint8_t *path_ptr, uint64_t path_len, int32_t r
     char *heap_path = NULL;
     const char *use_path = NULL;
     if (!path_ptr || path_len == 0) {
-        snprintf(mem_buf, sizeof(mem_buf), ":memory:%d", ++S.mem_seq);
+        uint64_t seq = atomic_fetch_add_explicit(&S.mem_seq, 1ULL, memory_order_relaxed) + 1ULL;
+        snprintf(mem_buf, sizeof(mem_buf), ":memory:%llu", (unsigned long long)seq);
         flags |= BM_SQLITE_OPEN_MEMORY;
         use_path = mem_buf;
     } else {
@@ -341,18 +353,22 @@ int64_t bm_abi_sqlite_prepare(
     uint64_t h = 0;
     if (can_cache) {
         h = bm_fnv1a64(sql_ptr, sql_len);
+        pthread_mutex_lock(&bm_stmt_cache_mu);
         for (int i = 0; i < BM_STMT_CACHE_SIZE; i++) {
             bm_stmt_cache_slot *slot = &bm_stmt_cache[i];
             if (slot->db == db && !slot->in_use && slot->stmt &&
                 slot->sql_hash == h && slot->sql_len == (size_t)sql_len &&
                 memcmp(slot->sql, sql_ptr, (size_t)sql_len) == 0) {
+                sqlite3_stmt *cached = slot->stmt;
                 slot->in_use = 1;
                 slot->lru_tick = ++bm_stmt_cache_clock;
-                S.reset(slot->stmt);
-                S.clear_bindings(slot->stmt);
-                return (int64_t)(uintptr_t)slot->stmt;
+                S.reset(cached);
+                S.clear_bindings(cached);
+                pthread_mutex_unlock(&bm_stmt_cache_mu);
+                return (int64_t)(uintptr_t)cached;
             }
         }
+        pthread_mutex_unlock(&bm_stmt_cache_mu);
     }
 
     sqlite3_stmt *stmt = NULL;
@@ -367,6 +383,8 @@ int64_t bm_abi_sqlite_prepare(
     }
 
     if (can_cache && stmt) {
+        sqlite3_stmt *evicted = NULL;
+        pthread_mutex_lock(&bm_stmt_cache_mu);
         int victim = -1;
         uint64_t best_tick = UINT64_MAX;
         for (int i = 0; i < BM_STMT_CACHE_SIZE; i++) {
@@ -380,9 +398,7 @@ int64_t bm_abi_sqlite_prepare(
             }
         }
         if (victim >= 0) {
-            if (bm_stmt_cache[victim].stmt) {
-                S.finalize(bm_stmt_cache[victim].stmt);
-            }
+            evicted = bm_stmt_cache[victim].stmt;
             bm_stmt_cache[victim].db = db;
             bm_stmt_cache[victim].sql_hash = h;
             bm_stmt_cache[victim].sql_len = (size_t)sql_len;
@@ -390,6 +406,10 @@ int64_t bm_abi_sqlite_prepare(
             bm_stmt_cache[victim].stmt = stmt;
             bm_stmt_cache[victim].in_use = 1;
             bm_stmt_cache[victim].lru_tick = ++bm_stmt_cache_clock;
+        }
+        pthread_mutex_unlock(&bm_stmt_cache_mu);
+        if (evicted) {
+            S.finalize(evicted);
         }
     }
     return (int64_t)(uintptr_t)stmt;
@@ -494,14 +514,17 @@ int32_t bm_abi_sqlite_finalize(int64_t stmt_h) {
     if (!ensure_sqlite() || stmt_h == 0) return 0;
     sqlite3_stmt *stmt = (sqlite3_stmt *)(uintptr_t)stmt_h;
     if (S.reset && S.clear_bindings) {
+        pthread_mutex_lock(&bm_stmt_cache_mu);
         for (int i = 0; i < BM_STMT_CACHE_SIZE; i++) {
             if (bm_stmt_cache[i].stmt == stmt) {
                 S.reset(stmt);
                 S.clear_bindings(stmt);
                 bm_stmt_cache[i].in_use = 0;
+                pthread_mutex_unlock(&bm_stmt_cache_mu);
                 return BM_SQLITE_OK;
             }
         }
+        pthread_mutex_unlock(&bm_stmt_cache_mu);
     }
     return S.finalize(stmt);
 }
