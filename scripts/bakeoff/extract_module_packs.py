@@ -25,6 +25,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -71,8 +72,8 @@ MODULE_SPECS: dict[str, dict[str, Any]] = {
         "pure_packages": ["pkg_l0_core", "pkg_l1_coding"],
         "allow_caps_packages": {},
         "allow_ffi_packages": [],
-        "driver": "coding_mule",
-        "rounds": 4800,
+        "driver": "coding_mule_bop1",
+        "repeats": 64,
     },
     "Buffer_Text_Markers": {
         "target_pkg": "pkg_l2_buffer",
@@ -82,8 +83,7 @@ MODULE_SPECS: dict[str, dict[str, Any]] = {
         "allow_caps_packages": {},
         "allow_ffi_packages": [],
         "driver": "buffer_bop1",
-        "nops": 25000,
-        "repeats": 14,
+        "repeats": 48,
     },
     "VFS_Files": {
         "target_pkg": "pkg_l2_vfs",
@@ -92,8 +92,8 @@ MODULE_SPECS: dict[str, dict[str, Any]] = {
         "pure_packages": ["pkg_l0_core", "pkg_l1_coding"],
         "allow_caps_packages": {"pkg_l2_vfs": [".Fs"]},
         "allow_ffi_packages": [],
-        "driver": "vfs_files",
-        "rounds": 26000,
+        "driver": "vfs_files_bop1",
+        "repeats": 6,
     },
     "TextProps_Overlays": {
         "target_pkg": "pkg_l3_textprops",
@@ -182,8 +182,8 @@ MODULE_SPECS: dict[str, dict[str, Any]] = {
         "pure_packages": ["pkg_l0_core"],
         "allow_caps_packages": {"pkg_l6_codecs": [".Fs"]},
         "allow_ffi_packages": ["pkg_l6_codecs"],
-        "driver": "native_codecs",
-        "rounds": 7500,
+        "driver": "native_codecs_bop1",
+        "repeats": 24,
     },
     "FFI_DynamicModules": {
         "target_pkg": "pkg_l6_ffi",
@@ -192,8 +192,8 @@ MODULE_SPECS: dict[str, dict[str, Any]] = {
         "pure_packages": ["pkg_l0_core"],
         "allow_caps_packages": {"pkg_l6_ffi": [".Fs"]},
         "allow_ffi_packages": ["pkg_l6_ffi"],
-        "driver": "ffi_dynamic_modules",
-        "rounds": 210000,
+        "driver": "ffi_dynamic_modules_bop1",
+        "repeats": 12,
     },
 }
 
@@ -682,7 +682,16 @@ def write_bop1_core_values_gc_pack(
     return bpath, cpath
 
 
-def write_bop1_buffer_pack(out_dir: Path, pack_id: str, corpus_rel: str, corpus_off: int, seed: int, nops: int) -> tuple[Path, Path]:
+def write_bop1_coding_mule_pack(
+    out_dir: Path,
+    pack_id: str,
+    profile: str,
+    corpus_rel: str,
+    corpus_off: int,
+    seed: int,
+    dead_noise_per_quarter: int = 0,
+) -> tuple[Path, Path]:
+    """Generate BOP1 v2 tape for L1 Coding_Mule covering MULE/raw bytes, 6 codings, char-tables, casefold, base64, L0 interop."""
     src = (REPO_ROOT / corpus_rel).read_bytes()
     raw128 = bytes(range(0x80, 0x100))
     csize = min(32768, len(src) - corpus_off)
@@ -690,38 +699,735 @@ def write_bop1_buffer_pack(out_dir: Path, pack_id: str, corpus_rel: str, corpus_
     cpath = out_dir / f"{pack_id}.corpus.bin"
     cpath.write_bytes(corpus_bytes)
 
-    slab = bytearray(raw128)
-    for k in range(32):
-        off = det_u32(seed, k, 11) % max(1, len(src) - 64)
-        slab.extend(src[off : off + 48])
-    slab_bytes = bytes(slab)
-    slab_len = len(slab_bytes)
+    slab = bytearray()
 
-    bop = bytearray()
-    bop.extend(b"BOP1")
-    bop.extend(struct.pack("<III", nops, 16 + nops * 16, slab_len))
-    for i in range(nops):
-        r = det_u32(seed, i, 1) % 100
-        a0 = det_u32(seed, i, 2)
-        a1 = det_u32(seed, i, 3)
-        a2 = det_u32(seed, i, 4)
-        if r < 35:
-            slen = 4 + (a2 % 29)
-            bop.extend(struct.pack("<IIII", 1, a0, a1 % (slab_len - slen), slen))
-        elif r < 60:
-            bop.extend(struct.pack("<IIII", 2, a0, 4 + (a1 % 29), 0))
-        elif r < 80:
-            bop.extend(struct.pack("<IIII", 3, a0, 0, 0))
-        elif r < 90:
-            bop.extend(struct.pack("<IIII", 4, a0 & 7, a1, a2 & 1))
-        elif r < 95:
-            bop.extend(struct.pack("<IIII", 5, a0, 256 + (a1 % 8192), 0))
-        else:
-            slen = 4 + (a2 % 17)
-            bop.extend(struct.pack("<IIII", 6, a0 & 7, a1 % (slab_len - slen), slen))
-    bop.extend(slab_bytes)
+    def add_slab(data: bytes) -> tuple[int, int]:
+        off = len(slab)
+        slab.extend(data)
+        return off, len(data)
+
+    # Multilingual UTF-8 samples encoded via pure ASCII hex escapes (Latin-1 + Cyrillic + Greek + CJK + Emoji)
+    utf8_samples_raw = [
+        b"Emacs-32 cafe \xc3\xa9\xc3\xa0\xc3\xb1 \xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82-\xd1\x91 \xce\x91\xce\xb2\xce\x93\xcf\x89 \xe4\xb8\xad\xe6\x96\x87\n",
+        b"Line1\r\nLine2 \xc3\x89\xc3\xbc \xd0\x96\xd0\xb4\xd1\x83 \xce\x94\xce\xb5\xce\xb6\r\nLine3!\r\n",
+        b"Mixed raw \x80\x81\xfe\xff valid \xc3\xa9 \xd0\xb0\xd0\xb1\xd0\xb2 \xf0\x9f\x9a\x80 end\n",
+        b"ASCII fastpath function defun static const int buffer_point_marker_0123456789\n",
+        b"\xd0\x90\xd0\x91\xd0\x92\xd0\xb0\xd0\xb1\xd0\xb2\xd0\x81\xd1\x91 \xce\x91\xce\x92\xce\x93\xce\xb1\xce\xb2\xce\xb3 \xc3\x80\xc3\x89\xc3\xa0\xc3\xa9",
+    ]
+    utf8_spans = [add_slab(s) for s in utf8_samples_raw]
+    # Real UTF-16LE and UTF-16BE payloads (including BMP + surrogate pair U+1F680)
+    u16_text = "Emacs32 \u00e9\u0416\u03a9\u4e2d\U0001f680 line\n"
+    u16le_span = add_slab(u16_text.encode("utf-16-le"))
+    u16be_span = add_slab(u16_text.encode("utf-16-be"))
+    raw_span = add_slab(bytes([0x00, 0x41, 0x7F]) + raw128)
+    bad_b64_span = add_slab(b"!!!not-valid-base64!!!")
+    slab_bytes = bytes(slab)
+
+    ops_q: list[list[tuple[int, int, int, int]]] = [[], [], [], []]
+
+    def emit(q: int, op: int, a0: int, a1: int, a2: int) -> None:
+        ops_q[q].append((op, a0, a1, a2))
+
+    # Preamble: construct 3 hierarchical char-tables (ct0=root default 7, ct1 inherits ct0, ct2 inherits ct1)
+    emit(0, 7, 0, 7, 255)                 # ct0 default=7
+    emit(0, 8, 0 | (11 << 8), 65, 90)     # A-Z -> 11
+    emit(0, 8, 0 | (22 << 8), 97, 122)    # a-z -> 22
+    emit(0, 8, 0 | (33 << 8), 0x0400, 0x045F)  # Cyrillic -> 33
+    emit(0, 8, 0 | (44 << 8), 0x0370, 0x03FF)  # Greek -> 44
+    emit(0, 8, 0 | (55 << 8), 0x3FFF80, 0x3FFFFF)  # Emacs BYTE8 raw -> 55
+    emit(0, 7, 1, 0xFFFFFFFF, 0)          # ct1 nil default, parent=ct0
+    emit(0, 8, 1 | (99 << 8), 48, 57)     # digits 0-9 -> 99
+    emit(0, 8, 1 | (77 << 8), 0x00C0, 0x00FF)  # Latin-1 -> 77
+    emit(0, 7, 2, 0xFFFFFFFF, 1)          # ct2 nil default, parent=ct1
+    emit(0, 8, 2 | (123 << 8), 0x4E00, 0x9FFF)  # CJK -> 123
+    emit(0, 8, 2 | (200 << 8), 0x1F680, 0x1F680)  # Rocket emoji -> 200
+    # Unused ct7 for metamorphic noise isolation
+    emit(0, 7, 7, 1, 255)
+
+    iters = 420 if profile != "metamorphic_01" else 280
+    for q in range(4):
+        for step in range(iters):
+            gidx = q * iters + step
+            r = det_u32(seed, gidx, 201) % 100
+            v1 = det_u32(seed, gidx, 202)
+            v2 = det_u32(seed, gidx, 203)
+
+            if r < 24:
+                # UTF-8 unix/dos decode + encode + char metrics + hash
+                so, sl = utf8_spans[v1 % len(utf8_spans)]
+                cs = v2 & 1  # 0=utf-8-unix, 1=utf-8-dos
+                emit(q, 1, 0, so, sl)
+                emit(q, 3, 1, 0, cs)
+                emit(q, 10, 1, v1 & 63, 0)
+                emit(q, 4, 2, 1, cs)
+                emit(q, 13, 2, 64, 0)
+            elif r < 44:
+                # Raw 0x80..0xFF lossless round-trip + L0 CoreHeap interop
+                if (v1 & 1) == 0:
+                    so, sl = raw_span
+                    emit(q, 1, 3, so, sl)
+                else:
+                    coff = v2 % max(1, len(corpus_bytes) - 256)
+                    emit(q, 2, 3, coff, 256)
+                emit(q, 3, 4, 3, 2)       # raw-text-unix decode
+                emit(q, 10, 4, v1 & 127, 0)
+                emit(q, 9, 2, 4, (16 << 16) | 7)  # lookup in ct2 (inherits BYTE8=55!)
+                emit(q, 4, 5, 4, 2)       # raw-text-unix encode
+                emit(q, 12, 5, v2 & 7, 0)  # L0 CoreHeap roundtrip!
+            elif r < 62:
+                # Unicode casefold (upcase/downcase) + char-table inheritance lookup
+                so, sl = utf8_spans[v1 % len(utf8_spans)]
+                emit(q, 1, 6, so, sl)
+                emit(q, 3, 7, 6, 0)       # utf-8-unix
+                emit(q, 5, 8, 7, v2 & 1)  # upcase or downcase
+                emit(q, 9, 2, 8, (24 << 16) | 3)
+                emit(q, 10, 8, v2 & 31, 0)
+                emit(q, 4, 9, 8, 0)
+                emit(q, 13, 9, 64, 0)
+            elif r < 80:
+                # Base64 encode (nowrap + wrap76) + decode over corpus & raw bytes
+                coff = v1 % max(1, len(corpus_bytes) - 200)
+                emit(q, 2, 10, coff, 160 + (v2 % 40))
+                emit(q, 6, 11, 10, v2 & 1)  # encode nowrap or wrap76
+                emit(q, 13, 11, 48, 0)
+                emit(q, 6, 10, 11, 2)       # decode back
+                emit(q, 13, 10, 64, 0)
+            elif r < 92:
+                # UTF-16LE / UTF-16BE + Latin-1 + string-as-unibyte/multibyte
+                if (v1 & 1) == 0:
+                    so, sl = u16le_span if (v2 & 1) == 0 else u16be_span
+                    cs = 4 if (v2 & 1) == 0 else 5
+                    emit(q, 1, 0, so, sl)
+                    emit(q, 3, 1, 0, cs)
+                    emit(q, 9, 2, 1, (12 << 16) | 1)
+                    emit(q, 4, 2, 1, cs)
+                    emit(q, 13, 2, 0, 0)
+                else:
+                    so, sl = raw_span
+                    emit(q, 1, 0, so, sl)
+                    emit(q, 3, 1, 0, 3)  # iso-latin-1-unix
+                    emit(q, 11, 2, 1, 0)  # string-as-unibyte
+                    emit(q, 11, 3, 2, 1)  # string-as-multibyte
+                    emit(q, 10, 3, v2 & 63, 0)
+            else:
+                # Dynamic char-table range updates on ct3 (inheriting ct0) + dense lookup
+                emit(q, 7, 3, 0xFFFFFFFF, 0)
+                lo = 32 + (v1 % 90)
+                hi = lo + (v2 % 20)
+                emit(q, 8, 3 | (((v1 & 511) + 1) << 8), lo, hi)
+                emit(q, 2, 0, v2 % max(1, len(corpus_bytes) - 128), 128)
+                emit(q, 3, 1, 0, 0)
+                emit(q, 9, 3, 1, (32 << 16) | 5)
+
+        if dead_noise_per_quarter > 0:
+            for d_i in range(dead_noise_per_quarter):
+                so, sl = utf8_spans[d_i % len(utf8_spans)]
+                emit(q, 1, 14, so, sl)
+                emit(q, 3, 15, 14, 0)
+                emit(q, 5, 14, 15, d_i & 1)
+                emit(q, 8, 7 | (((d_i & 255) + 1) << 8), 65, 90)
+                emit(q, 14, 14, 0, 0)
+                emit(q, 14, 15, 0, 0)
+
+    qlen = max(len(ql) for ql in ops_q)
+    all_ops: list[tuple[int, int, int, int]] = []
+    for ql in ops_q:
+        while len(ql) < qlen:
+            ql.append((14, 15, 0, 0))
+        all_ops.extend(ql)
+
+    # Trailing 5-op negative fault + recovery block
+    fmap = {"open_01": 0, "open_02": 2, "open_03": 3, "holdout_01": 1, "holdout_02": 2, "metamorphic_01": 0}
+    fk = fmap[profile]
+    bo, bl = bad_b64_span
+    all_ops.append((1, 12, bo, bl))
+    all_ops.append((15, fk, 12, 0))
+    # 3 valid recovery ops
+    so0, sl0 = utf8_spans[seed % len(utf8_spans)]
+    all_ops.append((1, 13, so0, sl0))
+    all_ops.append((3, 13, 13, 0))
+    all_ops.append((12, 13, 0, 0))
+
     bpath = out_dir / f"{pack_id}.bop1"
-    bpath.write_bytes(bytes(bop))
+    bpath.write_bytes(_encode_bop1(all_ops, slab_bytes))
+    return bpath, cpath
+
+
+def write_bop1_native_codecs_pack(
+    out_dir: Path,
+    pack_id: str,
+    profile: str,
+    corpus_rel: str,
+    corpus_off: int,
+    seed: int,
+    dead_noise_per_quarter: int = 0,
+) -> tuple[Path, Path]:
+    """Generate BOP1 v2 tape for L6 NativeCodecs_Data covering JSON, Zlib, SQLite3, LibXML2, GnuTLS SHA-256/512, Tree-Sitter C."""
+    src = (REPO_ROOT / corpus_rel).read_bytes()
+    raw128 = bytes(range(0x80, 0x100))
+    csize = min(32768, len(src) - corpus_off)
+    corpus_bytes = src[corpus_off : corpus_off + csize - len(raw128)] + raw128
+    cpath = out_dir / f"{pack_id}.corpus.bin"
+    cpath.write_bytes(corpus_bytes)
+
+    slab = bytearray()
+
+    def add_slab(data: bytes) -> tuple[int, int]:
+        off = len(slab)
+        slab.extend(data)
+        return off, len(data)
+
+    json_spans = [
+        add_slab(f'{{"id":{100 + k},"name":"iso_item_{k}","vals":[1,2,3,4,5,6],"ok":true}}'.encode("utf-8"))
+        for k in range(8)
+    ]
+    name_spans = [add_slab(f"codec_node_{k}".encode("ascii")) for k in range(8)]
+    zlib_spans = [
+        add_slab(zlib.compress(f"isotope-zlib-stream-{k}-".encode("ascii") * (6 + k)))
+        for k in range(6)
+    ]
+    xml_spans = [
+        add_slab(
+            f'<root id="{k}" ver="32"><item k="a">alpha &amp; {k}</item><item k="b"><sub x="1">beta-{k}</sub></item></root>'.encode("utf-8")
+        )
+        for k in range(6)
+    ]
+    c_spans = [
+        add_slab(
+            f"struct pt_{k} {{ int x; int y; }};\nstatic int fn_{k}(int a, int b) {{ int s = a + b + {k}; return s * 2; }}\n".encode("ascii")
+        )
+        for k in range(6)
+    ]
+    bad_json_span = add_slab(b'{"id": 1, broken')
+    bad_zlib_span = add_slab(b"\xff\x00\xab\xcd\xef\x12\x34")
+    slab_bytes = bytes(slab)
+
+    ops_q: list[list[tuple[int, int, int, int]]] = [[], [], [], []]
+
+    def emit(q: int, op: int, a0: int, a1: int, a2: int) -> None:
+        ops_q[q].append((op, a0, a1, a2))
+
+    # Preamble: open db slot 0 (and slot 3 for metamorphic dead noise)
+    emit(0, 4, 0, 0, 0)
+    emit(0, 4, 3, 0, 0)
+
+    iters = 360 if profile != "metamorphic_01" else 240
+    for q in range(4):
+        for step in range(iters):
+            gidx = q * iters + step
+            r = det_u32(seed, gidx, 301) % 100
+            v1 = det_u32(seed, gidx, 302)
+            v2 = det_u32(seed, gidx, 303)
+
+            if r < 22:
+                jo, jl = json_spans[v1 % len(json_spans)]
+                emit(q, 1, jo, jl, v2 & 15)
+                no, nl = name_spans[v2 % len(name_spans)]
+                emit(q, 2, ((gidx & 4095) | ((2 + (v1 % 7)) << 16)), no, nl)
+            elif r < 40:
+                zo, zl = zlib_spans[v1 % len(zlib_spans)]
+                emit(q, 3, zo, zl, 0)
+            elif r < 62:
+                no, nl = name_spans[v1 % len(name_spans)]
+                ky = v2 & 63
+                sc = (v1 & 1023)
+                emit(q, 5, 0 | (ky << 2) | (sc << 16), no, nl)
+                if (step & 3) == 0:
+                    emit(q, 6, 0, 256, 0)
+                else:
+                    emit(q, 6, 0, ky, 1)
+            elif r < 78:
+                xo, xl = xml_spans[v1 % len(xml_spans)]
+                emit(q, 8, xo, xl, 0)
+            elif r < 92:
+                is512 = v2 & 1
+                if (v1 & 1) == 0:
+                    coff = v1 % max(1, len(corpus_bytes) - 256)
+                    emit(q, 9, 1, coff, (192 << 1) | is512)
+                else:
+                    jo, jl = json_spans[v1 % len(json_spans)]
+                    emit(q, 9, 0, jo, (jl << 1) | is512)
+            else:
+                co, cl = c_spans[v1 % len(c_spans)]
+                emit(q, 10, co, cl, 0)
+
+        if dead_noise_per_quarter > 0:
+            for d_i in range(dead_noise_per_quarter):
+                no, nl = name_spans[d_i % len(name_spans)]
+                emit(q, 5, 3 | ((d_i & 31) << 2) | (((d_i * 7) & 511) << 16), no, nl)
+            emit(q, 7, 3, 0, 0)
+            emit(q, 4, 3, 0, 0)
+
+    qlen = max(len(ql) for ql in ops_q)
+    all_ops: list[tuple[int, int, int, int]] = []
+    for ql in ops_q:
+        while len(ql) < qlen:
+            ql.append((11, 0, 0, 0))
+        all_ops.extend(ql)
+
+    # Trailing 5-op negative fault + valid recovery + DB close
+    fmap = {"open_01": 0, "open_02": 1, "open_03": 2, "holdout_01": 3, "holdout_02": 0, "metamorphic_01": 0}
+    fk = fmap[profile]
+    fo, fl = bad_zlib_span if fk == 2 else bad_json_span
+    all_ops.append((12, fk, fo, fl))
+    all_ops.append((6, 0, 0, 0))
+    zo0, zl0 = zlib_spans[0]
+    all_ops.append((3, zo0, zl0, 0))
+    all_ops.append((7, 0, 0, 0))
+    all_ops.append((7, 3, 0, 0))
+
+    bpath = out_dir / f"{pack_id}.bop1"
+    bpath.write_bytes(_encode_bop1(all_ops, slab_bytes))
+    return bpath, cpath
+
+
+def write_bop1_ffi_dynamic_modules_pack(
+    out_dir: Path,
+    pack_id: str,
+    profile: str,
+    corpus_rel: str,
+    corpus_off: int,
+    seed: int,
+    dead_noise_per_quarter: int = 0,
+) -> tuple[Path, Path]:
+    """Generate BOP1 v2 tape for L6 FFI_DynamicModules exercising real compiled isotope_abi_probe.so C-ABI v32."""
+    src = (REPO_ROOT / corpus_rel).read_bytes()
+    # Keep corpus ASCII-clean for C-ABI string uppercase (no embedded NULs)
+    cslice = bytes((b if 32 <= b <= 126 else 32) for b in src[corpus_off : corpus_off + 16384])
+    cpath = out_dir / f"{pack_id}.corpus.bin"
+    cpath.write_bytes(cslice)
+
+    slab = bytearray()
+
+    def add_slab(data: bytes) -> tuple[int, int]:
+        off = len(slab)
+        slab.extend(data)
+        return off, len(data)
+
+    so_span = add_slab(b"artifacts/benchmarks/isotope_abi_probe.so")
+    str_spans = [
+        add_slab(f"isotope-v32-cabi-payload-{k}-AbCdEfGhIjKlMnOpQrStUvWxYz".encode("ascii"))
+        for k in range(12)
+    ]
+    err_span = add_slab(b"w2-cabi-fault")
+    rec_span = add_slab(b"recovered-ok")
+    slab_bytes = bytes(slab)
+
+    ops_q: list[list[tuple[int, int, int, int]]] = [[], [], [], []]
+
+    def emit(q: int, op: int, a0: int, a1: int, a2: int) -> None:
+        ops_q[q].append((op, a0, a1, a2))
+
+    # Preamble: load real isotope_abi_probe.so and assert ABI v32
+    emit(0, 1, so_span[0], so_span[1], 0)
+    emit(0, 2, 0, 0, 0)
+
+    iters = 4500 if profile != "metamorphic_01" else 2800
+    for q in range(4):
+        for step in range(iters):
+            gidx = q * iters + step
+            r = det_u32(seed, gidx, 401) % 100
+            v1 = det_u32(seed, gidx, 402)
+            v2 = det_u32(seed, gidx, 403)
+
+            if r < 48:
+                if (v1 & 1) == 0:
+                    so, sl = str_spans[v2 % len(str_spans)]
+                    emit(q, 3, 0, so, sl)
+                else:
+                    coff = v2 % max(1, len(cslice) - 64)
+                    emit(q, 3, 1, coff, 24 + (v1 % 32))
+            elif r < 96:
+                vlen = 4 + (v1 % 13)
+                base = (v2 & 127) - 32
+                fac = 2 + (v1 % 5)
+                emit(q, 4, vlen, base & 0xFFFFFFFF, fac)
+            else:
+                emit(q, 2, 0, 0, 0)
+
+        # Real user_ptr GC finalizer test once per quarter (exact d1 = count-keep, d2 = keep!)
+        cnt = 8 + ((seed + q) % 9)
+        keep = 2 + ((seed + q) % 5)
+        emit(q, 5, cnt, keep, (q * 100 + (seed & 63)) & 0xFFFFFFFF)
+
+        if dead_noise_per_quarter > 0:
+            for d_i in range(dead_noise_per_quarter):
+                so, sl = str_spans[d_i % len(str_spans)]
+                emit(q, 6, so, sl, 0)
+
+    qlen = max(len(ql) for ql in ops_q)
+    all_ops: list[tuple[int, int, int, int]] = []
+    for ql in ops_q:
+        while len(ql) < qlen:
+            ql.append((7, 0, 0, 0))
+        all_ops.extend(ql)
+
+    # Trailing 5-op negative fault + recovery block
+    fmap = {"open_01": 0, "open_02": 1, "open_03": 2, "holdout_01": 3, "holdout_02": 0, "metamorphic_01": 0}
+    fk = fmap[profile]
+    all_ops.append((8, fk, err_span[0], err_span[1]))
+    all_ops.append((2, 0, 0, 0))
+    all_ops.append((3, 0, rec_span[0], rec_span[1]))
+    all_ops.append((4, 4, 1, 3))
+    all_ops.append((5, 4, 2, 99))
+
+    bpath = out_dir / f"{pack_id}.bop1"
+    bpath.write_bytes(_encode_bop1(all_ops, slab_bytes))
+    return bpath, cpath
+
+
+def write_bop1_buffer_pack(
+    out_dir: Path,
+    pack_id: str,
+    profile: str,
+    corpus_rel: str,
+    corpus_off: int,
+    seed: int,
+    dead_noise_per_quarter: int = 0,
+) -> tuple[Path, Path]:
+    """Generate BOP1 v2 tape for L2 Buffer_Text_Markers covering unibyte + multibyte MULE UTF-8,
+    32 dense markers (insertion-type nil/t + m==pt), narrowing, after-change hooks, 2 buffers, and L0+L1 roundtrip."""
+    src = (REPO_ROOT / corpus_rel).read_bytes()
+    raw128 = bytes(range(0x80, 0x100))
+    # Larger corpora on open_03/holdout_01 to genuinely stress GapBuffer vs PieceTable vs Rope!
+    target_sz = 131072 if profile in ("open_03", "holdout_01") else 49152
+    csize = min(target_sz, max(1024, len(src) - corpus_off))
+    mb_chunk = (
+        b"Emacs-32 cafe \xc3\xa9\xc3\xa0\xc3\xb1 \xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82 "
+        b"\xce\x91\xce\xb2\xce\x93 \xe4\xb8\xad\xe6\x96\x87 \xf0\x9f\x9a\x80 raw\x80\xfe\xff\n"
+    )
+    corpus_bytes = src[corpus_off : corpus_off + max(256, csize - len(raw128) - len(mb_chunk) * 4)] + (mb_chunk * 4) + raw128
+    cpath = out_dir / f"{pack_id}.corpus.bin"
+    cpath.write_bytes(corpus_bytes)
+
+    slab = bytearray()
+
+    def add_slab(data: bytes) -> tuple[int, int]:
+        off = len(slab)
+        slab.extend(data)
+        return off, len(data)
+
+    ins_spans = [
+        add_slab(b"static int emacs_buf_edit_01(void) { return 42; }\n"),
+        add_slab(b"cafe \xc3\xa9\xc3\xbc \xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82 \xe4\xb8\xad\xe6\x96\x87 \xf0\x9f\x9a\x80 "),
+        add_slab(b"raw_bytes_\x80\x81\xfe\xff_tail_end "),
+        add_slab(b"0123456789abcdef" * 8),  # 128B block insert
+        add_slab(b"(defun w2-test (x y) (+ x y))\n"),
+        add_slab(b"\xd0\x96\xd0\xb4\xd1\x83 \xce\x94\xce\xb5\xce\xb6 \xc3\x89\xc3\xa9 line\n" * 4),
+    ]
+    raw_slab_span = add_slab(raw128)
+    slab_bytes = bytes(slab)
+
+    # Profile matrix: genuinely diverse text-buffer workloads across Open + Holdout
+    is_mb = 1 if profile in ("open_02", "holdout_01", "holdout_02", "metamorphic_01") else 0
+    ac_hook = 1 if profile in ("open_01", "open_03", "holdout_01", "metamorphic_01") else 0
+
+    ops_q: list[list[tuple[int, int, int, int]]] = [[], [], [], []]
+
+    def emit(q: int, op: int, a0: int, a1: int, a2: int) -> None:
+        ops_q[q].append((op, a0, a1, a2))
+
+    # Preamble: init buf 0 (from corpus) and buf 1 (smaller from corpus, never has hooks) + 32 markers
+    emit(0, 1, 0 | (is_mb << 1) | (ac_hook << 2), 1, len(corpus_bytes))
+    emit(0, 1, 1 | (is_mb << 1), 1, min(8192, len(corpus_bytes)))
+    for mk in range(32):
+        bid = 0 if mk < 28 else 1
+        emit(0, 5, mk | (bid << 8), (mk + 1) * 7919, mk & 1)
+
+    iters = 1800 if profile != "metamorphic_01" else 1200
+    for q in range(4):
+        for step in range(iters):
+            gidx = q * iters + step
+            r = det_u32(seed, gidx, 501) % 100
+            v1 = det_u32(seed, gidx, 502)
+            v2 = det_u32(seed, gidx, 503)
+
+            if profile == "open_03":
+                # Random far-apart edits across 128 KiB buffer + 32 markers + hooks (stresses GapBuffer vs PieceTable/Rope!)
+                if r < 34:
+                    emit(q, 2, 0, v1, 0)
+                    so, sl = ins_spans[v2 % len(ins_spans)]
+                    emit(q, 3, 0, so, sl)
+                elif r < 62:
+                    emit(q, 4, 0, v1, 8 + (v2 % 96))
+                elif r < 78:
+                    so, sl = ins_spans[v2 % len(ins_spans)]
+                    emit(q, 6, v1 % 28, so, sl)
+                elif r < 88:
+                    emit(q, 5, (v1 % 28) | (0 << 8), v2, (v1 >> 5) & 1)
+                elif r < 94:
+                    emit(q, 8, 0, v1, 0)
+                else:
+                    emit(q, 7, 0, v1, 512 + (v2 % 8192))
+            elif profile in ("open_02", "holdout_02"):
+                # Heavy multibyte position-bytes/byte-to-position + narrow + L0/L1 extraction + 2-buffer copy
+                if r < 24:
+                    emit(q, 2, 0, v1, 0)
+                    so, sl = ins_spans[v2 % len(ins_spans)]
+                    emit(q, 3, 0, so, sl)
+                elif r < 42:
+                    emit(q, 4, 0, v1, 6 + (v2 % 48))
+                elif r < 64:
+                    emit(q, 8, 0, v1, 0)
+                elif r < 76:
+                    so, sl = ins_spans[v2 % len(ins_spans)]
+                    emit(q, 6, v1 % 28, so, sl)
+                elif r < 86:
+                    emit(q, 10, 0 | ((v2 & 15) << 8), v1, 24 + (v2 % 48))
+                elif r < 93:
+                    emit(q, 9, 0 | (1 << 8), v1, 16 + (v2 % 48))
+                else:
+                    emit(q, 7, 0, v1, 256 + (v2 % 4096))
+            else:
+                # open_01, holdout_01, metamorphic_01: mixed clustered typing, marker boundary, large blocks, hooks, L0/L1
+                if r < 30:
+                    if (step & 3) == 0:
+                        emit(q, 2, 0, v1, 0)
+                    so, sl = ins_spans[v2 % len(ins_spans)]
+                    emit(q, 3, 0, so, sl)
+                elif r < 52:
+                    emit(q, 4, 0, v1, 8 + (v2 % 64))
+                elif r < 68:
+                    so, sl = raw_slab_span if (v1 & 7) == 0 else ins_spans[v2 % len(ins_spans)]
+                    emit(q, 6, v1 % 28, so, min(sl, 32))
+                elif r < 78:
+                    emit(q, 5, (v1 % 28) | (0 << 8), v2, (v1 >> 4) & 1)
+                elif r < 86:
+                    emit(q, 8, 0, v1, 0)
+                elif r < 92:
+                    emit(q, 10, 0 | ((v2 & 15) << 8), v1, 32)
+                elif r < 96:
+                    if profile == "metamorphic_01":
+                        emit(q, 8, 0, v1, 0)
+                    else:
+                        emit(q, 9, 0 | (1 << 8), v1, 24)
+                else:
+                    emit(q, 7, 0, v1, 256 + (v2 % 4096))
+
+        # Hash full buffer 0 state at end of every quarter
+        emit(q, 11, 0, 0, 0)
+
+        # Metamorphic dead-buffer noise strictly on buf 1 (never mutates buf 0 or acc!)
+        if dead_noise_per_quarter > 0:
+            for d_i in range(dead_noise_per_quarter):
+                so, sl = ins_spans[d_i % len(ins_spans)]
+                emit(q, 2, 1, det_u32(seed, q * 5000 + d_i, 77), 0)
+                emit(q, 3, 1, so, sl)
+                emit(q, 4, 1, det_u32(seed, q * 5000 + d_i, 78), 16)
+                emit(q, 6, 28 + (d_i & 3), so, min(sl, 16))
+
+    qlen = max(len(ql) for ql in ops_q)
+    all_ops: list[tuple[int, int, int, int]] = []
+    for ql in ops_q:
+        while len(ql) < qlen:
+            ql.append((12, 0, 0, 0))
+        all_ops.extend(ql)
+
+    # Trailing 6-op negative fault + valid recovery block (4 distinct fault kinds!)
+    fmap = {"open_01": 0, "open_02": 1, "open_03": 2, "holdout_01": 3, "holdout_02": 0, "metamorphic_01": 0}
+    fk = fmap[profile]
+    so0, sl0 = ins_spans[0]
+    all_ops.append((11, 0, 0, 0))       # pre-fault hash
+    all_ops.append((13, fk, 0, so0))    # OP_NEG_FAULT
+    all_ops.append((3, 0, so0, min(sl0, 24)))  # valid recovery insert
+    all_ops.append((4, 0, 17, 12))      # valid recovery delete
+    all_ops.append((11, 0, 0, 0))       # post-recovery hash
+    all_ops.append((12, 0, 0, 0))       # pad
+
+    bpath = out_dir / f"{pack_id}.bop1"
+    bpath.write_bytes(_encode_bop1(all_ops, slab_bytes))
+    return bpath, cpath
+
+
+def write_bop1_vfs_files_pack(
+    out_dir: Path,
+    pack_id: str,
+    profile: str,
+    corpus_rel: str,
+    corpus_off: int,
+    seed: int,
+    dead_noise_per_quarter: int = 0,
+) -> tuple[Path, Path]:
+    """Generate BOP1 v2 tape for L2 VFS_Files covering Emacs 32 path algebra, multi-rule
+    file-name-handler-alist + inhibit re-entry, real OS Fs stat/exists/list/read/resolve, and L0+L1 decode."""
+    src = (REPO_ROOT / corpus_rel).read_bytes()
+    raw128 = bytes(range(0x80, 0x100))
+    csize = min(32768, len(src) - corpus_off)
+    corpus_bytes = src[corpus_off : corpus_off + csize - len(raw128)] + raw128
+    cpath = out_dir / f"{pack_id}.corpus.bin"
+    cpath.write_bytes(corpus_bytes)
+
+    slab = bytearray()
+
+    def add_slab(data: bytes) -> tuple[int, int]:
+        off = len(slab)
+        slab.extend(data)
+        return off, len(data)
+
+    # Handler patterns (3 active matching + 8 realistic non-matching Tramp prefixes + 8 metamorphic extra)
+    h_patterns = [
+        (1, 0, add_slab(b"/@iso-virt/")),
+        (2, 1, add_slab(b".iso-enc")),
+        (3, 0, add_slab(b"/iso-tramp:")),
+        (4, 0, add_slab(b"/ssh:")),
+        (5, 0, add_slab(b"/sudo:")),
+        (6, 0, add_slab(b"/docker:")),
+        (7, 0, add_slab(b"/rsync:")),
+        (8, 0, add_slab(b"/ftp:")),
+        (9, 0, add_slab(b"/dav:")),
+        (10, 0, add_slab(b"/adb:")),
+        (11, 0, add_slab(b"/mtp:")),
+    ]
+    extra_meta_handlers = [
+        (12 + k, 0, add_slab(f"/iso-unused-proto-{k}:".encode("ascii"))) for k in range(8)
+    ]
+
+    # Immutable read-only oracle files & dirs (never mutate across waves!)
+    real_files = [
+        add_slab(b"emacs/etc/HELLO"),
+        add_slab(b"emacs/src/xdisp.c"),
+        add_slab(b"emacs/lisp/subr.el"),
+        add_slab(b"emacs/lisp/emacs-lisp/seq.el"),
+    ]
+    real_dirs = [
+        add_slab(b"emacs/etc/charsets"),
+        add_slab(b"emacs/etc/themes"),
+    ]
+    truename_paths = [
+        add_slab(b"emacs/src/../etc/HELLO"),
+        add_slab(b"emacs/lisp/./subr.el"),
+        add_slab(b"emacs/etc/themes/../charsets"),
+    ]
+    virt_paths = [
+        add_slab(b"/@iso-virt/doc/alpha.el"),
+        add_slab(b"/@iso-virt/cache/item_42"),
+        add_slab(b"/tmp/secret/archive.iso-enc"),
+        add_slab(b"relative/payload.iso-enc"),
+        add_slab(b"/iso-tramp:host:/etc/hosts"),
+    ]
+    algebra_paths = [
+        add_slab(b"a/./b/../c/file.el"),
+        add_slab(b"/a/b//c/./d/"),
+        add_slab(b"/a/../../x/y"),
+        add_slab(b"../../rel/z.blood"),
+        add_slab(b"sub/deep/module.c"),
+        add_slab(b"/x/y/.."),
+        add_slab(b"."),
+        add_slab(b".."),
+        add_slab(b""),
+        add_slab(b"bare_filename.txt"),
+        add_slab(b"/"),
+        add_slab(b"/usr/local/bin/emacs"),
+    ]
+    missing_file = add_slab(b"/nonexistent/isotope_enoent_99")
+    missing_dir = add_slab(b"/nonexistent/isotope_dir_99")
+    reenter_virt = add_slab(b"/@iso-virt/pass-through-probe")
+    slab_bytes = bytes(slab)
+
+    ops_q: list[list[tuple[int, int, int, int]]] = [[], [], [], []]
+
+    def emit(q: int, op: int, a0: int, a1: int, a2: int) -> None:
+        ops_q[q].append((op, a0, a1, a2))
+
+    # Preamble: register handlers
+    for hid, mk, (po, pl) in h_patterns:
+        emit(0, 1, hid | (mk << 16), po, pl)
+    if dead_noise_per_quarter > 0:
+        for hid, mk, (po, pl) in extra_meta_handlers:
+            emit(0, 1, hid | (mk << 16), po, pl)
+
+    iters = 850 if profile != "metamorphic_01" else 560
+    for q in range(4):
+        for step in range(iters):
+            gidx = q * iters + step
+            r = det_u32(seed, gidx, 601) % 100
+            v1 = det_u32(seed, gidx, 602)
+            v2 = det_u32(seed, gidx, 603)
+
+            if r < 24:
+                # Emacs path algebra: expand-file-name + path parts
+                po, pl = algebra_paths[v1 % len(algebra_paths)]
+                emit(q, 2, v2 & 7, po, pl)
+                po2, pl2 = algebra_paths[v2 % len(algebra_paths)]
+                emit(q, 3, v1 & 1, po2, pl2)
+            elif r < 46:
+                # Real OS stat / file-attributes + file-exists-p (corpus + oracle files + missing)
+                if (v1 & 3) == 0:
+                    emit(q, 5, 1, 0, 0)
+                    emit(q, 4, 1, 0, 0)
+                elif (v1 & 3) == 3:
+                    emit(q, 5, 0, missing_file[0], missing_file[1])
+                    emit(q, 4, 0, missing_file[0], missing_file[1])
+                else:
+                    fo, fl = real_files[v2 % len(real_files)]
+                    emit(q, 5, 0, fo, fl)
+                    emit(q, 4, 0, fo, fl)
+            elif r < 66:
+                # Two-phase YieldHandler dispatch across all 3 handler families + inhibit re-entry
+                vo, vl = virt_paths[v1 % len(virt_paths)]
+                sub_op = v2 % 4
+                if sub_op == 0:
+                    emit(q, 4, 0, vo, vl)
+                elif sub_op == 1:
+                    emit(q, 5, 0, vo, vl)
+                elif sub_op == 2:
+                    emit(q, 2, v1 & 7, vo, vl)
+                else:
+                    emit(q, 9, 1, reenter_virt[0], reenter_virt[1])
+            elif r < 80:
+                # Real OS file-truename (resolve)
+                if (v1 & 3) == 0:
+                    emit(q, 8, 1, 0, 0)
+                else:
+                    to, tl = truename_paths[v2 % len(truename_paths)]
+                    emit(q, 8, 0, to, tl)
+            elif r < 92:
+                # Real OS file read + frozen L1 Coding decode + frozen L0 CoreHeap roundtrip
+                use_c = 1 if (v1 & 1) == 0 else 0
+                cid = 0 if (v2 & 1) == 0 else 2
+                slot = v1 & 15
+                max_div64 = 4 + (v2 % 12)  # 256..960 bytes
+                if use_c == 1:
+                    emit(q, 7, 1 | (cid << 1) | (slot << 4), 0, (max_div64 << 16))
+                else:
+                    fo, fl = real_files[v2 % len(real_files)]
+                    emit(q, 7, 0 | (cid << 1) | (slot << 4), fo, fl | (max_div64 << 16))
+            else:
+                # Real OS sorted directory-files on immutable oracle directories
+                do, dl = real_dirs[v1 % len(real_dirs)]
+                emit(q, 6, 0, do, dl)
+
+        if dead_noise_per_quarter > 0:
+            for d_i in range(dead_noise_per_quarter):
+                fo, fl = real_files[d_i % len(real_files)]
+                emit(q, 10, 1 + (d_i & 1), fo, fl)
+
+    qlen = max(len(ql) for ql in ops_q)
+    all_ops: list[tuple[int, int, int, int]] = []
+    for ql in ops_q:
+        while len(ql) < qlen:
+            ql.append((10, 0, 0, 0))
+        all_ops.extend(ql)
+
+    # Trailing 5-op negative fault + valid recovery block (4 distinct fault kinds!)
+    fmap = {"open_01": 0, "open_02": 1, "open_03": 2, "holdout_01": 3, "holdout_02": 0, "metamorphic_01": 0}
+    fk = fmap[profile]
+    if fk == 0:
+        all_ops.append((11, 0, missing_file[0], missing_file[1]))
+    elif fk == 1:
+        all_ops.append((11, 1, missing_dir[0], missing_dir[1]))
+    elif fk == 2:
+        all_ops.append((11, 2, 0, 0))  # corpus_path (regular file) -> NotDir
+    else:
+        all_ops.append((11, 3, real_dirs[0][0], real_dirs[0][1]))  # dir read -> IsDir
+    # 4 valid recovery ops after fault proving zero leaked FDs and intact handler state
+    all_ops.append((4, 1, 0, 0))
+    all_ops.append((5, 0, real_files[0][0], real_files[0][1]))
+    all_ops.append((4, 0, virt_paths[0][0], virt_paths[0][1]))
+    all_ops.append((2, 0, algebra_paths[0][0], algebra_paths[0][1]))
+
+    bpath = out_dir / f"{pack_id}.bop1"
+    bpath.write_bytes(_encode_bop1(all_ops, slab_bytes))
     return bpath, cpath
 
 
@@ -787,7 +1493,19 @@ def generate_all_module_packs() -> int:
                 seed = seed_for(f"{mid}::{split_name}::{sid}")
                 corp_rel, corp_off = corpora[idx % len(corpora)]
                 drv = spec["driver"]
-                fmt = "bop1" if drv in ("buffer_bop1", "core_values_gc_bop1") else "json"
+                fmt = (
+                    "bop1"
+                    if drv
+                    in (
+                        "buffer_bop1",
+                        "vfs_files_bop1",
+                        "core_values_gc_bop1",
+                        "coding_mule_bop1",
+                        "native_codecs_bop1",
+                        "ffi_dynamic_modules_bop1",
+                    )
+                    else "json"
+                )
                 repeats = spec.get("repeats", 1)
 
                 if drv == "core_values_gc_bop1":
@@ -829,11 +1547,68 @@ def generate_all_module_packs() -> int:
                     rss_delta = max(0, peak_rss - headless_noop_rss_kib)
                     pack_path = bpath
                     corpus_path = cpath
-                elif drv == "buffer_bop1":
-                    bpath, cpath = write_bop1_buffer_pack(base_dir, pack_id, corp_rel, corp_off, seed, spec["nops"])
-                    expr = f'(w2-drv-buffer-text-markers "{bpath}" "{cpath}" {repeats})'
+                elif drv in (
+                    "coding_mule_bop1",
+                    "native_codecs_bop1",
+                    "ffi_dynamic_modules_bop1",
+                    "buffer_bop1",
+                    "vfs_files_bop1",
+                ):
+                    prof_id = f"{split_name}_{idx+1:02d}"
+                    if drv == "coding_mule_bop1":
+                        noise = 60 if split_name == "metamorphic" else 0
+                        writer_fn = write_bop1_coding_mule_pack
+                        elisp_fn = "w2-drv-coding-mule-bop1"
+                        traced_ops = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+                    elif drv == "native_codecs_bop1":
+                        noise = 40 if split_name == "metamorphic" else 0
+                        writer_fn = write_bop1_native_codecs_pack
+                        elisp_fn = "w2-drv-native-codecs-bop1"
+                        traced_ops = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+                    elif drv == "ffi_dynamic_modules_bop1":
+                        noise = 300 if split_name == "metamorphic" else 0
+                        writer_fn = write_bop1_ffi_dynamic_modules_pack
+                        elisp_fn = "w2-drv-ffi-dynamic-modules-bop1"
+                        traced_ops = {1, 2, 3, 4, 5, 6}
+                    elif drv == "buffer_bop1":
+                        noise = 120 if split_name == "metamorphic" else 0
+                        writer_fn = write_bop1_buffer_pack
+                        elisp_fn = "w2-drv-buffer-text-markers"
+                        traced_ops = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+                    else:
+                        noise = 80 if split_name == "metamorphic" else 0
+                        writer_fn = write_bop1_vfs_files_pack
+                        elisp_fn = "w2-drv-vfs-files-bop1"
+                        traced_ops = {2, 3, 4, 5, 6, 7, 8, 9}
+                    bpath, cpath = writer_fn(
+                        base_dir, pack_id, prof_id, corp_rel, corp_off, seed, dead_noise_per_quarter=noise
+                    )
+                    raw_bop = bpath.read_bytes()
+                    b_nops = struct.unpack("<I", raw_bop[4:8])[0]
+                    traced_once = sum(
+                        1
+                        for oi in range(b_nops)
+                        if struct.unpack("<I", raw_bop[16 + oi * 16 : 20 + oi * 16])[0] in traced_ops
+                    )
+                    expr = f'({elisp_fn} "{bpath}" "{cpath}" {repeats})'
                     r1, rss1 = run_driver_emacs(drv_bin, expr)
                     r2, rss2 = run_driver_emacs(drv_bin, expr)
+                    r1["min_trace_events"] = traced_once * repeats
+                    if split_name == "metamorphic":
+                        tmp_clean = base_dir / f"{pack_id}_clean_verify.bop1"
+                        try:
+                            b_clean, _ = writer_fn(
+                                base_dir, f"{pack_id}_clean_verify", prof_id, corp_rel, corp_off, seed, dead_noise_per_quarter=0
+                            )
+                            rclean, _ = run_driver_emacs(drv_bin, f'({elisp_fn} "{b_clean}" "{cpath}" {repeats})')
+                            assert rclean["checkpoints"] == r1["checkpoints"], (
+                                f"Metamorphic invariance violated on {mid}: clean={rclean['checkpoints']} vs noisy={r1['checkpoints']}"
+                            )
+                            assert rclean["neg_recovery"] == r1["neg_recovery"], f"Metamorphic neg_recovery mismatch on {mid}"
+                        finally:
+                            for p_rm in (tmp_clean, base_dir / f"{pack_id}_clean_verify.corpus.bin"):
+                                if p_rm.exists():
+                                    p_rm.unlink()
                     peak_rss = max(rss1, rss2)
                     rss_delta = max(0, peak_rss - headless_noop_rss_kib)
                     pack_path = bpath
@@ -1011,7 +1786,7 @@ def generate_all_module_packs() -> int:
 
     manifest = {
         "schema": "isotope.w2.module_manifest.v2",
-        "oracle_version": "2.2.0",
+        "oracle_version": "2.4.0",
         "oracle_architecture": "O2_typed_bop1_eln_dual_driver",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "split_lock_path": "e2e_fixtures/global_split_lock.json",

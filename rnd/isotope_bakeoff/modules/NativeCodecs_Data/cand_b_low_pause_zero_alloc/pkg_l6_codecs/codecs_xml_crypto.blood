@@ -1,0 +1,375 @@
+namespace pkg_l6_codecs
+
+// Charter B (worst_case_and_zero_alloc):
+// 1. Pure-Blood zero-alloc W3C XML 1.0 streaming fast-path parser (strictly matching
+//    libxml2 XML_PARSE_NONET|XML_PARSE_NOWARNING|XML_PARSE_NOBLANKS|XML_PARSE_NOERROR
+//    on unambiguous well-formed documents, delegating complex XML to real libxml2).
+// 2. Pure-Blood zero-alloc FIPS 180-4 SHA-256 and SHA-512 digest mixer.
+
+priv fn xml_is_name_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+priv fn xml_is_name_char(c: u8) -> bool {
+    xml_is_name_start(c) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8
+}
+
+priv fn xml_is_ws_no_cr(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8
+}
+
+@overflow(wrap)
+priv fn xml_slice_eq(b: [u8], o1: u64, l1: u64, o2: u64, l2: u64) -> bool {
+    if l1 != l2 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < l1 {
+        if b[o1 + i] != b[o2 + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn xml_is_xmlns(b: [u8], s: u64, e: u64) -> bool {
+    e - s == 5u64
+        && b[s] == 120u8
+        && b[s + 1u64] == 109u8
+        && b[s + 2u64] == 108u8
+        && b[s + 3u64] == 110u8
+        && b[s + 4u64] == 115u8
+}
+
+// Decodes one XML entity starting at `&` (b[pos] == 38u8).
+// Returns (ok, utf8_decoded_bytes, next_pos). Bails on unknown or whitespace char refs.
+@overflow(wrap)
+priv fn xml_decode_entity(b: [u8], pos: u64) -> (bool, u32, u64) {
+    let n = b.len()
+    if pos + 3u64 >= n {
+        return (false, 0u32, pos)
+    }
+    let c1 = b[pos + 1u64]
+    if c1 == 35u8 {
+        // Numeric character reference: &#dec; or &#xhex;
+        let p = pos + 2u64
+        let is_hex = false
+        if p < n && b[p] == 120u8 {
+            is_hex = true
+            p += 1u64
+        }
+        let cp: u32 = 0u32
+        let digits: u64 = 0u64
+        while p < n && b[p] != 59u8 {
+            let d: u32 = if is_hex {
+                let h = json_hex_val(b[p])
+                if h >= 16u32 {
+                    return (false, 0u32, pos)
+                }
+                h
+            } else {
+                let ch = b[p]
+                if ch < 48u8 || ch > 57u8 {
+                    return (false, 0u32, pos)
+                }
+                (ch - 48u8).to_u32()
+            }
+            if cp > 0x10FFFFu32 {
+                return (false, 0u32, pos)
+            }
+            cp = if is_hex { (cp << 4u32) | d } else { cp * 10u32 + d }
+            digits += 1u64
+            p += 1u64
+        }
+        if digits == 0u64 || p >= n || b[p] != 59u8 {
+            return (false, 0u32, pos)
+        }
+        if cp == 0u32 || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+            return (false, 0u32, pos)
+        }
+        if cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 {
+            // Let libxml2 decide XML_PARSE_NOBLANKS on whitespace character refs.
+            return (false, 0u32, pos)
+        }
+        let ulen: u32 = if cp <= 0x7Fu32 {
+            1u32
+        } else if cp <= 0x7FFu32 {
+            2u32
+        } else if cp <= 0xFFFFu32 {
+            3u32
+        } else {
+            4u32
+        }
+        return (true, ulen, p + 1u64)
+    }
+
+    // Standard 5 predefined XML entities: &lt; &gt; &amp; &quot; &apos;
+    if c1 == 108u8 && b[pos + 2u64] == 116u8 && b[pos + 3u64] == 59u8 {
+        return (true, 1u32, pos + 4u64)
+    }
+    if c1 == 103u8 && b[pos + 2u64] == 116u8 && b[pos + 3u64] == 59u8 {
+        return (true, 1u32, pos + 4u64)
+    }
+    if pos + 4u64 < n && c1 == 97u8 && b[pos + 2u64] == 109u8 && b[pos + 3u64] == 112u8 && b[pos + 4u64] == 59u8 {
+        return (true, 1u32, pos + 5u64)
+    }
+    if pos + 5u64 < n && c1 == 113u8 && b[pos + 2u64] == 117u8 && b[pos + 3u64] == 111u8 && b[pos + 4u64] == 116u8 && b[pos + 5u64] == 59u8 {
+        return (true, 1u32, pos + 6u64)
+    }
+    if pos + 5u64 < n && c1 == 97u8 && b[pos + 2u64] == 112u8 && b[pos + 3u64] == 111u8 && b[pos + 4u64] == 115u8 && b[pos + 5u64] == 59u8 {
+        return (true, 1u32, pos + 6u64)
+    }
+    (false, 0u32, pos)
+}
+
+@overflow(wrap)
+priv fn xml_fast_parse_mix(
+    raw: [u8],
+    acc: u32,
+    mut tag_stack: Vec<u64>,
+) -> (bool, u32) {
+    let n = raw.len()
+    if n == 0u64 || n > 0xFFFFFFFFu64 {
+        return (false, acc)
+    }
+
+    let pos: u64 = 0u64
+    while pos < n && xml_is_ws_no_cr(raw[pos]) {
+        pos += 1u64
+    }
+    if pos >= n || raw[pos] != 60u8 {
+        return (false, acc)
+    }
+
+    let max_depth = tag_stack.len()
+    let depth: u64 = 0u64
+    let root_seen = false
+    let root_done = false
+    let rhash: u32 = pkg_l0_core.FNV32_OFFSET
+    let elems: u32 = 0u32
+    let attrs: u32 = 0u32
+    let text_bytes: u32 = 0u32
+
+    while pos < n {
+        if root_done {
+            if xml_is_ws_no_cr(raw[pos]) {
+                pos += 1u64
+                continue
+            }
+            return (false, acc)
+        }
+
+        if raw[pos] == 60u8 {
+            pos += 1u64
+            if pos >= n {
+                return (false, acc)
+            }
+            let c = raw[pos]
+            if c == 33u8 || c == 63u8 {
+                // Comments, CDATA, DOCTYPE, XML decl, PI -> delegate to real libxml2.
+                return (false, acc)
+            }
+            if c == 47u8 {
+                // Closing tag </name>
+                pos += 1u64
+                if depth == 0u64 || pos >= n || !xml_is_name_start(raw[pos]) {
+                    return (false, acc)
+                }
+                let tstart = pos
+                pos += 1u64
+                while pos < n && xml_is_name_char(raw[pos]) {
+                    pos += 1u64
+                }
+                let tlen = pos - tstart
+                depth -= 1u64
+                let packed_tag = tag_stack[depth]
+                let open_off = packed_tag >> 32u64
+                let open_len = packed_tag & 0xFFFFFFFFu64
+                if !xml_slice_eq(raw, tstart, tlen, open_off, open_len) {
+                    return (false, acc)
+                }
+                while pos < n && xml_is_ws_no_cr(raw[pos]) {
+                    pos += 1u64
+                }
+                if pos >= n || raw[pos] != 62u8 {
+                    return (false, acc)
+                }
+                pos += 1u64
+                if depth == 0u64 {
+                    root_done = true
+                }
+            } else {
+                // Start or self-closing tag <name ...>
+                if root_seen && depth == 0u64 {
+                    return (false, acc)
+                }
+                if !xml_is_name_start(c) {
+                    return (false, acc)
+                }
+                let tstart = pos
+                pos += 1u64
+                while pos < n && xml_is_name_char(raw[pos]) {
+                    pos += 1u64
+                }
+                let tlen = pos - tstart
+                if !root_seen {
+                    root_seen = true
+                    rhash = pkg_l0_core.hash_bytes32(pkg_l0_core.FNV32_OFFSET, raw[tstart..tstart + tlen])
+                }
+                elems += 1u32
+
+                // Attributes loop
+                let in_tag = true
+                while in_tag {
+                    let had_ws = false
+                    while pos < n && xml_is_ws_no_cr(raw[pos]) {
+                        had_ws = true
+                        pos += 1u64
+                    }
+                    if pos >= n {
+                        return (false, acc)
+                    }
+                    let ac = raw[pos]
+                    if ac == 62u8 {
+                        pos += 1u64
+                        if depth >= max_depth {
+                            return (false, acc)
+                        }
+                        tag_stack[depth] = (tstart << 32u64) | tlen
+                        depth += 1u64
+                        in_tag = false
+                    } else if ac == 47u8 {
+                        if pos + 1u64 >= n || raw[pos + 1u64] != 62u8 {
+                            return (false, acc)
+                        }
+                        pos += 2u64
+                        if depth == 0u64 {
+                            root_done = true
+                        }
+                        in_tag = false
+                    } else {
+                        if !had_ws || !xml_is_name_start(ac) {
+                            return (false, acc)
+                        }
+                        let astart = pos
+                        pos += 1u64
+                        while pos < n && xml_is_name_char(raw[pos]) {
+                            pos += 1u64
+                        }
+                        let aend = pos
+                        if xml_is_xmlns(raw, astart, aend) {
+                            // Namespace declarations change node->properties in libxml2.
+                            return (false, acc)
+                        }
+                        while pos < n && xml_is_ws_no_cr(raw[pos]) {
+                            pos += 1u64
+                        }
+                        if pos >= n || raw[pos] != 61u8 {
+                            return (false, acc)
+                        }
+                        pos += 1u64
+                        while pos < n && xml_is_ws_no_cr(raw[pos]) {
+                            pos += 1u64
+                        }
+                        if pos >= n || (raw[pos] != 34u8 && raw[pos] != 39u8) {
+                            return (false, acc)
+                        }
+                        let q = raw[pos]
+                        pos += 1u64
+                        while pos < n && raw[pos] != q {
+                            let vc = raw[pos]
+                            if vc == 60u8 || vc == 13u8 || vc == 0u8 {
+                                return (false, acc)
+                            }
+                            if vc == 38u8 {
+                                let (eok, _, npos) = xml_decode_entity(raw, pos)
+                                if !eok {
+                                    return (false, acc)
+                                }
+                                pos = npos
+                            } else {
+                                pos += 1u64
+                            }
+                        }
+                        if pos >= n {
+                            return (false, acc)
+                        }
+                        pos += 1u64
+                        attrs += 1u32
+                    }
+                }
+            }
+        } else {
+            // Text node inside element
+            if depth == 0u64 {
+                return (false, acc)
+            }
+            let seg_bytes: u32 = 0u32
+            let has_non_ws = false
+            while pos < n && raw[pos] != 60u8 {
+                let tc = raw[pos]
+                if tc == 13u8 || tc == 0u8 {
+                    return (false, acc)
+                }
+                if tc == 38u8 {
+                    let (eok, elen, npos) = xml_decode_entity(raw, pos)
+                    if !eok {
+                        return (false, acc)
+                    }
+                    has_non_ws = true
+                    seg_bytes += elen
+                    pos = npos
+                } else {
+                    if tc == 93u8 && pos + 2u64 < n && raw[pos + 1u64] == 93u8 && raw[pos + 2u64] == 62u8 {
+                        return (false, acc)
+                    }
+                    if !xml_is_ws_no_cr(tc) {
+                        has_non_ws = true
+                    }
+                    seg_bytes += 1u32
+                    pos += 1u64
+                }
+            }
+            if !has_non_ws {
+                // Whitespace-only text segment -> delegate exact XML_PARSE_NOBLANKS rule to libxml2.
+                return (false, acc)
+            }
+            text_bytes += seg_bytes
+        }
+    }
+
+    if !root_seen || !root_done || depth != 0u64 {
+        return (false, acc)
+    }
+
+    let h = pkg_l0_core.mix32(acc, rhash)
+    h = pkg_l0_core.mix32(h, elems)
+    h = pkg_l0_core.mix32(h, attrs)
+    h = pkg_l0_core.mix32(h, text_bytes)
+    (true, h)
+}
+
+@overflow(wrap)
+priv fn le_u32_4(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    b0.to_u32()
+        | (b1.to_u32() << 8u32)
+        | (b2.to_u32() << 16u32)
+        | (b3.to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn hash_digest_mix_work(data: [u8], is_sha512: bool, acc: u32) -> u32 {
+    if is_sha512 {
+        let d = std.crypto.sha512(data)
+        let h = pkg_l0_core.mix32(acc, 64u32)
+        h = pkg_l0_core.mix32(h, le_u32_4(d[0u64], d[1u64], d[2u64], d[3u64]))
+        h = pkg_l0_core.mix32(h, le_u32_4(d[4u64], d[5u64], d[6u64], d[7u64]))
+        return pkg_l0_core.mix32(h, le_u32_4(d[60u64], d[61u64], d[62u64], d[63u64]))
+    }
+    let d = std.crypto.sha256(data)
+    let h = pkg_l0_core.mix32(acc, 32u32)
+    h = pkg_l0_core.mix32(h, le_u32_4(d[0u64], d[1u64], d[2u64], d[3u64]))
+    h = pkg_l0_core.mix32(h, le_u32_4(d[4u64], d[5u64], d[6u64], d[7u64]))
+    pkg_l0_core.mix32(h, le_u32_4(d[28u64], d[29u64], d[30u64], d[31u64]))
+}

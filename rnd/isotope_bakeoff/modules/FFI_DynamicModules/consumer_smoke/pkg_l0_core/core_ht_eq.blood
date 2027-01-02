@@ -1,0 +1,783 @@
+namespace pkg_l0_core
+
+// Charter A (cache_and_native_stack):
+// Cyclic-safe Emacs 32 equality (eq / eql / equal with Brent cycle detection +
+// coinductive worklist), lazy cached string hashing, bounded-depth sxhash_equal,
+// and cache-dense 16B+4B open-addressed hash tables with Knuth Algorithm R
+// backward-shift deletion (zero tombstones, zero HtTable clones).
+
+// --- String Equality & Lazy Cached Hashing ---
+
+@overflow(wrap)
+priv fn str_hash_cached(mut h: CoreHeap, idx: u64) -> u32 {
+    let cached = h.str_hdrs[idx].hash
+    if cached != 0u32 {
+        return cached
+    }
+    let off = h.str_hdrs[idx].off.to_u64()
+    let slen = h.str_hdrs[idx].len.to_u64()
+    let hv = hash_bytes_fast(h.str_data.view_range(off, off + slen))
+    h.str_hdrs[idx].hash = hv
+    hv
+}
+
+priv fn strings_equal(h: CoreHeap, a: Value, b: Value) -> bool {
+    let ia = str_idx(a)
+    let ib = str_idx(b)
+    if ia == ib {
+        return true
+    }
+    let ha = h.str_hdrs[ia]
+    let hb = h.str_hdrs[ib]
+    if ha.len != hb.len {
+        return false
+    }
+    if ha.hash != 0u32 && hb.hash != 0u32 && ha.hash != hb.hash {
+        return false
+    }
+    let n = ha.len.to_u64()
+    if n == 0u64 {
+        return true
+    }
+    let oa = ha.off.to_u64()
+    let ob = hb.off.to_u64()
+    std.bytes.eq(h.str_data.view_range(oa, oa + n), h.str_data.view_range(ob, ob + n))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_float_f64(f: f64) -> u32 {
+    if std.f64.is_nan(f) {
+        return 0x7FF80000u32
+    }
+    mix_u64_to_u32(std.f64.to_bits(f))
+}
+
+// --- Equality Engines (eq, eql, cyclic-safe equal) ---
+
+@inline(always)
+priv fn values_eql(h: CoreHeap, a: Value, b: Value) -> bool {
+    if a.raw == b.raw {
+        return true
+    }
+    let t5a = a.raw & TAG5_MASK
+    let t5b = b.raw & TAG5_MASK
+    if t5a != t5b {
+        return false
+    }
+    if t5a == TAG5_FLOAT {
+        return same_float_f64(h.flt_pool[ext_idx(a)], h.flt_pool[ext_idx(b)])
+    }
+    if t5a == TAG5_BIGNUM {
+        return bignums_equal(h, a, b)
+    }
+    false
+}
+
+priv fn eq_seen_contains(h: CoreHeap, a_raw: u64, b_raw: u64) -> bool {
+    let n = h.eq_seen.len()
+    let i: u64 = 0u64
+    while i < n {
+        let p = h.eq_seen[i]
+        if p.a == a_raw && p.b == b_raw {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn equal_deep_worklist(mut h: CoreHeap, a: Value, b: Value) -> bool {
+    let base = h.eq_work_a.len()
+    h.eq_work_a.push(a)
+    h.eq_work_b.push(b)
+    while h.eq_work_a.len() > base {
+        let top = h.eq_work_a.len() - 1u64
+        let x = h.eq_work_a[top]
+        let y = h.eq_work_b[top]
+        h.eq_work_a.truncate(top)
+        h.eq_work_b.truncate(top)
+
+        if x.raw == y.raw {
+            continue
+        }
+        let t2x = x.raw & TAG2_MASK
+        let t2y = y.raw & TAG2_MASK
+        if t2x != t2y {
+            h.eq_work_a.truncate(base)
+            h.eq_work_b.truncate(base)
+            return false
+        }
+        if t2x == TAG2_FIXNUM {
+            h.eq_work_a.truncate(base)
+            h.eq_work_b.truncate(base)
+            return false
+        }
+        if t2x == TAG2_STRING {
+            if !strings_equal(h, x, y) {
+                h.eq_work_a.truncate(base)
+                h.eq_work_b.truncate(base)
+                return false
+            }
+            continue
+        }
+        if t2x == TAG2_CONS {
+            if eq_seen_contains(h, x.raw, y.raw) {
+                continue
+            }
+            h.eq_seen.push(EqPair { a: x.raw, b: y.raw })
+            let cx = h.cons_pool[cons_idx(x)]
+            let cy = h.cons_pool[cons_idx(y)]
+            h.eq_work_a.push(cx.cdr)
+            h.eq_work_b.push(cy.cdr)
+            h.eq_work_a.push(cx.car)
+            h.eq_work_b.push(cy.car)
+            continue
+        }
+        let t5x = x.raw & TAG5_MASK
+        let t5y = y.raw & TAG5_MASK
+        if t5x != t5y {
+            h.eq_work_a.truncate(base)
+            h.eq_work_b.truncate(base)
+            return false
+        }
+        if t5x == TAG5_FLOAT {
+            if !same_float_f64(h.flt_pool[ext_idx(x)], h.flt_pool[ext_idx(y)]) {
+                h.eq_work_a.truncate(base)
+                h.eq_work_b.truncate(base)
+                return false
+            }
+            continue
+        }
+        if t5x == TAG5_BIGNUM {
+            if !bignums_equal(h, x, y) {
+                h.eq_work_a.truncate(base)
+                h.eq_work_b.truncate(base)
+                return false
+            }
+            continue
+        }
+        if t5x == TAG5_VECTOR {
+            if eq_seen_contains(h, x.raw, y.raw) {
+                continue
+            }
+            let hx = h.vec_hdrs[ext_idx(x)]
+            let hy = h.vec_hdrs[ext_idx(y)]
+            if hx.len != hy.len {
+                h.eq_work_a.truncate(base)
+                h.eq_work_b.truncate(base)
+                return false
+            }
+            h.eq_seen.push(EqPair { a: x.raw, b: y.raw })
+            let n = hx.len.to_u64()
+            let ox = hx.off.to_u64()
+            let oy = hy.off.to_u64()
+            h.eq_work_a.reserve(n)
+            h.eq_work_b.reserve(n)
+            let i = n
+            while i > 0u64 {
+                i -= 1u64
+                let va = h.vec_slots[ox + i]
+                let vb = h.vec_slots[oy + i]
+                h.eq_work_a.push(va)
+                h.eq_work_b.push(vb)
+            }
+            continue
+        }
+        // Symbol or HashTable with x.raw != y.raw
+        h.eq_work_a.truncate(base)
+        h.eq_work_b.truncate(base)
+        return false
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn equal_rec(mut h: CoreHeap, a: Value, b: Value, depth: u32) -> bool {
+    if a.raw == b.raw {
+        return true
+    }
+    let t2a = a.raw & TAG2_MASK
+    let t2b = b.raw & TAG2_MASK
+    if t2a != t2b {
+        return false
+    }
+    if t2a == TAG2_FIXNUM {
+        return false
+    }
+    if t2a == TAG2_STRING {
+        return strings_equal(h, a, b)
+    }
+    if depth >= 10u32 {
+        return equal_deep_worklist(mut h, a, b)
+    }
+    if t2a == TAG2_CONS {
+        let c1 = a
+        let c2 = b
+        let tort = c1
+        let power: u64 = 1u64
+        let steps: u64 = 0u64
+        while is_cons(c1) {
+            if !is_cons(c2) {
+                return false
+            }
+            let cell1 = h.cons_pool[cons_idx(c1)]
+            let cell2 = h.cons_pool[cons_idx(c2)]
+            if !equal_rec(mut h, cell1.car, cell2.car, depth + 1u32) {
+                return false
+            }
+            let n1 = cell1.cdr
+            let n2 = cell2.cdr
+            if n1.raw == n2.raw {
+                return true
+            }
+            if n1.raw == tort.raw {
+                // Delegate cyclic pairs to the coinductive (o1, o2) visited-pair tracker (Stage 7 B2 fix)
+                return is_cons(n2) && equal_deep_worklist(mut h, n1, n2)
+            }
+            steps += 1u64
+            if steps == power {
+                tort = c1
+                power = power << 1u64
+                steps = 0u64
+            }
+            c1 = n1
+            c2 = n2
+        }
+        return equal_rec(mut h, c1, c2, depth + 1u32)
+    }
+    let t5a = a.raw & TAG5_MASK
+    let t5b = b.raw & TAG5_MASK
+    if t5a != t5b {
+        return false
+    }
+    if t5a == TAG5_FLOAT {
+        return same_float_f64(h.flt_pool[ext_idx(a)], h.flt_pool[ext_idx(b)])
+    }
+    if t5a == TAG5_BIGNUM {
+        return bignums_equal(h, a, b)
+    }
+    if t5a == TAG5_VECTOR {
+        let ha = h.vec_hdrs[ext_idx(a)]
+        let hb = h.vec_hdrs[ext_idx(b)]
+        if ha.len != hb.len {
+            return false
+        }
+        let n = ha.len.to_u64()
+        let oa = ha.off.to_u64()
+        let ob = hb.off.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            let va = h.vec_slots[oa + i]
+            let vb = h.vec_slots[ob + i]
+            if !equal_rec(mut h, va, vb, depth + 1u32) {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn values_equal(mut h: CoreHeap, a: Value, b: Value) -> bool {
+    if a.raw == b.raw {
+        return true
+    }
+    let res = equal_rec(mut h, a, b, 0u32)
+    if !h.eq_seen.is_empty() {
+        h.eq_seen.clear()
+    }
+    res
+}
+
+@inline
+@overflow(wrap)
+pub fn CoreHeap.compare<T: TraceSink>(mut h: CoreHeap, sink: T, cmp_kind: u32, a: Value, b: Value) -> bool {
+    sink.emit_hot(0u16, OP_TR_COMPARE, cmp_kind.to_u64())
+    if val_raw(a) == val_raw(b) {
+        return true
+    }
+    if cmp_kind == 0u32 {
+        return false
+    }
+    if cmp_kind == 1u32 {
+        return values_eql(h, a, b)
+    }
+    values_equal(mut h, a, b)
+}
+
+// --- Hash Functions for eq / eql / equal Tables ---
+
+@overflow(wrap)
+priv fn sxhash_equal(mut h: CoreHeap, v: Value, depth: u32) -> u32 {
+    let raw = v.raw
+    let t2 = raw & TAG2_MASK
+    if t2 == TAG2_FIXNUM {
+        return mix_u64_to_u32(raw)
+    }
+    if t2 == TAG2_STRING {
+        return str_hash_cached(mut h, raw >> 2u64)
+    }
+    if t2 == TAG2_CONS {
+        let acc: u32 = 0xC051A531u32
+        if depth >= 3u32 {
+            return acc
+        }
+        let cur = v
+        let steps: u32 = 0u32
+        while is_cons(cur) && steps < 7u32 {
+            let cell = h.cons_pool[cons_idx(cur)]
+            let ch = sxhash_equal(mut h, cell.car, depth + 1u32)
+            acc = mix32(acc, ch)
+            cur = cell.cdr
+            steps += 1u32
+        }
+        if !is_nil(cur) && steps < 7u32 {
+            acc = mix32(acc, sxhash_equal(mut h, cur, depth + 1u32))
+        }
+        return if acc == 0u32 { 1u32 } else { acc }
+    }
+    let t5 = raw & TAG5_MASK
+    if t5 == TAG5_FLOAT {
+        return hash_float_f64(h.flt_pool[ext_idx(v)])
+    }
+    if t5 == TAG5_BIGNUM {
+        return h.big_hdrs[ext_idx(v)].hash
+    }
+    if t5 == TAG5_VECTOR {
+        let hdr = h.vec_hdrs[ext_idx(v)]
+        let acc = mix32(0xFEC70211u32, hdr.len)
+        if depth >= 3u32 {
+            return if acc == 0u32 { 1u32 } else { acc }
+        }
+        let n = hdr.len.to_u64()
+        let lim: u64 = if n < 7u64 { n } else { 7u64 }
+        let off = hdr.off.to_u64()
+        let i: u64 = 0u64
+        while i < lim {
+            let ev = h.vec_slots[off + i]
+            let eh = sxhash_equal(mut h, ev, depth + 1u32)
+            acc = mix32(acc, eh)
+            i += 1u64
+        }
+        return if acc == 0u32 { 1u32 } else { acc }
+    }
+    mix_u64_to_u32(raw)
+}
+
+@overflow(wrap)
+priv fn ht_hash_key(mut h: CoreHeap, test_kind: u32, key: Value) -> u32 {
+    if test_kind == 0u32 {
+        return mix_u64_to_u32(key.raw)
+    }
+    if test_kind == 1u32 {
+        let t5 = key.raw & TAG5_MASK
+        if t5 == TAG5_FLOAT {
+            return hash_float_f64(h.flt_pool[ext_idx(key)])
+        }
+        if t5 == TAG5_BIGNUM {
+            return h.big_hdrs[ext_idx(key)].hash
+        }
+        return mix_u64_to_u32(key.raw)
+    }
+    sxhash_equal(mut h, key, 0u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ht_hash_eql_ro(h: CoreHeap, key: Value) -> u32 {
+    let t5 = key.raw & TAG5_MASK
+    if t5 == TAG5_FLOAT {
+        return hash_float_f64(h.flt_pool[ext_idx(key)])
+    }
+    if t5 == TAG5_BIGNUM {
+        return h.big_hdrs[ext_idx(key)].hash
+    }
+    mix_u64_to_u32(key.raw)
+}
+
+// --- Open-Addressed Hash Table Operations (Zero-Clone In-Place Indexing) ---
+
+priv fn make_empty_ht_table(test_kind: u32, weak_kind: u32) -> HtTable {
+    let cap: u64 = 32u64
+    let entries: Vec<HtEntry> = Vec.with_capacity(cap)
+    let hashes: Vec<u32> = Vec.with_capacity(cap)
+    let empty_e = HtEntry { key: val_empty_const(), val: val_nil_const() }
+    let i: u64 = 0u64
+    while i < cap {
+        entries.push(empty_e)
+        hashes.push(0u32)
+        i += 1u64
+    }
+    HtTable {
+        entries: move entries,
+        hashes: move hashes,
+        count: 0u64,
+        mask: cap - 1u64,
+        test_kind: test_kind,
+        weak_kind: weak_kind,
+        alive: 1u8,
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn make_hash_table_inner(mut h: CoreHeap, test_kind: u32, weak_kind: u32) -> Value {
+    let idx: u64 = if !h.ht_free.is_empty() {
+        let rec = (h.ht_free.pop() ?? 0u32).to_u64()
+        let cap = h.hts[rec].entries.len()
+        let empty_e = HtEntry { key: val_empty_const(), val: val_nil_const() }
+        let c: u64 = 0u64
+        while c < cap {
+            h.hts[rec].entries[c] = empty_e
+            h.hts[rec].hashes[c] = 0u32
+            c += 1u64
+        }
+        if cap < 32u64 {
+            h.hts[rec].entries.reserve(32u64 - cap)
+            h.hts[rec].hashes.reserve(32u64 - cap)
+            let k = cap
+            while k < 32u64 {
+                h.hts[rec].entries.push(empty_e)
+                h.hts[rec].hashes.push(0u32)
+                k += 1u64
+            }
+            h.hts[rec].mask = 31u64
+        }
+        h.hts[rec].count = 0u64
+        h.hts[rec].test_kind = test_kind
+        h.hts[rec].weak_kind = weak_kind
+        h.hts[rec].alive = 1u8
+        rec
+    } else {
+        let id = h.hts.len()
+        h.hts.push(make_empty_ht_table(test_kind, weak_kind))
+        id
+    }
+    make_ht_val(idx)
+}
+
+@inline
+@overflow(wrap)
+pub fn CoreHeap.make_hash_table<T: TraceSink>(mut h: CoreHeap, sink: T, test_kind: u32, weak_kind: u32) -> Value {
+    sink.emit_hot(0u16, OP_TR_MAKE_HT, test_kind.to_u64())
+    make_hash_table_inner(mut h, test_kind, weak_kind)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ht_rehash(mut h: CoreHeap, ti: u64) {
+    let old_cap = h.hts[ti].mask + 1u64
+    let new_cap = old_cap * 2u64
+    let new_mask = new_cap - 1u64
+    let new_entries: Vec<HtEntry> = Vec.with_capacity(new_cap)
+    let new_hashes: Vec<u32> = Vec.with_capacity(new_cap)
+    let empty_e = HtEntry { key: val_empty_const(), val: val_nil_const() }
+    let i: u64 = 0u64
+    while i < new_cap {
+        new_entries.push(empty_e)
+        new_hashes.push(0u32)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < old_cap {
+        let e = h.hts[ti].entries[j]
+        if !is_empty_slot(e.key) {
+            let eh = h.hts[ti].hashes[j]
+            let s = eh.to_u64() & new_mask
+            while !is_empty_slot(new_entries[s].key) {
+                s = (s + 1u64) & new_mask
+            }
+            new_entries[s] = e
+            new_hashes[s] = eh
+        }
+        j += 1u64
+    }
+    h.hts[ti].entries = move new_entries
+    h.hts[ti].hashes = move new_hashes
+    h.hts[ti].mask = new_mask
+}
+
+@overflow(wrap)
+priv fn ht_backward_shift_delete(mut h: CoreHeap, ti: u64, start_hole: u64) {
+    let mask = h.hts[ti].mask
+    let hole = start_hole
+    let j = (hole + 1u64) & mask
+    while true {
+        let ej = h.hts[ti].entries[j]
+        if is_empty_slot(ej.key) {
+            break
+        }
+        let hj = h.hts[ti].hashes[j]
+        let home = hj.to_u64() & mask
+        let dist_hole = (hole - home) & mask
+        let dist_j = (j - home) & mask
+        if dist_hole < dist_j {
+            h.hts[ti].entries[hole] = ej
+            h.hts[ti].hashes[hole] = hj
+            hole = j
+        }
+        j = (j + 1u64) & mask
+    }
+    h.hts[ti].entries[hole] = HtEntry { key: val_empty_const(), val: val_nil_const() }
+    h.hts[ti].hashes[hole] = 0u32
+    h.hts[ti].count -= 1u64
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ht_put_eq(mut h: CoreHeap, ti: u64, key: Value, val: Value) {
+    let cnt = h.hts[ti].count
+    let cap = h.hts[ti].mask + 1u64
+    if (cnt + 1u64) * 10u64 > cap * 7u64 {
+        ht_rehash(mut h, ti)
+    }
+    let kraw = key.raw
+    let kh = mix_u64_to_u32(kraw)
+    let mask = h.hts[ti].mask
+    let s = kh.to_u64() & mask
+    while true {
+        let ek = h.hts[ti].entries[s].key
+        if is_empty_slot(ek) {
+            h.hts[ti].entries[s] = HtEntry { key: key, val: val }
+            h.hts[ti].hashes[s] = kh
+            h.hts[ti].count += 1u64
+            return
+        }
+        if ek.raw == kraw {
+            h.hts[ti].entries[s].val = val
+            return
+        }
+        s = (s + 1u64) & mask
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ht_put_eql(mut h: CoreHeap, ti: u64, key: Value, val: Value) {
+    let cnt = h.hts[ti].count
+    let cap = h.hts[ti].mask + 1u64
+    if (cnt + 1u64) * 10u64 > cap * 7u64 {
+        ht_rehash(mut h, ti)
+    }
+    let kh = ht_hash_eql_ro(h, key)
+    let mask = h.hts[ti].mask
+    let s = kh.to_u64() & mask
+    while true {
+        let ek = h.hts[ti].entries[s].key
+        if is_empty_slot(ek) {
+            h.hts[ti].entries[s] = HtEntry { key: key, val: val }
+            h.hts[ti].hashes[s] = kh
+            h.hts[ti].count += 1u64
+            return
+        }
+        if h.hts[ti].hashes[s] == kh && values_eql(h, ek, key) {
+            h.hts[ti].entries[s].val = val
+            return
+        }
+        s = (s + 1u64) & mask
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ht_put_equal(mut h: CoreHeap, ti: u64, key: Value, val: Value) {
+    let cnt = h.hts[ti].count
+    let cap = h.hts[ti].mask + 1u64
+    if (cnt + 1u64) * 10u64 > cap * 7u64 {
+        ht_rehash(mut h, ti)
+    }
+    let kh = sxhash_equal(mut h, key, 0u32)
+    let mask = h.hts[ti].mask
+    let s = kh.to_u64() & mask
+    while true {
+        let ek = h.hts[ti].entries[s].key
+        if is_empty_slot(ek) {
+            h.hts[ti].entries[s] = HtEntry { key: key, val: val }
+            h.hts[ti].hashes[s] = kh
+            h.hts[ti].count += 1u64
+            return
+        }
+        if h.hts[ti].hashes[s] == kh && values_equal(mut h, ek, key) {
+            h.hts[ti].entries[s].val = val
+            return
+        }
+        s = (s + 1u64) & mask
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn CoreHeap.ht_put<T: TraceSink>(mut h: CoreHeap, sink: T, ht: Value, key: Value, val: Value) {
+    let htraw = val_raw(ht)
+    sink.emit_hot(0u16, OP_TR_HT_PUT, htraw)
+    if !is_ht(ht) {
+        h.err = ERR_WRONG_TYPE
+        return
+    }
+    let ti = ext_idx(ht)
+    let tk = h.hts[ti].test_kind
+    if tk == 0u32 {
+        ht_put_eq(mut h, ti, key, val)
+    } else if tk == 1u32 {
+        ht_put_eql(mut h, ti, key, val)
+    } else {
+        ht_put_equal(mut h, ti, key, val)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ht_get_eq(h: CoreHeap, ti: u64, key: Value, default_u32: u32) -> u32 {
+    if h.hts[ti].count == 0u64 {
+        return default_u32
+    }
+    let kraw = key.raw
+    let kh = mix_u64_to_u32(kraw)
+    let mask = h.hts[ti].mask
+    let s = kh.to_u64() & mask
+    while true {
+        let e = h.hts[ti].entries[s]
+        if is_empty_slot(e.key) {
+            return default_u32
+        }
+        if e.key.raw == kraw {
+            return h.observe_val(e.val)
+        }
+        s = (s + 1u64) & mask
+    }
+    default_u32
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ht_get_eql(h: CoreHeap, ti: u64, key: Value, default_u32: u32) -> u32 {
+    if h.hts[ti].count == 0u64 {
+        return default_u32
+    }
+    let kh = ht_hash_eql_ro(h, key)
+    let mask = h.hts[ti].mask
+    let s = kh.to_u64() & mask
+    while true {
+        let e = h.hts[ti].entries[s]
+        if is_empty_slot(e.key) {
+            return default_u32
+        }
+        if h.hts[ti].hashes[s] == kh && values_eql(h, e.key, key) {
+            return h.observe_val(e.val)
+        }
+        s = (s + 1u64) & mask
+    }
+    default_u32
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ht_get_equal(mut h: CoreHeap, ti: u64, key: Value, default_u32: u32) -> u32 {
+    if h.hts[ti].count == 0u64 {
+        return default_u32
+    }
+    let kh = sxhash_equal(mut h, key, 0u32)
+    let mask = h.hts[ti].mask
+    let s = kh.to_u64() & mask
+    while true {
+        let e = h.hts[ti].entries[s]
+        if is_empty_slot(e.key) {
+            return default_u32
+        }
+        if h.hts[ti].hashes[s] == kh && values_equal(mut h, e.key, key) {
+            return h.observe_val(e.val)
+        }
+        s = (s + 1u64) & mask
+    }
+    default_u32
+}
+
+@inline
+@overflow(wrap)
+pub fn CoreHeap.ht_get_observed<T: TraceSink>(mut h: CoreHeap, sink: T, ht: Value, key: Value, default_u32: u32) -> u32 {
+    sink.emit_hot(0u16, OP_TR_HT_GET, val_raw(ht))
+    if !is_ht(ht) {
+        return default_u32
+    }
+    let ti = ext_idx(ht)
+    let tk = h.hts[ti].test_kind
+    if tk == 0u32 {
+        return ht_get_eq(h, ti, key, default_u32)
+    }
+    if tk == 1u32 {
+        return ht_get_eql(h, ti, key, default_u32)
+    }
+    ht_get_equal(mut h, ti, key, default_u32)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ht_remove_or_clear_inner(mut h: CoreHeap, ht: Value, key: Value, is_clear: bool) {
+    if !is_ht(ht) {
+        h.err = ERR_WRONG_TYPE
+        return
+    }
+    let ti = ext_idx(ht)
+    if is_clear {
+        if h.hts[ti].count == 0u64 {
+            return
+        }
+        let cap = h.hts[ti].mask + 1u64
+        let empty_e = HtEntry { key: val_empty_const(), val: val_nil_const() }
+        let i: u64 = 0u64
+        while i < cap {
+            h.hts[ti].entries[i] = empty_e
+            h.hts[ti].hashes[i] = 0u32
+            i += 1u64
+        }
+        h.hts[ti].count = 0u64
+        return
+    }
+    if h.hts[ti].count == 0u64 {
+        return
+    }
+    let tk = h.hts[ti].test_kind
+    let kh = ht_hash_key(mut h, tk, key)
+    let mask = h.hts[ti].mask
+    let s = kh.to_u64() & mask
+    let kraw = key.raw
+    while true {
+        let ek = h.hts[ti].entries[s].key
+        if is_empty_slot(ek) {
+            return
+        }
+        let matched: bool = if tk == 0u32 {
+            ek.raw == kraw
+        } else if tk == 1u32 {
+            h.hts[ti].hashes[s] == kh && values_eql(h, ek, key)
+        } else {
+            h.hts[ti].hashes[s] == kh && values_equal(mut h, ek, key)
+        }
+        if matched {
+            ht_backward_shift_delete(mut h, ti, s)
+            return
+        }
+        s = (s + 1u64) & mask
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn CoreHeap.ht_remove_or_clear<T: TraceSink>(mut h: CoreHeap, sink: T, ht: Value, key: Value, is_clear: bool) {
+    sink.emit_hot(0u16, OP_TR_HT_REM_CLR, if is_clear { 1u64 } else { 0u64 })
+    ht_remove_or_clear_inner(mut h, ht, key, is_clear)
+}
+
+@inline(always)
+pub fn CoreHeap.ht_count(h: CoreHeap, ht: Value) -> u64 {
+    if !is_ht(ht) {
+        return 0u64
+    }
+    let ti = ext_idx(ht)
+    h.hts[ti].count
+}

@@ -1,0 +1,462 @@
+namespace pkg_l1_coding
+
+// Charter C (alternative_paradigm):
+// Sorted coalesced disjoint-interval char-table with per-table ancestor version tracking,
+// adaptive lazy compilation into L1d-resident 1280-entry fast_lut (0x0000..0x04FF: ASCII +
+// Latin-1 + Latin-Ext + Greek + Cyrillic) + 128-entry byte8_lut (0x3FFF80..0x3FFFFF) +
+// flattened hi_intervals (0x0500..0x3FFF7F), and div-free incremental-stride lookup loop.
+
+@inline(always)
+priv fn push_coalesced_iv(mut dst: Vec<CtInterval>, lo: u32, hi: u32, val: u32) {
+    let n = dst.len()
+    if n > 0u64 {
+        let last_idx = n - 1u64
+        let prev = dst[last_idx]
+        if prev.val == val && prev.hi + 1u32 == lo {
+            dst[last_idx] = CtInterval { lo: prev.lo, hi: hi, val: val, pad: 0u32 }
+            return
+        }
+    }
+    dst.push(CtInterval { lo: lo, hi: hi, val: val, pad: 0u32 })
+}
+
+// Merge inclusive [lo..=hi] -> val (or delete when val == NIL_VAL) into sorted disjoint src -> dst.
+@overflow(wrap)
+priv fn interval_set_into(src: [CtInterval], lo: u32, hi: u32, val: u32, mut dst: Vec<CtInterval>) {
+    dst.clear()
+    let n = src.len()
+    dst.reserve(n + 2u64)
+    let inserted: bool = val == NIL_VAL
+    let i: u64 = 0u64
+    while i < n {
+        let iv = src[i]
+        if iv.hi < lo {
+            push_coalesced_iv(mut dst, iv.lo, iv.hi, iv.val)
+        } else if iv.lo > hi {
+            if !inserted {
+                push_coalesced_iv(mut dst, lo, hi, val)
+                inserted = true
+            }
+            push_coalesced_iv(mut dst, iv.lo, iv.hi, iv.val)
+        } else {
+            if iv.lo < lo {
+                push_coalesced_iv(mut dst, iv.lo, lo - 1u32, iv.val)
+            }
+            if !inserted {
+                push_coalesced_iv(mut dst, lo, hi, val)
+                inserted = true
+            }
+            if iv.hi > hi {
+                push_coalesced_iv(mut dst, hi + 1u32, iv.hi, iv.val)
+            }
+        }
+        i += 1u64
+    }
+    if !inserted {
+        push_coalesced_iv(mut dst, lo, hi, val)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn interval_find_raw(ivs: [CtInterval], cp: u32) -> u32 {
+    let n = ivs.len()
+    if n == 0u64 {
+        return NIL_VAL
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let iv = ivs[mid]
+        if cp < iv.lo {
+            hi = mid
+        } else if cp > iv.hi {
+            lo = mid + 1u64
+        } else {
+            return iv.val
+        }
+    }
+    NIL_VAL
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn char_table_make_worker(mut c: CodingEngine, dst_ct: u64, default_val: u32, parent_ct: u32) {
+    if dst_ct >= NUM_CT_SLOTS {
+        c.err = ERR_WRONG_TYPE
+        return
+    }
+    let ci = dst_ct
+    let ver = c.next_ct_ver
+    c.next_ct_ver = ver + 1u64
+    c.cts[ci].default_val = default_val
+    c.cts[ci].parent = if parent_ct < 8u32 { parent_ct } else { 255u32 }
+    c.cts[ci].ver = ver
+    c.cts[ci].uncompiled_hits = 0u32
+    c.cts[ci].compiled_valid = 0u8
+    c.cts[ci].intervals.clear()
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn char_table_set_worker(mut c: CodingEngine, ct: u64, val: u32, lo_cp: u32, hi_cp: u32) {
+    if ct >= NUM_CT_SLOTS {
+        c.err = ERR_WRONG_TYPE
+        return
+    }
+    let ci = ct
+    let ver = c.next_ct_ver
+    c.next_ct_ver = ver + 1u64
+    c.cts[ci].ver = ver
+    c.cts[ci].compiled_valid = 0u8
+    c.cts[ci].uncompiled_hits = 0u32
+
+    if lo_cp == 0xFFFFFFFFu32 {
+        // Emacs (set-char-table-range ct t val): overwrites all characters 0..=MAX_EMACS_CHAR
+        c.cts[ci].intervals.clear()
+        if val != NIL_VAL {
+            c.cts[ci].intervals.push(CtInterval {
+                lo: 0u32,
+                hi: MAX_EMACS_CHAR,
+                val: val,
+                pad: 0u32,
+            })
+        }
+        return
+    }
+
+    let hi: u32 = if hi_cp > MAX_EMACS_CHAR { MAX_EMACS_CHAR } else { hi_cp }
+    if lo_cp > hi {
+        return
+    }
+    interval_set_into(c.cts[ci].intervals.view_of(), lo_cp, hi, val, mut c.ct_tmp_merge)
+    let fresh = std.mem.replace(mut c.ct_tmp_merge, Vec.new())
+    let prev = std.mem.replace(mut c.cts[ci].intervals, move fresh)
+    c.ct_tmp_merge = move prev
+}
+
+// Verify compiled snapshot freshness by checking only ancestor tables in ct's active chain.
+@inline(always)
+@overflow(wrap)
+priv fn is_ct_compiled_fresh(c: CodingEngine, ct: u64) -> bool {
+    let ci = ct
+    if c.cts[ci].compiled_valid == 0u8 {
+        return false
+    }
+    let cur = ci
+    let visited: u8 = 0u8
+    while true {
+        let bit: u8 = 1u8 << cur.to_u8()
+        if (visited & bit) != 0u8 {
+            break
+        }
+        visited = visited | bit
+        if c.cts[ci].compiled_vers[cur] != c.cts[cur].ver {
+            return false
+        }
+        if c.cts[cur].default_val != NIL_VAL {
+            break
+        }
+        let p = c.cts[cur].parent
+        if p >= 8u32 {
+            break
+        }
+        cur = p.to_u64()
+    }
+    true
+}
+
+// Direct uncompiled lookup across inheritance chain (used only below adaptive compile threshold).
+@overflow(wrap)
+priv fn direct_ct_lookup(c: CodingEngine, ct: u64, cp: u32) -> u32 {
+    let cur = ct
+    let visited: u8 = 0u8
+    while true {
+        let bit: u8 = 1u8 << cur.to_u8()
+        if (visited & bit) != 0u8 {
+            return 0u32
+        }
+        visited = visited | bit
+        let hit = interval_find_raw(c.cts[cur].intervals.view_of(), cp)
+        if hit != NIL_VAL {
+            return hit
+        }
+        let def = c.cts[cur].default_val
+        if def != NIL_VAL {
+            return def
+        }
+        let p = c.cts[cur].parent
+        if p >= 8u32 {
+            return 0u32
+        }
+        cur = p.to_u64()
+    }
+    0u32
+}
+
+// Compile flattened effective snapshot for ct: 1280-entry L1d fast_lut + 128-entry byte8_lut + hi_intervals.
+@inline(never)
+@overflow(wrap)
+priv fn compile_char_table(mut c: CodingEngine, ct: u64) {
+    let ci = ct
+    c.ct_chain.clear()
+    let s: u64 = 0u64
+    while s < NUM_CT_SLOTS {
+        c.ct_tmp_vers[s] = NO_ANCESTOR_VER
+        s += 1u64
+    }
+
+    let cur = ci
+    let visited: u8 = 0u8
+    let base_default: u32 = 0u32
+    while true {
+        let bit: u8 = 1u8 << cur.to_u8()
+        if (visited & bit) != 0u8 {
+            break
+        }
+        visited = visited | bit
+        c.ct_chain.push(cur)
+        c.ct_tmp_vers[cur] = c.cts[cur].ver
+        let def = c.cts[cur].default_val
+        if def != NIL_VAL {
+            base_default = def
+            break
+        }
+        let p = c.cts[cur].parent
+        if p >= 8u32 {
+            break
+        }
+        cur = p.to_u64()
+    }
+
+    // Prepare reusable fast_lut (1280 entries: 0x0000..0x04FF) & byte8_lut (128 entries: 0x3FFF80..0x3FFFFF)
+    if c.ct_tmp_fast.len() < FAST_LUT_LEN {
+        c.ct_tmp_fast.clear()
+        c.ct_tmp_fast.reserve(FAST_LUT_LEN)
+        let fi: u64 = 0u64
+        while fi < FAST_LUT_LEN {
+            c.ct_tmp_fast.push(base_default)
+            fi += 1u64
+        }
+    } else {
+        let fi: u64 = 0u64
+        while fi < FAST_LUT_LEN {
+            c.ct_tmp_fast[fi] = base_default
+            fi += 1u64
+        }
+    }
+
+    if c.ct_tmp_byte8.len() < BYTE8_LUT_LEN {
+        c.ct_tmp_byte8.clear()
+        c.ct_tmp_byte8.reserve(BYTE8_LUT_LEN)
+        let bi: u64 = 0u64
+        while bi < BYTE8_LUT_LEN {
+            c.ct_tmp_byte8.push(base_default)
+            bi += 1u64
+        }
+    } else {
+        let bi: u64 = 0u64
+        while bi < BYTE8_LUT_LEN {
+            c.ct_tmp_byte8[bi] = base_default
+            bi += 1u64
+        }
+    }
+
+    c.ct_tmp_hi.clear()
+
+    // Paint from deepest ancestor down to ct so child overrides parent verbatim
+    let k = c.ct_chain.len()
+    let fast_hi_cp: u32 = (FAST_LUT_LEN - 1u64).to_u32()
+    let mid_lo_cp: u32 = FAST_LUT_LEN.to_u32()
+    let mid_hi_cp: u32 = BYTE8_BASE - 1u32
+    while k > 0u64 {
+        k -= 1u64
+        let anc = c.ct_chain[k]
+        let iv_n = c.cts[anc].intervals.len()
+        let j: u64 = 0u64
+        while j < iv_n {
+            let iv = c.cts[anc].intervals[j]
+            let v = iv.val
+            if iv.lo <= fast_hi_cp {
+                let p0 = iv.lo.to_u64()
+                let p1 = (if iv.hi < fast_hi_cp { iv.hi } else { fast_hi_cp }).to_u64()
+                let p = p0
+                while p <= p1 {
+                    c.ct_tmp_fast[p] = v
+                    p += 1u64
+                }
+            }
+            if iv.hi >= BYTE8_BASE {
+                let q0 = (if iv.lo > BYTE8_BASE { iv.lo - BYTE8_BASE } else { 0u32 }).to_u64()
+                let q1 = (iv.hi - BYTE8_BASE).to_u64()
+                let q = q0
+                while q <= q1 {
+                    c.ct_tmp_byte8[q] = v
+                    q += 1u64
+                }
+            }
+            if iv.hi >= mid_lo_cp && iv.lo <= mid_hi_cp {
+                let m0 = if iv.lo > mid_lo_cp { iv.lo } else { mid_lo_cp }
+                let m1 = if iv.hi < mid_hi_cp { iv.hi } else { mid_hi_cp }
+                interval_set_into(c.ct_tmp_hi.view_of(), m0, m1, v, mut c.ct_tmp_merge)
+                let merged = std.mem.replace(mut c.ct_tmp_merge, Vec.new())
+                let old_hi = std.mem.replace(mut c.ct_tmp_hi, move merged)
+                c.ct_tmp_merge = move old_hi
+            }
+            j += 1u64
+        }
+    }
+
+    // O(1) pointer swap of compiled tables into c.cts[ci]
+    let f_new = std.mem.replace(mut c.ct_tmp_fast, Vec.new())
+    let f_old = std.mem.replace(mut c.cts[ci].fast_lut, move f_new)
+    c.ct_tmp_fast = move f_old
+
+    let b_new = std.mem.replace(mut c.ct_tmp_byte8, Vec.new())
+    let b_old = std.mem.replace(mut c.cts[ci].byte8_lut, move b_new)
+    c.ct_tmp_byte8 = move b_old
+
+    let h_new = std.mem.replace(mut c.ct_tmp_hi, Vec.new())
+    let h_old = std.mem.replace(mut c.cts[ci].hi_intervals, move h_new)
+    c.ct_tmp_hi = move h_old
+
+    let v_new = std.mem.replace(mut c.ct_tmp_vers, Vec.new())
+    let v_old = std.mem.replace(mut c.cts[ci].compiled_vers, move v_new)
+    c.ct_tmp_vers = move v_old
+
+    c.cts[ci].eff_default = base_default
+    c.cts[ci].compiled_global_ver = c.next_ct_ver
+    c.cts[ci].compiled_valid = 1u8
+    c.cts[ci].uncompiled_hits = 0u32
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn char_table_lookup_mix_worker(
+    mut c: CodingEngine,
+    ct: u64,
+    src: u64,
+    stride: u64,
+    count: u64,
+    acc: u32,
+) -> u32 {
+    if ct >= NUM_CT_SLOTS {
+        c.err = ERR_WRONG_TYPE
+        return acc
+    }
+    if src >= NUM_STR_SLOTS || count == 0u64 {
+        return acc
+    }
+    let ci = ct
+    let si = src
+    let sm = c.slot_meta[si]
+    let clen = sm.char_len
+    if clen == 0u64 {
+        return acc
+    }
+
+    let direct_bytes = (sm.flags & FLAG_MULTIBYTE) == 0u32 || (sm.flags & FLAG_ASCII) != 0u32
+    // 1-compare fast freshness check; falls back to per-table ancestor check only when any CT changed.
+    let fresh: bool = if c.cts[ci].compiled_valid != 0u8 && c.cts[ci].compiled_global_ver == c.next_ct_ver {
+        true
+    } else if is_ct_compiled_fresh(c, ci) {
+        c.cts[ci].compiled_global_ver = c.next_ct_ver
+        true
+    } else {
+        false
+    }
+    if !fresh {
+        if count >= CT_COMPILE_THRESHOLD.to_u64() || c.cts[ci].uncompiled_hits + count.to_u32() >= CT_COMPILE_THRESHOLD {
+            compile_char_table(mut c, ci)
+            fresh = true
+        } else {
+            c.cts[ci].uncompiled_hits += count.to_u32()
+        }
+    }
+
+    let step = stride % clen
+    let h = acc
+
+    if fresh {
+        if direct_bytes {
+            // Ultra-hot branchless L1d path: all bytes 0..255 lie strictly inside fast_lut[0..1280]
+            let bs = c.slot_bytes[si].view_of()
+            let lut = c.cts[ci].fast_lut.view_of()
+            let idx: u64 = 0u64
+            let k: u64 = 0u64
+            while k < count {
+                let v = lut[bs[idx].to_u64()]
+                h = pkg_l0_core.mix32(h, v)
+                idx += step
+                if idx >= clen {
+                    idx -= clen
+                }
+                k += 1u64
+            }
+            return h
+        }
+
+        // Multibyte compiled path: lazy-materialize cp_cache once, then O(1) L1d LUT / tiny hi_intervals
+        materialize_cp_cache(mut c, si)
+        let cps = c.cp_cache.view_of()
+        let lut = c.cts[ci].fast_lut.view_of()
+        let b8 = c.cts[ci].byte8_lut.view_of()
+        let hi_ivs = c.cts[ci].hi_intervals.view_of()
+        let eff_def = c.cts[ci].eff_default
+        let fast_lim: u32 = FAST_LUT_LEN.to_u32()
+        let idx: u64 = 0u64
+        let k: u64 = 0u64
+        while k < count {
+            let cp = cps[idx]
+            let v: u32 = if cp < fast_lim {
+                lut[cp.to_u64()]
+            } else if cp >= BYTE8_BASE {
+                b8[(cp - BYTE8_BASE).to_u64()]
+            } else {
+                let hit = interval_find_raw(hi_ivs, cp)
+                if hit != NIL_VAL { hit } else { eff_def }
+            }
+            h = pkg_l0_core.mix32(h, v)
+            idx += step
+            if idx >= clen {
+                idx -= clen
+            }
+            k += 1u64
+        }
+        return h
+    }
+
+    // Uncompiled adaptive fallback (count < 8 on freshly mutated table)
+    if direct_bytes {
+        let bs = c.slot_bytes[si].view_of()
+        let idx: u64 = 0u64
+        let k: u64 = 0u64
+        while k < count {
+            let cp = bs[idx].to_u32()
+            let v = direct_ct_lookup(c, ci, cp)
+            h = pkg_l0_core.mix32(h, v)
+            idx += step
+            if idx >= clen {
+                idx -= clen
+            }
+            k += 1u64
+        }
+        return h
+    }
+
+    materialize_cp_cache(mut c, si)
+    let idx: u64 = 0u64
+    let k: u64 = 0u64
+    while k < count {
+        let cp = c.cp_cache[idx]
+        let v = direct_ct_lookup(c, ci, cp)
+        h = pkg_l0_core.mix32(h, v)
+        idx += step
+        if idx >= clen {
+            idx -= clen
+        }
+        k += 1u64
+    }
+    h
+}

@@ -1,0 +1,393 @@
+namespace pkg_l1_coding
+
+// Charter B (worst_case_and_zero_alloc):
+// Bounded-worst-case hierarchical GNU Emacs 32 char-table engine (8 tables, 0..0x3FFFFF):
+//   - O(1) zero-memset table reset via 2x64-bit ASCII bitmasks (no per-make array clear)
+//   - O(1) set-char-table-range(ct, t, val) via `base_val`
+//   - Strictly sorted, disjoint, coalesced non-ASCII interval arrays with O(log R) binary search
+//     and O(1) zero-alloc scratch-swap merges (bounded worst-case under heavy mutations)
+//   - Per-table version stamping + lazy 128-entry flattened parent-chain ASCII cache
+//     (immune to mutations on unrelated tables like ephemeral ct3!)
+
+@inline
+@overflow(wrap)
+priv fn ct_bump_ver(mut c: CodingEngine, ct: u64) {
+    let v = c.ct_ver_clock
+    c.ct_ver_clock += 1u64
+    c.ct_meta[ct].ver = v
+    c.ct_meta[ct].resolved_sig = 0u64
+    c.ct_meta[ct].lookup_hits = 0u32
+}
+
+// Compute a deterministic 64-bit signature of the ancestor chain versions of `ct`.
+// Unrelated table mutations (e.g. ct3) never change ct2's signature!
+@inline
+@overflow(wrap)
+priv fn ct_chain_sig(c: CodingEngine, ct: u64) -> u64 {
+    let sig: u64 = 0x9E3779B97F4A7C15u64
+    let cur = ct
+    let depth: u64 = 0u64
+    while cur < NUM_CT_SLOTS && depth < NUM_CT_SLOTS {
+        let tm = c.ct_meta[cur]
+        sig = (sig ^ (tm.ver + (cur << 48u64))) * 0xBF58476D1CE4E5B9u64
+        let p = tm.parent
+        if p >= 8u32 {
+            break
+        }
+        cur = p.to_u64()
+        depth += 1u64
+    }
+    if sig == 0u64 { 1u64 } else { sig }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn char_table_make_inner(mut c: CodingEngine, dst_ct: u64, default_val: u32, parent_ct: u32) {
+    if dst_ct >= NUM_CT_SLOTS {
+        c.err = ERR_WRONG_TYPE
+        return
+    }
+    // Validate parent_ct and prevent parent cycles (emacs/src/chartab.c:538)
+    let valid_parent: u32 = if parent_ct < 8u32 {
+        let cur = parent_ct.to_u64()
+        let cycle: bool = false
+        let steps: u64 = 0u64
+        while cur < NUM_CT_SLOTS && steps < NUM_CT_SLOTS {
+            if cur == dst_ct {
+                cycle = true
+                break
+            }
+            let nxt = c.ct_meta[cur].parent
+            if nxt >= 8u32 {
+                break
+            }
+            cur = nxt.to_u64()
+            steps += 1u64
+        }
+        if cycle { CT_NO_PARENT } else { parent_ct }
+    } else {
+        CT_NO_PARENT
+    }
+
+    let v = c.ct_ver_clock
+    c.ct_ver_clock += 1u64
+    c.ct_meta[dst_ct] = CharTabMeta {
+        default_val: default_val,
+        base_val: CT_NIL,
+        parent: valid_parent,
+        lookup_hits: 0u32,
+        ascii_lo_mask: 0u64,
+        ascii_hi_mask: 0u64,
+        ver: v,
+        resolved_sig: 0u64,
+    }
+    c.ct_ranges[dst_ct].clear()
+}
+
+// Push [lo, hi] -> val into `dst`, coalescing with the tail if adjacent and equal value.
+@inline
+@overflow(wrap)
+priv fn range_push_coalesce(mut dst: Vec<CharRange>, lo: u32, hi: u32, val: u32) {
+    let n = dst.len()
+    if n > 0u64 {
+        let last_idx = n - 1u64
+        let prev = dst[last_idx]
+        if prev.val == val && prev.hi + 1u32 == lo {
+            dst[last_idx].hi = hi
+            return
+        }
+    }
+    dst.push(CharRange { lo: lo, hi: hi, val: val, pad: 0u32 })
+}
+
+// Merge inclusive range [nlo, nhi] -> val into sorted disjoint `c.ct_ranges[ct]`
+// using `c.ct_scratch` + O(1) Vec.replace (zero heap allocations in steady state).
+@overflow(wrap)
+priv fn ct_merge_non_ascii_range(mut c: CodingEngine, ct: u64, nlo: u32, nhi: u32, val: u32) {
+    let cur_len = c.ct_ranges[ct].len()
+    c.ct_scratch.clear()
+    c.ct_scratch.reserve(cur_len + 2u64)
+
+    let inserted: bool = false
+    let i: u64 = 0u64
+    while i < cur_len {
+        let r = c.ct_ranges[ct][i]
+        if r.hi < nlo {
+            range_push_coalesce(mut c.ct_scratch, r.lo, r.hi, r.val)
+        } else if r.lo > nhi {
+            if !inserted {
+                range_push_coalesce(mut c.ct_scratch, nlo, nhi, val)
+                inserted = true
+            }
+            range_push_coalesce(mut c.ct_scratch, r.lo, r.hi, r.val)
+        } else {
+            // Overlap between [r.lo, r.hi] and [nlo, nhi]
+            if r.lo < nlo {
+                range_push_coalesce(mut c.ct_scratch, r.lo, nlo - 1u32, r.val)
+            }
+            if !inserted {
+                range_push_coalesce(mut c.ct_scratch, nlo, nhi, val)
+                inserted = true
+            }
+            if r.hi > nhi {
+                range_push_coalesce(mut c.ct_scratch, nhi + 1u32, r.hi, r.val)
+            }
+        }
+        i += 1u64
+    }
+    if !inserted {
+        range_push_coalesce(mut c.ct_scratch, nlo, nhi, val)
+    }
+
+    let out_vec = std.mem.replace(mut c.ct_scratch, Vec.new())
+    let prev_vec = std.Vec.replace(mut c.ct_ranges, ct, move out_vec) ?? Vec.new()
+    c.ct_scratch = move prev_vec
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn char_table_set_inner(mut c: CodingEngine, ct: u64, val: u32, lo_cp: u32, hi_cp: u32) {
+    if ct >= NUM_CT_SLOTS {
+        c.err = ERR_WRONG_TYPE
+        return
+    }
+    if lo_cp == CT_NIL {
+        // set-char-table-range(ct, t, val): O(1) override of entire 0..0x3FFFFF table
+        c.ct_meta[ct].base_val = val
+        c.ct_meta[ct].ascii_lo_mask = 0u64
+        c.ct_meta[ct].ascii_hi_mask = 0u64
+        c.ct_ranges[ct].clear()
+        ct_bump_ver(mut c, ct)
+        return
+    }
+
+    let lo = lo_cp
+    let hi: u32 = if hi_cp > MAX_EMACS_CHAR { MAX_EMACS_CHAR } else { hi_cp }
+    if lo > hi {
+        return
+    }
+
+    // Part 1: ASCII slice 0..=127 (O(hi-lo) direct table + bitmask update)
+    if lo < 128u32 {
+        let ahi: u32 = if hi < 128u32 { hi } else { 127u32 }
+        let base = ct << 7u64
+        let lo_m = c.ct_meta[ct].ascii_lo_mask
+        let hi_m = c.ct_meta[ct].ascii_hi_mask
+        let ch = lo
+        while ch <= ahi {
+            let cu = ch.to_u64()
+            c.ct_ascii_vals[base + cu] = val
+            if ch < 64u32 {
+                lo_m = lo_m | (1u64 << cu)
+            } else {
+                hi_m = hi_m | (1u64 << (cu - 64u64))
+            }
+            ch += 1u32
+        }
+        c.ct_meta[ct].ascii_lo_mask = lo_m
+        c.ct_meta[ct].ascii_hi_mask = hi_m
+    }
+
+    // Part 2: Non-ASCII slice 128..=0x3FFFFF (sorted disjoint coalesced intervals)
+    if hi >= 128u32 {
+        let nlo: u32 = if lo >= 128u32 { lo } else { 128u32 }
+        ct_merge_non_ascii_range(mut c, ct, nlo, hi, val)
+    }
+    ct_bump_ver(mut c, ct)
+}
+
+// Check whether `ch` has an explicit entry in `ranges`. Returns index or u64.MAX if absent.
+// Fast bounding-box rejection skips out-of-range tables in 1-2 comparisons.
+@inline
+@overflow(wrap)
+priv fn ct_find_range_idx(ranges: [CharRange], ch: u32) -> u64 {
+    let n = ranges.len()
+    if n == 0u64 {
+        return std.u64.MAX
+    }
+    if ch < ranges[0u64].lo || ch > ranges[n - 1u64].hi {
+        return std.u64.MAX
+    }
+    let lo: u64 = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let r = ranges[mid]
+        if ch < r.lo {
+            hi = mid
+        } else if ch > r.hi {
+            lo = mid + 1u64
+        } else {
+            return mid
+        }
+    }
+    std.u64.MAX
+}
+
+// Resolve `ch` through the full parent inheritance chain of `ct` (emacs/src/chartab.c:225).
+@inline
+@overflow(wrap)
+priv fn ct_lookup_chain(c: CodingEngine, ct: u64, ch: u32) -> u32 {
+    let cur = ct
+    let depth: u64 = 0u64
+    while cur < NUM_CT_SLOTS && depth < NUM_CT_SLOTS {
+        let tm = c.ct_meta[cur]
+        let v: u32 = CT_NIL
+        if ch < 128u32 {
+            let cu = ch.to_u64()
+            let has_explicit: bool = if ch < 64u32 {
+                ((tm.ascii_lo_mask >> cu) & 1u64) != 0u64
+            } else {
+                ((tm.ascii_hi_mask >> (cu - 64u64)) & 1u64) != 0u64
+            }
+            if has_explicit {
+                v = c.ct_ascii_vals[(cur << 7u64) + cu]
+            } else {
+                v = tm.base_val
+            }
+        } else {
+            let ridx = ct_find_range_idx(c.ct_ranges[cur].view_of(), ch)
+            if ridx != std.u64.MAX {
+                v = c.ct_ranges[cur][ridx].val
+            } else {
+                v = tm.base_val
+            }
+        }
+        if v == CT_NIL {
+            v = tm.default_val
+        }
+        if v != CT_NIL {
+            return v
+        }
+        let p = tm.parent
+        if p >= 8u32 {
+            break
+        }
+        cur = p.to_u64()
+        depth += 1u64
+    }
+    0u32
+}
+
+// Materialize the 128-entry flattened ASCII inheritance cache for a hot char-table.
+@inline(never)
+@overflow(wrap)
+priv fn ct_materialize_ascii_resolved(mut c: CodingEngine, ct: u64, sig: u64) {
+    let base = ct << 7u64
+    let ch: u32 = 0u32
+    while ch < 128u32 {
+        let v = ct_lookup_chain(c, ct, ch)
+        c.ct_ascii_resolved[base + ch.to_u64()] = v
+        ch += 1u32
+    }
+    c.ct_meta[ct].resolved_sig = sig
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn char_table_lookup_mix_inner(
+    mut c: CodingEngine,
+    ct: u64,
+    src: u64,
+    stride: u64,
+    count: u64,
+    acc: u32,
+) -> u32 {
+    if ct >= NUM_CT_SLOTS {
+        c.err = ERR_WRONG_TYPE
+        return acc
+    }
+    if src >= NUM_STR_SLOTS || count == 0u64 {
+        return acc
+    }
+    let sm = c.meta[src]
+    let clen = sm.char_len
+    if clen == 0u64 {
+        return acc
+    }
+
+    // Check/warm flattened ASCII inheritance cache ONLY for hot tables (>= 32 probes)
+    let sig = ct_chain_sig(c, ct)
+    let use_ascii_cache = c.ct_meta[ct].resolved_sig == sig
+    if !use_ascii_cache {
+        let hits = c.ct_meta[ct].lookup_hits + count.to_u32()
+        c.ct_meta[ct].lookup_hits = hits
+        if hits >= 32u32 {
+            ct_materialize_ascii_resolved(mut c, ct, sig)
+            use_ascii_cache = true
+        }
+    }
+
+    // Division-free incremental modular stride: idx = (k * stride) % clen
+    let step = stride % clen
+    let idx: u64 = 0u64
+    let h = acc
+    let ct_base = ct << 7u64
+
+    // Fast Path 1: ASCII-only or unibyte string -> O(1) direct byte indexing
+    if !slot_is_multibyte(sm) || slot_is_ascii(sm) {
+        let bs = c.bufs[src].view_of()
+        if use_ascii_cache && slot_is_ascii(sm) {
+            let k: u64 = 0u64
+            while k < count {
+                let ch = bs[idx].to_u64()
+                let v = c.ct_ascii_resolved[ct_base + ch]
+                h = pkg_l0_core.mix32(h, v)
+                idx += step
+                if idx >= clen { idx -= clen }
+                k += 1u64
+            }
+            return h
+        }
+        let k: u64 = 0u64
+        while k < count {
+            let ch = bs[idx].to_u32()
+            let v: u32 = if use_ascii_cache && ch < 128u32 {
+                c.ct_ascii_resolved[ct_base + ch.to_u64()]
+            } else {
+                ct_lookup_chain(c, ct, ch)
+            }
+            h = pkg_l0_core.mix32(h, v)
+            idx += step
+            if idx >= clen { idx -= clen }
+            k += 1u64
+        }
+        return h
+    }
+
+    // Fast Path 2: Multibyte string <= 2048 chars -> bounded O(1) cp_cache (zero heap alloc)
+    if ensure_cp_cache(mut c, src) {
+        let cps = c.cp_cache.view_of()
+        let k: u64 = 0u64
+        while k < count {
+            let ch = cps[idx]
+            let v: u32 = if use_ascii_cache && ch < 128u32 {
+                c.ct_ascii_resolved[ct_base + ch.to_u64()]
+            } else {
+                ct_lookup_chain(c, ct, ch)
+            }
+            h = pkg_l0_core.mix32(h, v)
+            idx += step
+            if idx >= clen { idx -= clen }
+            k += 1u64
+        }
+        return h
+    }
+
+    // Fallback Path 3: Huge multibyte string > 2048 chars -> bounded-memory linear skip
+    let bs = c.bufs[src].view_of()
+    let k: u64 = 0u64
+    while k < count {
+        let ch = mule_char_at_linear(bs, idx)
+        let v: u32 = if use_ascii_cache && ch < 128u32 {
+            c.ct_ascii_resolved[ct_base + ch.to_u64()]
+        } else {
+            ct_lookup_chain(c, ct, ch)
+        }
+        h = pkg_l0_core.mix32(h, v)
+        idx += step
+        if idx >= clen { idx -= clen }
+        k += 1u64
+    }
+    h
+}

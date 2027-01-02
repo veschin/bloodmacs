@@ -927,9 +927,14 @@ def run_domain_bakeoff(args: argparse.Namespace) -> int:
                 frozen_pkgs = {p: glue_gates.hash_tree(ref_path, [p]) for p in all_non_target}
             if (ref_path / "app").is_dir():
                 expected_app_hashes = glue_gates.hash_tree(ref_path, ["app"])
-            # Lock shared glue/manifest files even inside target_pkg (e.g. pkg_l0_core/glue_core.blood)
+            # Lock shared glue/manifest files even inside target_pkg (e.g. pkg_l0_core/glue_core.blood).
+            # FFI-enabled target packages may customize their own Ffi { symbols, libs, c_sources } in
+            # target_pkg/package.blood (still audited by positive allow_caps/allow_ffi/Dep gates).
             ff: dict[str, str] = {}
-            for rel_f in (f"{target_pkg}/glue_core.blood", f"{target_pkg}/package.blood", "workspace.blood"):
+            freeze_rels = [f"{target_pkg}/glue_core.blood", f"{target_pkg}/include/emacs-module.h", "workspace.blood"]
+            if target_pkg not in allow_ffi_pkgs:
+                freeze_rels.append(f"{target_pkg}/package.blood")
+            for rel_f in freeze_rels:
                 if (ref_path / rel_f).is_file():
                     ff[rel_f] = module_gates.sha256_file(ref_path / rel_f)
             if ff:
@@ -974,7 +979,7 @@ def run_domain_bakeoff(args: argparse.Namespace) -> int:
             )
         )
         pareto = module_gates.compute_pareto_analysis(qualified)
-        winner = pareto["pareto_dominant_winner"] or (qualified[0]["id"] if qualified else None)
+        winner = pareto["pareto_dominant_winner"]
         verdict = {
             "schema": "bloodmacs.bakeoff.module_verdict.v2",
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),

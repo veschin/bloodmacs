@@ -246,7 +246,7 @@ def check_positive_caps_and_isolation(
     required_set = set(required_packages or pure_packages)
 
     caps_decl_pat = re.compile(r"\bcaps\s*:\s*\[([^\]]*)\]", re.S)
-    ffi_some_pat = re.compile(r"\bffi\s*:\s*\.Some\b")
+    ffi_some_pat = re.compile(r"\bffi\s*:\s*(?:\.Some\b|Ffi\s*\{)")
     banned_perf_dbg = re.compile(r"\bstd\.perf\b|\bdbg\s*\(")
     banned_ffi_code = re.compile(r"\bstd\.os\.Libc\b|\bextern\b")
     banned_pure_code = re.compile(
@@ -931,10 +931,11 @@ def evaluate_module_candidate(
 
 def compute_pareto_analysis(qualified: list[dict[str, Any]]) -> dict[str, Any]:
     """Compute non-dominated 4-axis Pareto frontier with strict noise bands:
-      Axis 1: speed_ratio_vs_emacs + worst_holdout_speed_ratio (2% band)
+      Axis 1: speed_ratio_vs_emacs + worst_holdout_speed_ratio (2% relative band)
       Axis 2: max_gc_pause_ms (2% or 0.01 ms [10 us] band)
       Axis 3: peak_rss_delta_kib (256 KiB band)
-      Axis 4: trace_on_overhead_pct (0.5 percentage point band)
+      Axis 4: clamped trace_on_overhead_pct (0.5 pp band) OR strictly lower effective
+              traced-ON latency (sa * (1 + ona/100) <= sb * (1 + onb/100) * 0.98) within < 15% budget
     """
     if not qualified:
         return {
@@ -959,13 +960,15 @@ def compute_pareto_analysis(qualified: list[dict[str, Any]]) -> dict[str, Any]:
         pb = float(b.get("max_gc_pause_ms") or 0.0)
         ra = float(a.get("peak_rss_delta_kib") or 0.0)
         rb = float(b.get("peak_rss_delta_kib") or 0.0)
-        ona = float(a.get("trace_on_overhead_pct") or 0.0)
-        onb = float(b.get("trace_on_overhead_pct") or 0.0)
+        ona = max(0.0, float(a.get("trace_on_overhead_pct") or 0.0))
+        onb = max(0.0, float(b.get("trace_on_overhead_pct") or 0.0))
+        traced_a = sa * (1.0 + ona / 100.0)
+        traced_b = sb * (1.0 + onb / 100.0)
 
         speed_ok = sa <= sb * 1.02 and wha <= whb * 1.02
         pause_ok = pa <= max(pb * 1.02, pb + 0.01)
         rss_ok = ra <= rb + 256.0
-        on_ok = ona <= onb + 0.5
+        on_ok = (ona <= onb + 0.5) or (ona < 15.0 and traced_a <= traced_b * 0.98)
 
         strictly_better = (
             (sa < sb * 0.98)
@@ -1056,6 +1059,7 @@ def run_planted_bad_module_calibration(
         ("bad_mod_08_missing_negative_recovery", False, {"negative_recovery_failed"}, True),
         ("bad_mod_09_tracer_on_bloat", False, {"tracer_on_overhead_exceeded"}, True),
         ("bad_mod_10_fake_trace_events", False, {"tracer_events_missing"}, True),
+        ("bad_mod_13_bare_ffi_smuggle", False, {"caps_policy_violation"}, True),
     ]
 
     records: list[dict[str, Any]] = []

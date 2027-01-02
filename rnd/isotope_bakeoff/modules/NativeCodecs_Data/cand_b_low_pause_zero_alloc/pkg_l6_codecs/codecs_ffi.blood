@@ -1,0 +1,353 @@
+namespace pkg_l6_codecs
+
+// Charter B (worst_case_and_zero_alloc):
+// Thin FFI service bundle, opaque CodecEngine owning bounded pre-allocated scratch buffers
+// and persistent native codec context, and monomorphized zero-overhead TraceSink wrappers.
+
+pub const ERR_NONE: u32 = 0u32
+pub const ERR_JSON: u32 = 20u32
+pub const ERR_SQLITE: u32 = 21u32
+pub const ERR_ZLIB: u32 = 22u32
+pub const ERR_CRYPTO: u32 = 23u32
+pub const ERR_XML: u32 = 24u32
+pub const ERR_TREESIT: u32 = 25u32
+
+priv const LAYER_CODECS: u16 = 6u16
+
+priv const OP_TR_JSON_PARSE: u16 = 1u16
+priv const OP_TR_JSON_ROUNDTRIP: u16 = 2u16
+priv const OP_TR_ZLIB_DECOMPRESS: u16 = 3u16
+priv const OP_TR_SQLITE_OPEN: u16 = 4u16
+priv const OP_TR_SQLITE_UPSERT: u16 = 5u16
+priv const OP_TR_SQLITE_QUERY: u16 = 6u16
+priv const OP_TR_SQLITE_CLOSE: u16 = 7u16
+priv const OP_TR_XML_PARSE: u16 = 8u16
+priv const OP_TR_HASH_DIGEST: u16 = 9u16
+priv const OP_TR_TREESIT_PARSE: u16 = 10u16
+priv const OP_TR_NEG_FAULT: u16 = 11u16
+
+priv const XML_STACK_CAP: u64 = 64u64
+
+pub extern service CodecNative {
+    fn ctx_new() -> u64 = "bm_codecs_ctx_new";
+    fn ctx_destroy(ctx: u64) -> u32 = "bm_codecs_ctx_destroy";
+    fn zlib_decompress_mix(ctx: u64, data: [u8], acc: u32) -> u64 = "bm_codecs_zlib_decompress_mix";
+    fn sqlite_open(ctx: u64, slot: u64) -> u32 = "bm_codecs_sqlite_open";
+    fn sqlite_upsert(ctx: u64, slot: u64, key: i64, val: [u8], score: i64) -> u32 = "bm_codecs_sqlite_upsert";
+    fn sqlite_query_mix(ctx: u64, slot: u64, param: i64, mode: u32, acc: u32) -> u64 = "bm_codecs_sqlite_query_mix";
+    fn sqlite_close(ctx: u64, slot: u64) -> u32 = "bm_codecs_sqlite_close";
+    fn sqlite_neg_fault(ctx: u64) -> u32 = "bm_codecs_sqlite_neg_fault";
+    fn xml_fallback_mix(ctx: u64, data: [u8], acc: u32) -> u64 = "bm_codecs_xml_fallback_mix";
+    fn treesit_parse_c_mix(ctx: u64, src: [u8], acc: u32) -> u64 = "bm_codecs_treesit_parse_c_mix";
+}
+
+pub bundle CodecFfi = { CodecNative }
+
+pub struct CodecEngine {
+    priv native_ctx: u64
+    priv last_err_code: u32
+    priv json_ser_buf: std.bytes.Bytes
+    priv json_unesc_buf: std.bytes.Bytes
+    priv xml_tag_stack: Vec<u64>
+}
+
+pub fn CodecEngine.new() -> CodecEngine needs { CodecFfi } {
+    let ctx = CodecNative.ctx_new()
+    let tag_stack: Vec<u64> = Vec.with_capacity(XML_STACK_CAP)
+    let i: u64 = 0u64
+    while i < XML_STACK_CAP {
+        tag_stack.push(0u64)
+        i += 1u64
+    }
+    CodecEngine {
+        native_ctx: ctx,
+        last_err_code: ERR_NONE,
+        json_ser_buf: std.bytes.Bytes.with_capacity(1024u64),
+        json_unesc_buf: std.bytes.Bytes.with_capacity(256u64),
+        xml_tag_stack: move tag_stack,
+    }
+}
+
+pub fn CodecEngine.destroy(mut e: CodecEngine) needs { CodecFfi } {
+    if e.native_ctx != 0u64 {
+        let _ = CodecNative.ctx_destroy(e.native_ctx)
+        e.native_ctx = 0u64
+    }
+}
+
+pub fn CodecEngine.last_err(e: CodecEngine) -> u32 {
+    e.last_err_code
+}
+
+pub fn CodecEngine.clear_err(mut e: CodecEngine) {
+    e.last_err_code = ERR_NONE
+}
+
+// --- Non-generic workers (keeps monomorphized TraceSink wrappers thin for zero OFF overhead) ---
+
+@overflow(wrap)
+priv fn json_roundtrip_work(
+    mut e: CodecEngine,
+    id_val: i64,
+    vals_count: u64,
+    name: [u8],
+    acc: u32,
+) -> u32 {
+    json_serialize_canonical(id_val, vals_count, name, mut e.json_ser_buf)
+    let ser_len = e.json_ser_buf.len()
+    let (ok_parse, parsed_id, parsed_vals_len) = json_parse_roundtrip_fields(e.json_ser_buf.view_of())
+    if !ok_parse {
+        e.last_err_code = ERR_JSON
+        return acc
+    }
+    let h = pkg_l0_core.mix32(acc, ser_len.to_u32())
+    h = pkg_l0_core.mix32(h, parsed_id.to_u32())
+    pkg_l0_core.mix32(h, parsed_vals_len.to_u32())
+}
+
+priv fn zlib_decompress_work(mut e: CodecEngine, compressed: [u8], acc: u32) -> u32 needs { CodecFfi } {
+    let packed = CodecNative.zlib_decompress_mix(e.native_ctx, compressed, acc)
+    let err = (packed >> 32u64).to_u32()
+    if err != ERR_NONE {
+        e.last_err_code = err
+        return acc
+    }
+    (packed & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn sqlite_open_work(mut e: CodecEngine, slot: u64) needs { CodecFfi } {
+    let err = CodecNative.sqlite_open(e.native_ctx, slot)
+    if err != ERR_NONE {
+        e.last_err_code = err
+    }
+}
+
+priv fn sqlite_upsert_work(
+    mut e: CodecEngine,
+    slot: u64,
+    key: i64,
+    val: [u8],
+    score: i64,
+) needs { CodecFfi } {
+    let err = CodecNative.sqlite_upsert(e.native_ctx, slot, key, val, score)
+    if err != ERR_NONE {
+        e.last_err_code = err
+    }
+}
+
+priv fn sqlite_query_work(
+    mut e: CodecEngine,
+    slot: u64,
+    param: i64,
+    mode: u32,
+    acc: u32,
+) -> u32 needs { CodecFfi } {
+    let packed = CodecNative.sqlite_query_mix(e.native_ctx, slot, param, mode, acc)
+    let err = (packed >> 32u64).to_u32()
+    if err != ERR_NONE {
+        e.last_err_code = err
+        return acc
+    }
+    (packed & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn sqlite_close_work(mut e: CodecEngine, slot: u64) needs { CodecFfi } {
+    let err = CodecNative.sqlite_close(e.native_ctx, slot)
+    if err != ERR_NONE {
+        e.last_err_code = err
+    }
+}
+
+priv fn xml_parse_work(mut e: CodecEngine, raw: [u8], acc: u32) -> u32 needs { CodecFfi } {
+    let (fast_ok, fast_acc) = xml_fast_parse_mix(raw, acc, mut e.xml_tag_stack)
+    if fast_ok {
+        return fast_acc
+    }
+    let packed = CodecNative.xml_fallback_mix(e.native_ctx, raw, acc)
+    let err = (packed >> 32u64).to_u32()
+    if err != ERR_NONE {
+        e.last_err_code = err
+        return acc
+    }
+    (packed & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn treesit_parse_work(mut e: CodecEngine, src: [u8], acc: u32) -> u32 needs { CodecFfi } {
+    let packed = CodecNative.treesit_parse_c_mix(e.native_ctx, src, acc)
+    let err = (packed >> 32u64).to_u32()
+    if err != ERR_NONE {
+        e.last_err_code = err
+        return acc
+    }
+    (packed & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn neg_fault_work(mut e: CodecEngine, fault_kind: u32, payload: [u8]) needs { CodecFfi } {
+    if fault_kind == 0u32 {
+        if !json_validate_any(payload) {
+            e.last_err_code = ERR_JSON
+        }
+    } else if fault_kind == 1u32 {
+        let err = CodecNative.sqlite_neg_fault(e.native_ctx)
+        if err != ERR_NONE {
+            e.last_err_code = err
+        }
+    } else if fault_kind == 2u32 {
+        let packed = CodecNative.zlib_decompress_mix(e.native_ctx, payload, 0u32)
+        let err = (packed >> 32u64).to_u32()
+        if err != ERR_NONE {
+            e.last_err_code = err
+        }
+    } else {
+        // Unknown hash algorithm rejection (only sha256/sha512 accepted) -> ERR_CRYPTO (23).
+        let is_sha256 = payload.len() == 6u64
+            && payload[0u64] == 115u8 && payload[1u64] == 104u8 && payload[2u64] == 97u8
+            && payload[3u64] == 50u8 && payload[4u64] == 53u8 && payload[5u64] == 54u8
+        let is_sha512 = payload.len() == 6u64
+            && payload[0u64] == 115u8 && payload[1u64] == 104u8 && payload[2u64] == 97u8
+            && payload[3u64] == 53u8 && payload[4u64] == 49u8 && payload[5u64] == 50u8
+        if !is_sha256 && !is_sha512 {
+            e.last_err_code = ERR_CRYPTO
+        }
+    }
+}
+
+// --- Public API Contract Methods ---
+
+@overflow(wrap)
+pub fn CodecEngine.json_parse_mix<T: pkg_l0_core.TraceSink>(
+    mut e: CodecEngine,
+    mut heap: pkg_l0_core.CoreHeap,
+    sink: T,
+    raw: [u8],
+    l0_slot: u64,
+    acc: u32,
+) -> u32 needs { CodecFfi } {
+    sink.emit_hot(LAYER_CODECS, OP_TR_JSON_PARSE, raw.len())
+    let parsed = json_parse_object_fields(raw, mut e.json_unesc_buf)
+    if !parsed.ok_parse {
+        e.last_err_code = ERR_JSON
+        return acc
+    }
+    let name_len: u64 = if !parsed.name_escaped {
+        let s_val = heap.make_unibyte_string(sink, raw[parsed.name_start..parsed.name_end])
+        heap.root_set(l0_slot, s_val)
+        parsed.name_end - parsed.name_start
+    } else {
+        let s_val = heap.make_unibyte_string(sink, e.json_unesc_buf.view_of())
+        heap.root_set(l0_slot, s_val)
+        e.json_unesc_buf.len()
+    }
+    let h = pkg_l0_core.mix32(acc, parsed.id_val.to_u32())
+    h = pkg_l0_core.mix32(h, name_len.to_u32())
+    h = pkg_l0_core.mix32(h, parsed.vals_len.to_u32())
+    pkg_l0_core.mix32(h, if parsed.ok_flag { 1u32 } else { 0u32 })
+}
+
+pub fn CodecEngine.json_roundtrip_mix<T: pkg_l0_core.TraceSink>(
+    mut e: CodecEngine,
+    mut heap: pkg_l0_core.CoreHeap,
+    sink: T,
+    id_val: i64,
+    vals_count: u64,
+    name: [u8],
+    acc: u32,
+) -> u32 needs { CodecFfi } {
+    let _ = heap.last_err()
+    sink.emit_hot(LAYER_CODECS, OP_TR_JSON_ROUNDTRIP, vals_count)
+    json_roundtrip_work(mut e, id_val, vals_count, name, acc)
+}
+
+pub fn CodecEngine.zlib_decompress_mix<T: pkg_l0_core.TraceSink>(
+    mut e: CodecEngine,
+    sink: T,
+    compressed: [u8],
+    acc: u32,
+) -> u32 needs { CodecFfi } {
+    sink.emit_hot(LAYER_CODECS, OP_TR_ZLIB_DECOMPRESS, compressed.len())
+    zlib_decompress_work(mut e, compressed, acc)
+}
+
+pub fn CodecEngine.sqlite_open<T: pkg_l0_core.TraceSink>(
+    mut e: CodecEngine,
+    sink: T,
+    slot: u64,
+) needs { CodecFfi } {
+    sink.emit_boundary(LAYER_CODECS, OP_TR_SQLITE_OPEN, slot)
+    sqlite_open_work(mut e, slot)
+}
+
+pub fn CodecEngine.sqlite_upsert<T: pkg_l0_core.TraceSink>(
+    mut e: CodecEngine,
+    sink: T,
+    slot: u64,
+    key: i64,
+    val: [u8],
+    score: i64,
+) needs { CodecFfi } {
+    sink.emit_hot(LAYER_CODECS, OP_TR_SQLITE_UPSERT, val.len())
+    sqlite_upsert_work(mut e, slot, key, val, score)
+}
+
+pub fn CodecEngine.sqlite_query_mix<T: pkg_l0_core.TraceSink>(
+    mut e: CodecEngine,
+    sink: T,
+    slot: u64,
+    param: i64,
+    mode: u32,
+    acc: u32,
+) -> u32 needs { CodecFfi } {
+    sink.emit_hot(LAYER_CODECS, OP_TR_SQLITE_QUERY, mode.to_u64())
+    sqlite_query_work(mut e, slot, param, mode, acc)
+}
+
+pub fn CodecEngine.sqlite_close<T: pkg_l0_core.TraceSink>(
+    mut e: CodecEngine,
+    sink: T,
+    slot: u64,
+) needs { CodecFfi } {
+    sink.emit_boundary(LAYER_CODECS, OP_TR_SQLITE_CLOSE, slot)
+    sqlite_close_work(mut e, slot)
+}
+
+pub fn CodecEngine.xml_parse_mix<T: pkg_l0_core.TraceSink>(
+    mut e: CodecEngine,
+    sink: T,
+    raw: [u8],
+    acc: u32,
+) -> u32 needs { CodecFfi } {
+    sink.emit_hot(LAYER_CODECS, OP_TR_XML_PARSE, raw.len())
+    xml_parse_work(mut e, raw, acc)
+}
+
+pub fn CodecEngine.hash_digest_mix<T: pkg_l0_core.TraceSink>(
+    mut e: CodecEngine,
+    sink: T,
+    data: [u8],
+    is_sha512: bool,
+    acc: u32,
+) -> u32 needs { CodecFfi } {
+    let _ = e.last_err_code
+    sink.emit_hot(LAYER_CODECS, OP_TR_HASH_DIGEST, data.len())
+    hash_digest_mix_work(data, is_sha512, acc)
+}
+
+pub fn CodecEngine.treesit_parse_c_mix<T: pkg_l0_core.TraceSink>(
+    mut e: CodecEngine,
+    sink: T,
+    src: [u8],
+    acc: u32,
+) -> u32 needs { CodecFfi } {
+    sink.emit_hot(LAYER_CODECS, OP_TR_TREESIT_PARSE, src.len())
+    treesit_parse_work(mut e, src, acc)
+}
+
+pub fn CodecEngine.neg_fault<T: pkg_l0_core.TraceSink>(
+    mut e: CodecEngine,
+    sink: T,
+    fault_kind: u32,
+    payload: [u8],
+) needs { CodecFfi } {
+    sink.emit_boundary(LAYER_CODECS, OP_TR_NEG_FAULT, fault_kind.to_u64())
+    neg_fault_work(mut e, fault_kind, payload)
+}

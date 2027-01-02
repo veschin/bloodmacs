@@ -1,0 +1,323 @@
+namespace pkg_l1_coding
+
+// Charter A (cache_and_native_stack):
+// Core constants, compact @derive(Copy) descriptors, CodingEngine container,
+// zero-alloc scratch-swap commit, MULE UTF-8 codecs, and SIMD char-head navigation.
+
+pub const ERR_NONE: u32 = 0u32
+pub const ERR_WRONG_TYPE: u32 = 1u32
+pub const ERR_CODING_SYSTEM: u32 = 10u32
+pub const ERR_INVALID_BASE64: u32 = 11u32
+
+priv const MAX_CHAR: u32 = 0x3FFFFFu32
+priv const MAX_UNICODE_CHAR: u32 = 0x10FFFFu32
+priv const MAX_5_BYTE_CHAR: u32 = 0x3FFF7Fu32
+priv const BYTE8_BASE: u32 = 0x3FFF00u32
+priv const BYTE8_MIN: u32 = 0x3FFF80u32
+
+priv const NUM_SLOTS: u64 = 16u64
+priv const NUM_CTS: u64 = 8u64
+
+priv const CT_NIL: u32 = 0xFFFFFFFFu32
+priv const CT_NO_PARENT: u8 = 255u8
+priv const CT_MAX_INLINE_RANGES: u64 = 16u64
+priv const CT_MODE_RANGES: u8 = 0u8
+priv const CT_MODE_RADIX: u8 = 1u8
+
+priv const FLAG_MULTIBYTE: u8 = 1u8
+priv const FLAG_ASCII_ONLY: u8 = 2u8
+
+// Distinct L1 trace op_ids for EdgeRingSink (mod_id = 1u16)
+priv const OP_TR_LOAD: u16 = 1u16
+priv const OP_TR_DECODE: u16 = 2u16
+priv const OP_TR_ENCODE: u16 = 3u16
+priv const OP_TR_CASE: u16 = 4u16
+priv const OP_TR_BASE64: u16 = 5u16
+priv const OP_TR_CT_MAKE: u16 = 6u16
+priv const OP_TR_CT_SET: u16 = 7u16
+priv const OP_TR_CT_LOOKUP: u16 = 8u16
+priv const OP_TR_METRICS: u16 = 9u16
+priv const OP_TR_AS_MODE: u16 = 10u16
+priv const OP_TR_L0_RT: u16 = 11u16
+priv const OP_TR_NEG_FAULT: u16 = 12u16
+
+@derive(Copy)
+priv struct SlotMeta {
+    pub char_len: u32
+    pub byte_len: u32
+    pub flags: u8
+    pub p0: u8
+    pub p1: u16
+    pub pad: u32
+}
+
+@derive(Copy)
+priv struct CtRange {
+    pub lo: u32
+    pub hi: u32
+    pub val: u32
+    pub pad: u32
+}
+
+@derive(Copy)
+priv struct CtHeader {
+    pub defalt: u32
+    pub base_fill: u32
+    pub hits: u32
+    pub ascii_gen: u32
+    pub parent: u8
+    pub mode: u8
+    pub range_cnt: u16
+    pub pad: u32
+}
+
+// Radix cell: sub == 0 => leaf value `val`; sub > 0 => child node index (sub - 1)
+@derive(Copy)
+priv struct CtCell {
+    pub val: u32
+    pub sub: u32
+}
+
+@derive(Copy)
+priv struct DecodedMule {
+    pub ch: u32
+    pub len: u64
+}
+
+pub struct CodingEngine {
+    // 16 reusable MULE byte buffers + 256B flat metadata (L1-resident)
+    priv slots: Vec<std.bytes.Bytes>
+    priv meta: Vec<SlotMeta>
+    // Single reusable scratch output buffer swapped into slots[dst] in O(1)
+    priv scratch: std.bytes.Bytes
+    // Reusable decoded codepoint cache for strided char_table_lookup_mix
+    priv scratch_cps: Vec<u32>
+
+    // 8 hierarchical char-tables:
+    // Tier 1: flat 8x16 inline ranges (2 KiB) + lazy 8x128 resolved-ASCII cache (4 KiB)
+    // Tier 2: flat-slab 4-level radix tree (64 / 16 / 32 / 128) with free-lists
+    priv ct_hdrs: Vec<CtHeader>
+    priv ct_ranges: Vec<CtRange>
+    priv ct_ascii: Vec<u32>
+    priv ct_l0: Vec<CtCell>
+    priv ct_l1: Vec<CtCell>
+    priv ct_l2: Vec<CtCell>
+    priv ct_l3: Vec<u32>
+    priv ct_l1_free: Vec<u32>
+    priv ct_l2_free: Vec<u32>
+    priv ct_l3_free: Vec<u32>
+
+    // L1-hot Base64 tables (64B encode, 256B decode)
+    priv b64_enc: Vec<u8>
+    priv b64_dec: Vec<u8>
+
+    priv err: u32
+}
+
+@inline(always)
+priv fn slot_is_multibyte(m: SlotMeta) -> bool {
+    (m.flags & FLAG_MULTIBYTE) != 0u8
+}
+
+@inline(always)
+priv fn slot_is_ascii(m: SlotMeta) -> bool {
+    (m.flags & FLAG_ASCII_ONLY) != 0u8
+}
+
+@inline(always)
+priv fn make_slot_meta(char_len: u32, byte_len: u32, multibyte: bool, ascii_only: bool) -> SlotMeta {
+    let f0: u8 = if multibyte { FLAG_MULTIBYTE } else { 0u8 }
+    let f1: u8 = if ascii_only { FLAG_ASCII_ONLY } else { 0u8 }
+    SlotMeta {
+        char_len: char_len,
+        byte_len: byte_len,
+        flags: f0 | f1,
+        p0: 0u8,
+        p1: 0u16,
+        pad: 0u32,
+    }
+}
+
+// O(1) zero-copy, zero-alloc buffer swap from c.scratch into c.slots[dst].
+// Preserves the old slot's allocated capacity inside c.scratch for immediate reuse.
+@inline(always)
+priv fn commit_scratch_to_slot(
+    mut c: CodingEngine,
+    dst: u64,
+    char_len: u32,
+    multibyte: bool,
+    ascii_only: bool,
+) {
+    let blen = c.scratch.len().to_u32()
+    let tmp = std.mem.replace(mut c.scratch, std.bytes.Bytes.new())
+    let old = std.Vec.replace(mut c.slots, dst, move tmp) ?? std.bytes.Bytes.new()
+    c.scratch = move old
+    c.meta[dst] = make_slot_meta(char_len, blen, multibyte, ascii_only)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mule_push_byte8(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(0xC0u8 | ((b >> 6u8) & 1u8))
+    out.push_byte(0x80u8 | (b & 0x3Fu8))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mule_push_char(mut out: std.bytes.Bytes, ch: u32) {
+    if ch <= 0x7Fu32 {
+        out.push_byte(ch.to_u8())
+    } else if ch <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (ch >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    } else if ch <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (ch >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    } else if ch <= 0x1FFFFFu32 {
+        out.push_byte((0xF0u32 | (ch >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((ch >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    } else if ch <= MAX_5_BYTE_CHAR {
+        out.push_byte(0xF8u8)
+        out.push_byte((0x80u32 | ((ch >> 18u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((ch >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    } else {
+        // Emacs BYTE8 0x3FFF80..0x3FFFFF
+        let b = (ch & 0xFFu32).to_u8()
+        out.push_byte(0xC0u8 | ((b >> 6u8) & 1u8))
+        out.push_byte(0x80u8 | (b & 0x3Fu8))
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mule_decode_at(bs: [u8], pos: u64) -> DecodedMule {
+    let b0 = bs[pos]
+    if b0 < 0x80u8 {
+        return DecodedMule { ch: b0.to_u32(), len: 1u64 }
+    }
+    let n = bs.len()
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < n {
+        let b1 = bs[pos + 1u64].to_u32()
+        if b0 <= 0xC1u8 {
+            let ch = BYTE8_MIN | ((b0.to_u32() & 1u32) << 6u32) | (b1 & 0x3Fu32)
+            return DecodedMule { ch: ch, len: 2u64 }
+        }
+        let ch = ((b0.to_u32() & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32)
+        return DecodedMule { ch: ch, len: 2u64 }
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < n {
+        let b1 = bs[pos + 1u64].to_u32()
+        let b2 = bs[pos + 2u64].to_u32()
+        let ch = ((b0.to_u32() & 0x0Fu32) << 12u32)
+            | ((b1 & 0x3Fu32) << 6u32)
+            | (b2 & 0x3Fu32)
+        return DecodedMule { ch: ch, len: 3u64 }
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && pos + 3u64 < n {
+        let b1 = bs[pos + 1u64].to_u32()
+        let b2 = bs[pos + 2u64].to_u32()
+        let b3 = bs[pos + 3u64].to_u32()
+        let ch = ((b0.to_u32() & 0x07u32) << 18u32)
+            | ((b1 & 0x3Fu32) << 12u32)
+            | ((b2 & 0x3Fu32) << 6u32)
+            | (b3 & 0x3Fu32)
+        return DecodedMule { ch: ch, len: 4u64 }
+    }
+    if b0 == 0xF8u8 && pos + 4u64 < n {
+        let b1 = bs[pos + 1u64].to_u32()
+        let b2 = bs[pos + 2u64].to_u32()
+        let b3 = bs[pos + 3u64].to_u32()
+        let b4 = bs[pos + 4u64].to_u32()
+        let ch = ((b1 & 0x3Fu32) << 18u32)
+            | ((b2 & 0x3Fu32) << 12u32)
+            | ((b3 & 0x3Fu32) << 6u32)
+            | (b4 & 0x3Fu32)
+        return DecodedMule { ch: ch, len: 5u64 }
+    }
+    // Defensive fallback for malformed single byte
+    DecodedMule { ch: BYTE8_BASE | b0.to_u32(), len: 1u64 }
+}
+
+// Return Emacs 22-bit character at character index `target_idx` in slot `src`.
+// O(1) for unibyte and ASCII-only multibyte strings; SIMD u8x32 head-byte skip for non-ASCII multibyte.
+@overflow(wrap)
+priv fn char_at_slot(c: CodingEngine, src: u64, target_idx: u64) -> u32 {
+    let m = c.meta[src]
+    let bs = c.slots[src].view_of()
+    if !slot_is_multibyte(m) || slot_is_ascii(m) {
+        return bs[target_idx].to_u32()
+    }
+    let blen = bs.len()
+    let pos: u64 = 0u64
+    let cur: u64 = 0u64
+
+    // SIMD 32-byte chunk skip: continuation bytes are 0x80..0xBF, heads are everything else.
+    while cur + 32u64 <= target_idx && pos + 32u64 <= blen {
+        let v = std.simd.u8x32.load(bs, pos)
+        let cont = std.simd.u8x32.in_range(v, 0x80u8, 0xBFu8)
+        let cmask = std.simd.boolx32.bitmask(cont)
+        let heads = 32u64 - cmask.popcount().to_u64()
+        cur += heads
+        pos += 32u64
+    }
+    // Advance to the next character head if SIMD landed mid-sequence
+    while pos < blen && (bs[pos] & 0xC0u8) == 0x80u8 {
+        pos += 1u64
+    }
+    while cur < target_idx && pos < blen {
+        let b0 = bs[pos]
+        if b0 < 0x80u8 {
+            pos += 1u64
+        } else if b0 < 0xE0u8 {
+            pos += 2u64
+        } else if b0 < 0xF0u8 {
+            pos += 3u64
+        } else if b0 < 0xF8u8 {
+            pos += 4u64
+        } else {
+            pos += 5u64
+        }
+        cur += 1u64
+    }
+    if pos >= blen {
+        return 0u32
+    }
+    mule_decode_at(bs, pos).ch
+}
+
+// Decode all Emacs 22-bit characters of multibyte `bs` into reusable `cps` in one linear pass.
+// Inlines 1-byte ASCII and 2-byte Latin-1/Greek/Cyrillic/BYTE8 sequences to avoid helper overhead.
+@overflow(wrap)
+priv fn decode_slot_to_cps(bs: [u8], clen: u64, mut cps: Vec<u32>) {
+    cps.clear()
+    if clen > 0u64 {
+        cps.reserve(clen)
+    }
+    let blen = bs.len()
+    let pos: u64 = 0u64
+    while pos < blen {
+        let b0 = bs[pos]
+        if b0 < 0x80u8 {
+            cps.push(b0.to_u32())
+            pos += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < blen {
+            let b1 = bs[pos + 1u64].to_u32()
+            let ch: u32 = if b0 <= 0xC1u8 {
+                BYTE8_MIN | ((b0.to_u32() & 1u32) << 6u32) | (b1 & 0x3Fu32)
+            } else {
+                ((b0.to_u32() & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32)
+            }
+            cps.push(ch)
+            pos += 2u64
+        } else {
+            let d = mule_decode_at(bs, pos)
+            cps.push(d.ch)
+            pos += d.len
+        }
+    }
+}

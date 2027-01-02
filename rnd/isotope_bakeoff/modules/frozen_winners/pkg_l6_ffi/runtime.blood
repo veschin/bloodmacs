@@ -1,0 +1,475 @@
+namespace pkg_l6_ffi
+
+// Charter B (worst_case_and_zero_alloc):
+// Allocation-free hot-path C-ABI v32 dynamic module runtime atop frozen pkg_l0_core.CoreHeap.
+// - Pre-allocated reusable Blood scratch buffers (str_scratch, vec_scratch, active_uptrs)
+// - Bounded L0 watermark GC keeping CoreHeap strictly within initial capacities (zero steady-state
+//   Blood heap reallocations and sub-20us worst-case GC pauses)
+// - Real C-ABI v32 execution via dlopen/dlsym + emacs_module_init + struct emacs_env_32 vtable
+// - Real L0 weak-value hash table + mark-sweep CoreHeap.gc_collect driving C user_ptr finalizers
+// - Thin 1-line generic TraceSink wrappers delegating to non-generic @inline(never) workers
+
+priv const WEAK_HT_ROOT_SLOT: u64 = 63u64
+priv const OVERFLOW_ROOT_SLOT: u64 = 62u64
+priv const DIRECT_KEEP_SLOTS: u64 = 62u64
+
+// Watermarks strictly inside CoreHeap.new(64) initial capacities:
+// str_hdrs cap=1024, str_data cap=65536, vec_hdrs cap=256, vec_slots cap=4096.
+priv const WM_MAX_STRS: u64 = 960u64
+priv const WM_MAX_STR_BYTES: u64 = 57344u64
+priv const WM_MAX_VECS: u64 = 240u64
+priv const WM_MAX_VEC_SLOTS: u64 = 3840u64
+
+pub struct DynModRuntime {
+    priv handle: u64
+    priv err: u32
+    priv weak_ht_ready: bool
+    priv str_scratch: Vec<u8>
+    priv vec_scratch: Vec<i64>
+    priv active_uptrs: Vec<u32>
+    priv live_uptr_count: u64
+    priv l0_str_count: u64
+    priv l0_str_bytes: u64
+    priv l0_vec_count: u64
+    priv l0_vec_slots: u64
+}
+
+pub fn DynModRuntime.new() -> DynModRuntime needs { DynModFfi } {
+    let h = DynModCSys.rt_new()
+    DynModRuntime {
+        handle: h,
+        err: ERR_NONE,
+        weak_ht_ready: false,
+        str_scratch: Vec.zeroed_u8(1024u64),
+        vec_scratch: Vec.filled(64u64, 0i64),
+        active_uptrs: Vec.with_capacity(64u64),
+        live_uptr_count: 0u64,
+        l0_str_count: 0u64,
+        l0_str_bytes: 0u64,
+        l0_vec_count: 0u64,
+        l0_vec_slots: 0u64,
+    }
+}
+
+pub fn DynModRuntime.destroy(mut rt: DynModRuntime) needs { DynModFfi } {
+    if rt.handle != 0u64 {
+        DynModCSys.rt_destroy(rt.handle)
+        rt.handle = 0u64
+    }
+    rt.active_uptrs.clear()
+    rt.live_uptr_count = 0u64
+}
+
+@inline(always)
+pub fn DynModRuntime.last_err(rt: DynModRuntime) -> u32 {
+    rt.err
+}
+
+@inline(always)
+pub fn DynModRuntime.clear_err(mut rt: DynModRuntime) {
+    rt.err = ERR_NONE
+}
+
+// --- Internal Zero-Alloc Helpers (Non-Generic) ---
+
+@inline(never)
+priv fn ensure_weak_ht(mut rt: DynModRuntime, mut heap: pkg_l0_core.CoreHeap) {
+    if !rt.weak_ht_ready {
+        let noop = pkg_l0_core.NoopSink { dummy: 0u8 }
+        // test_kind=0 (eq), weak_kind=2 (weak values)
+        let ht = heap.make_hash_table(noop, 0u32, 2u32)
+        heap.root_set(WEAK_HT_ROOT_SLOT, ht)
+        rt.weak_ht_ready = true
+    }
+}
+
+@inline(never)
+priv fn maybe_bounded_l0_gc(mut rt: DynModRuntime, mut heap: pkg_l0_core.CoreHeap) {
+    let noop = pkg_l0_core.NoopSink { dummy: 0u8 }
+    let _ = heap.gc_collect(noop)
+    rt.l0_str_count = 0u64
+    rt.l0_str_bytes = 0u64
+    rt.l0_vec_count = 0u64
+    rt.l0_vec_slots = 0u64
+}
+
+@inline(never)
+priv fn grow_vec_scratch(mut rt: DynModRuntime, want: u64) {
+    let cur = rt.vec_scratch.len()
+    if want > cur {
+        let need = want - cur
+        rt.vec_scratch.reserve(need)
+        let i: u64 = 0u64
+        while i < need {
+            rt.vec_scratch.push(0i64)
+            i += 1u64
+        }
+    }
+}
+
+@inline(never)
+priv fn grow_and_copy_pending_str(mut rt: DynModRuntime, want: u64) -> u64 needs { DynModFfi } {
+    if want > rt.str_scratch.len() {
+        rt.str_scratch.resize_u8(want, 0u8)
+    }
+    let handle = rt.handle
+    let out_buf: [u8] = rt.str_scratch.view_of_mut()
+    DynModCSys.copy_pending_str(handle, mut out_buf)
+}
+
+@inline(never)
+priv fn sweep_pruned_uptrs(mut rt: DynModRuntime, mut heap: pkg_l0_core.CoreHeap) needs { DynModFfi } {
+    let noop = pkg_l0_core.NoopSink { dummy: 0u8 }
+    let weak_ht = heap.root_get(WEAK_HT_ROOT_SLOT)
+    let n = rt.active_uptrs.len()
+    let write_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let uid = rt.active_uptrs[i]
+        let key = heap.make_fixnum(uid.to_i64())
+        // Cons token observe_val is non-zero (0xFA3E46DE); 0u32 means pruned by GC.
+        let obs = heap.ht_get_observed(noop, weak_ht, key, 0u32)
+        if obs == 0u32 {
+            DynModCSys.finalize_uptr(rt.handle, uid)
+        } else {
+            rt.active_uptrs[write_idx] = uid
+            write_idx += 1u64
+        }
+        i += 1u64
+    }
+    rt.active_uptrs.truncate(write_idx)
+    rt.live_uptr_count = write_idx
+}
+
+// --- Non-Generic Operation Workers ---
+
+@inline(never)
+priv fn module_load_inner(mut rt: DynModRuntime, mut heap: pkg_l0_core.CoreHeap, path: [u8]) -> u32 needs { DynModFfi } {
+    ensure_weak_ht(mut rt, mut heap)
+    let code = DynModCSys.module_load(rt.handle, path)
+    if code != ERR_NONE {
+        rt.err = code
+        return 0u32
+    }
+    1u32
+}
+
+@inline(never)
+priv fn call_abi_version_inner(mut rt: DynModRuntime, heap: pkg_l0_core.CoreHeap) -> i64 needs { DynModFfi } {
+    let _ = heap.last_err()
+    let out = DmI64Out { value: 0i64, status: ERR_NONE, pad: 0u32 }
+    let code = DynModCSys.call_abi_version(rt.handle, mut out)
+    if code != ERR_NONE {
+        rt.err = code
+        return 0i64
+    }
+    out.value
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn call_str_upper_inner(
+    mut rt: DynModRuntime,
+    mut heap: pkg_l0_core.CoreHeap,
+    input: [u8],
+    acc: u32,
+    mix_into_acc: bool,
+) -> u32 needs { DynModFfi } {
+    let in_len = input.len()
+    if rt.live_uptr_count == 0u64 && (
+        rt.l0_str_count + 2u64 > WM_MAX_STRS
+        || rt.l0_str_bytes + in_len * 2u64 > WM_MAX_STR_BYTES
+    ) {
+        maybe_bounded_l0_gc(mut rt, mut heap)
+    }
+
+    let noop = pkg_l0_core.NoopSink { dummy: 0u8 }
+    let _l0_in = heap.make_unibyte_string(noop, input)
+    rt.l0_str_count += 1u64
+    rt.l0_str_bytes += in_len
+
+    let handle = rt.handle
+    let out = DmStrOut { out_len: 0u64, status: ERR_NONE, pad: 0u32 }
+    let out_buf: [u8] = rt.str_scratch.view_of_mut()
+    let code = DynModCSys.call_str_upper(handle, input, mut out_buf, mut out)
+
+    let rlen: u64 = out.out_len
+    if code == DM_STATUS_NEED_GROW {
+        rlen = grow_and_copy_pending_str(mut rt, rlen)
+    } else if code != ERR_NONE {
+        rt.err = code
+        return acc
+    }
+
+    rt.l0_str_count += 1u64
+    rt.l0_str_bytes += rlen
+    let res_slice = rt.str_scratch.view_range(0u64, rlen)
+    let _l0_out = heap.make_unibyte_string(noop, res_slice)
+
+    if !mix_into_acc {
+        return acc
+    }
+    let a1 = pkg_l0_core.mix32(acc, rlen.to_u32())
+    pkg_l0_core.hash_bytes32(a1, res_slice)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn call_vec_sum_scale_inner(
+    mut rt: DynModRuntime,
+    mut heap: pkg_l0_core.CoreHeap,
+    vlen: u64,
+    base: i64,
+    factor: i64,
+    acc: u32,
+) -> u32 needs { DynModFfi } {
+    if rt.live_uptr_count == 0u64 && (
+        rt.l0_vec_count + 1u64 > WM_MAX_VECS
+        || rt.l0_vec_slots + vlen > WM_MAX_VEC_SLOTS
+    ) {
+        maybe_bounded_l0_gc(mut rt, mut heap)
+    }
+
+    if vlen > rt.vec_scratch.len() {
+        grow_vec_scratch(mut rt, vlen)
+    }
+
+    let i: u64 = 0u64
+    while i < vlen {
+        rt.vec_scratch[i] = base + i.to_i64()
+        i += 1u64
+    }
+
+    let handle = rt.handle
+    let out = DmI64Out { value: 0i64, status: ERR_NONE, pad: 0u32 }
+    let vec_buf: [i64] = rt.vec_scratch.slice_mut(0u64, vlen)
+    let code = DynModCSys.call_vec_sum_scale(handle, mut vec_buf, factor, mut out)
+    if code != ERR_NONE {
+        rt.err = code
+        return acc
+    }
+
+    // Materialize mutated L0 CoreHeap vector in place
+    let noop = pkg_l0_core.NoopSink { dummy: 0u8 }
+    let v_val = heap.make_vector(noop, vlen, heap.make_fixnum(0i64))
+    rt.l0_vec_count += 1u64
+    rt.l0_vec_slots += vlen
+    let j: u64 = 0u64
+    while j < vlen {
+        let scaled = rt.vec_scratch[j]
+        heap.vec_set(noop, v_val, j, heap.make_fixnum(scaled))
+        j += 1u64
+    }
+
+    let a1 = pkg_l0_core.mix32(acc, out.value.to_u32())
+    if vlen == 0u64 {
+        return pkg_l0_core.mix32(pkg_l0_core.mix32(a1, 0u32), 0u32)
+    }
+    let a2 = pkg_l0_core.mix32(a1, rt.vec_scratch[0u64].to_u32())
+    pkg_l0_core.mix32(a2, rt.vec_scratch[vlen - 1u64].to_u32())
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn call_user_ptr_gc_inner(
+    mut rt: DynModRuntime,
+    mut heap: pkg_l0_core.CoreHeap,
+    count: u64,
+    keep_count: u64,
+    seed_base: i64,
+    acc: u32,
+) -> u32 needs { DynModFfi } {
+    ensure_weak_ht(mut rt, mut heap)
+    let noop = pkg_l0_core.NoopSink { dummy: 0u8 }
+    let weak_ht = heap.root_get(WEAK_HT_ROOT_SLOT)
+
+    let out_b = DmI64Out { value: 0i64, status: ERR_NONE, pad: 0u32 }
+    let cb = DynModCSys.call_fin_count(rt.handle, mut out_b)
+    if cb != ERR_NONE {
+        rt.err = cb
+        return acc
+    }
+    let b = out_b.value
+
+    let eff_keep: u64 = if keep_count <= count { keep_count } else { count }
+    let direct_keep: u64 = if eff_keep <= DIRECT_KEEP_SLOTS { eff_keep } else { DIRECT_KEEP_SLOTS }
+    let overflow_head = heap.val_nil()
+
+    rt.active_uptrs.reserve(count)
+    let i: u64 = 0u64
+    while i < count {
+        let out_u = DmI64Out { value: -1i64, status: ERR_NONE, pad: 0u32 }
+        let cu = DynModCSys.call_uptr_create(rt.handle, seed_base + i.to_i64(), mut out_u)
+        if cu != ERR_NONE || out_u.value < 0i64 {
+            let clr_lim = if i < direct_keep { i } else { direct_keep }
+            let k: u64 = 0u64
+            let nv = heap.val_nil()
+            while k < clr_lim {
+                heap.root_set(k, nv)
+                k += 1u64
+            }
+            heap.root_set(OVERFLOW_ROOT_SLOT, nv)
+            rt.live_uptr_count = rt.active_uptrs.len()
+            rt.err = if cu != ERR_NONE { cu } else { ERR_SIGNAL }
+            return acc
+        }
+        let uid_i64 = out_u.value
+        let key = heap.make_fixnum(uid_i64)
+        let tok = heap.make_cons(noop, key, heap.val_nil())
+        heap.ht_put(noop, weak_ht, key, tok)
+        rt.active_uptrs.push(uid_i64.to_u32())
+
+        if i < direct_keep {
+            heap.root_set(i, tok)
+        } else if i < eff_keep {
+            overflow_head = heap.make_cons(noop, tok, overflow_head)
+        }
+        i += 1u64
+    }
+    if eff_keep > DIRECT_KEEP_SLOTS {
+        heap.root_set(OVERFLOW_ROOT_SLOT, overflow_head)
+    }
+    rt.live_uptr_count = rt.active_uptrs.len()
+
+    // Pass 1: real L0 mark-sweep GC prunes unrooted tokens from weak_ht -> fire C finalizers
+    let _ = heap.gc_collect(noop)
+    rt.l0_str_count = 0u64
+    rt.l0_str_bytes = 0u64
+    rt.l0_vec_count = 0u64
+    rt.l0_vec_slots = 0u64
+    sweep_pruned_uptrs(mut rt, mut heap)
+
+    let out_c1 = DmI64Out { value: 0i64, status: ERR_NONE, pad: 0u32 }
+    let cc1 = DynModCSys.call_fin_count(rt.handle, mut out_c1)
+    if cc1 != ERR_NONE {
+        rt.err = cc1
+        return acc
+    }
+    let c1 = out_c1.value
+    let d1 = c1 - b
+
+    // Pass 2: clear kept roots -> real L0 mark-sweep GC prunes remaining tokens -> fire C finalizers
+    let nil_v = heap.val_nil()
+    let k: u64 = 0u64
+    while k < direct_keep {
+        heap.root_set(k, nil_v)
+        k += 1u64
+    }
+    if eff_keep > DIRECT_KEEP_SLOTS {
+        heap.root_set(OVERFLOW_ROOT_SLOT, nil_v)
+    }
+
+    let _ = heap.gc_collect(noop)
+    sweep_pruned_uptrs(mut rt, mut heap)
+
+    let out_c2 = DmI64Out { value: 0i64, status: ERR_NONE, pad: 0u32 }
+    let cc2 = DynModCSys.call_fin_count(rt.handle, mut out_c2)
+    if cc2 != ERR_NONE {
+        rt.err = cc2
+        return acc
+    }
+    let d2 = out_c2.value - c1
+
+    let a1 = pkg_l0_core.mix32(acc, d1.to_u32())
+    pkg_l0_core.mix32(a1, d2.to_u32())
+}
+
+@inline(never)
+priv fn neg_fault_inner(
+    mut rt: DynModRuntime,
+    mut heap: pkg_l0_core.CoreHeap,
+    fault_kind: u32,
+    payload: [u8],
+) -> u32 needs { DynModFfi } {
+    if fault_kind == 0u32 {
+        let noop = pkg_l0_core.NoopSink { dummy: 0u8 }
+        let _l0_msg = heap.make_unibyte_string(noop, payload)
+        rt.l0_str_count += 1u64
+        rt.l0_str_bytes += payload.len()
+    }
+    let code = DynModCSys.call_neg_fault(rt.handle, fault_kind, payload)
+    rt.err = code
+    code
+}
+
+// --- Public Generic API (Thin 1-Line TraceSink Wrappers -> Non-Generic Workers) ---
+
+@inline
+pub fn DynModRuntime.module_load<T: pkg_l0_core.TraceSink>(
+    mut rt: DynModRuntime,
+    mut heap: pkg_l0_core.CoreHeap,
+    sink: T,
+    path: [u8],
+) -> u32 needs { DynModFfi } {
+    sink.emit_hot(6u16, OP_TR_MODULE_LOAD, path.len())
+    let ok = module_load_inner(mut rt, mut heap, path)
+    sink.emit_boundary(6u16, OP_TR_MODULE_LOAD, ok.to_u64())
+    ok
+}
+
+@inline
+pub fn DynModRuntime.call_abi_version<T: pkg_l0_core.TraceSink>(
+    mut rt: DynModRuntime,
+    mut heap: pkg_l0_core.CoreHeap,
+    sink: T,
+) -> i64 needs { DynModFfi } {
+    sink.emit_hot(6u16, OP_TR_ABI_VERSION, 0u64)
+    call_abi_version_inner(mut rt, heap)
+}
+
+@inline
+pub fn DynModRuntime.call_str_upper_mix<T: pkg_l0_core.TraceSink>(
+    mut rt: DynModRuntime,
+    mut heap: pkg_l0_core.CoreHeap,
+    sink: T,
+    input: [u8],
+    acc: u32,
+    mix_into_acc: bool,
+) -> u32 needs { DynModFfi } {
+    let op_id: u16 = if mix_into_acc { OP_TR_STR_UPPER } else { OP_TR_STR_UPPER_DEAD }
+    sink.emit_hot(6u16, op_id, input.len())
+    call_str_upper_inner(mut rt, mut heap, input, acc, mix_into_acc)
+}
+
+@inline
+pub fn DynModRuntime.call_vec_sum_scale_mix<T: pkg_l0_core.TraceSink>(
+    mut rt: DynModRuntime,
+    mut heap: pkg_l0_core.CoreHeap,
+    sink: T,
+    vlen: u64,
+    base: i64,
+    factor: i64,
+    acc: u32,
+) -> u32 needs { DynModFfi } {
+    sink.emit_hot(6u16, OP_TR_VEC_SUM_SCALE, vlen)
+    call_vec_sum_scale_inner(mut rt, mut heap, vlen, base, factor, acc)
+}
+
+@inline
+pub fn DynModRuntime.call_user_ptr_gc_mix<T: pkg_l0_core.TraceSink>(
+    mut rt: DynModRuntime,
+    mut heap: pkg_l0_core.CoreHeap,
+    sink: T,
+    count: u64,
+    keep_count: u64,
+    seed_base: i64,
+    acc: u32,
+) -> u32 needs { DynModFfi } {
+    sink.emit_hot(6u16, OP_TR_USER_PTR_GC, count)
+    let out = call_user_ptr_gc_inner(mut rt, mut heap, count, keep_count, seed_base, acc)
+    sink.emit_boundary(6u16, OP_TR_USER_PTR_GC, count)
+    out
+}
+
+@inline
+pub fn DynModRuntime.neg_fault<T: pkg_l0_core.TraceSink>(
+    mut rt: DynModRuntime,
+    mut heap: pkg_l0_core.CoreHeap,
+    sink: T,
+    fault_kind: u32,
+    payload: [u8],
+) needs { DynModFfi } {
+    sink.emit_hot(6u16, OP_TR_NEG_FAULT, fault_kind.to_u64())
+    let code = neg_fault_inner(mut rt, mut heap, fault_kind, payload)
+    sink.emit_boundary(6u16, OP_TR_NEG_FAULT, code.to_u64())
+}

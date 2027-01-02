@@ -1,0 +1,480 @@
+namespace pkg_l1_coding
+
+// Charter C (alternative_paradigm):
+// Dual-view adaptive string engine (MULE UTF-8 bytes + ASCII/BYTE8 fast flags +
+// single shared lazy codepoint cache + zero-copy atomic slot swap) paired with
+// a compiled disjoint-interval char-table (per-table ancestor version check +
+// adaptive L1d 1280-entry fast_lut + 128-entry byte8_lut + flattened hi_intervals).
+
+pub const ERR_NONE: u32 = 0u32
+pub const ERR_WRONG_TYPE: u32 = 1u32
+pub const ERR_CODING_SYSTEM: u32 = 10u32
+pub const ERR_INVALID_BASE64: u32 = 11u32
+
+priv const NUM_STR_SLOTS: u64 = 16u64
+priv const NUM_CT_SLOTS: u64 = 8u64
+
+priv const NIL_VAL: u32 = 0xFFFFFFFFu32
+priv const MAX_EMACS_CHAR: u32 = 0x3FFFFFu32
+priv const BYTE8_BASE: u32 = 0x3FFF80u32
+priv const FAST_LUT_LEN: u64 = 1280u64
+priv const BYTE8_LUT_LEN: u64 = 128u64
+priv const CT_COMPILE_THRESHOLD: u32 = 8u32
+priv const NO_ANCESTOR_VER: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+priv const FLAG_MULTIBYTE: u32 = 1u32
+priv const FLAG_ASCII: u32 = 2u32
+priv const FLAG_HAS_BYTE8: u32 = 4u32
+
+// Distinct Layer-1 trace op IDs for EdgeRingSink (edge_popcount >= 4, zero hot-loop emission)
+priv const OP_TR_LOAD_UNIBYTE: u16 = 1u16
+priv const OP_TR_DECODE_CODING: u16 = 2u16
+priv const OP_TR_ENCODE_CODING: u16 = 3u16
+priv const OP_TR_CASE_CONVERT: u16 = 4u16
+priv const OP_TR_BASE64_OP: u16 = 5u16
+priv const OP_TR_CT_MAKE: u16 = 6u16
+priv const OP_TR_CT_SET: u16 = 7u16
+priv const OP_TR_CT_LOOKUP_MIX: u16 = 8u16
+priv const OP_TR_STR_METRICS: u16 = 9u16
+priv const OP_TR_STR_AS_MODE: u16 = 10u16
+priv const OP_TR_L0_ROUNDTRIP: u16 = 11u16
+priv const OP_TR_NEG_FAULT: u16 = 12u16
+
+// 24B Copy metadata per string slot (fits 2.6 slots per 64B cache line)
+@derive(Copy)
+priv struct SlotMeta {
+    pub char_len: u64
+    pub gen: u64
+    pub flags: u32
+    pub pad: u32
+}
+
+// 16B Copy disjoint inclusive range entry [lo..=hi] -> val
+@derive(Copy)
+priv struct CtInterval {
+    pub lo: u32
+    pub hi: u32
+    pub val: u32
+    pub pad: u32
+}
+
+// Non-Copy char-table container; ALWAYS indexed strictly in-place via c.cts[ci].field
+priv struct CharTable {
+    pub default_val: u32
+    pub parent: u32
+    pub ver: u64
+    pub compiled_global_ver: u64
+    pub uncompiled_hits: u32
+    pub compiled_valid: u8
+    pub eff_default: u32
+    pub intervals: Vec<CtInterval>
+    pub compiled_vers: Vec<u64>
+    pub fast_lut: Vec<u32>
+    pub byte8_lut: Vec<u32>
+    pub hi_intervals: Vec<CtInterval>
+}
+
+pub struct CodingEngine {
+    priv err: u32
+    priv next_gen: u64
+    priv next_ct_ver: u64
+
+    // 16 reusable slot buffers + 1 disjoint output swap buffer (zero aliasing, 2-phase atomic commit)
+    priv slot_bytes: Vec<std.bytes.Bytes>
+    priv slot_meta: Vec<SlotMeta>
+    priv out_bytes: std.bytes.Bytes
+
+    // Single shared lazy codepoint cache for non-ASCII multibyte random indexing
+    priv cp_cache: Vec<u32>
+    priv cp_cache_slot: u64
+    priv cp_cache_gen: u64
+
+    // 8 hierarchical char-tables + disjoint reusable compilation/merge scratch
+    priv cts: Vec<CharTable>
+    priv ct_chain: Vec<u64>
+    priv ct_tmp_vers: Vec<u64>
+    priv ct_tmp_fast: Vec<u32>
+    priv ct_tmp_byte8: Vec<u32>
+    priv ct_tmp_hi: Vec<CtInterval>
+    priv ct_tmp_merge: Vec<CtInterval>
+
+    // Compact L1d Base64 lookup tables (64B enc + 256B dec)
+    priv b64_enc: Vec<u8>
+    priv b64_dec: Vec<u8>
+}
+
+priv fn make_b64_enc_lut() -> Vec<u8> {
+    let t: Vec<u8> = Vec.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 26u64 {
+        t.push((65u64 + i).to_u8())
+        i += 1u64
+    }
+    i = 0u64
+    while i < 26u64 {
+        t.push((97u64 + i).to_u8())
+        i += 1u64
+    }
+    i = 0u64
+    while i < 10u64 {
+        t.push((48u64 + i).to_u8())
+        i += 1u64
+    }
+    t.push(43u8)
+    t.push(47u8)
+    t
+}
+
+priv fn filled_u8(n: u64, v: u8) -> Vec<u8> {
+    let t: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        t.push(v)
+        i += 1u64
+    }
+    t
+}
+
+priv fn filled_u64(n: u64, v: u64) -> Vec<u64> {
+    let t: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        t.push(v)
+        i += 1u64
+    }
+    t
+}
+
+priv fn make_b64_dec_lut() -> Vec<u8> {
+    // 0..63 = 6-bit value, 253 = '=', 254 = Emacs whitespace (\t \n \f \r ' '), 255 = invalid
+    let t = filled_u8(256u64, 255u8)
+    t[9u64] = 254u8
+    t[10u64] = 254u8
+    t[12u64] = 254u8
+    t[13u64] = 254u8
+    t[32u64] = 254u8
+    t[61u64] = 253u8
+    let i: u64 = 0u64
+    while i < 26u64 {
+        t[65u64 + i] = i.to_u8()
+        t[97u64 + i] = (26u64 + i).to_u8()
+        i += 1u64
+    }
+    i = 0u64
+    while i < 10u64 {
+        t[48u64 + i] = (52u64 + i).to_u8()
+        i += 1u64
+    }
+    t[43u64] = 62u8
+    t[47u64] = 63u8
+    t
+}
+
+priv fn make_empty_ct(init_ver: u64) -> CharTable {
+    CharTable {
+        default_val: NIL_VAL,
+        parent: 255u32,
+        ver: init_ver,
+        compiled_global_ver: 0u64,
+        uncompiled_hits: 0u32,
+        compiled_valid: 0u8,
+        eff_default: 0u32,
+        intervals: Vec.with_capacity(16u64),
+        compiled_vers: filled_u64(NUM_CT_SLOTS, NO_ANCESTOR_VER),
+        fast_lut: Vec.new(),
+        byte8_lut: Vec.new(),
+        hi_intervals: Vec.with_capacity(8u64),
+    }
+}
+
+pub fn CodingEngine.new() -> CodingEngine {
+    let slot_bytes: Vec<std.bytes.Bytes> = Vec.with_capacity(NUM_STR_SLOTS)
+    let slot_meta: Vec<SlotMeta> = Vec.with_capacity(NUM_STR_SLOTS)
+    let i: u64 = 0u64
+    while i < NUM_STR_SLOTS {
+        slot_bytes.push(std.bytes.Bytes.with_capacity(256u64))
+        slot_meta.push(SlotMeta {
+            char_len: 0u64,
+            gen: 1u64,
+            flags: FLAG_ASCII,
+            pad: 0u32,
+        })
+        i += 1u64
+    }
+
+    let cts: Vec<CharTable> = Vec.with_capacity(NUM_CT_SLOTS)
+    let j: u64 = 0u64
+    while j < NUM_CT_SLOTS {
+        cts.push(make_empty_ct(1u64))
+        j += 1u64
+    }
+
+    CodingEngine {
+        err: ERR_NONE,
+        next_gen: 2u64,
+        next_ct_ver: 2u64,
+        slot_bytes: move slot_bytes,
+        slot_meta: move slot_meta,
+        out_bytes: std.bytes.Bytes.with_capacity(512u64),
+        cp_cache: Vec.with_capacity(256u64),
+        cp_cache_slot: 99u64,
+        cp_cache_gen: 0u64,
+        cts: move cts,
+        ct_chain: Vec.with_capacity(NUM_CT_SLOTS),
+        ct_tmp_vers: filled_u64(NUM_CT_SLOTS, NO_ANCESTOR_VER),
+        ct_tmp_fast: Vec.new(),
+        ct_tmp_byte8: Vec.new(),
+        ct_tmp_hi: Vec.with_capacity(16u64),
+        ct_tmp_merge: Vec.with_capacity(32u64),
+        b64_enc: make_b64_enc_lut(),
+        b64_dec: make_b64_dec_lut(),
+    }
+}
+
+// Atomic O(1) swap of c.out_bytes into c.slot_bytes[dst] with zero heap allocs & zero aliasing.
+@overflow(wrap)
+priv fn commit_out_slot(mut c: CodingEngine, dst: u64, char_len: u64, flags: u32) {
+    let di = dst
+    let fresh = std.mem.replace(mut c.out_bytes, std.bytes.Bytes.new())
+    let prev = std.mem.replace(mut c.slot_bytes[di], move fresh)
+    c.out_bytes = move prev
+    let g = c.next_gen
+    c.next_gen = g + 1u64
+    c.slot_meta[di] = SlotMeta {
+        char_len: char_len,
+        gen: g,
+        flags: flags,
+        pad: 0u32,
+    }
+}
+
+pub fn CodingEngine.last_err(c: CodingEngine) -> u32 {
+    c.err
+}
+
+pub fn CodingEngine.clear_err(mut c: CodingEngine) {
+    c.err = ERR_NONE
+}
+
+@overflow(wrap)
+pub fn CodingEngine.clear_slot(mut c: CodingEngine, slot: u64) {
+    if slot >= NUM_STR_SLOTS {
+        return
+    }
+    let si = slot
+    c.slot_bytes[si].clear()
+    let g = c.next_gen
+    c.next_gen = g + 1u64
+    c.slot_meta[si] = SlotMeta {
+        char_len: 0u64,
+        gen: g,
+        flags: FLAG_ASCII,
+        pad: 0u32,
+    }
+}
+
+// --- Thin @inline Generic TraceSink Wrappers Delegating to Non-Generic Workers ---
+
+@inline
+pub fn CodingEngine.load_unibyte<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    dst: u64,
+    bytes: [u8],
+) {
+    sink.emit_hot(1u16, OP_TR_LOAD_UNIBYTE, bytes.len())
+    load_unibyte_worker(mut c, dst, bytes)
+}
+
+@inline
+pub fn CodingEngine.decode_coding<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    dst: u64,
+    src: u64,
+    coding_id: u32,
+) {
+    sink.emit_hot(1u16, OP_TR_DECODE_CODING, coding_id.to_u64())
+    decode_coding_worker(mut c, dst, src, coding_id)
+}
+
+@inline
+pub fn CodingEngine.encode_coding<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    dst: u64,
+    src: u64,
+    coding_id: u32,
+) {
+    sink.emit_hot(1u16, OP_TR_ENCODE_CODING, coding_id.to_u64())
+    encode_coding_worker(mut c, dst, src, coding_id)
+}
+
+@inline
+pub fn CodingEngine.case_convert<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    dst: u64,
+    src: u64,
+    mode: u32,
+) {
+    sink.emit_hot(1u16, OP_TR_CASE_CONVERT, mode.to_u64())
+    case_convert_worker(mut c, dst, src, mode)
+}
+
+@inline
+pub fn CodingEngine.base64_op<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    dst: u64,
+    src: u64,
+    mode: u32,
+) {
+    sink.emit_hot(1u16, OP_TR_BASE64_OP, mode.to_u64())
+    base64_op_worker(mut c, dst, src, mode)
+}
+
+@inline
+pub fn CodingEngine.char_table_make<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    dst_ct: u64,
+    default_val: u32,
+    parent_ct: u32,
+) {
+    sink.emit_hot(1u16, OP_TR_CT_MAKE, dst_ct)
+    char_table_make_worker(mut c, dst_ct, default_val, parent_ct)
+}
+
+@inline
+pub fn CodingEngine.char_table_set<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    ct: u64,
+    val: u32,
+    lo_cp: u32,
+    hi_cp: u32,
+) {
+    sink.emit_hot(1u16, OP_TR_CT_SET, lo_cp.to_u64())
+    char_table_set_worker(mut c, ct, val, lo_cp, hi_cp)
+}
+
+@inline
+pub fn CodingEngine.char_table_lookup_mix<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    ct: u64,
+    src: u64,
+    stride: u64,
+    count: u64,
+    acc: u32,
+) -> u32 {
+    sink.emit_hot(1u16, OP_TR_CT_LOOKUP_MIX, count)
+    char_table_lookup_mix_worker(mut c, ct, src, stride, count, acc)
+}
+
+@inline
+pub fn CodingEngine.str_metrics_mix<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    src: u64,
+    sample_idx: u64,
+    acc: u32,
+) -> u32 {
+    sink.emit_hot(1u16, OP_TR_STR_METRICS, src)
+    str_metrics_mix_worker(c, src, sample_idx, acc)
+}
+
+@inline
+pub fn CodingEngine.str_as_mode<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    dst: u64,
+    src: u64,
+    to_multibyte: bool,
+) {
+    sink.emit_hot(1u16, OP_TR_STR_AS_MODE, if to_multibyte { 1u64 } else { 0u64 })
+    str_as_mode_worker(mut c, dst, src, to_multibyte)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv32_bytes_fast(init: u32, bs: [u8], lim: u64) -> u32 {
+    let h = init
+    let i: u64 = 0u64
+    while i + 4u64 <= lim {
+        h = (h ^ bs[i].to_u32()) * pkg_l0_core.FNV32_PRIME
+        h = (h ^ bs[i + 1u64].to_u32()) * pkg_l0_core.FNV32_PRIME
+        h = (h ^ bs[i + 2u64].to_u32()) * pkg_l0_core.FNV32_PRIME
+        h = (h ^ bs[i + 3u64].to_u32()) * pkg_l0_core.FNV32_PRIME
+        i += 4u64
+    }
+    while i < lim {
+        h = (h ^ bs[i].to_u32()) * pkg_l0_core.FNV32_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline
+@overflow(wrap)
+pub fn CodingEngine.l0_roundtrip_mix<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    mut heap: pkg_l0_core.CoreHeap,
+    sink: T,
+    src: u64,
+    root_slot: u64,
+    acc: u32,
+) -> u32 {
+    if src >= NUM_STR_SLOTS {
+        return acc
+    }
+    let si = src
+    let sm = c.slot_meta[si]
+    let has_b8 = (sm.flags & FLAG_MULTIBYTE) != 0u32 && (sm.flags & FLAG_HAS_BYTE8) != 0u32
+    let v: pkg_l0_core.Value = if !has_b8 {
+        let blen = c.slot_bytes[si].len()
+        sink.emit_boundary(1u16, OP_TR_L0_ROUNDTRIP, blen)
+        heap.make_unibyte_string(sink, c.slot_bytes[si].view_of())
+    } else {
+        collapse_byte8_into(c.slot_bytes[si].view_of(), mut c.out_bytes)
+        let ulen = c.out_bytes.len()
+        sink.emit_boundary(1u16, OP_TR_L0_ROUNDTRIP, ulen)
+        heap.make_unibyte_string(sink, c.out_bytes.view_of())
+    }
+    heap.root_set(root_slot, v)
+    let back = heap.string_bytes_copy(heap.root_get(root_slot))
+    let blen = back.len()
+    let h = pkg_l0_core.mix32(acc, blen.to_u32())
+    fnv32_bytes_fast(h, back.view_of(), blen)
+}
+
+@inline
+@overflow(wrap)
+pub fn CodingEngine.str_hash_mix(c: CodingEngine, src: u64, max_bytes: u64, acc: u32) -> u32 {
+    if src >= NUM_STR_SLOTS {
+        return acc
+    }
+    let si = src
+    let sm = c.slot_meta[si]
+    let has_b8 = (sm.flags & FLAG_MULTIBYTE) != 0u32 && (sm.flags & FLAG_HAS_BYTE8) != 0u32
+    if !has_b8 {
+        let bs = c.slot_bytes[si].view_of()
+        let blen = bs.len()
+        let lim: u64 = if max_bytes > 0u64 && max_bytes < blen { max_bytes } else { blen }
+        let h = pkg_l0_core.mix32(acc, blen.to_u32())
+        return fnv32_bytes_fast(h, bs, lim)
+    }
+    hash_unibyte_collapsed_byte8(c.slot_bytes[si].view_of(), max_bytes, acc)
+}
+
+@inline
+pub fn CodingEngine.neg_fault<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    fault_kind: u32,
+    src: u64,
+) {
+    sink.emit_boundary(1u16, OP_TR_NEG_FAULT, fault_kind.to_u64())
+    neg_fault_worker(mut c, fault_kind, src)
+}

@@ -1,0 +1,378 @@
+namespace pkg_l1_coding
+
+// Charter B (worst_case_and_zero_alloc):
+// Strictly @inline(always) 1-line generic TraceSink wrappers delegating to @inline(never)
+// non-generic inner workers so `--lto thin` produces bit-identical machine code between
+// NoopSink OFF and Judge-stripped app_raw (<= 1.0% OFF overhead) and < 15% ON overhead.
+
+// 4x-unrolled bit-exact FNV-1a over bs[0..lim] (identical to pkg_l0_core.hash_bytes32).
+@inline
+@overflow(wrap)
+priv fn fnv_bytes32_fast(init: u32, bs: [u8], lim: u64) -> u32 {
+    let h = init
+    let p = pkg_l0_core.FNV32_PRIME
+    let i: u64 = 0u64
+    while i + 4u64 <= lim {
+        h = (h ^ bs[i].to_u32()) * p
+        h = (h ^ bs[i + 1u64].to_u32()) * p
+        h = (h ^ bs[i + 2u64].to_u32()) * p
+        h = (h ^ bs[i + 3u64].to_u32()) * p
+        i += 4u64
+    }
+    while i < lim {
+        h = (h ^ bs[i].to_u32()) * p
+        i += 1u64
+    }
+    h
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn load_unibyte_inner(mut c: CodingEngine, dst: u64, bytes: [u8]) {
+    if dst >= NUM_STR_SLOTS {
+        return
+    }
+    let n = bytes.len()
+    c.bufs[dst].clear()
+    if n > 0u64 {
+        c.bufs[dst].push_bytes(bytes)
+    }
+    let g = c.next_gen
+    c.next_gen += 1u64
+    c.meta[dst] = SlotMeta { char_len: n, gen: g, flags: 0u32, pad: 0u32 }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn str_metrics_mix_inner(c: CodingEngine, src: u64, sample_idx: u64, acc: u32) -> u32 {
+    if src >= NUM_STR_SLOTS {
+        let h0 = pkg_l0_core.mix32(acc, 0u32)
+        let h1 = pkg_l0_core.mix32(h0, 0u32)
+        return pkg_l0_core.mix32(h1, 0u32)
+    }
+    let m = c.meta[src]
+    let clen = m.char_len
+    let blen = c.bufs[src].len()
+    let ch: u32 = if clen > 0u64 {
+        let idx = sample_idx % clen
+        slot_char_at_fast(c, src, idx)
+    } else {
+        0u32
+    }
+    let h = pkg_l0_core.mix32(acc, clen.to_u32())
+    h = pkg_l0_core.mix32(h, blen.to_u32())
+    pkg_l0_core.mix32(h, ch)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn neg_fault_inner(mut c: CodingEngine, fault_kind: u32, src: u64) {
+    if fault_kind == 0u32 || fault_kind == 1u32 {
+        c.err = ERR_CODING_SYSTEM
+    } else if fault_kind == 2u32 {
+        if src < NUM_STR_SLOTS {
+            let ok = base64_decode_inner(mut c, src, src, false)
+            if ok {
+                c.err = ERR_INVALID_BASE64
+            }
+        } else {
+            c.err = ERR_INVALID_BASE64
+        }
+    } else {
+        c.err = ERR_WRONG_TYPE
+    }
+}
+
+// Non-generic pre-pass for l0_roundtrip_mix: returns true iff multibyte BYTE8 sequences
+// were collapsed into `c.scratch` (zero heap alloc); false means read `c.bufs[src]` directly.
+@inline(never)
+@overflow(wrap)
+priv fn l0_roundtrip_prepare(mut c: CodingEngine, src: u64) -> bool {
+    let m = c.meta[src]
+    if !slot_is_multibyte(m) || slot_is_ascii(m) {
+        return false
+    }
+    let bs = c.bufs[src].view_of()
+    let n = bs.len()
+    let first_hit = std.bytes.find_byte2(bs, 0u64, n, 0xC0u8, 0xC1u8)
+    if first_hit >= n {
+        return false
+    }
+    c.scratch.clear()
+    c.scratch.reserve(n)
+    if first_hit > 0u64 {
+        c.scratch.push_bytes(bs[0u64..first_hit])
+    }
+    let pos = first_hit
+    while pos < n {
+        let hit = std.bytes.find_byte2(bs, pos, n, 0xC0u8, 0xC1u8)
+        if hit > pos {
+            c.scratch.push_bytes(bs[pos..hit])
+        }
+        if hit >= n {
+            break
+        }
+        let b0 = bs[hit]
+        if hit + 1u64 < n {
+            let b1 = bs[hit + 1u64]
+            c.scratch.push_byte(((b0 & 1u8) << 6u8) | b1)
+            pos = hit + 2u64
+        } else {
+            c.scratch.push_byte(b0)
+            pos = hit + 1u64
+        }
+    }
+    true
+}
+
+// Non-generic post-pass for l0_roundtrip_mix: isolates register frame from generic driver.
+@inline(never)
+@overflow(wrap)
+priv fn l0_roundtrip_finish(
+    mut heap: pkg_l0_core.CoreHeap,
+    root_slot: u64,
+    v: pkg_l0_core.Value,
+    acc: u32,
+) -> u32 {
+    heap.root_set(root_slot, v)
+    let back = heap.string_bytes_copy(heap.root_get(root_slot))
+    let blen = back.len()
+    let h = pkg_l0_core.mix32(acc, blen.to_u32())
+    fnv_bytes32_fast(h, back.view_of(), blen)
+}
+
+// Zero-alloc streaming FNV-1a over Emacs `string-as-unibyte` bytes when BYTE8 is present.
+@inline(never)
+@overflow(wrap)
+priv fn str_hash_mix_byte8_slow(bs: [u8], first_hit: u64, max_bytes: u64, acc: u32) -> u32 {
+    let n = bs.len()
+    let byte8_cnt: u64 = 0u64
+    let scan = first_hit
+    while scan < n {
+        let hit = std.bytes.find_byte2(bs, scan, n, 0xC0u8, 0xC1u8)
+        if hit >= n {
+            break
+        }
+        if hit + 1u64 < n {
+            byte8_cnt += 1u64
+            scan = hit + 2u64
+        } else {
+            break
+        }
+    }
+    let ulen = n - byte8_cnt
+    let lim: u64 = if max_bytes == 0u64 || max_bytes > ulen { ulen } else { max_bytes }
+    let h = pkg_l0_core.mix32(acc, ulen.to_u32())
+    if lim == 0u64 {
+        return h
+    }
+    let pos: u64 = 0u64
+    let emitted: u64 = 0u64
+    while pos < n && emitted < lim {
+        let hit = std.bytes.find_byte2(bs, pos, n, 0xC0u8, 0xC1u8)
+        let span = hit - pos
+        let rem = lim - emitted
+        let take = if span < rem { span } else { rem }
+        if take > 0u64 {
+            h = fnv_bytes32_fast(h, bs[pos..pos + take], take)
+            emitted += take
+            pos += take
+        }
+        if emitted >= lim || hit >= n {
+            break
+        }
+        let b0 = bs[hit]
+        if hit + 1u64 < n {
+            let b1 = bs[hit + 1u64]
+            let raw = ((b0 & 1u8) << 6u8) | b1
+            h = pkg_l0_core.mix32(h, raw.to_u32())
+            emitted += 1u64
+            pos = hit + 2u64
+        } else {
+            h = pkg_l0_core.mix32(h, b0.to_u32())
+            emitted += 1u64
+            pos = hit + 1u64
+        }
+    }
+    h
+}
+
+// --- Public API Contract Methods (Strictly @inline(always) 1-line Generic Wrappers) ---
+
+@inline(always)
+pub fn CodingEngine.load_unibyte<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    dst: u64,
+    bytes: [u8],
+) {
+    sink.emit_hot(1u16, OP_TR_LOAD_UNIBYTE, bytes.len())
+    load_unibyte_inner(mut c, dst, bytes)
+}
+
+@inline(always)
+pub fn CodingEngine.decode_coding<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    dst: u64,
+    src: u64,
+    coding_id: u32,
+) {
+    sink.emit_hot(1u16, OP_TR_DECODE_CODING, coding_id.to_u64())
+    decode_coding_inner(mut c, dst, src, coding_id)
+}
+
+@inline(always)
+pub fn CodingEngine.encode_coding<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    dst: u64,
+    src: u64,
+    coding_id: u32,
+) {
+    sink.emit_hot(1u16, OP_TR_ENCODE_CODING, coding_id.to_u64())
+    encode_coding_inner(mut c, dst, src, coding_id)
+}
+
+@inline(always)
+pub fn CodingEngine.case_convert<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    dst: u64,
+    src: u64,
+    mode: u32,
+) {
+    sink.emit_hot(1u16, OP_TR_CASE_CONVERT, mode.to_u64())
+    case_convert_inner(mut c, dst, src, mode)
+}
+
+@inline(always)
+pub fn CodingEngine.base64_op<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    dst: u64,
+    src: u64,
+    mode: u32,
+) {
+    sink.emit_hot(1u16, OP_TR_BASE64_OP, mode.to_u64())
+    base64_op_inner(mut c, dst, src, mode)
+}
+
+@inline(always)
+pub fn CodingEngine.char_table_make<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    dst_ct: u64,
+    default_val: u32,
+    parent_ct: u32,
+) {
+    sink.emit_hot(1u16, OP_TR_CT_MAKE, dst_ct)
+    char_table_make_inner(mut c, dst_ct, default_val, parent_ct)
+}
+
+@inline(always)
+pub fn CodingEngine.char_table_set<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    ct: u64,
+    val: u32,
+    lo_cp: u32,
+    hi_cp: u32,
+) {
+    sink.emit_hot(1u16, OP_TR_CT_SET, ct)
+    char_table_set_inner(mut c, ct, val, lo_cp, hi_cp)
+}
+
+@inline(always)
+pub fn CodingEngine.char_table_lookup_mix<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    ct: u64,
+    src: u64,
+    stride: u64,
+    count: u64,
+    acc: u32,
+) -> u32 {
+    sink.emit_hot(1u16, OP_TR_CT_LOOKUP, ct)
+    char_table_lookup_mix_inner(mut c, ct, src, stride, count, acc)
+}
+
+@inline(always)
+pub fn CodingEngine.str_metrics_mix<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    src: u64,
+    sample_idx: u64,
+    acc: u32,
+) -> u32 {
+    sink.emit_hot(1u16, OP_TR_STR_METRICS, src)
+    str_metrics_mix_inner(c, src, sample_idx, acc)
+}
+
+@inline(always)
+pub fn CodingEngine.str_as_mode<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    dst: u64,
+    src: u64,
+    to_multibyte: bool,
+) {
+    sink.emit_hot(1u16, OP_TR_STR_AS_MODE, dst)
+    str_as_mode_inner(mut c, dst, src, to_multibyte)
+}
+
+@inline(always)
+pub fn CodingEngine.l0_roundtrip_mix<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    mut heap: pkg_l0_core.CoreHeap,
+    sink: T,
+    src: u64,
+    root_slot: u64,
+    acc: u32,
+) -> u32 {
+    sink.emit_boundary(1u16, OP_TR_L0_ROUNDTRIP, root_slot)
+    if src >= NUM_STR_SLOTS {
+        return acc
+    }
+    let use_scratch = l0_roundtrip_prepare(mut c, src)
+    let v = if use_scratch {
+        heap.make_unibyte_string(sink, c.scratch.view_of())
+    } else {
+        heap.make_unibyte_string(sink, c.bufs[src].view_of())
+    }
+    l0_roundtrip_finish(mut heap, root_slot, v, acc)
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn CodingEngine.str_hash_mix(c: CodingEngine, src: u64, max_bytes: u64, acc: u32) -> u32 {
+    if src >= NUM_STR_SLOTS {
+        return pkg_l0_core.mix32(acc, 0u32)
+    }
+    let m = c.meta[src]
+    let bs = c.bufs[src].view_of()
+    let n = bs.len()
+    if slot_is_multibyte(m) && !slot_is_ascii(m) {
+        let first_hit = std.bytes.find_byte2(bs, 0u64, n, 0xC0u8, 0xC1u8)
+        if first_hit < n {
+            return str_hash_mix_byte8_slow(bs, first_hit, max_bytes, acc)
+        }
+    }
+    let lim: u64 = if max_bytes == 0u64 || max_bytes > n { n } else { max_bytes }
+    let h = pkg_l0_core.mix32(acc, n.to_u32())
+    if lim == 0u64 {
+        return h
+    }
+    fnv_bytes32_fast(h, bs, lim)
+}
+
+@inline(always)
+pub fn CodingEngine.neg_fault<T: pkg_l0_core.TraceSink>(
+    mut c: CodingEngine,
+    sink: T,
+    fault_kind: u32,
+    src: u64,
+) {
+    sink.emit_boundary(1u16, OP_TR_NEG_FAULT, fault_kind.to_u64())
+    neg_fault_inner(mut c, fault_kind, src)
+}

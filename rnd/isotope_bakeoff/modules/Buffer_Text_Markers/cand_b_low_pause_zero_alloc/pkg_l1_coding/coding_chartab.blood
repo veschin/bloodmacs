@@ -1,0 +1,604 @@
+namespace pkg_l1_coding
+
+// Charter A (cache_and_native_stack):
+// 2-tier hierarchical GNU Emacs 32.0.50 char-table engine (0..0x3FFFFF):
+//   Tier 1: flat 8x16 inline range slab (2 KiB) + O(1) char_table_make (zero memset)
+//   Cache:  selective ancestor-coherent resolved ASCII[128] cache (4 KiB, built on hits >= 2)
+//   Tier 2: automatic promotion (> 16 ranges) to flat-slab 4-level radix tree (64/16/32/128)
+//           with node free-lists for O(1) lookup and bounded RSS under dense Holdout mutations.
+
+// --- Selective Coherent ASCII Cache Invalidation ---
+
+@overflow(wrap)
+priv fn ct_has_ancestor(c: CodingEngine, node: u64, target: u64) -> bool {
+    let cur = node
+    let depth: u32 = 0u32
+    while depth < 8u32 {
+        if cur == target {
+            return true
+        }
+        let p = c.ct_hdrs[cur].parent
+        if p >= 8u8 {
+            return false
+        }
+        cur = p.to_u64()
+        depth += 1u32
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn ct_invalidate_dependents(mut c: CodingEngine, changed: u64) {
+    let k: u64 = 0u64
+    while k < NUM_CTS {
+        if k == changed || ct_has_ancestor(c, k, changed) {
+            c.ct_hdrs[k].ascii_gen = 0u32
+        }
+        k += 1u64
+    }
+}
+
+// --- Tier 2 Flat-Slab Radix Tree (64 / 16 / 32 / 128) Allocators & Free-Lists ---
+
+@overflow(wrap)
+priv fn ct_alloc_l1(mut c: CodingEngine, fill: u32) -> u32 {
+    let cell = CtCell { val: fill, sub: 0u32 }
+    if !c.ct_l1_free.is_empty() {
+        let nid = c.ct_l1_free.pop() ?? 0u32
+        let base = nid.to_u64() << 4u64
+        let i: u64 = 0u64
+        while i < 16u64 {
+            c.ct_l1[base + i] = cell
+            i += 1u64
+        }
+        return nid
+    }
+    let nid = (c.ct_l1.len() >> 4u64).to_u32()
+    c.ct_l1.reserve(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        c.ct_l1.push(cell)
+        i += 1u64
+    }
+    nid
+}
+
+@overflow(wrap)
+priv fn ct_alloc_l2(mut c: CodingEngine, fill: u32) -> u32 {
+    let cell = CtCell { val: fill, sub: 0u32 }
+    if !c.ct_l2_free.is_empty() {
+        let nid = c.ct_l2_free.pop() ?? 0u32
+        let base = nid.to_u64() << 5u64
+        let i: u64 = 0u64
+        while i < 32u64 {
+            c.ct_l2[base + i] = cell
+            i += 1u64
+        }
+        return nid
+    }
+    let nid = (c.ct_l2.len() >> 5u64).to_u32()
+    c.ct_l2.reserve(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        c.ct_l2.push(cell)
+        i += 1u64
+    }
+    nid
+}
+
+@overflow(wrap)
+priv fn ct_alloc_l3(mut c: CodingEngine, fill: u32) -> u32 {
+    if !c.ct_l3_free.is_empty() {
+        let nid = c.ct_l3_free.pop() ?? 0u32
+        let base = nid.to_u64() << 7u64
+        let i: u64 = 0u64
+        while i < 128u64 {
+            c.ct_l3[base + i] = fill
+            i += 1u64
+        }
+        return nid
+    }
+    let nid = (c.ct_l3.len() >> 7u64).to_u32()
+    c.ct_l3.reserve(128u64)
+    let i: u64 = 0u64
+    while i < 128u64 {
+        c.ct_l3.push(fill)
+        i += 1u64
+    }
+    nid
+}
+
+@overflow(wrap)
+priv fn ct_free_l2_node(mut c: CodingEngine, n2: u32) {
+    let base = n2.to_u64() << 5u64
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let sub = c.ct_l2[base + i].sub
+        if sub > 0u32 {
+            c.ct_l3_free.push(sub - 1u32)
+            c.ct_l2[base + i] = CtCell { val: CT_NIL, sub: 0u32 }
+        }
+        i += 1u64
+    }
+    c.ct_l2_free.push(n2)
+}
+
+@overflow(wrap)
+priv fn ct_free_l1_node(mut c: CodingEngine, n1: u32) {
+    let base = n1.to_u64() << 4u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let sub = c.ct_l1[base + i].sub
+        if sub > 0u32 {
+            ct_free_l2_node(mut c, sub - 1u32)
+            c.ct_l1[base + i] = CtCell { val: CT_NIL, sub: 0u32 }
+        }
+        i += 1u64
+    }
+    c.ct_l1_free.push(n1)
+}
+
+@overflow(wrap)
+priv fn ct_free_radix(mut c: CodingEngine, ct: u64) {
+    let base = ct << 6u64
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let sub = c.ct_l0[base + i].sub
+        if sub > 0u32 {
+            ct_free_l1_node(mut c, sub - 1u32)
+        }
+        c.ct_l0[base + i] = CtCell { val: CT_NIL, sub: 0u32 }
+        i += 1u64
+    }
+}
+
+// --- Tier 2 Radix Range Set ---
+
+@overflow(wrap)
+priv fn ct_radix_set_l3(mut c: CodingEngine, n3: u32, lo: u32, hi: u32, val: u32) {
+    let base = n3.to_u64() << 7u64
+    let s = (lo & 127u32).to_u64()
+    let e = (hi & 127u32).to_u64()
+    let i = s
+    while i <= e {
+        c.ct_l3[base + i] = val
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn ct_radix_set_l2(mut c: CodingEngine, n2: u32, min_c: u32, lo: u32, hi: u32, val: u32) {
+    let base = n2.to_u64() << 5u64
+    let i0 = ((lo - min_c) >> 7u32).to_u64()
+    let i1 = ((hi - min_c) >> 7u32).to_u64()
+    let i = i0
+    while i <= i1 {
+        let b_lo = min_c + (i.to_u32() << 7u32)
+        let b_hi = b_lo + 127u32
+        let slot = base + i
+        if lo <= b_lo && b_hi <= hi {
+            let old_sub = c.ct_l2[slot].sub
+            if old_sub > 0u32 {
+                c.ct_l3_free.push(old_sub - 1u32)
+            }
+            c.ct_l2[slot] = CtCell { val: val, sub: 0u32 }
+        } else {
+            let sub = c.ct_l2[slot].sub
+            let n3: u32 = if sub == 0u32 {
+                let fill = c.ct_l2[slot].val
+                let fresh = ct_alloc_l3(mut c, fill)
+                c.ct_l2[slot] = CtCell { val: CT_NIL, sub: fresh + 1u32 }
+                fresh
+            } else {
+                sub - 1u32
+            }
+            let r_lo = if lo > b_lo { lo } else { b_lo }
+            let r_hi = if hi < b_hi { hi } else { b_hi }
+            ct_radix_set_l3(mut c, n3, r_lo, r_hi, val)
+        }
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn ct_radix_set_l1(mut c: CodingEngine, n1: u32, min_c: u32, lo: u32, hi: u32, val: u32) {
+    let base = n1.to_u64() << 4u64
+    let i0 = ((lo - min_c) >> 12u32).to_u64()
+    let i1 = ((hi - min_c) >> 12u32).to_u64()
+    let i = i0
+    while i <= i1 {
+        let b_lo = min_c + (i.to_u32() << 12u32)
+        let b_hi = b_lo + 4095u32
+        let slot = base + i
+        if lo <= b_lo && b_hi <= hi {
+            let old_sub = c.ct_l1[slot].sub
+            if old_sub > 0u32 {
+                ct_free_l2_node(mut c, old_sub - 1u32)
+            }
+            c.ct_l1[slot] = CtCell { val: val, sub: 0u32 }
+        } else {
+            let sub = c.ct_l1[slot].sub
+            let n2: u32 = if sub == 0u32 {
+                let fill = c.ct_l1[slot].val
+                let fresh = ct_alloc_l2(mut c, fill)
+                c.ct_l1[slot] = CtCell { val: CT_NIL, sub: fresh + 1u32 }
+                fresh
+            } else {
+                sub - 1u32
+            }
+            let r_lo = if lo > b_lo { lo } else { b_lo }
+            let r_hi = if hi < b_hi { hi } else { b_hi }
+            ct_radix_set_l2(mut c, n2, b_lo, r_lo, r_hi, val)
+        }
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn ct_radix_set_range(mut c: CodingEngine, ct: u64, lo: u32, hi: u32, val: u32) {
+    let base = ct << 6u64
+    let i0 = (lo >> 16u32).to_u64()
+    let i1 = (hi >> 16u32).to_u64()
+    let i = i0
+    while i <= i1 {
+        let b_lo = i.to_u32() << 16u32
+        let b_hi = b_lo + 65535u32
+        let slot = base + i
+        if lo <= b_lo && b_hi <= hi {
+            let old_sub = c.ct_l0[slot].sub
+            if old_sub > 0u32 {
+                ct_free_l1_node(mut c, old_sub - 1u32)
+            }
+            c.ct_l0[slot] = CtCell { val: val, sub: 0u32 }
+        } else {
+            let sub = c.ct_l0[slot].sub
+            let n1: u32 = if sub == 0u32 {
+                let fill = c.ct_l0[slot].val
+                let fresh = ct_alloc_l1(mut c, fill)
+                c.ct_l0[slot] = CtCell { val: CT_NIL, sub: fresh + 1u32 }
+                fresh
+            } else {
+                sub - 1u32
+            }
+            let r_lo = if lo > b_lo { lo } else { b_lo }
+            let r_hi = if hi < b_hi { hi } else { b_hi }
+            ct_radix_set_l1(mut c, n1, b_lo, r_lo, r_hi, val)
+        }
+        i += 1u64
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ct_promote_to_radix(mut c: CodingEngine, ct: u64) {
+    let h = c.ct_hdrs[ct]
+    let fill = h.base_fill
+    let base0 = ct << 6u64
+    let cell = CtCell { val: fill, sub: 0u32 }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        c.ct_l0[base0 + i] = cell
+        i += 1u64
+    }
+    let cnt = h.range_cnt.to_u64()
+    let rbase = ct << 4u64
+    let k: u64 = 0u64
+    while k < cnt {
+        let r = c.ct_ranges[rbase + k]
+        ct_radix_set_range(mut c, ct, r.lo, r.hi, r.val)
+        k += 1u64
+    }
+    c.ct_hdrs[ct].mode = CT_MODE_RADIX
+    c.ct_hdrs[ct].range_cnt = 0u16
+}
+
+// --- Public Worker Implementations: make, set, lookup ---
+
+@inline(never)
+@overflow(wrap)
+priv fn ct_make_inner(mut c: CodingEngine, dst_ct: u64, default_val: u32, parent_ct: u32) {
+    if dst_ct >= NUM_CTS {
+        c.err = ERR_WRONG_TYPE
+        return
+    }
+    if c.ct_hdrs[dst_ct].mode == CT_MODE_RADIX {
+        ct_free_radix(mut c, dst_ct)
+    }
+    let p: u8 = if parent_ct < 8u32 && parent_ct.to_u64() != dst_ct {
+        parent_ct.to_u8()
+    } else {
+        CT_NO_PARENT
+    }
+    c.ct_hdrs[dst_ct] = CtHeader {
+        defalt: default_val,
+        base_fill: default_val,
+        hits: 0u32,
+        ascii_gen: 0u32,
+        parent: p,
+        mode: CT_MODE_RANGES,
+        range_cnt: 0u16,
+        pad: 0u32,
+    }
+    ct_invalidate_dependents(mut c, dst_ct)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ct_set_inner(mut c: CodingEngine, ct: u64, val: u32, lo_cp: u32, hi_cp: u32) {
+    if ct >= NUM_CTS {
+        c.err = ERR_WRONG_TYPE
+        return
+    }
+    // Special Emacs `set-char-table-range` with range `t` (lo_cp == 0xFFFFFFFF)
+    if lo_cp == CT_NIL {
+        if c.ct_hdrs[ct].mode == CT_MODE_RADIX {
+            ct_free_radix(mut c, ct)
+        }
+        c.ct_hdrs[ct].mode = CT_MODE_RANGES
+        c.ct_hdrs[ct].base_fill = val
+        c.ct_hdrs[ct].range_cnt = 0u16
+        ct_invalidate_dependents(mut c, ct)
+        return
+    }
+    if lo_cp > MAX_CHAR {
+        return
+    }
+    let hi = if hi_cp > MAX_CHAR { MAX_CHAR } else { hi_cp }
+    if lo_cp > hi {
+        return
+    }
+
+    let h = c.ct_hdrs[ct]
+    if h.mode == CT_MODE_RANGES {
+        let cnt = h.range_cnt.to_u64()
+        let rbase = ct << 4u64
+        // In-place update if overwriting exact top range (common dynamic update pattern)
+        if cnt > 0u64 {
+            let last = c.ct_ranges[rbase + cnt - 1u64]
+            if last.lo == lo_cp && last.hi == hi {
+                c.ct_ranges[rbase + cnt - 1u64] = CtRange { lo: lo_cp, hi: hi, val: val, pad: 0u32 }
+                ct_invalidate_dependents(mut c, ct)
+                return
+            }
+        }
+        if cnt < CT_MAX_INLINE_RANGES {
+            c.ct_ranges[rbase + cnt] = CtRange { lo: lo_cp, hi: hi, val: val, pad: 0u32 }
+            c.ct_hdrs[ct].range_cnt = (cnt + 1u64).to_u16()
+            ct_invalidate_dependents(mut c, ct)
+            return
+        }
+        ct_promote_to_radix(mut c, ct)
+    }
+    ct_radix_set_range(mut c, ct, lo_cp, hi, val)
+    ct_invalidate_dependents(mut c, ct)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ct_lookup_one_table(c: CodingEngine, ct: u64, ch: u32) -> u32 {
+    let h = c.ct_hdrs[ct]
+    let v: u32 = CT_NIL
+    if h.mode == CT_MODE_RANGES {
+        let cnt = h.range_cnt.to_u64()
+        if cnt > 0u64 {
+            let rbase = ct << 4u64
+            let k = cnt
+            let found: bool = false
+            while k > 0u64 {
+                k -= 1u64
+                let r = c.ct_ranges[rbase + k]
+                if ch >= r.lo && ch <= r.hi {
+                    v = r.val
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                v = h.base_fill
+            }
+        } else {
+            v = h.base_fill
+        }
+    } else {
+        let c0 = c.ct_l0[(ct << 6u64) + (ch >> 16u32).to_u64()]
+        if c0.sub == 0u32 {
+            v = c0.val
+        } else {
+            let n1 = (c0.sub - 1u32).to_u64()
+            let c1 = c.ct_l1[(n1 << 4u64) + ((ch >> 12u32) & 15u32).to_u64()]
+            if c1.sub == 0u32 {
+                v = c1.val
+            } else {
+                let n2 = (c1.sub - 1u32).to_u64()
+                let c2 = c.ct_l2[(n2 << 5u64) + ((ch >> 7u32) & 31u32).to_u64()]
+                if c2.sub == 0u32 {
+                    v = c2.val
+                } else {
+                    let n3 = (c2.sub - 1u32).to_u64()
+                    v = c.ct_l3[(n3 << 7u64) + (ch & 127u32).to_u64()]
+                }
+            }
+        }
+    }
+    if v == CT_NIL {
+        h.defalt
+    } else {
+        v
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ct_resolve_char(c: CodingEngine, ct: u64, ch: u32) -> u32 {
+    let cur = ct
+    let depth: u32 = 0u32
+    while depth < 8u32 {
+        let h = c.ct_hdrs[cur]
+        if ch < 256u32 && h.ascii_gen != 0u32 {
+            return c.ct_ascii[(cur << 8u64) + ch.to_u64()]
+        }
+        let v = ct_lookup_one_table(c, cur, ch)
+        if v != CT_NIL {
+            return v
+        }
+        let p = h.parent
+        if p >= 8u8 {
+            return 0u32
+        }
+        cur = p.to_u64()
+        depth += 1u32
+    }
+    0u32
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ct_build_ascii_cache(mut c: CodingEngine, ct: u64) {
+    let base = ct << 8u64
+    let ch: u32 = 0u32
+    while ch < 256u32 {
+        // Resolve without consulting ct's own (currently invalid) cache slot
+        let v = ct_lookup_one_table(c, ct, ch)
+        let res: u32 = if v != CT_NIL {
+            v
+        } else {
+            let p = c.ct_hdrs[ct].parent
+            if p < 8u8 {
+                ct_resolve_char(c, p.to_u64(), ch)
+            } else {
+                0u32
+            }
+        }
+        c.ct_ascii[base + ch.to_u64()] = res
+        ch += 1u32
+    }
+    c.ct_hdrs[ct].ascii_gen = 1u32
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ct_warm_cache_slow(mut c: CodingEngine, ct: u64) {
+    let hits = c.ct_hdrs[ct].hits + 1u32
+    c.ct_hdrs[ct].hits = hits
+    if hits >= 2u32 {
+        ct_build_ascii_cache(mut c, ct)
+    }
+    let p0 = c.ct_hdrs[ct].parent
+    if p0 < 8u8 {
+        let pu = p0.to_u64()
+        if c.ct_hdrs[pu].ascii_gen == 0u32 {
+            let ph = c.ct_hdrs[pu].hits + 1u32
+            c.ct_hdrs[pu].hits = ph
+            if ph >= 2u32 {
+                ct_build_ascii_cache(mut c, pu)
+            }
+        }
+    }
+}
+
+// Hot strided char-table lookup mixer:
+//   For k in 0..count: idx = (k * stride) % char_len(s); v = char_table_range(ct, char_at(s, idx)) or 0; acc = mix32(acc, v)
+@inline(never)
+@overflow(wrap)
+priv fn ct_lookup_mix_inner(
+    mut c: CodingEngine,
+    ct: u64,
+    src: u64,
+    stride: u64,
+    count: u64,
+    acc: u32,
+) -> u32 {
+    if ct >= NUM_CTS {
+        c.err = ERR_WRONG_TYPE
+        return acc
+    }
+    if src >= NUM_SLOTS || count == 0u64 {
+        return acc
+    }
+    let m = c.meta[src]
+    let clen = m.char_len.to_u64()
+    if clen == 0u64 {
+        return acc
+    }
+
+    // Warm resolved 0..255 cache lazily only when not yet valid (single branch on hot path)
+    if c.ct_hdrs[ct].ascii_gen == 0u32 {
+        ct_warm_cache_slow(mut c, ct)
+    }
+
+    let step = stride % clen
+    let h_acc = acc
+    let idx: u64 = 0u64
+    let cached = c.ct_hdrs[ct].ascii_gen != 0u32
+    let cache_base = ct << 8u64
+
+    // Fast path 1: unibyte (0..255) or ASCII-only multibyte (0..127)
+    if !slot_is_multibyte(m) || slot_is_ascii(m) {
+        let bs = c.slots[src].view_of()
+        if cached {
+            let k: u64 = 0u64
+            while k < count {
+                let b = bs[idx].to_u64()
+                let v = c.ct_ascii[cache_base + b]
+                h_acc = pkg_l0_core.mix32(h_acc, v)
+                idx += step
+                if idx >= clen {
+                    idx -= clen
+                }
+                k += 1u64
+            }
+            return h_acc
+        }
+        let k: u64 = 0u64
+        while k < count {
+            let ch = bs[idx].to_u32()
+            let v = ct_resolve_char(c, ct, ch)
+            h_acc = pkg_l0_core.mix32(h_acc, v)
+            idx += step
+            if idx >= clen {
+                idx -= clen
+            }
+            k += 1u64
+        }
+        return h_acc
+    }
+
+    // Fast path 2: Multibyte non-ASCII — decode once into reusable scratch_cps for O(1) strided access
+    if clen <= 1024u64 || count * 8u64 >= clen {
+        decode_slot_to_cps(c.slots[src].view_of(), clen, mut c.scratch_cps)
+        let k: u64 = 0u64
+        while k < count {
+            let ch = c.scratch_cps[idx]
+            let v: u32 = if ch < 256u32 && cached {
+                c.ct_ascii[cache_base + ch.to_u64()]
+            } else {
+                ct_resolve_char(c, ct, ch)
+            }
+            h_acc = pkg_l0_core.mix32(h_acc, v)
+            idx += step
+            if idx >= clen {
+                idx -= clen
+            }
+            k += 1u64
+        }
+        return h_acc
+    }
+
+    // Large multibyte string + tiny count: SIMD head-skip per lookup
+    let k: u64 = 0u64
+    while k < count {
+        let ch = char_at_slot(c, src, idx)
+        let v: u32 = if ch < 256u32 && cached {
+            c.ct_ascii[cache_base + ch.to_u64()]
+        } else {
+            ct_resolve_char(c, ct, ch)
+        }
+        h_acc = pkg_l0_core.mix32(h_acc, v)
+        idx += step
+        if idx >= clen {
+            idx -= clen
+        }
+        k += 1u64
+    }
+    h_acc
+}

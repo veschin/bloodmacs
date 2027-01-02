@@ -480,7 +480,7 @@ def check_hoststate_monolith(stage_dir: Path, meta: dict[str, Any]) -> dict[str,
     struct_pat = re.compile(r"\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}", re.S)
     hardcoded_ext = re.compile(r"\b9473(?:u64|u32)?\b")
     caps_decl_pat = re.compile(r"\bcaps\s*:\s*\[([^\]]*)\]", re.S)
-    ffi_some_pat = re.compile(r"\bffi\s*:\s*\.Some\b")
+    ffi_some_pat = re.compile(r"\bffi\s*:\s*(?:\.Some\b|Ffi\s*\{)")
     ambient_sys_pat = re.compile(r"\bstd\.sys\b|\bstd\.os\.Libc\b|\bstd\.perf\b|\bdbg\s*\(")
     ambient_needs_pat = re.compile(r"\bneeds\s*\{[^}]*\b(Stdio|Fs|Poll|Env|Process|Net|Libc|Clock|Uring|Caps|Host)\b", re.S)
     extern_pat = re.compile(r"\bextern\b")

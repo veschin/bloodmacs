@@ -1,0 +1,680 @@
+namespace pkg_l0_core
+
+// Charter A (cache_and_native_stack):
+// Exact mark-sweep GC with tail-loop cons marking, GNU Emacs 32 ephemeron
+// weak-key/weak-val fixpoint resolution, O(N/64) 64-bit hardware-bitmap sweeper
+// with tail-truncation, and compaction threshold hysteresis.
+
+// --- O(N/64) Hardware-Bitmap Sweeper ---
+
+@overflow(wrap)
+priv fn bm_sweep(mut bm: PoolBitmaps, cur_len: u64) -> (u64, u64) {
+    if cur_len == 0u64 {
+        bm.free_bits.truncate(0u64)
+        bm.free_word = std.u64.MAX
+        bm.free_mask = 0u64
+        return (0u64, 0u64)
+    }
+
+    let nwords = (cur_len + 63u64) >> 6u64
+    let mlen = bm.marks.len()
+    let rem_bits = cur_len & 63u64
+
+    // 1. Find highest live slot to O(1)-truncate dead ephemeral tails
+    let new_len: u64 = 0u64
+    let w = nwords
+    while w > 0u64 {
+        w -= 1u64
+        let mw: u64 = if w < mlen { bm.marks[w] } else { 0u64 }
+        let masked_mw: u64 = if w + 1u64 == nwords && rem_bits != 0u64 {
+            mw & ((1u64 << rem_bits) - 1u64)
+        } else {
+            mw
+        }
+        if masked_mw != 0u64 {
+            let lz = masked_mw.leading_zeros()
+            new_len = (w << 6u64) + (64u64 - lz)
+            break
+        }
+    }
+
+    if new_len == 0u64 {
+        bm.free_bits.truncate(0u64)
+        bm.free_word = std.u64.MAX
+        bm.free_mask = 0u64
+        return (0u64, cur_len)
+    }
+
+    // 2. Invert marks -> free_bits in O(new_len / 64) words
+    let new_words = (new_len + 63u64) >> 6u64
+    let flen = bm.free_bits.len()
+    if flen < new_words {
+        bm.free_bits.reserve(new_words - flen)
+        let k = flen
+        while k < new_words {
+            bm.free_bits.push(0u64)
+            k += 1u64
+        }
+    } else {
+        bm.free_bits.truncate(new_words)
+    }
+
+    let new_rem = new_len & 63u64
+    let first_word: u64 = std.u64.MAX
+    let first_mask: u64 = 0u64
+    let live_total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < new_words {
+        let mw: u64 = if i < mlen { bm.marks[i] } else { 0u64 }
+        let valid_mask: u64 = if i + 1u64 == new_words && new_rem != 0u64 {
+            (1u64 << new_rem) - 1u64
+        } else {
+            std.u64.MAX
+        }
+        let live_w = mw & valid_mask
+        live_total += live_w.popcount()
+        let fw = (live_w ^ std.u64.MAX) & valid_mask
+        if first_word == std.u64.MAX && fw != 0u64 {
+            first_word = i
+            first_mask = fw
+            bm.free_bits[i] = 0u64
+        } else {
+            bm.free_bits[i] = fw
+        }
+        i += 1u64
+    }
+
+    bm.free_word = first_word
+    bm.free_mask = first_mask
+    let reclaimed = if cur_len >= live_total { cur_len - live_total } else { 0u64 }
+    (new_len, reclaimed)
+}
+
+// --- Marking & Reachability Predicates ---
+
+@inline(always)
+@overflow(wrap)
+priv fn gc_mark_val(mut h: CoreHeap, v: Value) {
+    let raw = v.raw
+    let t2 = raw & TAG2_MASK
+    if t2 == TAG2_FIXNUM {
+        return
+    }
+    if t2 == TAG2_CONS {
+        let idx = raw >> 2u64
+        if marks_test_and_set(mut h.cons_bm.marks, idx) {
+            h.gc_stack.push(v)
+        }
+        return
+    }
+    if t2 == TAG2_STRING {
+        let idx = raw >> 2u64
+        let _ = marks_test_and_set(mut h.str_bm.marks, idx)
+        return
+    }
+    let t5 = raw & TAG5_MASK
+    let idx = raw >> 5u64
+    if t5 == TAG5_FLOAT {
+        let _ = marks_test_and_set(mut h.flt_bm.marks, idx)
+        return
+    }
+    if t5 == TAG5_BIGNUM {
+        let _ = marks_test_and_set(mut h.big_bm.marks, idx)
+        return
+    }
+    if t5 == TAG5_VECTOR {
+        if marks_test_and_set(mut h.vec_bm.marks, idx) {
+            h.gc_stack.push(v)
+        }
+        return
+    }
+    if t5 == TAG5_SYMBOL {
+        if marks_test_and_set(mut h.sym_marks, idx) {
+            let sym = h.syms[idx]
+            if sym.has_p0 != 0u8 || sym.plist_head != NO_LINK {
+                h.gc_stack.push(v)
+            }
+        }
+        return
+    }
+    if t5 == TAG5_HT {
+        if marks_test_and_set(mut h.ht_marks, idx) {
+            if h.hts[idx].weak_kind != 0u32 {
+                h.gc_weak_hts.push(idx.to_u32())
+            } else if h.hts[idx].count > 0u64 {
+                h.gc_stack.push(v)
+            }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gc_survives(h: CoreHeap, v: Value) -> bool {
+    let raw = v.raw
+    let t2 = raw & TAG2_MASK
+    if t2 == TAG2_FIXNUM {
+        return true
+    }
+    if t2 == TAG2_CONS {
+        return marks_is_set(h.cons_bm.marks, raw >> 2u64)
+    }
+    if t2 == TAG2_STRING {
+        return marks_is_set(h.str_bm.marks, raw >> 2u64)
+    }
+    let t5 = raw & TAG5_MASK
+    let idx = raw >> 5u64
+    if t5 == TAG5_SYMBOL {
+        return h.syms[idx].interned != 0u8 || marks_is_set(h.sym_marks, idx)
+    }
+    if t5 == TAG5_VECTOR {
+        return marks_is_set(h.vec_bm.marks, idx)
+    }
+    if t5 == TAG5_FLOAT {
+        return marks_is_set(h.flt_bm.marks, idx)
+    }
+    if t5 == TAG5_BIGNUM {
+        return marks_is_set(h.big_bm.marks, idx)
+    }
+    if t5 == TAG5_HT {
+        return marks_is_set(h.ht_marks, idx)
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn gc_drain_stack(mut h: CoreHeap) {
+    while !h.gc_stack.is_empty() {
+        let top = h.gc_stack.len() - 1u64
+        let v = h.gc_stack[top]
+        h.gc_stack.truncate(top)
+
+        if is_cons(v) {
+            // Tail-loop along cons cdr chains to minimize gc_stack traffic
+            let cur = v
+            while true {
+                let cell = h.cons_pool[cons_idx(cur)]
+                gc_mark_val(mut h, cell.car)
+                let nxt = cell.cdr
+                if is_cons(nxt) {
+                    let nidx = cons_idx(nxt)
+                    if marks_test_and_set(mut h.cons_bm.marks, nidx) {
+                        cur = nxt
+                        continue
+                    }
+                    break
+                } else {
+                    gc_mark_val(mut h, nxt)
+                    break
+                }
+            }
+            continue
+        }
+
+        let t5 = v.raw & TAG5_MASK
+        let idx = v.raw >> 5u64
+        if t5 == TAG5_VECTOR {
+            let hdr = h.vec_hdrs[idx]
+            let off = hdr.off.to_u64()
+            let n = hdr.len.to_u64()
+            let i: u64 = 0u64
+            while i < n {
+                let ev = h.vec_slots[off + i]
+                gc_mark_val(mut h, ev)
+                i += 1u64
+            }
+            continue
+        }
+        if t5 == TAG5_SYMBOL {
+            let sym = h.syms[idx]
+            if sym.has_p0 != 0u8 {
+                gc_mark_val(mut h, sym.prop0)
+                gc_mark_val(mut h, sym.val0)
+            }
+            let pcur = sym.plist_head
+            while pcur != NO_LINK {
+                let pn = h.plist_nodes[pcur.to_u64()]
+                gc_mark_val(mut h, pn.prop)
+                gc_mark_val(mut h, pn.val)
+                pcur = pn.next
+            }
+            continue
+        }
+        if t5 == TAG5_HT {
+            let cap = h.hts[idx].mask + 1u64
+            let s: u64 = 0u64
+            while s < cap {
+                let e = h.hts[idx].entries[s]
+                if !is_empty_slot(e.key) {
+                    gc_mark_val(mut h, e.key)
+                    gc_mark_val(mut h, e.val)
+                }
+                s += 1u64
+            }
+        }
+    }
+}
+
+// --- Ephemeron Weak Hash-Table Fixpoint & Zero-Tombstone Pruning ---
+
+@overflow(wrap)
+priv fn gc_resolve_weak_tables(mut h: CoreHeap) {
+    if h.gc_weak_hts.is_empty() {
+        return
+    }
+    let changed: bool = true
+    while changed {
+        changed = false
+        let wi: u64 = 0u64
+        while wi < h.gc_weak_hts.len() {
+            let ti = h.gc_weak_hts[wi].to_u64()
+            let wk = h.hts[ti].weak_kind
+            let cap = h.hts[ti].mask + 1u64
+            let s: u64 = 0u64
+            while s < cap {
+                let e = h.hts[ti].entries[s]
+                if !is_empty_slot(e.key) {
+                    if wk == 1u32 {
+                        if gc_survives(h, e.key) && !gc_survives(h, e.val) {
+                            gc_mark_val(mut h, e.val)
+                            changed = true
+                        }
+                    } else if wk == 2u32 {
+                        if gc_survives(h, e.val) && !gc_survives(h, e.key) {
+                            gc_mark_val(mut h, e.key)
+                            changed = true
+                        }
+                    }
+                }
+                s += 1u64
+            }
+            wi += 1u64
+        }
+        if changed {
+            gc_drain_stack(mut h)
+        }
+    }
+
+    // Prune dead entries and re-pack survivors in-place (zero tombstones)
+    let wi2: u64 = 0u64
+    let nweak = h.gc_weak_hts.len()
+    while wi2 < nweak {
+        let ti = h.gc_weak_hts[wi2].to_u64()
+        let wk = h.hts[ti].weak_kind
+        let cap = h.hts[ti].mask + 1u64
+        h.gc_rehash_entries.clear()
+        h.gc_rehash_hashes.clear()
+        let removed: u64 = 0u64
+        let s: u64 = 0u64
+        while s < cap {
+            let e = h.hts[ti].entries[s]
+            if !is_empty_slot(e.key) {
+                let keep: bool = if wk == 1u32 {
+                    gc_survives(h, e.key)
+                } else {
+                    gc_survives(h, e.val)
+                }
+                if keep {
+                    let eh = h.hts[ti].hashes[s]
+                    h.gc_rehash_entries.push(e)
+                    h.gc_rehash_hashes.push(eh)
+                } else {
+                    removed += 1u64
+                }
+            }
+            s += 1u64
+        }
+        if removed > 0u64 {
+            let empty_e = HtEntry { key: val_empty_const(), val: val_nil_const() }
+            let mask = h.hts[ti].mask
+            let k: u64 = 0u64
+            while k < cap {
+                h.hts[ti].entries[k] = empty_e
+                h.hts[ti].hashes[k] = 0u32
+                k += 1u64
+            }
+            let surv = h.gc_rehash_entries.len()
+            let r: u64 = 0u64
+            while r < surv {
+                let re = h.gc_rehash_entries[r]
+                let rh = h.gc_rehash_hashes[r]
+                let slot = rh.to_u64() & mask
+                while !is_empty_slot(h.hts[ti].entries[slot].key) {
+                    slot = (slot + 1u64) & mask
+                }
+                h.hts[ti].entries[slot] = re
+                h.hts[ti].hashes[slot] = rh
+                r += 1u64
+            }
+            h.hts[ti].count = surv
+        }
+        wi2 += 1u64
+    }
+}
+
+// --- Compaction Hysteresis Helpers ---
+
+@overflow(wrap)
+priv fn gc_compact_strings_if_needed(mut h: CoreHeap, new_hdr_len: u64) {
+    let total_bytes = h.str_data.len()
+    if total_bytes == 0u64 {
+        return
+    }
+    if new_hdr_len == 0u64 {
+        h.str_data.clear()
+        return
+    }
+    let nwords = (new_hdr_len + 63u64) >> 6u64
+    let mlen = h.str_bm.marks.len()
+    let live_bytes: u64 = 0u64
+    let w: u64 = 0u64
+    while w < nwords && w < mlen {
+        let bits = h.str_bm.marks[w]
+        while bits != 0u64 {
+            let tz = bits.trailing_zeros()
+            bits = std.u64.clear_lowest(bits)
+            let idx = (w << 6u64) | tz
+            if idx < new_hdr_len {
+                live_bytes += h.str_hdrs[idx].len.to_u64()
+            }
+        }
+        w += 1u64
+    }
+    let dead_bytes = if total_bytes >= live_bytes { total_bytes - live_bytes } else { 0u64 }
+    if (dead_bytes * 2u64 >= total_bytes && total_bytes > 4096u64) || dead_bytes > 65536u64 {
+        let scratch = std.mem.replace(mut h.str_scratch, std.bytes.Bytes.new())
+        scratch.clear()
+        scratch.reserve(live_bytes)
+        let w2: u64 = 0u64
+        while w2 < nwords && w2 < mlen {
+            let bits = h.str_bm.marks[w2]
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits = std.u64.clear_lowest(bits)
+                let idx = (w2 << 6u64) | tz
+                if idx < new_hdr_len {
+                    let hdr = h.str_hdrs[idx]
+                    let slen = hdr.len.to_u64()
+                    let new_off = scratch.len()
+                    if slen > 0u64 {
+                        let old_off = hdr.off.to_u64()
+                        scratch.push_bytes(h.str_data.view_range(old_off, old_off + slen))
+                    }
+                    h.str_hdrs[idx].off = new_off.to_u32()
+                }
+            }
+            w2 += 1u64
+        }
+        let old_data = std.mem.replace(mut h.str_data, move scratch)
+        h.str_scratch = move old_data
+        h.str_scratch.clear()
+    }
+}
+
+@overflow(wrap)
+priv fn gc_compact_vectors_if_needed(mut h: CoreHeap, new_hdr_len: u64) {
+    let total_slots = h.vec_slots.len()
+    if total_slots == 0u64 {
+        return
+    }
+    if new_hdr_len == 0u64 {
+        h.vec_slots.clear()
+        return
+    }
+    let nwords = (new_hdr_len + 63u64) >> 6u64
+    let mlen = h.vec_bm.marks.len()
+    let live_slots: u64 = 0u64
+    let w: u64 = 0u64
+    while w < nwords && w < mlen {
+        let bits = h.vec_bm.marks[w]
+        while bits != 0u64 {
+            let tz = bits.trailing_zeros()
+            bits = std.u64.clear_lowest(bits)
+            let idx = (w << 6u64) | tz
+            if idx < new_hdr_len {
+                live_slots += h.vec_hdrs[idx].len.to_u64()
+            }
+        }
+        w += 1u64
+    }
+    let dead_slots = if total_slots >= live_slots { total_slots - live_slots } else { 0u64 }
+    if (dead_slots * 2u64 >= total_slots && total_slots > 1024u64) || dead_slots > 16384u64 {
+        let scratch: Vec<Value> = std.mem.replace(mut h.vec_scratch, [])
+        scratch.clear()
+        scratch.reserve(live_slots)
+        let w2: u64 = 0u64
+        while w2 < nwords && w2 < mlen {
+            let bits = h.vec_bm.marks[w2]
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits = std.u64.clear_lowest(bits)
+                let idx = (w2 << 6u64) | tz
+                if idx < new_hdr_len {
+                    let hdr = h.vec_hdrs[idx]
+                    let n = hdr.len.to_u64()
+                    let new_off = scratch.len()
+                    let old_off = hdr.off.to_u64()
+                    let k: u64 = 0u64
+                    while k < n {
+                        let ev = h.vec_slots[old_off + k]
+                        scratch.push(ev)
+                        k += 1u64
+                    }
+                    h.vec_hdrs[idx].off = new_off.to_u32()
+                }
+            }
+            w2 += 1u64
+        }
+        let old_slots = std.mem.replace(mut h.vec_slots, move scratch)
+        h.vec_scratch = move old_slots
+        h.vec_scratch.clear()
+    }
+}
+
+@overflow(wrap)
+priv fn gc_compact_bignums_if_needed(mut h: CoreHeap, new_hdr_len: u64) {
+    let total_limbs = h.big_limbs.len()
+    if total_limbs == 0u64 {
+        return
+    }
+    if new_hdr_len == 0u64 {
+        h.big_limbs.clear()
+        return
+    }
+    let nwords = (new_hdr_len + 63u64) >> 6u64
+    let mlen = h.big_bm.marks.len()
+    let live_limbs: u64 = 0u64
+    let w: u64 = 0u64
+    while w < nwords && w < mlen {
+        let bits = h.big_bm.marks[w]
+        while bits != 0u64 {
+            let tz = bits.trailing_zeros()
+            bits = std.u64.clear_lowest(bits)
+            let idx = (w << 6u64) | tz
+            if idx < new_hdr_len {
+                live_limbs += h.big_hdrs[idx].len.to_u64()
+            }
+        }
+        w += 1u64
+    }
+    let dead_limbs = if total_limbs >= live_limbs { total_limbs - live_limbs } else { 0u64 }
+    if (dead_limbs * 2u64 >= total_limbs && total_limbs > 256u64) || dead_limbs > 4096u64 {
+        let scratch: Vec<u64> = std.mem.replace(mut h.big_scratch, [])
+        scratch.clear()
+        scratch.reserve(live_limbs)
+        let w2: u64 = 0u64
+        while w2 < nwords && w2 < mlen {
+            let bits = h.big_bm.marks[w2]
+            while bits != 0u64 {
+                let tz = bits.trailing_zeros()
+                bits = std.u64.clear_lowest(bits)
+                let idx = (w2 << 6u64) | tz
+                if idx < new_hdr_len {
+                    let hdr = h.big_hdrs[idx]
+                    let n = hdr.len.to_u64()
+                    let new_off = scratch.len()
+                    let old_off = hdr.off.to_u64()
+                    let k: u64 = 0u64
+                    while k < n {
+                        let lm = h.big_limbs[old_off + k]
+                        scratch.push(lm)
+                        k += 1u64
+                    }
+                    h.big_hdrs[idx].off = new_off.to_u32()
+                }
+            }
+            w2 += 1u64
+        }
+        let old_limbs = std.mem.replace(mut h.big_limbs, move scratch)
+        h.big_scratch = move old_limbs
+        h.big_scratch.clear()
+    }
+}
+
+@overflow(wrap)
+priv fn gc_sweep_symbols_and_hts(mut h: CoreHeap) -> u64 {
+    let reclaimed: u64 = 0u64
+    let nsyms = h.syms.len()
+    let live_usym_bytes: u64 = 0u64
+    let si: u64 = 0u64
+    while si < nsyms {
+        let sym = h.syms[si]
+        if sym.alive != 0u8 && sym.interned == 0u8 {
+            if !marks_is_set(h.sym_marks, si) {
+                let pcur = sym.plist_head
+                while pcur != NO_LINK {
+                    let nxt = h.plist_nodes[pcur.to_u64()].next
+                    h.plist_free.push(pcur)
+                    pcur = nxt
+                }
+                h.syms[si].alive = 0u8
+                h.syms[si].has_p0 = 0u8
+                h.syms[si].plist_head = NO_LINK
+                h.sym_free.push(si.to_u32())
+                reclaimed += 1u64
+            } else {
+                live_usym_bytes += sym.name_len.to_u64()
+            }
+        }
+        si += 1u64
+    }
+
+    let total_usym = h.usym_names.len()
+    let dead_usym = if total_usym >= live_usym_bytes { total_usym - live_usym_bytes } else { 0u64 }
+    if total_usym > 0u64 && ((dead_usym * 2u64 >= total_usym && total_usym > 1024u64) || dead_usym > 8192u64) {
+        let scratch = std.mem.replace(mut h.usym_scratch, std.bytes.Bytes.new())
+        scratch.clear()
+        scratch.reserve(live_usym_bytes)
+        let s2: u64 = 0u64
+        while s2 < nsyms {
+            let sym = h.syms[s2]
+            if sym.alive != 0u8 && sym.interned == 0u8 {
+                let slen = sym.name_len.to_u64()
+                let new_off = scratch.len()
+                if slen > 0u64 {
+                    let old_off = sym.name_off.to_u64()
+                    scratch.push_bytes(h.usym_names.view_range(old_off, old_off + slen))
+                }
+                h.syms[s2].name_off = new_off.to_u32()
+            }
+            s2 += 1u64
+        }
+        let old_usym = std.mem.replace(mut h.usym_names, move scratch)
+        h.usym_scratch = move old_usym
+        h.usym_scratch.clear()
+    }
+
+    let nhts = h.hts.len()
+    let ti: u64 = 0u64
+    while ti < nhts {
+        if h.hts[ti].alive != 0u8 && !marks_is_set(h.ht_marks, ti) {
+            h.hts[ti].alive = 0u8
+            h.hts[ti].count = 0u64
+            let cap = h.hts[ti].entries.len()
+            if cap > 256u64 {
+                h.hts[ti].entries.truncate(32u64)
+                h.hts[ti].hashes.truncate(32u64)
+                h.hts[ti].mask = 31u64
+            }
+            h.ht_free.push(ti.to_u32())
+            reclaimed += 1u64
+        }
+        ti += 1u64
+    }
+    reclaimed
+}
+
+// --- Public GC Entry Point ---
+
+@overflow(wrap)
+pub fn CoreHeap.gc_collect<T: TraceSink>(mut h: CoreHeap, sink: T) -> u64 {
+    // 1. Prepare zeroed mark bitmaps
+    let n_cons = h.cons_pool.len()
+    let n_str = h.str_hdrs.len()
+    let n_vec = h.vec_hdrs.len()
+    let n_flt = h.flt_pool.len()
+    let n_big = h.big_hdrs.len()
+    let n_sym = h.syms.len()
+    let n_ht = h.hts.len()
+    bm_prepare_marks(mut h.cons_bm, n_cons)
+    bm_prepare_marks(mut h.str_bm, n_str)
+    bm_prepare_marks(mut h.vec_bm, n_vec)
+    bm_prepare_marks(mut h.flt_bm, n_flt)
+    bm_prepare_marks(mut h.big_bm, n_big)
+    marks_vec_prepare(mut h.sym_marks, n_sym)
+    marks_vec_prepare(mut h.ht_marks, n_ht)
+    h.gc_stack.clear()
+    h.gc_weak_hts.clear()
+
+    // 2. Mark root registers & interned symbol obarray roots
+    let nr = h.roots.len()
+    let r: u64 = 0u64
+    while r < nr {
+        let rv = h.roots[r]
+        gc_mark_val(mut h, rv)
+        r += 1u64
+    }
+    let ni = h.interned_ids.len()
+    let ii: u64 = 0u64
+    while ii < ni {
+        let sid = h.interned_ids[ii].to_u64()
+        let sv = make_sym_val(sid)
+        gc_mark_val(mut h, sv)
+        ii += 1u64
+    }
+    gc_drain_stack(mut h)
+
+    // 3. Resolve ephemeron weak hash tables to fixpoint & prune dead entries
+    gc_resolve_weak_tables(mut h)
+
+    // 4. O(N/64) bitmap sweep & tail truncation across all pools
+    let cur_cons = h.cons_pool.len()
+    let (new_cons_len, rec_cons) = bm_sweep(mut h.cons_bm, cur_cons)
+    h.cons_pool.truncate(new_cons_len)
+
+    let cur_flt = h.flt_pool.len()
+    let (new_flt_len, rec_flt) = bm_sweep(mut h.flt_bm, cur_flt)
+    h.flt_pool.truncate(new_flt_len)
+
+    let cur_str = h.str_hdrs.len()
+    let (new_str_len, rec_str) = bm_sweep(mut h.str_bm, cur_str)
+    h.str_hdrs.truncate(new_str_len)
+    gc_compact_strings_if_needed(mut h, new_str_len)
+
+    let cur_vec = h.vec_hdrs.len()
+    let (new_vec_len, rec_vec) = bm_sweep(mut h.vec_bm, cur_vec)
+    h.vec_hdrs.truncate(new_vec_len)
+    gc_compact_vectors_if_needed(mut h, new_vec_len)
+
+    let cur_big = h.big_hdrs.len()
+    let (new_big_len, rec_big) = bm_sweep(mut h.big_bm, cur_big)
+    h.big_hdrs.truncate(new_big_len)
+    gc_compact_bignums_if_needed(mut h, new_big_len)
+
+    let rec_sym_ht = gc_sweep_symbols_and_hts(mut h)
+    let total_reclaimed = rec_cons + rec_flt + rec_str + rec_vec + rec_big + rec_sym_ht
+
+    sink.emit_hot(0u16, OP_TR_GC_COLLECT, total_reclaimed)
+    sink.emit_boundary(0u16, OP_TR_GC_COLLECT, total_reclaimed)
+    total_reclaimed
+}

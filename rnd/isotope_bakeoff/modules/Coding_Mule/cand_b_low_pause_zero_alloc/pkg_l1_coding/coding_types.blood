@@ -1,0 +1,443 @@
+namespace pkg_l1_coding
+
+// Charter B (worst_case_and_zero_alloc):
+// Bounded pre-sized zero-allocation MULE string pool, flat @derive(Copy) metadata,
+// O(1) ping-pong scratch swap, bounded codepoint probe cache, and hierarchical
+// char-table storage with per-table version stamping.
+
+pub const ERR_NONE: u32 = 0u32
+pub const ERR_WRONG_TYPE: u32 = 1u32
+pub const ERR_CODING_SYSTEM: u32 = 10u32
+pub const ERR_INVALID_BASE64: u32 = 11u32
+
+priv const NUM_STR_SLOTS: u64 = 16u64
+priv const NUM_CT_SLOTS: u64 = 8u64
+priv const CT_NIL: u32 = 0xFFFFFFFFu32
+priv const CT_NO_PARENT: u32 = 255u32
+priv const MAX_EMACS_CHAR: u32 = 0x3FFFFFu32
+priv const MAX_5_BYTE_CHAR: u32 = 0x3FFF7Fu32
+priv const MAX_CP_CACHE_LEN: u64 = 2048u64
+priv const INIT_SLOT_CAP: u64 = 1024u64
+priv const INIT_SCRATCH_CAP: u64 = 2048u64
+
+priv const FLAG_MULTIBYTE: u32 = 1u32
+priv const FLAG_ASCII: u32 = 2u32
+
+// Distinct Layer-1 trace op IDs for EdgeRingSink (edge_popcount >= 4, ON < 15%)
+priv const OP_TR_LOAD_UNIBYTE: u16 = 1u16
+priv const OP_TR_DECODE_CODING: u16 = 2u16
+priv const OP_TR_ENCODE_CODING: u16 = 3u16
+priv const OP_TR_CASE_CONVERT: u16 = 4u16
+priv const OP_TR_BASE64_OP: u16 = 5u16
+priv const OP_TR_CT_MAKE: u16 = 6u16
+priv const OP_TR_CT_SET: u16 = 7u16
+priv const OP_TR_CT_LOOKUP: u16 = 8u16
+priv const OP_TR_STR_METRICS: u16 = 9u16
+priv const OP_TR_STR_AS_MODE: u16 = 10u16
+priv const OP_TR_L0_ROUNDTRIP: u16 = 11u16
+priv const OP_TR_NEG_FAULT: u16 = 12u16
+
+// Base64 decode LUT sentinels
+priv const B64_WS: u8 = 0xFEu8
+priv const B64_PAD: u8 = 0xFDu8
+priv const B64_INV: u8 = 0xFFu8
+
+@derive(Copy)
+priv struct SlotMeta {
+    pub char_len: u64
+    pub gen: u64
+    pub flags: u32
+    pub pad: u32
+}
+
+@derive(Copy)
+priv struct CharRange {
+    pub lo: u32
+    pub hi: u32
+    pub val: u32
+    pub pad: u32
+}
+
+@derive(Copy)
+priv struct CharTabMeta {
+    pub default_val: u32
+    pub base_val: u32
+    pub parent: u32
+    pub lookup_hits: u32
+    pub ascii_lo_mask: u64
+    pub ascii_hi_mask: u64
+    pub ver: u64
+    pub resolved_sig: u64
+}
+
+@derive(Copy)
+priv struct DecodedChar {
+    pub ch: u32
+    pub len: u32
+}
+
+pub struct CodingEngine {
+    priv err: u32
+    priv next_gen: u64
+    priv ct_ver_clock: u64
+
+    // 16 pre-allocated string slot buffers + 1 disjoint ping-pong scratch buffer.
+    // Disjoint fields allow simultaneous read of bufs[src] and write of scratch with
+    // zero borrow conflicts and O(1) zero-copy/zero-alloc Vec.replace commits.
+    priv bufs: Vec<std.bytes.Bytes>
+    priv meta: Vec<SlotMeta>
+    priv scratch: std.bytes.Bytes
+
+    // Bounded (<= 8 KiB) lazy codepoint cache for O(1) multibyte probe loops
+    priv cp_cache: Vec<u32>
+    priv cp_cache_slot: u64
+    priv cp_cache_gen: u64
+
+    // 8 hierarchical char-tables:
+    // - O(1) zero-memset ASCII bitmask + flat 8x128 explicit table (4 KiB)
+    // - Lazily materialized per-chain-version flattened 8x128 ASCII cache (4 KiB)
+    // - Strictly sorted, disjoint, coalesced non-ASCII ranges + reusable merge scratch
+    priv ct_meta: Vec<CharTabMeta>
+    priv ct_ascii_vals: Vec<u32>
+    priv ct_ascii_resolved: Vec<u32>
+    priv ct_ranges: Vec<Vec<CharRange>>
+    priv ct_scratch: Vec<CharRange>
+
+    // Pre-built RFC 4648 Base64 encode (64B) and decode (256B) tables
+    priv b64_enc: Vec<u8>
+    priv b64_dec: Vec<u8>
+}
+
+priv fn build_b64_enc() -> Vec<u8> {
+    let t: Vec<u8> = Vec.with_capacity(64u64)
+    let i: u8 = 0u8
+    while i < 26u8 {
+        t.push(65u8 + i)
+        i += 1u8
+    }
+    let j: u8 = 0u8
+    while j < 26u8 {
+        t.push(97u8 + j)
+        j += 1u8
+    }
+    let k: u8 = 0u8
+    while k < 10u8 {
+        t.push(48u8 + k)
+        k += 1u8
+    }
+    t.push(43u8)
+    t.push(47u8)
+    t
+}
+
+priv fn build_b64_dec() -> Vec<u8> {
+    let t: Vec<u8> = Vec.with_capacity(256u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        t.push(B64_INV)
+        i += 1u64
+    }
+    // GNU Emacs base64_char_to_value whitespace set: \t \n \f \r ' '
+    t[9u64] = B64_WS
+    t[10u64] = B64_WS
+    t[12u64] = B64_WS
+    t[13u64] = B64_WS
+    t[32u64] = B64_WS
+    t[61u64] = B64_PAD
+    let a: u64 = 0u64
+    while a < 26u64 {
+        t[65u64 + a] = a.to_u8()
+        t[97u64 + a] = (26u64 + a).to_u8()
+        a += 1u64
+    }
+    let d: u64 = 0u64
+    while d < 10u64 {
+        t[48u64 + d] = (52u64 + d).to_u8()
+        d += 1u64
+    }
+    t[43u64] = 62u8
+    t[47u64] = 63u8
+    t
+}
+
+pub fn CodingEngine.new() -> CodingEngine {
+    let bufs: Vec<std.bytes.Bytes> = Vec.with_capacity(NUM_STR_SLOTS)
+    let meta: Vec<SlotMeta> = Vec.with_capacity(NUM_STR_SLOTS)
+    let i: u64 = 0u64
+    while i < NUM_STR_SLOTS {
+        bufs.push(std.bytes.Bytes.with_capacity(INIT_SLOT_CAP))
+        meta.push(SlotMeta { char_len: 0u64, gen: 1u64, flags: FLAG_ASCII, pad: 0u32 })
+        i += 1u64
+    }
+
+    let ct_meta: Vec<CharTabMeta> = Vec.with_capacity(NUM_CT_SLOTS)
+    let ct_ranges: Vec<Vec<CharRange>> = Vec.with_capacity(NUM_CT_SLOTS)
+    let j: u64 = 0u64
+    while j < NUM_CT_SLOTS {
+        ct_meta.push(CharTabMeta {
+            default_val: CT_NIL,
+            base_val: CT_NIL,
+            parent: CT_NO_PARENT,
+            lookup_hits: 0u32,
+            ascii_lo_mask: 0u64,
+            ascii_hi_mask: 0u64,
+            ver: 1u64,
+            resolved_sig: 0u64,
+        })
+        ct_ranges.push(Vec.with_capacity(32u64))
+        j += 1u64
+    }
+
+    let ascii_total: u64 = NUM_CT_SLOTS * 128u64
+    let ct_ascii_vals: Vec<u32> = Vec.with_capacity(ascii_total)
+    let ct_ascii_resolved: Vec<u32> = Vec.with_capacity(ascii_total)
+    let k: u64 = 0u64
+    while k < ascii_total {
+        ct_ascii_vals.push(CT_NIL)
+        ct_ascii_resolved.push(0u32)
+        k += 1u64
+    }
+
+    CodingEngine {
+        err: ERR_NONE,
+        next_gen: 2u64,
+        ct_ver_clock: 2u64,
+        bufs: move bufs,
+        meta: move meta,
+        scratch: std.bytes.Bytes.with_capacity(INIT_SCRATCH_CAP),
+        cp_cache: Vec.with_capacity(MAX_CP_CACHE_LEN),
+        cp_cache_slot: 0xFFFFFFFFu64,
+        cp_cache_gen: 0u64,
+        ct_meta: move ct_meta,
+        ct_ascii_vals: move ct_ascii_vals,
+        ct_ascii_resolved: move ct_ascii_resolved,
+        ct_ranges: move ct_ranges,
+        ct_scratch: Vec.with_capacity(64u64),
+        b64_enc: build_b64_enc(),
+        b64_dec: build_b64_dec(),
+    }
+}
+
+@inline(always)
+pub fn CodingEngine.last_err(c: CodingEngine) -> u32 {
+    c.err
+}
+
+@inline(always)
+pub fn CodingEngine.clear_err(mut c: CodingEngine) {
+    c.err = ERR_NONE
+}
+
+@inline
+@overflow(wrap)
+pub fn CodingEngine.clear_slot(mut c: CodingEngine, slot: u64) {
+    if slot >= NUM_STR_SLOTS {
+        return
+    }
+    c.bufs[slot].clear()
+    let g = c.next_gen
+    c.next_gen += 1u64
+    c.meta[slot] = SlotMeta { char_len: 0u64, gen: g, flags: FLAG_ASCII, pad: 0u32 }
+}
+
+// O(1) zero-copy, zero-allocation ping-pong commit of `c.scratch` into `c.bufs[dst]`.
+// Safely handles `dst == src` aliasing because reading finished before commit.
+@inline
+@overflow(wrap)
+priv fn commit_scratch_to_slot(
+    mut c: CodingEngine,
+    dst: u64,
+    char_len: u64,
+    multibyte: bool,
+    ascii_only: bool,
+) {
+    let out_buf = std.mem.replace(mut c.scratch, std.bytes.Bytes.new())
+    let prev = std.Vec.replace(mut c.bufs, dst, move out_buf) ?? std.bytes.Bytes.new()
+    c.scratch = move prev
+    let g = c.next_gen
+    c.next_gen += 1u64
+    let fl: u32 = (if multibyte { FLAG_MULTIBYTE } else { 0u32 })
+        | (if ascii_only { FLAG_ASCII } else { 0u32 })
+    c.meta[dst] = SlotMeta { char_len: char_len, gen: g, flags: fl, pad: 0u32 }
+}
+
+@inline(always)
+priv fn slot_is_multibyte(m: SlotMeta) -> bool {
+    (m.flags & FLAG_MULTIBYTE) != 0u32
+}
+
+@inline(always)
+priv fn slot_is_ascii(m: SlotMeta) -> bool {
+    (m.flags & FLAG_ASCII) != 0u32
+}
+
+// --- Emacs 32 MULE UTF-8 Encoding & Decoding Primitives (emacs/src/character.h) ---
+
+@inline(always)
+@overflow(wrap)
+priv fn mule_push_byte8(mut dst: std.bytes.Bytes, b: u8) {
+    dst.push_byte(0xC0u8 | ((b >> 6u8) & 1u8))
+    dst.push_byte(0x80u8 | (b & 0x3Fu8))
+}
+
+@inline
+@overflow(wrap)
+priv fn mule_push_char(mut dst: std.bytes.Bytes, ch: u32) {
+    if ch <= 0x7Fu32 {
+        dst.push_byte(ch.to_u8())
+        return
+    }
+    if ch <= 0x7FFu32 {
+        dst.push_byte((0xC0u32 | (ch >> 6u32)).to_u8())
+        dst.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+        return
+    }
+    if ch <= 0xFFFFu32 {
+        dst.push_byte((0xE0u32 | (ch >> 12u32)).to_u8())
+        dst.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+        dst.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+        return
+    }
+    if ch <= 0x1FFFFFu32 {
+        dst.push_byte((0xF0u32 | (ch >> 18u32)).to_u8())
+        dst.push_byte((0x80u32 | ((ch >> 12u32) & 0x3Fu32)).to_u8())
+        dst.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+        dst.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+        return
+    }
+    if ch <= MAX_5_BYTE_CHAR {
+        dst.push_byte(0xF8u8)
+        dst.push_byte((0x80u32 | ((ch >> 18u32) & 0x3Fu32)).to_u8())
+        dst.push_byte((0x80u32 | ((ch >> 12u32) & 0x3Fu32)).to_u8())
+        dst.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+        dst.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+        return
+    }
+    // Emacs BYTE8: 0x3FFF80..0x3FFFFF -> 2-byte MULE sequence
+    let b = (ch & 0xFFu32).to_u8()
+    mule_push_byte8(mut dst, b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mule_lead_len(b0: u8) -> u64 {
+    if (b0 & 0x80u8) == 0u8 {
+        return 1u64
+    }
+    if (b0 & 0x20u8) == 0u8 {
+        return 2u64
+    }
+    if (b0 & 0x10u8) == 0u8 {
+        return 3u64
+    }
+    if (b0 & 0x08u8) == 0u8 {
+        return 4u64
+    }
+    5u64
+}
+
+// Matches GNU Emacs `string_char_and_length` (emacs/src/character.h:372).
+@inline
+@overflow(wrap)
+priv fn mule_decode_at(bs: [u8], pos: u64) -> DecodedChar {
+    let b0 = bs[pos].to_u32()
+    if (b0 & 0x80u32) == 0u32 {
+        return DecodedChar { ch: b0, len: 1u32 }
+    }
+    let b1 = bs[pos + 1u64].to_u32()
+    if (b0 & 0x20u32) == 0u32 {
+        let d = ((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32)
+        let ch: u32 = if b0 < 0xC2u32 { d + 0x3FFF80u32 } else { d }
+        return DecodedChar { ch: ch, len: 2u32 }
+    }
+    let b2 = bs[pos + 2u64].to_u32()
+    if (b0 & 0x10u32) == 0u32 {
+        let ch = ((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32)
+        return DecodedChar { ch: ch, len: 3u32 }
+    }
+    let b3 = bs[pos + 3u64].to_u32()
+    if (b0 & 0x08u32) == 0u32 {
+        let ch = ((b0 & 0x07u32) << 18u32)
+            | ((b1 & 0x3Fu32) << 12u32)
+            | ((b2 & 0x3Fu32) << 6u32)
+            | (b3 & 0x3Fu32)
+        return DecodedChar { ch: ch, len: 4u32 }
+    }
+    let b4 = bs[pos + 4u64].to_u32()
+    let ch = ((b1 & 0x0Fu32) << 18u32)
+        | ((b2 & 0x3Fu32) << 12u32)
+        | ((b3 & 0x3Fu32) << 6u32)
+        | (b4 & 0x3Fu32)
+    DecodedChar { ch: ch, len: 5u32 }
+}
+
+// Fast linear skip to character `target_idx` without decoding intermediate codepoints.
+@overflow(wrap)
+priv fn mule_char_at_linear(bs: [u8], target_idx: u64) -> u32 {
+    let n = bs.len()
+    let pos: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < target_idx && pos < n {
+        let b0 = bs[pos]
+        if (b0 & 0x80u8) == 0u8 {
+            // Skip contiguous ASCII run in bulk using AVX2 find_non_ascii
+            let rem = target_idx - ci
+            let lim = if pos + rem < n { pos + rem } else { n }
+            let next_non = std.bytes.find_non_ascii(bs, pos, lim)
+            let adv = next_non - pos
+            pos = next_non
+            ci += adv
+        } else {
+            pos += mule_lead_len(b0)
+            ci += 1u64
+        }
+    }
+    if pos >= n {
+        return 0u32
+    }
+    mule_decode_at(bs, pos).ch
+}
+
+// Populate bounded cp_cache (<= 2048 u32s = 8 KiB, zero heap alloc) for O(1) multi-probe loops.
+@overflow(wrap)
+priv fn ensure_cp_cache(mut c: CodingEngine, src: u64) -> bool {
+    let m = c.meta[src]
+    if m.char_len > MAX_CP_CACHE_LEN {
+        return false
+    }
+    if c.cp_cache_slot == src && c.cp_cache_gen == m.gen {
+        return true
+    }
+    c.cp_cache.clear()
+    c.cp_cache.reserve(m.char_len)
+    let bs = c.bufs[src].view_of()
+    let n = bs.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let b0 = bs[pos]
+        if (b0 & 0x80u8) == 0u8 {
+            c.cp_cache.push(b0.to_u32())
+            pos += 1u64
+        } else {
+            let dc = mule_decode_at(bs, pos)
+            c.cp_cache.push(dc.ch)
+            pos += dc.len.to_u64()
+        }
+    }
+    c.cp_cache_slot = src
+    c.cp_cache_gen = m.gen
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn slot_char_at_fast(c: CodingEngine, src: u64, idx: u64) -> u32 {
+    let m = c.meta[src]
+    if !slot_is_multibyte(m) || slot_is_ascii(m) {
+        return c.bufs[src].byte(idx).to_u32()
+    }
+    if c.cp_cache_slot == src && c.cp_cache_gen == m.gen && idx < c.cp_cache.len() {
+        return c.cp_cache[idx]
+    }
+    mule_char_at_linear(c.bufs[src].view_of(), idx)
+}
