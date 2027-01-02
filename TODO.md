@@ -68,7 +68,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Reject W1 if any lint advice survives in winner_skeleton, any Open/Holdout overlap exists, any production file was mutated, or self-approval replaced independent review. (`TZ.md` FR-15, NFR-09, NFR-10, NFR-11).
 ## Stage W2
 
-- [ ] 10 W2-SLICE (Waits on G09): Full 8-Stage Lifecycle for Per-Module Blood 0.0.22 Code Bake-Offs (All W0-Discovered Modules) -- `tasks/10-w2-slice-per-module-bakeoffs.toml` -- G45 -> G10 -- `scenarios/v5-w2-core-bottlenecks-gate.feature`
+- [ ] 10 W2-SLICE (UNLOCKED — G09 & G45 CLOSED): Full 8-Stage Lifecycle for Per-Module Blood 0.0.22 Code Bake-Offs (All 14 W0 Modules) -- `tasks/10-w2-slice-per-module-bakeoffs.toml` -- G45 -> G10 -- `scenarios/v5-w2-core-bottlenecks-gate.feature`
   Bad paths: Zero pre-baked module count: battle list is generated 1:1 from W0's verified module_ownership_map.yaml; every module obeys all 8 stages including Adversarial Research Critique. (`TZ.md` FR-01, FR-02, FR-03, FR-04, FR-05, FR-06, FR-07, FR-08, FR-09, FR-10, FR-11, FR-12, FR-13, FR-14, FR-15, NFR-01, NFR-02, NFR-03, NFR-04, NFR-05, NFR-06, NFR-07, NFR-08, NFR-09, NFR-10, NFR-11, NFR-12).
 - [x] 33 W2-P0 Stage 1 (Analytics): Oracle Defect Taxonomy, 14-Module Executable Denominators, PGTK Gaps & Judge Failures -- `tasks/33-w2-p0-stage1-analytics-oracle-gaps.toml` -- G09 -> G33 -- inline fail_cases
   Bad paths: Do NOT pre-select an oracle capture format or judge design in Stage 1; isolate verified denominators, real MJG-01..MJG-07 defects, apples-to-apples timing hazards, and research questions. (`TZ.md` FR-01, FR-02, FR-03, FR-04, FR-05, FR-06, FR-07, FR-08, FR-09, FR-10, FR-11, FR-12, FR-13, FR-14, FR-15, NFR-01, NFR-03, NFR-06, NFR-09, NFR-10, NFR-11).

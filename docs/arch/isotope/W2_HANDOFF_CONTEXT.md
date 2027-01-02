@@ -62,9 +62,42 @@ Read `AGENTS.md` (§0.0, §0.2, §4), `00_index.md`, `docs/contracts/neon-pack-b
 
 ---
 
-## 4. Pre-Flight Verification Commands Before Launching Wave 1 (`L0 Core_Values_GC`)
+## 4. Exact Cold-Start Runbook & Known Pack-Format Caveat (Read Before Spawning Wave 1)
+
+### Known Pack-Format Caveat (12/14 Modules)
+- **`Buffer_Text_Markers` (1/14):** packs in `e2e_fixtures/{open,holdout}/module_packs/Buffer_Text_Markers/` are self-contained binary operation tapes (`BOP1`, `25,000` explicit typed ops per repeat + real corpus + all `128` raw bytes `0x80..0xFF`).
+- **`GUI_PGTK_Fonts` (1/14):** packs map 1:1 to `6` distinct 2x-verified live PGTK 32.0.50 Xvfb Cairo scenes (`e2e_xray_out/nonbatch_pgtk_suite.json`).
+- **Remaining `12/14` modules (including `Core_Values_GC`):** packs currently contain `{seed, rounds, corpus_rel}` whose exact operation loop is defined in `scripts/bakeoff/emacs_module_drivers/w2_module_drivers.el` (live-baselined 2x on GNU Emacs 32.0.50, all `>= 122.23 ms`). **Before launching each wave's competing Neon pack**, decide with the owner (or execute per-wave) whether to upgrade that module's pack from `seed + rounds` to a rich, self-contained binary `BOP1` operation tape covering the module's full operation mix (re-baselining 2x on live Emacs 32.0.50 via `extract_module_packs.py` and incrementing `oracle_version`), or supply the exact driver specification alongside the W0 X-ray physics traces (`e2e_fixtures/open/<ModuleId>/`).
+
+### Exact Tool Invocation Reference (Fresh Session)
+1. **Reference candidate contract (`app/main.blood`, `--format`, `--fixture`, `--corpus`, `--repeats`, `--trace-on`, `--noop-probe`, `@@BAKEOFF@@` JSON):** inspect `rnd/isotope_bakeoff/modules/calibration/ref_good_module/`.
+2. **Lint every competing Neon brief BEFORE spawning subagents (mandatory):**
+   ```sh
+   python3 scripts/bakeoff/lint_neon_brief.py <brief_a.md> <brief_b.md> <brief_c.md>
+   ```
+3. **Evaluate a module's competing Neon workspaces sequentially (defaults to `5` interleaved `(raw, off, on)` runs, enforces 0-SCC, god-struct, comment/raw-string-stripped `caps:[]`/`Dep`/`src:`, non-target + `app/` SHA-256 freeze, dual RSS+delta, `execve==1`, and 3-class Emacs 32 speed floors):**
+   ```sh
+   nice -n 19 python3 scripts/bakeoff/judge.py \
+     --domain <ModuleId> \
+     --reference-dir <ref_workspace_with_frozen_lower_layers_and_app> \
+     --candidates <cand_a_dir> <cand_b_dir> <cand_c_dir> \
+     --out-yaml docs/arch/isotope/verdicts/W2_<module_slug>_verdict.yaml \
+     --require-winner
+   ```
+4. **Regenerate / re-verify all 14 module packs after upgrading a driver or bumping `oracle_version`:**
+   ```sh
+   nice -n 19 python3 scripts/bakeoff/extract_module_packs.py
+   ```
+5. **Re-run isolated PGTK 32.0.50 Xvfb suite (never touches owner desktop):**
+   ```sh
+   nice -n 19 python3 scripts/e2e_xray/run_pgtk_xvfb_suite.py
+   ```
+
+---
+
+## 5. Pre-Flight Verification Commands Before Launching Wave 1 (`L0 Core_Values_GC`)
 ```sh
-TODO="python3 /home/veschin/.gemini/config/skills/rdd/scripts/todo.py --root /home/veschin/work/bloodmacs"
+TODO="python3 /home/veschin/.agents/skills/rdd/scripts/todo.py --root /home/veschin/work/bloodmacs"
 $TODO validate && $TODO audit-links && $TODO next
 python3 scripts/e2e_xray/audit_module_completeness.py --strict --planted-pd
 python3 scripts/bakeoff/extract_fixtures.py --verify-all-modules

@@ -18,7 +18,7 @@
 4. **Mandatory Primary-Source Grounding (Defeats Coordinator Knowledge Ceiling):**
    - Every brief MUST point directly to primary sources on disk so Neons never rely on second-hand coordinator summaries:
      - Read-only GNU Emacs 32.0.50 C sources (`emacs/src/*.c` files owned by `<module_id>`),
-     - Live Blood 0.0.22 specification & stdlib reference (`/home/veschin/.gemini/config/skills/blood-lang/SKILL.md` + `references/` + `blood map --sig std/...`),
+     - Live Blood 0.0.22 specification & stdlib reference (`/home/veschin/.agents/skills/blood-lang/SKILL.md` + `references/` + `blood map --sig std/...`),
      - External SOTA literature search (`search_web`) permitted during each Neon's Stage 2 research phase.
 5. **Three Orthogonal System-Physics Optimization Charters (Defeats "3-Clone" Groupthink):**
    - Without dictating algorithms, the 3 competing Neons in a pack are assigned strictly orthogonal optimization lenses over the identical input/output contract:

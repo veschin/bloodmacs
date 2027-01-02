@@ -101,7 +101,7 @@ def run_planted_bad() -> int:
 
 - Open Inputs: `e2e_fixtures/open/module_packs/Buffer_Text_Markers/`
 - Primary Emacs 32 Sources (read-only): `emacs/src/buffer.c`, `emacs/src/insdel.c`, `emacs/src/marker.c`
-- Primary Blood 0.0.22 Sources: `/home/veschin/.gemini/config/skills/blood-lang/SKILL.md` (`blood map --sig std/...`)
+- Primary Blood 0.0.22 Sources: `/home/veschin/.agents/skills/blood-lang/SKILL.md` (`blood map --sig std/...`)
 - Optimization Charter: Charter A (`cache_and_native_stack`) — maximize cache locality and native Blood zero-copy/SIMD primitives without prescribed algorithms.
 - Seam Feedback: optional read-only `seam_revision_proposal.yaml` (zero scoring credit).
 - Host Discipline: NEVER run `blood build`, `blood check`, or `blood test`.
