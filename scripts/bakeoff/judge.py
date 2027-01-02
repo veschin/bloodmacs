@@ -862,6 +862,99 @@ def run_domain_bakeoff(args: argparse.Namespace) -> int:
             return 1
         return 0
 
+    # W2 Executable Real-Emacs-32 Module Bake-Off path (O2_typed_bop1_eln_dual_driver)
+    if (fixtures_root / "module_manifest.json").is_file():
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import glue_gates
+        import module_gates
+
+        mod_runs = args.runs if args.runs is not None else module_gates.DEFAULT_MOD_RUNS
+        mmeta, open_fx, hold_fx, meta_fx = module_gates.load_module_manifest_fixtures(fixtures_root, args.domain)
+        target_pkg = mmeta["target_pkg"]
+        allow_ffi_pkgs = set(mmeta.get("allow_ffi_packages", []))
+
+        frozen_pkgs: dict[str, dict[str, str]] | None = None
+        expected_app_hashes: dict[str, str] | None = None
+        if args.reference_dir:
+            ref_path = Path(args.reference_dir).resolve()
+            all_non_target = [
+                p for p in (list(mmeta.get("pure_packages", [])) + list((mmeta.get("allow_caps_packages") or {}).keys()))
+                if p != target_pkg and (ref_path / p).is_dir()
+            ]
+            if all_non_target:
+                frozen_pkgs = {p: glue_gates.hash_tree(ref_path, [p]) for p in all_non_target}
+            if (ref_path / "app").is_dir():
+                expected_app_hashes = glue_gates.hash_tree(ref_path, ["app"])
+
+        results = []
+        for raw_dir in args.candidates:
+            cand_dir = Path(raw_dir).resolve()
+            res = module_gates.evaluate_module_candidate(
+                cand_id=cand_dir.name,
+                cand_dir=cand_dir,
+                domain=args.domain,
+                target_pkg=target_pkg,
+                pure_packages=list(mmeta.get("pure_packages", [])),
+                allow_caps_packages={k: set(v) for k, v in (mmeta.get("allow_caps_packages") or {}).items()},
+                allow_ffi_packages=allow_ffi_pkgs,
+                speed_class=mmeta.get("speed_class", "class_a_micro"),
+                open_fixtures=open_fx,
+                holdout_fixtures=hold_fx,
+                meta_fixtures=meta_fx,
+                runs=mod_runs,
+                build_timeout_s=args.build_timeout,
+                run_timeout_s=args.run_timeout,
+                trace_off_budget_pct=args.trace_off_budget_pct,
+                trace_on_budget_pct=args.trace_on_budget_pct,
+                run_once_fn=run_once,
+                parse_contract_fn=parse_contract,
+                frozen_packages=frozen_pkgs,
+                expected_app_hashes=expected_app_hashes,
+            )
+            results.append(res)
+
+        qualified = [r for r in results if r["qualified"]]
+        qualified.sort(
+            key=lambda r: (
+                float(r["median_total_wall_ms"] or 0.0),
+                int(r["peak_rss_kib"]),
+                float(r["trace_on_overhead_pct"] or 0.0),
+                r["id"],
+            )
+        )
+        winner = qualified[0]["id"] if qualified else None
+        verdict = {
+            "schema": "bloodmacs.bakeoff.module_verdict.v2",
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "domain": args.domain,
+            "oracle_architecture": "O2_typed_bop1_eln_dual_driver",
+            "speed_class": mmeta.get("speed_class", "class_a_micro"),
+            "blood_compiler": "0.0.22",
+            "runs_per_fixture": mod_runs,
+            "trace_off_budget_pct": args.trace_off_budget_pct,
+            "trace_on_budget_pct": args.trace_on_budget_pct,
+            "open_fixture_count": len(open_fx),
+            "holdout_fixture_count": len(hold_fx),
+            "metamorphic_fixture_count": len(meta_fx),
+            "qualified_count": len(qualified),
+            "candidate_count": len(results),
+            "winner": winner,
+            "ranking": [r["id"] for r in qualified],
+            "candidates": results,
+        }
+        _write_verdict_yaml(Path(args.out_yaml), verdict)
+
+        for r in results:
+            tag = "PASS" if r["qualified"] else ",".join(r["disqualified_tags"])
+            ratio_s = f"{r['speed_ratio_vs_emacs']:.3f}x" if r.get("speed_ratio_vs_emacs") is not None else "n/a"
+            off_s = f"{r['trace_off_overhead_pct']:+.2f}%" if r.get("trace_off_overhead_pct") is not None else "n/a"
+            on_s = f"{r['trace_on_overhead_pct']:+.2f}%" if r.get("trace_on_overhead_pct") is not None else "n/a"
+            print(f"  [{r['id']}] {tag} total_ms={r['median_total_wall_ms']} vs_emacs={ratio_s} off={off_s} on={on_s} rss_kib={r['peak_rss_kib']}")
+        print(f"BAKEOFF_VERDICT domain={args.domain} winner={winner or 'NONE'} qualified={len(qualified)}/{len(results)}")
+        if args.require_winner and winner is None:
+            return 1
+        return 0
+
     open_fx, holdout_fx = load_domain_fixtures(fixtures_root, args.domain)
 
     results: list[dict[str, Any]] = []
@@ -918,13 +1011,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Sequential Blood 0.0.22 Bake-Off Judge")
     ap.add_argument("--planted-bad", action="store_true", help="Run 6 Blood 0.0.22 calibration PoCs (ref_good + bad_01..bad_05)")
     ap.add_argument("--planted-bad-glue", action="store_true", help="Run 6 Blood 0.0.22 W1 glue calibration PoCs (ref_good_glue + bad_glue_01..05)")
+    ap.add_argument("--planted-bad-module", action="store_true", help="Run 11 Blood 0.0.22 W2 module calibration PoCs (ref_good_module + bad_mod_01..10)")
     ap.add_argument("--calibration-out", default=str(REPO_ROOT / "e2e_fixtures" / "judge_calibration.json"))
     ap.add_argument("--glue-calibration-out", default=str(REPO_ROOT / "e2e_fixtures" / "judge_glue_calibration.json"))
+    ap.add_argument("--module-calibration-out", default=str(REPO_ROOT / "e2e_fixtures" / "judge_module_calibration.json"))
     ap.add_argument("--domain", help="Module/domain ID for W1/W2/W3 bake-off")
     ap.add_argument("--candidates", nargs="+", help="Candidate PoC directories")
     ap.add_argument("--out-yaml", help="Output verdict YAML path")
     ap.add_argument("--fixtures-root", default=str(REPO_ROOT / "e2e_fixtures"))
-    ap.add_argument("--runs", type=int, default=DEFAULT_RUNS)
+    ap.add_argument("--reference-dir", default=None, help="Optional reference workspace to SHA-256 freeze non-target packages and app/")
+    ap.add_argument("--runs", type=int, default=None, help="Timed runs per fixture (defaults to 5 for W2 module bake-offs, 3 for W0/W1)")
     ap.add_argument("--min-core-packages", type=int, default=14)
     ap.add_argument("--build-timeout", type=float, default=DEFAULT_BUILD_TIMEOUT_S)
     ap.add_argument("--run-timeout", type=float, default=DEFAULT_RUN_TIMEOUT_S)
@@ -940,12 +1036,14 @@ def main() -> int:
     ap = build_parser()
     args = ap.parse_args()
 
-    if args.runs < 1:
+    if args.runs is not None and args.runs < 1:
         ap.error("--runs must be >= 1")
+
+    legacy_runs = args.runs if args.runs is not None else DEFAULT_RUNS
 
     if args.planted_bad:
         return run_planted_bad_calibration(
-            runs=args.runs,
+            runs=legacy_runs,
             build_timeout_s=args.build_timeout,
             run_timeout_s=args.run_timeout,
             out_json=Path(args.calibration_out),
@@ -957,7 +1055,7 @@ def main() -> int:
         import glue_gates
 
         return glue_gates.run_planted_bad_glue_calibration(
-            runs=args.runs,
+            runs=legacy_runs,
             build_timeout_s=args.build_timeout,
             run_timeout_s=args.run_timeout,
             out_json=Path(args.glue_calibration_out),
@@ -966,9 +1064,25 @@ def main() -> int:
             parse_contract_fn=parse_contract,
         )
 
+    if args.planted_bad_module:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import module_gates
+
+        mod_runs = args.runs if args.runs is not None else module_gates.DEFAULT_MOD_RUNS
+        return module_gates.run_planted_bad_module_calibration(
+            runs=mod_runs,
+            build_timeout_s=args.build_timeout,
+            run_timeout_s=args.run_timeout,
+            out_json=Path(args.module_calibration_out),
+            run_once_fn=run_once,
+            parse_contract_fn=parse_contract,
+        )
+
     if args.domain:
         if not args.candidates or not args.out_yaml:
             ap.error("--domain requires both --candidates and --out-yaml")
+        if args.domain == "glue" and args.runs is None:
+            args.runs = DEFAULT_RUNS
         return run_domain_bakeoff(args)
 
     ap.error("Specify either --planted-bad or --domain <module_id> --candidates ... --out-yaml ...")

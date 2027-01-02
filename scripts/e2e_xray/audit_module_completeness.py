@@ -678,6 +678,13 @@ def classify_absent_defun_tiers(
                     "guard": "HAVE_GFILENOTIFY",
                 }
             continue
+        if rel == "emacs/src/textconv.c":
+            for lisp_name, subr_sym in targets.items():
+                result[subr_sym] = {
+                    "oracle_tier": "alt_backend_x11_android",
+                    "guard": "HAVE_TEXT_CONVERSION (configure.ac:7363 x11 || REALLY_ANDROID)",
+                }
+            continue
 
         lines = (repo_root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
         stack: list[str] = []
@@ -712,9 +719,11 @@ def classify_absent_defun_tiers(
 
 
 def _tier_from_guard(rel: str, guard_str: str) -> str:
-    """Resolve exact 4-class exclusion tier from enclosing preprocessor guard."""
+    """Resolve exact 5-class exclusion tier from enclosing preprocessor guard."""
     if rel == "emacs/src/gfilenotify.c":
         return "alt_backend_gfilenotify"
+    if rel == "emacs/src/textconv.c":
+        return "alt_backend_x11_android"
     if "NOTDEF" in guard_str or "#if 0" in guard_str or "WINDOWSNT" in guard_str:
         return "non_linux_dead"
     for macro in DEBUG_FLAG_MACROS:
@@ -725,7 +734,7 @@ def _tier_from_guard(rel: str, guard_str: str) -> str:
             return "pgtk_gui_pending"
     if any(
         tok in rel
-        for tok in ("pgtk", "font", "fringe", "image", "textconv", "xfaces")
+        for tok in ("pgtk", "font", "fringe", "image", "xfaces")
     ):
         return "pgtk_gui_pending"
     return "debug_flag"
@@ -1301,7 +1310,13 @@ def validate_yaml_manifest(doc: dict[str, Any], universe: dict[str, Any]) -> dic
             }
         )
 
-    required_classes = {"pgtk_gui_pending", "debug_flag", "alt_backend_gfilenotify", "non_linux_dead"}
+    required_classes = {
+        "pgtk_gui_pending",
+        "debug_flag",
+        "alt_backend_gfilenotify",
+        "alt_backend_x11_android",
+        "non_linux_dead",
+    }
     if set(absent_map.keys()) != required_classes:
         violations.append(
             {

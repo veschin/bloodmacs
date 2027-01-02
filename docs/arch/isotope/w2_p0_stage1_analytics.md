@@ -1,0 +1,22 @@
+# Wave W2 Phase 0 — Stage 1 Analytics: Oracle Defect Taxonomy, Verified Denominators & Research Agenda
+
+## 1. Problem Statement & Ground-Truth Discovery
+Before launching 14 per-module packs of competing `Gemini Neon (High)` architects in Wave W2, a first-principles audit of W0/W1 artifacts (`e2e_fixtures/manifest.json`, all 482 module fixture files, `scripts/bakeoff/judge.py`, `scripts/bakeoff/glue_gates.py`, `e2e_xray_out/coverage_gaps.yaml`, and `rnd/isotope_bakeoff/glue/winner_skeleton/`) revealed that the Wave W2 oracle and judge layer is **not yet executable for module bake-offs**:
+
+- **Executable module fixtures:** `0 / 482` (`0.0%`). All 482 W0 fixture files are observational profiling summaries (cons counts, wall times, syscall histograms, contract key summaries) rather than replayable input streams with Emacs 32.0.50 bit-exact expected outputs.
+- **Apples-to-apples Emacs 32.0.50 module timing/RSS baselines:** `0 / 14` (`0.0%`). W0 recorded whole-scenario Emacs wall time (including loading 100+ `.elc` packages and spawning `git`), not isolated per-module timing baselines on identical inputs.
+- **Isolated PGTK 32.0.50 oracle binary:** `0 / 1` (`0.0%`). All `86` PGTK-blocked DEFUNs span **3 modules**, not just `GUI_PGTK_Fonts`: `68` in `GUI_PGTK_Fonts`, `11` in `NativeCodecs_Data`, and `7` in `Display_Core`. Host verification confirmed GTK3 (`3.24.52`), Pango (`1.59.0`), Cairo (`1.18.6`), Fontconfig (`2.19.0`), HarfBuzz (`15.2.0`), PNG/JPEG/SVG, and `Xvfb`/`xvfb-run` are installed, while headless Wayland compositors (`weston`, `cage`, `labwc`, `sway`, `mutter`) are absent and `emacs/src/pgtkterm.c:7074` opens a warning dialog on `GdkX11Display` unless handled.
+- **Headless primitive coverage & negative-path gaps:** `1,014 / 1,410` headless DEFUNs hit (`71.9%`, `396` unhit), with 6 modules below `65%` (`Observability_Dump` `29.4%`, `GUI_PGTK_Fonts` `35.6%`, `NativeCodecs_Data` `51.2%`, `Runtime_EventLoop` `59.6%`, `Display_Core` `60.9%`, `Input_CmdLoop` `64.5%`). Four modules have `0` negative/durability fixtures (`TextProps_Overlays`, `Display_Core`, `GUI_PGTK_Fonts`, `NativeCodecs_Data`).
+
+## 2. Verified Oracle & Judge Defects (`MJG-01..MJG-07`)
+1. **`MJG-01` (Blocker — Manifest Crash):** `scripts/bakeoff/judge.py:740` expects `"open"`/`"holdout"` keys inside `e2e_fixtures/manifest.json`, whereas W0 emitted `"files"` with `"split"`; fallback directory globbing then fails immediately because no fixture carries `expected_digest`.
+2. **`MJG-02` (Blocker — Non-Executable Profiling Summaries):** `0/482` fixtures provide replayable domain inputs/outputs, creating severe risk of slipping into W1-style synthetic hash loops instead of real GNU Emacs 32.0.50 behavior.
+3. **`MJG-03` (Blocker — No Emacs 32 Performance Floor):** `judge.py` ranks candidates only against each other; a candidate slower than live GNU Emacs 32.0.50 can still be declared winner.
+4. **`MJG-04` (Blocker — Missing W1 Glue Invariants in Module Mode):** `--domain <module>` bypasses `glue_gates.py`, losing multi-package workspace staging atop `winner_skeleton/`, 0-SCC, 0-HostState, `caps: []` static OS/FFI bans, and paired `entry_raw` OFF `<= 1%` / ON `< 15%` verification.
+5. **`MJG-05` (Blocker — Anti-Cheat Blind Spots):** Single static digest + ops integer cannot detect open-only lookup tables, fake no-op workloads, or missing negative/error recovery invariants.
+6. **`MJG-06` (Major — 3-Module PGTK Blockage):** `86` blocked DEFUNs affect `GUI_PGTK_Fonts` (`68`), `NativeCodecs_Data` (`11`), and `Display_Core` (`7`).
+7. **`MJG-07` (Major — Coverage & Negative Holes):** `396` unhit headless DEFUNs and `4` zero-negative modules (`6` missing negative Open, `7` missing negative Holdout).
+
+## 3. Stage 2 Research Agenda (Zero Premature Solutions)
+- **Track A (`Task 34`):** Research executable real-Emacs-32 capture/replay and differential oracle architectures (`RQ-O1..RQ-O5`), apples-to-apples Emacs 32 timing/RSS/syscall measurement, layered data-contract propagation (`L0..L6`), heterogeneous modules (`NativeCodecs_Data`, `FFI_DynamicModules`), and metamorphic anti-memorization checks.
+- **Track B (`Task 35`):** Research isolated out-of-tree PGTK 32.0.50 oracle build/execution under `Xvfb` (`RQ-J1`), coverage/negative gap closure preserving global `36`/`25` zero-leakage split (`RQ-J2`), hardened `module_gates.py` + `>= 6` `--planted-bad-module` Blood 0.0.22 calibration (`RQ-J3`), bias-free Competing Neon Pack briefs (`RQ-J4`), and iterative oracle tightening across W2 waves (`RQ-J5`).

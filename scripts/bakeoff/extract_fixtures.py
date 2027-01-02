@@ -765,17 +765,27 @@ def compute_global_split(
     by_module: dict[str, list[SourceRecord]],
     min_open: int = MIN_OPEN_FIXTURES,
     min_holdout: int = MIN_HOLDOUT_FIXTURES,
+    lock_path: Path | None = None,
 ) -> dict[str, str]:
-    """Assign each unique source_id ONE global split ('open' or 'holdout') with 0 cross-module overlap."""
+    """Assign each unique source_id ONE global split ('open' or 'holdout') with 0 cross-module overlap.
+
+    Honors append-only e2e_fixtures/global_split_lock.json so previously locked W0 source_ids
+    never drift across Open/Holdout splits when new scenarios are appended.
+    """
+    locked_splits: dict[str, str] = {}
+    if lock_path is not None and lock_path.is_file():
+        locked_splits = dict(json.loads(lock_path.read_text(encoding="utf-8")).get("locked_splits", {}))
+
     dedup: dict[str, SourceRecord] = {}
     for rec in all_records:
         dedup.setdefault(rec.source_id, rec)
 
     by_type: dict[str, list[SourceRecord]] = defaultdict(list)
     for rec in dedup.values():
-        by_type[rec.source_type].append(rec)
+        if rec.source_id not in locked_splits:
+            by_type[rec.source_type].append(rec)
 
-    global_split: dict[str, str] = {}
+    global_split: dict[str, str] = {sid: sp for sid, sp in locked_splits.items() if sid in dedup}
     for stype in sorted(by_type):
         bucket = sorted(
             by_type[stype],
@@ -789,17 +799,18 @@ def compute_global_split(
         for rec in bucket[n - h_count :]:
             global_split[rec.source_id] = "holdout"
 
-    # Deterministically nudge global split if any module dips below min_open/min_holdout.
+    # Deterministically nudge ONLY unlocked source_ids if any module dips below min_open/min_holdout.
     for _ in range(len(dedup) * 2):
         changed = False
         for mid in sorted(by_module):
             recs = list({r.source_id: r for r in by_module[mid]}.values())
-            op = [r for r in recs if global_split.get(r.source_id) == "open"]
-            ho = [r for r in recs if global_split.get(r.source_id) == "holdout"]
-            if len(ho) < min_holdout and len(op) > min_open:
+            op = [r for r in recs if global_split.get(r.source_id) == "open" and r.source_id not in locked_splits]
+            ho = [r for r in recs if global_split.get(r.source_id) == "holdout" and r.source_id not in locked_splits]
+            total_op = sum(1 for r in recs if global_split.get(r.source_id) == "open")
+            total_ho = sum(1 for r in recs if global_split.get(r.source_id) == "holdout")
+            if total_ho < min_holdout and total_op > min_open and op:
                 op.sort(key=lambda r: (sha256_bytes(f"NUDGE_H::{r.source_id}".encode("utf-8")), r.source_id))
                 for cand in op:
-                    # Ensure flipping cand->holdout does not break another module's min_open
                     safe = True
                     for omid, orecs in by_module.items():
                         osids = {r.source_id for r in orecs}
@@ -812,7 +823,7 @@ def compute_global_split(
                         global_split[cand.source_id] = "holdout"
                         changed = True
                         break
-            elif len(op) < min_open and len(ho) > min_holdout:
+            elif total_op < min_open and total_ho > min_holdout and ho:
                 ho.sort(key=lambda r: (sha256_bytes(f"NUDGE_O::{r.source_id}".encode("utf-8")), r.source_id))
                 for cand in ho:
                     safe = True
@@ -991,7 +1002,11 @@ def run_extract(repo_root: Path, output_dir: Path) -> int:
 
     manifest_modules: dict[str, Any] = {}
     total_files_written = 0
-    global_split_map = compute_global_split(all_records, by_module)
+    global_split_map = compute_global_split(
+        all_records,
+        by_module,
+        lock_path=output_dir / "global_split_lock.json",
+    )
     global_open_sids: set[str] = set()
     global_holdout_sids: set[str] = set()
 
@@ -1315,6 +1330,15 @@ def run_verify_all_modules(repo_root: Path, output_dir: Path) -> int:
         errors.append(
             f"GLOBAL CROSS-MODULE LEAKAGE: source_ids={len(global_sid_ov)} ({global_sid_ov[:5]}), content_shas={len(global_csha_ov)}"
         )
+    lock_file = output_dir / "global_split_lock.json"
+    if lock_file.is_file():
+        locked = json.loads(lock_file.read_text(encoding="utf-8")).get("locked_splits", {})
+        for sid in global_open_source_ids:
+            if sid in locked and locked[sid] != "open":
+                errors.append(f"SPLIT_LOCK DRIFT: {sid} is open in manifest but locked={locked[sid]}")
+        for sid in global_holdout_source_ids:
+            if sid in locked and locked[sid] != "holdout":
+                errors.append(f"SPLIT_LOCK DRIFT: {sid} is holdout in manifest but locked={locked[sid]}")
     if errors:
         print(f"VERIFICATION FAILED ({len(errors)} error(s)):", file=sys.stderr)
         for err in errors:

@@ -182,6 +182,14 @@ def check_scc_and_layers(stage_dir: Path, meta: dict[str, Any], min_core_package
     if extra_members:
         violations.append(f"unlisted workspace members outside core_packages: {extra_members}")
 
+    violations.extend(
+        check_manifest_deps_and_sidecars(
+            stage_dir,
+            core_pkgs=core_pkgs,
+            allowed_top_dirs=pkg_set | allowed_non_core,
+        )
+    )
+
     # Verify app/package.blood depends on every declared core package (no dead/dummy core packages)
     dep_name_pat = re.compile(r'Dep\s*\{(?:[^{}]|\{[^}]*\})*\bname\s*:\s*"([^"]+)"', re.S)
     app_manifest = stage_dir / meta.get("dep_manifest", "app/package.blood")
@@ -241,6 +249,229 @@ def check_scc_and_layers(stage_dir: Path, meta: dict[str, Any], min_core_package
     }
 
 
+def consume_blood_string_or_char(src: str, i: int) -> tuple[int, str] | None:
+    """Consume a Blood 0.0.22 raw string (r"...", r#"..."#), triple-quoted string, normal string, or char literal.
+
+    Returns (next_index, replacement_placeholder) if src[i:] starts a string/char literal, else None.
+    Closes Stage 7 B8 raw-string backslash desync across both glue_gates.py and module_gates.py.
+    """
+    n = len(src)
+    ch = src[i]
+    # Raw string or raw byte string: r"...", r#+"..."#+, br"...", br#+"..."#+ (must not be mid-identifier)
+    if ch == "r" or src[i : i + 2] == "br":
+        prev_ok = (i == 0) or (not (src[i - 1].isalnum() or src[i - 1] == "_"))
+        if prev_ok:
+            prefix_len = 2 if src[i : i + 2] == "br" else 1
+            j = i + prefix_len
+            while j < n and src[j] == "#":
+                j += 1
+            hashes = j - (i + prefix_len)
+            if j < n and src[j] == '"':
+                closer = '"' + ("#" * hashes)
+                end_pos = src.find(closer, j + 1)
+                if end_pos == -1:
+                    return n, '""'
+                return end_pos + len(closer), '""'
+    # Triple-quoted string: """..."""
+    if src[i : i + 3] == '"""':
+        j = i + 3
+        while j < n:
+            if src[j] == "\\" and j + 1 < n:
+                j += 2
+            elif src[j : j + 3] == '"""':
+                return j + 3, '""'
+            else:
+                j += 1
+        return n, '""'
+    # Standard double-quoted string: "..."
+    if ch == '"':
+        j = i + 1
+        while j < n:
+            if src[j] == "\\" and j + 1 < n:
+                j += 2
+            elif src[j] == '"':
+                return j + 1, '""'
+            else:
+                j += 1
+        return n, '""'
+    # Char literal: '...'
+    if ch == "'":
+        j = i + 1
+        while j < n:
+            if src[j] == "\\" and j + 1 < n:
+                j += 2
+            elif src[j] == "'":
+                return j + 1, "''"
+            else:
+                j += 1
+        return n, "''"
+    return None
+
+
+def strip_blood_comments_and_strings(src: str) -> str:
+    """Strip // line comments and replace all Blood string/raw-string/triple-string/char literal bodies.
+
+    Prevents string-spoofed checks (`description: "caps: []"`) and raw-string desync (`r"\\"`).
+    """
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        if src[i : i + 2] == "//":
+            nl = src.find("\n", i)
+            if nl == -1:
+                break
+            out.append("\n")
+            i = nl + 1
+            continue
+        lit = consume_blood_string_or_char(src, i)
+        if lit is not None:
+            next_i, repl = lit
+            out.append(repl)
+            i = next_i
+            continue
+        out.append(src[i])
+        i += 1
+    return "".join(out)
+
+
+def _strip_line_comments_only(src: str) -> str:
+    """Strip // line comments while preserving string/raw-string literals intact for Dep path/name parsing."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        if src[i : i + 2] == "//":
+            nl = src.find("\n", i)
+            if nl == -1:
+                break
+            out.append("\n")
+            i = nl + 1
+            continue
+        lit = consume_blood_string_or_char(src, i)
+        if lit is not None:
+            next_i, _ = lit
+            out.append(src[i:next_i])
+            i = next_i
+            continue
+        out.append(src[i])
+        i += 1
+    return "".join(out)
+
+
+def extract_dep_blocks(manifest_src: str) -> list[str]:
+    """Extract balanced-brace Dep { ... } blocks from a comment-stripped package.blood manifest."""
+    clean = _strip_line_comments_only(manifest_src)
+    blocks: list[str] = []
+    for m in re.finditer(r"\bDep\s*\{", clean):
+        j = m.end()
+        depth = 1
+        n = len(clean)
+        while j < n and depth > 0:
+            lit = consume_blood_string_or_char(clean, j)
+            if lit is not None:
+                j = lit[0]
+                continue
+            if clean[j] == "{":
+                depth += 1
+            elif clean[j] == "}":
+                depth -= 1
+            j += 1
+        blocks.append(clean[m.start() : j])
+    return blocks
+
+
+def check_manifest_deps_and_sidecars(
+    stage_dir: Path,
+    core_pkgs: list[str],
+    allowed_top_dirs: set[str],
+    allow_caps_map: dict[str, set[str]] | None = None,
+    allow_ffi_pkgs: set[str] | None = None,
+) -> list[str]:
+    """Reject hidden sidecar directories and unlisted/external .Path/.Git/FFI dependencies (Stage 7 B7)."""
+    violations: list[str] = []
+    stage_resolved = stage_dir.resolve()
+    core_set = set(core_pkgs)
+    allow_caps_map = allow_caps_map or {}
+    allow_ffi_pkgs = set(allow_ffi_pkgs or set())
+
+    # 1. Reject any unlisted top-level directory containing package.blood or *.blood files
+    for child in sorted(stage_dir.iterdir()):
+        if not child.is_dir() or child.name.startswith(".") or child.name == "__pycache__":
+            continue
+        if child.name not in allowed_top_dirs:
+            has_blood = (child / "package.blood").is_file() or any(child.rglob("*.blood"))
+            if has_blood:
+                violations.append(f"unlisted hidden sidecar package directory: '{child.name}'")
+
+    # 2. Validate every Dep { ... } in every core package AND app/package.blood
+    scan_pkgs = list(core_pkgs) + [p for p in ("app", "app_raw") if (stage_dir / p / "package.blood").is_file()]
+    for pkg in scan_pkgs:
+        pdir = stage_dir / pkg
+        mpath = pdir / "package.blood"
+        if not mpath.is_file():
+            continue
+        is_core = pkg in core_set
+        pkg_allowed_caps = allow_caps_map.get(pkg, set())
+        pkg_allows_ffi = (not is_core) or (pkg in allow_ffi_pkgs)
+        mraw = mpath.read_text(encoding="utf-8")
+        m_nocomment = _strip_line_comments_only(mraw)
+        # Verify Package src: stays strictly inside pdir (no src: "../evil" or "/tmp/evil" escape)
+        for m_src in re.finditer(r'\bsrc\s*:\s*"([^"]+)"', m_nocomment):
+            src_resolved = (pdir / m_src.group(1)).resolve()
+            try:
+                src_resolved.relative_to(pdir.resolve())
+            except ValueError:
+                violations.append(f"{pkg}/package.blood src escapes package directory: {m_src.group(1)}")
+        for blk in extract_dep_blocks(mraw):
+            m_name = re.search(r'\bname\s*:\s*"([^"]+)"', blk)
+            dep_name = m_name.group(1) if m_name else "<unnamed>"
+            blk_nostr = strip_blood_comments_and_strings(blk)
+
+            if re.search(r"\.Git\b", blk_nostr):
+                violations.append(f"{pkg}/package.blood declares forbidden .Git dependency '{dep_name}'")
+                continue
+
+            if re.search(r"\.Path\b", blk_nostr):
+                m_path = re.search(r'\bpath\s*:\s*"([^"]+)"', blk)
+                if not m_path:
+                    violations.append(f"{pkg}/package.blood .Path dependency '{dep_name}' missing path")
+                    continue
+                resolved = (pdir / m_path.group(1)).resolve()
+                try:
+                    rel_parts = resolved.relative_to(stage_resolved).parts
+                except ValueError:
+                    violations.append(f"{pkg}/package.blood .Path dependency '{dep_name}' escapes workspace: {m_path.group(1)}")
+                    continue
+                if len(rel_parts) != 1:
+                    violations.append(f"{pkg}/package.blood .Path dependency '{dep_name}' points to nested/invalid dir: {m_path.group(1)}")
+                    continue
+                target_dir_name = rel_parts[0]
+                if is_core:
+                    if dep_name not in core_set or target_dir_name not in core_set or dep_name != target_dir_name:
+                        violations.append(f"core package {pkg} depends on unlisted/non-core .Path package '{dep_name}' ({m_path.group(1)})")
+                else:
+                    if target_dir_name not in allowed_top_dirs or dep_name not in allowed_top_dirs:
+                        violations.append(f"{pkg}/package.blood depends on unlisted .Path package '{dep_name}' ({m_path.group(1)})")
+            elif re.search(r"\.Blood\b", blk_nostr):
+                # External registry .Blood dependency: strictly forbid FFI escalation and unauthorized caps in core pkgs
+                if (not pkg_allows_ffi) and re.search(r"\ballow_ffi\s*:\s*true\b", blk_nostr):
+                    violations.append(f"{pkg}/package.blood .Blood dependency '{dep_name}' sets disallowed allow_ffi: true")
+                if is_core:
+                    for cm in re.finditer(r"\bcaps\s*:\s*\[([^\]]*)\]", blk_nostr, re.S):
+                        dcaps = set(re.findall(r"\.[A-Za-z_][A-Za-z0-9_]*", cm.group(1)))
+                        extra = sorted(dcaps - pkg_allowed_caps)
+                        if extra:
+                            violations.append(f"{pkg}/package.blood .Blood dependency '{dep_name}' grants disallowed caps: {extra}")
+            else:
+                violations.append(f"{pkg}/package.blood dependency '{dep_name}' uses unrecognized source kind")
+
+            if is_core and dep_name in ("app", "app_raw"):
+                violations.append(f"core package {pkg} illegally depends on '{dep_name}'")
+
+    return violations
+
+
 def check_hoststate_monolith(stage_dir: Path, meta: dict[str, Any]) -> dict[str, Any]:
     """Reject HostState god-structs, hardcoded (N+1) switches, and pure-package I/O or FFI smuggling inside core_packages."""
     core_pkgs: list[str] = list(meta.get("core_packages", []))
@@ -248,9 +479,10 @@ def check_hoststate_monolith(stage_dir: Path, meta: dict[str, Any]) -> dict[str,
     banned_names = re.compile(r"\bstruct\s+(HostState|MonolithState|GodState|GlobalHostState)\b", re.I)
     struct_pat = re.compile(r"\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}", re.S)
     hardcoded_ext = re.compile(r"\b9473(?:u64|u32)?\b")
-    pure_caps_pat = re.compile(r"\bcaps\s*:\s*\[\s*\]")
-    ambient_sys_pat = re.compile(r"\bstd\.sys\b")
-    ambient_needs_pat = re.compile(r"\bneeds\s*\{[^}]*\b(Stdio|Fs|Poll|Env|Process|Net)\b", re.S)
+    caps_decl_pat = re.compile(r"\bcaps\s*:\s*\[([^\]]*)\]", re.S)
+    ffi_some_pat = re.compile(r"\bffi\s*:\s*\.Some\b")
+    ambient_sys_pat = re.compile(r"\bstd\.sys\b|\bstd\.os\.Libc\b|\bstd\.perf\b|\bdbg\s*\(")
+    ambient_needs_pat = re.compile(r"\bneeds\s*\{[^}]*\b(Stdio|Fs|Poll|Env|Process|Net|Libc|Clock|Uring|Caps|Host)\b", re.S)
     extern_pat = re.compile(r"\bextern\b")
 
     for pkg in core_pkgs:
@@ -258,22 +490,30 @@ def check_hoststate_monolith(stage_dir: Path, meta: dict[str, Any]) -> dict[str,
         if not pkg_dir.is_dir():
             continue
         pkg_manifest = pkg_dir / "package.blood"
-        is_pure_caps = bool(pkg_manifest.is_file() and pure_caps_pat.search(pkg_manifest.read_text(encoding="utf-8")))
+        mtxt = strip_blood_comments_and_strings(pkg_manifest.read_text(encoding="utf-8")) if pkg_manifest.is_file() else ""
+        # Whole-class deny-by-default fix (META-W2-03 + Stage 7 B2): strip comments & string literals first,
+        # require at least one explicit caps: [] declaration, and reject ANY non-empty caps: [...] declaration.
+        caps_decls = caps_decl_pat.findall(mtxt)
+        if not caps_decls:
+            violations.append(f"core package {pkg} missing explicit caps: [] in package.blood (default-allow bypass)")
+        elif any(body.strip() != "" for body in caps_decls):
+            violations.append(f"core package {pkg} declares non-empty caps in package.blood")
+        if ffi_some_pat.search(mtxt):
+            violations.append(f"core package {pkg} enables ffi: .Some in package.blood")
         for bf in sorted(pkg_dir.rglob("*.blood")):
             if bf.name == "package.blood":
                 continue
             raw = bf.read_text(encoding="utf-8")
-            clean = re.sub(r"//.*", "", raw)
+            clean = strip_blood_comments_and_strings(raw)
             rel = str(bf.relative_to(stage_dir))
             if banned_names.search(clean):
                 violations.append(f"banned HostState monolith struct in {rel}")
             if hardcoded_ext.search(clean):
                 violations.append(f"hardcoded N+1 op_id 9473 found inside core file {rel}")
-            if is_pure_caps:
-                if ambient_sys_pat.search(clean) or ambient_needs_pat.search(clean):
-                    violations.append(f"pure caps:[] package {pkg} smuggles ambient OS service in {rel}")
-                if extern_pat.search(clean):
-                    violations.append(f"pure caps:[] package {pkg} declares extern FFI in {rel}")
+            if ambient_sys_pat.search(clean) or ambient_needs_pat.search(clean):
+                violations.append(f"pure core package {pkg} smuggles ambient OS/perf/dbg service in {rel}")
+            if extern_pat.search(clean):
+                violations.append(f"pure core package {pkg} declares extern FFI in {rel}")
             for sm in struct_pat.finditer(clean):
                 sname = sm.group(1)
                 sbody = sm.group(2)
