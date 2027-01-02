@@ -1,0 +1,742 @@
+namespace pkg_l0_core
+
+// Charter B (worst_case_and_zero_alloc):
+// - 64-bit tagged Value with inline 62-bit signed fixnums ([-2^61, 2^61-1])
+// - 16-byte Copy ConsCell + 8-byte Float pools with 64-wide bitmap sweep & HWM contraction
+// - Segregated power-of-two flat ByteSlabs (16..1024 B) & ValSlabs (2..2048 slots)
+//   eliminating per-object OS malloc/free AND external fragmentation on partial drops
+// - Two-tier BignumMeta (inline 128-bit fast path + recycled arbitrary-limb pool)
+// - Zero-alloc interning obarray over flat append-only intern_names Bytes
+
+// ---- Value Tag Layout (64-bit opaque Copy handle) ----
+// Low 2 bits:
+//   00 = 62-bit signed Fixnum: ((n - MOST_NEGATIVE_FIXNUM) << 2)
+//   01 = Cons cell:            (cons_idx << 2) | 1
+//   10 = Symbol:               (sym_idx  << 2) | 2   (0 = nil, 1 = t)
+//   11 = Heap object:          (obj_idx  << 5) | (subtag << 2) | 3
+//        subtag 0 (low5=3)  = String
+//        subtag 1 (low5=7)  = Vector
+//        subtag 2 (low5=11) = Float
+//        subtag 3 (low5=15) = Bignum
+//        subtag 4 (low5=19) = HashTable
+//        subtag 6 (low5=27) = Internal empty sentinel (never exposed)
+
+priv const TAG_MASK: u64 = 3u64
+priv const TAG_FIXNUM: u64 = 0u64
+priv const TAG_CONS: u64 = 1u64
+priv const TAG_SYMBOL: u64 = 2u64
+priv const TAG_HEAP: u64 = 3u64
+
+priv const SUB_MASK: u64 = 31u64
+priv const SUB_STRING: u64 = 3u64
+priv const SUB_VECTOR: u64 = 7u64
+priv const SUB_FLOAT: u64 = 11u64
+priv const SUB_BIGNUM: u64 = 15u64
+priv const SUB_HT: u64 = 19u64
+
+priv const VAL_NIL_RAW: u64 = 2u64
+priv const VAL_T_RAW: u64 = 6u64
+priv const VAL_EMPTY_RAW: u64 = 27u64
+
+priv const NONE_U32: u32 = 0xFFFFFFFFu32
+priv const CANON_NAN_BITS: u64 = 0x7FF8000000000000u64
+
+// Trace op_ids (distinct per public sink-taking operation)
+priv const OP_TR_MAKE_FLOAT: u16 = 1u16
+priv const OP_TR_MAKE_CONS: u16 = 2u16
+priv const OP_TR_SET_CAR_CDR: u16 = 3u16
+priv const OP_TR_MAKE_STR: u16 = 4u16
+priv const OP_TR_CONCAT_STR: u16 = 5u16
+priv const OP_TR_MAKE_VEC: u16 = 6u16
+priv const OP_TR_VEC_SET: u16 = 7u16
+priv const OP_TR_MAKE_HT: u16 = 8u16
+priv const OP_TR_HT_PUT: u16 = 9u16
+priv const OP_TR_HT_GET: u16 = 10u16
+priv const OP_TR_HT_REM_CLR: u16 = 11u16
+priv const OP_TR_SYM_CREATE: u16 = 12u16
+priv const OP_TR_SYM_PUT: u16 = 13u16
+priv const OP_TR_INT_ARITH: u16 = 14u16
+priv const OP_TR_FLOAT_ARITH: u16 = 15u16
+priv const OP_TR_COMPARE: u16 = 16u16
+priv const OP_TR_LIST_SEQ: u16 = 17u16
+priv const OP_TR_GC_COLLECT: u16 = 18u16
+
+@derive(Copy)
+pub struct Value {
+    pub raw: u64
+}
+
+@derive(Copy)
+pub struct ConsCell {
+    pub car: Value
+    pub cdr: Value
+}
+
+// String size classes:
+//   0..6 -> str_slabs[0..6] with strides 16, 32, 64, 128, 256, 512, 1024 bytes
+//   7    -> large_strs[slot] (len > 1024)
+//   8    -> empty string (len == 0, zero byte storage)
+@derive(Copy)
+pub struct StrMeta {
+    pub slot: u32
+    pub len: u32
+    pub hash: u32
+    pub cls: u8
+    pub hash_valid: u8
+    pub pad0: u16
+}
+
+// Vector size classes:
+//   0..10 -> val_slabs[0..10] with strides 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048 Values
+//   11    -> large_vecs[slot] (len > 2048)
+//   12    -> empty vector (len == 0, zero slot storage)
+@derive(Copy)
+pub struct VecMeta {
+    pub slot: u32
+    pub len: u32
+    pub cls: u8
+    pub pad0: u8
+    pub pad1: u16
+}
+
+// Bignum: magnitude <= 2^128-1 fits inline in (l0, l1); >2 limbs uses big_limbs[ext_slot]
+@derive(Copy)
+pub struct BignumMeta {
+    pub l0: u64
+    pub l1: u64
+    pub nlimbs: u32
+    pub ext_slot: u32
+    pub neg: u8
+    pub pad0: u8
+    pub pad1: u16
+}
+
+// Symbol metadata:
+//   interned == 1 -> name stored in h.intern_names at [name_slot .. name_slot + name_len]
+//   interned == 0 -> name stored via str_slabs[name_cls] (or large_strs if 7, empty if 8)
+@derive(Copy)
+pub struct SymMeta {
+    pub plist: Value
+    pub name_slot: u32
+    pub name_len: u32
+    pub name_hash: u32
+    pub name_cls: u8
+    pub interned: u8
+    pub has_plist: u8
+    pub pad0: u8
+}
+
+pub struct ByteSlab {
+    pub stride: u64
+    pub slots_cap: u32
+    pub data: std.bytes.Bytes
+    pub free_slots: Vec<u32>
+}
+
+pub struct ValSlab {
+    pub stride: u64
+    pub slots_cap: u32
+    pub data: Vec<Value>
+    pub free_slots: Vec<u32>
+}
+
+pub struct HashTable {
+    pub test_kind: u8
+    pub weak_kind: u8
+    pub count: u64
+    pub entries_used: u32
+    pub free_head: u32
+    pub bucket_mask: u32
+    pub buckets: Vec<u32>
+    pub keys: Vec<Value>
+    pub vals: Vec<Value>
+    pub hashes: Vec<u32>
+    pub nexts: Vec<u32>
+}
+
+pub struct CoreHeap {
+    pub roots: Vec<Value>
+    pub err: u32
+
+    // Cons pool (bitmap-swept)
+    pub conses: Vec<ConsCell>
+    pub cons_alloc_bits: Vec<u64>
+    pub cons_mark_bits: Vec<u64>
+    pub cons_free_word: u64
+    pub cons_free_mask: u64
+    pub cons_hwm_words: u64
+
+    // Float pool (bitmap-swept, canonical IEEE-754 u64 bits)
+    pub floats: Vec<u64>
+    pub float_alloc_bits: Vec<u64>
+    pub float_mark_bits: Vec<u64>
+    pub float_free_word: u64
+    pub float_free_mask: u64
+    pub float_hwm_words: u64
+
+    // String pool (bitmap-swept metadata + segregated ByteSlabs)
+    pub str_metas: Vec<StrMeta>
+    pub str_alloc_bits: Vec<u64>
+    pub str_mark_bits: Vec<u64>
+    pub str_free_word: u64
+    pub str_free_mask: u64
+    pub str_hwm_words: u64
+    pub str_slabs: Vec<ByteSlab>
+    pub large_strs: Vec<Vec<u8>>
+    pub large_strs_free: Vec<u32>
+
+    // Vector pool (bitmap-swept metadata + segregated ValSlabs)
+    pub vec_metas: Vec<VecMeta>
+    pub vec_alloc_bits: Vec<u64>
+    pub vec_mark_bits: Vec<u64>
+    pub vec_free_word: u64
+    pub vec_free_mask: u64
+    pub vec_hwm_words: u64
+    pub val_slabs: Vec<ValSlab>
+    pub large_vecs: Vec<Vec<Value>>
+    pub large_vecs_free: Vec<u32>
+
+    // Bignum pool (bitmap-swept metadata + recycled arbitrary-limb Vecs)
+    pub bignums: Vec<BignumMeta>
+    pub bn_alloc_bits: Vec<u64>
+    pub bn_mark_bits: Vec<u64>
+    pub bn_free_word: u64
+    pub bn_free_mask: u64
+    pub bn_hwm_words: u64
+    pub big_limbs: Vec<Vec<u64>>
+    pub big_limbs_free: Vec<u32>
+
+    // Symbol pool + obarray
+    pub syms: Vec<SymMeta>
+    pub sym_uninterned_bits: Vec<u64>
+    pub sym_mark_bits: Vec<u64>
+    pub sym_free_slots: Vec<u32>
+    pub sym_hwm_words: u64
+    pub intern_names: std.bytes.Bytes
+    pub ob_buckets: Vec<u32>
+    pub ob_count: u64
+    pub interned_syms_with_plist: Vec<u32>
+
+    // Hash table pool (recycled HashTable containers)
+    pub hts: Vec<HashTable>
+    pub ht_alloc_bits: Vec<u64>
+    pub ht_mark_bits: Vec<u64>
+    pub ht_free_slots: Vec<u32>
+    pub ht_hwm_words: u64
+
+    // Reusable zero-alloc scratch buffers
+    pub concat_buf: std.bytes.Bytes
+    pub gc_stack: Vec<Value>
+    pub gc_weak_hts: Vec<u32>
+    pub eq_stack_a: Vec<Value>
+    pub eq_stack_b: Vec<Value>
+    pub eq_vis_a: Vec<u64>
+    pub eq_vis_b: Vec<u64>
+    pub eq_vis_gen: Vec<u32>
+    pub eq_vis_mask: u64
+    pub eq_vis_count: u64
+    pub eq_gen: u32
+    pub bn_a: Vec<u64>
+    pub bn_b: Vec<u64>
+    pub bn_r: Vec<u64>
+    pub bn_q: Vec<u64>
+    pub bn_u: Vec<u64>
+    pub bn_v: Vec<u64>
+}
+
+// ---- Inline Tag Helpers ----
+
+@inline
+priv fn val_nil_v() -> Value {
+    Value { raw: VAL_NIL_RAW }
+}
+
+@inline
+priv fn val_t_v() -> Value {
+    Value { raw: VAL_T_RAW }
+}
+
+@inline
+priv fn val_empty_v() -> Value {
+    Value { raw: VAL_EMPTY_RAW }
+}
+
+@inline
+priv fn is_fixnum(v: Value) -> bool {
+    (v.raw & TAG_MASK) == TAG_FIXNUM
+}
+
+@inline
+priv fn is_cons(v: Value) -> bool {
+    (v.raw & TAG_MASK) == TAG_CONS
+}
+
+@inline
+priv fn is_symbol(v: Value) -> bool {
+    (v.raw & TAG_MASK) == TAG_SYMBOL
+}
+
+@inline
+priv fn is_string(v: Value) -> bool {
+    (v.raw & SUB_MASK) == SUB_STRING
+}
+
+@inline
+priv fn is_vector(v: Value) -> bool {
+    (v.raw & SUB_MASK) == SUB_VECTOR
+}
+
+@inline
+priv fn is_float(v: Value) -> bool {
+    (v.raw & SUB_MASK) == SUB_FLOAT
+}
+
+@inline
+priv fn is_bignum(v: Value) -> bool {
+    (v.raw & SUB_MASK) == SUB_BIGNUM
+}
+
+@inline
+priv fn is_ht(v: Value) -> bool {
+    (v.raw & SUB_MASK) == SUB_HT
+}
+
+@inline
+@overflow(wrap)
+priv fn encode_fixnum(n: i64) -> Value {
+    let off = (n.wrapping_sub(MOST_NEGATIVE_FIXNUM).to_u64()) & 0x3FFFFFFFFFFFFFFFu64
+    Value { raw: off << 2u64 }
+}
+
+@inline
+@overflow(wrap)
+priv fn decode_fixnum(v: Value) -> i64 {
+    ((v.raw >> 2u64).to_i64()).wrapping_add(MOST_NEGATIVE_FIXNUM)
+}
+
+@inline
+priv fn cons_idx(v: Value) -> u64 {
+    v.raw >> 2u64
+}
+
+@inline
+priv fn make_cons_val(idx: u64) -> Value {
+    Value { raw: (idx << 2u64) | TAG_CONS }
+}
+
+@inline
+priv fn sym_idx(v: Value) -> u64 {
+    v.raw >> 2u64
+}
+
+@inline
+priv fn make_sym_val(idx: u64) -> Value {
+    Value { raw: (idx << 2u64) | TAG_SYMBOL }
+}
+
+@inline
+priv fn heap_idx(v: Value) -> u64 {
+    v.raw >> 5u64
+}
+
+@inline
+priv fn make_str_val(idx: u64) -> Value {
+    Value { raw: (idx << 5u64) | SUB_STRING }
+}
+
+@inline
+priv fn make_vec_val(idx: u64) -> Value {
+    Value { raw: (idx << 5u64) | SUB_VECTOR }
+}
+
+@inline
+priv fn make_float_val(idx: u64) -> Value {
+    Value { raw: (idx << 5u64) | SUB_FLOAT }
+}
+
+@inline
+priv fn make_bignum_val(idx: u64) -> Value {
+    Value { raw: (idx << 5u64) | SUB_BIGNUM }
+}
+
+@inline
+priv fn make_ht_val(idx: u64) -> Value {
+    Value { raw: (idx << 5u64) | SUB_HT }
+}
+
+@inline
+priv fn canon_float_bits(f: f64) -> u64 {
+    if std.f64.is_nan(f) {
+        CANON_NAN_BITS
+    } else {
+        std.f64.to_bits(f)
+    }
+}
+
+@inline
+priv fn str_size_class(len: u64) -> u8 {
+    if len == 0u64 {
+        8u8
+    } else if len <= 16u64 {
+        0u8
+    } else if len <= 32u64 {
+        1u8
+    } else if len <= 64u64 {
+        2u8
+    } else if len <= 128u64 {
+        3u8
+    } else if len <= 256u64 {
+        4u8
+    } else if len <= 512u64 {
+        5u8
+    } else if len <= 1024u64 {
+        6u8
+    } else {
+        7u8
+    }
+}
+
+@inline
+priv fn vec_size_class(len: u64) -> u8 {
+    if len == 0u64 {
+        12u8
+    } else if len <= 2u64 {
+        0u8
+    } else if len <= 4u64 {
+        1u8
+    } else if len <= 8u64 {
+        2u8
+    } else if len <= 16u64 {
+        3u8
+    } else if len <= 32u64 {
+        4u8
+    } else if len <= 64u64 {
+        5u8
+    } else if len <= 128u64 {
+        6u8
+    } else if len <= 256u64 {
+        7u8
+    } else if len <= 512u64 {
+        8u8
+    } else if len <= 1024u64 {
+        9u8
+    } else if len <= 2048u64 {
+        10u8
+    } else {
+        11u8
+    }
+}
+
+priv fn make_byte_slab(stride: u64) -> ByteSlab {
+    ByteSlab {
+        stride: stride,
+        slots_cap: 0u32,
+        data: std.bytes.Bytes.new(),
+        free_slots: Vec.new(),
+    }
+}
+
+priv fn make_val_slab(stride: u64) -> ValSlab {
+    ValSlab {
+        stride: stride,
+        slots_cap: 0u32,
+        data: Vec.new(),
+        free_slots: Vec.new(),
+    }
+}
+
+priv fn make_empty_ht(test_kind: u8, weak_kind: u8) -> HashTable {
+    let bcap: u64 = 64u64
+    let buckets: Vec<u32> = Vec.with_capacity(bcap)
+    let i: u64 = 0u64
+    while i < bcap {
+        buckets.push(NONE_U32)
+        i += 1u64
+    }
+    HashTable {
+        test_kind: test_kind,
+        weak_kind: weak_kind,
+        count: 0u64,
+        entries_used: 0u32,
+        free_head: NONE_U32,
+        bucket_mask: 63u32,
+        buckets: move buckets,
+        keys: Vec.with_capacity(64u64),
+        vals: Vec.with_capacity(64u64),
+        hashes: Vec.with_capacity(64u64),
+        nexts: Vec.with_capacity(64u64),
+    }
+}
+
+// ---- CoreHeap Constructor ----
+
+pub fn CoreHeap.new(root_slots: u64) -> CoreHeap {
+    let nil_v = val_nil_v()
+    let roots: Vec<Value> = Vec.with_capacity(root_slots)
+    let ri: u64 = 0u64
+    while ri < root_slots {
+        roots.push(nil_v)
+        ri += 1u64
+    }
+
+    let str_slabs: Vec<ByteSlab> = Vec.with_capacity(7u64)
+    str_slabs.push(make_byte_slab(16u64))
+    str_slabs.push(make_byte_slab(32u64))
+    str_slabs.push(make_byte_slab(64u64))
+    str_slabs.push(make_byte_slab(128u64))
+    str_slabs.push(make_byte_slab(256u64))
+    str_slabs.push(make_byte_slab(512u64))
+    str_slabs.push(make_byte_slab(1024u64))
+
+    let val_slabs: Vec<ValSlab> = Vec.with_capacity(11u64)
+    val_slabs.push(make_val_slab(2u64))
+    val_slabs.push(make_val_slab(4u64))
+    val_slabs.push(make_val_slab(8u64))
+    val_slabs.push(make_val_slab(16u64))
+    val_slabs.push(make_val_slab(32u64))
+    val_slabs.push(make_val_slab(64u64))
+    val_slabs.push(make_val_slab(128u64))
+    val_slabs.push(make_val_slab(256u64))
+    val_slabs.push(make_val_slab(512u64))
+    val_slabs.push(make_val_slab(1024u64))
+    val_slabs.push(make_val_slab(2048u64))
+
+    let ob_cap: u64 = 1024u64
+    let ob_buckets: Vec<u32> = Vec.with_capacity(ob_cap)
+    let oi: u64 = 0u64
+    while oi < ob_cap {
+        ob_buckets.push(NONE_U32)
+        oi += 1u64
+    }
+
+    let eq_cap: u64 = 256u64
+    let eq_vis_a: Vec<u64> = Vec.with_capacity(eq_cap)
+    let eq_vis_b: Vec<u64> = Vec.with_capacity(eq_cap)
+    let eq_vis_gen: Vec<u32> = Vec.with_capacity(eq_cap)
+    let ei: u64 = 0u64
+    while ei < eq_cap {
+        eq_vis_a.push(0u64)
+        eq_vis_b.push(0u64)
+        eq_vis_gen.push(0u32)
+        ei += 1u64
+    }
+
+    let cons_init_words: u64 = 64u64
+    let conses: Vec<ConsCell> = Vec.with_capacity(cons_init_words * 64u64)
+    let ci: u64 = 0u64
+    while ci < cons_init_words * 64u64 {
+        conses.push(ConsCell { car: nil_v, cdr: nil_v })
+        ci += 1u64
+    }
+    let cons_alloc_bits: Vec<u64> = Vec.with_capacity(cons_init_words)
+    let cons_mark_bits: Vec<u64> = Vec.with_capacity(cons_init_words)
+    let cw: u64 = 0u64
+    while cw < cons_init_words {
+        cons_alloc_bits.push(0u64)
+        cons_mark_bits.push(0u64)
+        cw += 1u64
+    }
+
+    let flt_init_words: u64 = 16u64
+    let floats: Vec<u64> = Vec.with_capacity(flt_init_words * 64u64)
+    let fi: u64 = 0u64
+    while fi < flt_init_words * 64u64 {
+        floats.push(0u64)
+        fi += 1u64
+    }
+    let float_alloc_bits: Vec<u64> = Vec.with_capacity(flt_init_words)
+    let float_mark_bits: Vec<u64> = Vec.with_capacity(flt_init_words)
+    let fw: u64 = 0u64
+    while fw < flt_init_words {
+        float_alloc_bits.push(0u64)
+        float_mark_bits.push(0u64)
+        fw += 1u64
+    }
+
+    let str_init_words: u64 = 32u64
+    let str_metas: Vec<StrMeta> = Vec.with_capacity(str_init_words * 64u64)
+    let si: u64 = 0u64
+    while si < str_init_words * 64u64 {
+        str_metas.push(StrMeta { slot: 0u32, len: 0u32, hash: 0u32, cls: 8u8, hash_valid: 0u8, pad0: 0u16 })
+        si += 1u64
+    }
+    let str_alloc_bits: Vec<u64> = Vec.with_capacity(str_init_words)
+    let str_mark_bits: Vec<u64> = Vec.with_capacity(str_init_words)
+    let sw: u64 = 0u64
+    while sw < str_init_words {
+        str_alloc_bits.push(0u64)
+        str_mark_bits.push(0u64)
+        sw += 1u64
+    }
+
+    let vec_init_words: u64 = 16u64
+    let vec_metas: Vec<VecMeta> = Vec.with_capacity(vec_init_words * 64u64)
+    let vi: u64 = 0u64
+    while vi < vec_init_words * 64u64 {
+        vec_metas.push(VecMeta { slot: 0u32, len: 0u32, cls: 12u8, pad0: 0u8, pad1: 0u16 })
+        vi += 1u64
+    }
+    let vec_alloc_bits: Vec<u64> = Vec.with_capacity(vec_init_words)
+    let vec_mark_bits: Vec<u64> = Vec.with_capacity(vec_init_words)
+    let vw: u64 = 0u64
+    while vw < vec_init_words {
+        vec_alloc_bits.push(0u64)
+        vec_mark_bits.push(0u64)
+        vw += 1u64
+    }
+
+    let bn_init_words: u64 = 8u64
+    let bignums: Vec<BignumMeta> = Vec.with_capacity(bn_init_words * 64u64)
+    let bi: u64 = 0u64
+    while bi < bn_init_words * 64u64 {
+        bignums.push(BignumMeta { l0: 0u64, l1: 0u64, nlimbs: 0u32, ext_slot: NONE_U32, neg: 0u8, pad0: 0u8, pad1: 0u16 })
+        bi += 1u64
+    }
+    let bn_alloc_bits: Vec<u64> = Vec.with_capacity(bn_init_words)
+    let bn_mark_bits: Vec<u64> = Vec.with_capacity(bn_init_words)
+    let bw: u64 = 0u64
+    while bw < bn_init_words {
+        bn_alloc_bits.push(0u64)
+        bn_mark_bits.push(0u64)
+        bw += 1u64
+    }
+
+    let sym_uninterned_bits: Vec<u64> = Vec.with_capacity(16u64)
+    let sym_mark_bits: Vec<u64> = Vec.with_capacity(16u64)
+    let syw: u64 = 0u64
+    while syw < 16u64 {
+        sym_uninterned_bits.push(0u64)
+        sym_mark_bits.push(0u64)
+        syw += 1u64
+    }
+
+    let ht_alloc_bits: Vec<u64> = Vec.with_capacity(4u64)
+    let ht_mark_bits: Vec<u64> = Vec.with_capacity(4u64)
+    let hw: u64 = 0u64
+    while hw < 4u64 {
+        ht_alloc_bits.push(0u64)
+        ht_mark_bits.push(0u64)
+        hw += 1u64
+    }
+
+    let h = CoreHeap {
+        roots: move roots,
+        err: ERR_NONE,
+
+        conses: move conses,
+        cons_alloc_bits: move cons_alloc_bits,
+        cons_mark_bits: move cons_mark_bits,
+        cons_free_word: 0u64,
+        cons_free_mask: std.u64.MAX,
+        cons_hwm_words: 0u64,
+
+        floats: move floats,
+        float_alloc_bits: move float_alloc_bits,
+        float_mark_bits: move float_mark_bits,
+        float_free_word: 0u64,
+        float_free_mask: std.u64.MAX,
+        float_hwm_words: 0u64,
+
+        str_metas: move str_metas,
+        str_alloc_bits: move str_alloc_bits,
+        str_mark_bits: move str_mark_bits,
+        str_free_word: 0u64,
+        str_free_mask: std.u64.MAX,
+        str_hwm_words: 0u64,
+        str_slabs: move str_slabs,
+        large_strs: Vec.new(),
+        large_strs_free: Vec.new(),
+
+        vec_metas: move vec_metas,
+        vec_alloc_bits: move vec_alloc_bits,
+        vec_mark_bits: move vec_mark_bits,
+        vec_free_word: 0u64,
+        vec_free_mask: std.u64.MAX,
+        vec_hwm_words: 0u64,
+        val_slabs: move val_slabs,
+        large_vecs: Vec.new(),
+        large_vecs_free: Vec.new(),
+
+        bignums: move bignums,
+        bn_alloc_bits: move bn_alloc_bits,
+        bn_mark_bits: move bn_mark_bits,
+        bn_free_word: 0u64,
+        bn_free_mask: std.u64.MAX,
+        bn_hwm_words: 0u64,
+        big_limbs: Vec.new(),
+        big_limbs_free: Vec.new(),
+
+        syms: Vec.with_capacity(256u64),
+        sym_uninterned_bits: move sym_uninterned_bits,
+        sym_mark_bits: move sym_mark_bits,
+        sym_free_slots: Vec.new(),
+        sym_hwm_words: 0u64,
+        intern_names: std.bytes.Bytes.with_capacity(4096u64),
+        ob_buckets: move ob_buckets,
+        ob_count: 0u64,
+        interned_syms_with_plist: Vec.with_capacity(64u64),
+
+        hts: Vec.with_capacity(16u64),
+        ht_alloc_bits: move ht_alloc_bits,
+        ht_mark_bits: move ht_mark_bits,
+        ht_free_slots: Vec.new(),
+        ht_hwm_words: 0u64,
+
+        concat_buf: std.bytes.Bytes.with_capacity(256u64),
+        gc_stack: Vec.with_capacity(4096u64),
+        gc_weak_hts: Vec.with_capacity(16u64),
+        eq_stack_a: Vec.with_capacity(256u64),
+        eq_stack_b: Vec.with_capacity(256u64),
+        eq_vis_a: move eq_vis_a,
+        eq_vis_b: move eq_vis_b,
+        eq_vis_gen: move eq_vis_gen,
+        eq_vis_mask: eq_cap - 1u64,
+        eq_vis_count: 0u64,
+        eq_gen: 1u32,
+        bn_a: Vec.with_capacity(16u64),
+        bn_b: Vec.with_capacity(16u64),
+        bn_r: Vec.with_capacity(32u64),
+        bn_q: Vec.with_capacity(16u64),
+        bn_u: Vec.with_capacity(32u64),
+        bn_v: Vec.with_capacity(16u64),
+    }
+
+    // Pre-intern slot 0 = "nil" (VAL_NIL_RAW) and slot 1 = "t" (VAL_T_RAW)
+    let _ = intern_symbol_raw(mut h, "nil")
+    let _ = intern_symbol_raw(mut h, "t")
+    h
+}
+
+// ---- Core Accessors ----
+
+pub fn CoreHeap.val_nil(h: CoreHeap) -> Value {
+    let _ = h.err
+    val_nil_v()
+}
+
+pub fn CoreHeap.root_set(mut h: CoreHeap, slot: u64, v: Value) {
+    if slot < h.roots.len() {
+        h.roots[slot] = v
+    }
+}
+
+pub fn CoreHeap.root_get(h: CoreHeap, slot: u64) -> Value {
+    if slot < h.roots.len() {
+        h.roots[slot]
+    } else {
+        val_nil_v()
+    }
+}
+
+pub fn CoreHeap.last_err(h: CoreHeap) -> u32 {
+    h.err
+}
+
+pub fn CoreHeap.clear_err(mut h: CoreHeap) {
+    h.err = ERR_NONE
+}
+
+pub fn CoreHeap.make_fixnum(h: CoreHeap, n: i64) -> Value {
+    let _ = h.err
+    encode_fixnum(n)
+}

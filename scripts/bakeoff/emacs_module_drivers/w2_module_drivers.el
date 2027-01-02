@@ -44,40 +44,277 @@
            cp0 cp1 cp2 cp3 neg-err neg-rec ops kernel-ms)))
 
 ;; ---------------------------------------------------------------------------
-;; 1. Core_Values_GC (L0): real cons/string/vector/equal-HT/bignum churn + GC
+;; 1. Core_Values_GC (L0): BOP1 v2 dual-driver covering all 7 architectural pillars
+;;    (ephemeral churn, surviving graph + cycles, clean-frame GC + weak tables,
+;;     62-bit fixnum/bignum + floats, symbols/plists/eq/eql/equal + raw bytes,
+;;     vectors/sequences, and 2-phase negative recovery + metamorphic invariance).
 ;; ---------------------------------------------------------------------------
-(defun w2-drv-core-values-gc (corpus-path seed rounds)
-  (let* ((raw (w2-load-raw corpus-path))
-         (rlen (length raw))
-         (q1 (/ rounds 4)) (q2 (/ rounds 2)) (q3 (/ (* rounds 3) 4))
-         (cp0 0) (cp1 0) (cp2 0) (cp3 0)
-         (neg-err 0) (neg-rec 0))
+(defun w2-l0-gc-clean ()
+  "Run GC in a clean non-inlined frame so .eln stack temps do not pin weak keys."
+  (let ((a 0) (b 0) (c 0) (d 0) (e 0) (f 0))
+    (ignore a b c d e f)
     (garbage-collect)
-    (let ((t0 (current-time))
-          (ht (make-hash-table :test 'equal :size 4096))
-          (acc (logand seed #xffffffff))
-          (i 0))
-      (while (< i rounds)
-        (let* ((off (mod (* (+ i 1) 131) (max 1 (- rlen 24))))
-               (k (substring raw off (+ off 12)))
-               (pair (cons k (cons i (logand (+ acc i) #xffff))))
-               (prev (gethash k ht 0)))
-          (puthash k (logand (+ prev (cddr pair) 1) #xffffff) ht)
-          (setq acc (w2-mix32 acc (gethash k ht 0)))
-          (when (= (logand i 2047) 2047)
-            (clrhash ht)))
-        (let ((step (1+ i)))
-          (cond ((= step q1) (setq cp0 (w2-mix32 acc (hash-table-count ht))))
-                ((= step q2) (setq cp1 (w2-mix32 acc (hash-table-count ht))))
-                ((= step q3) (setq cp2 (w2-mix32 acc (hash-table-count ht))))
-                ((= step rounds) (setq cp3 (w2-mix32 acc (hash-table-count ht))))))
+    0))
+
+(defun w2-l0-observe-val (v)
+  "Representation-independent deterministic u32 summary of Lisp value V."
+  (cond
+   ((null v) 0)
+   ((eq v t) 1)
+   ((fixnump v)
+    (let ((h (w2-mix32 w2-fnv32-offset 2)))
+      (setq h (w2-mix32 h (logand v #xffffffff)))
+      (w2-mix32 h (logand (ash v -32) #xffffffff))))
+   ((bignump v)
+    (let* ((neg (if (< v 0) 1 0))
+           (av (if (< v 0) (- v) v))
+           (h (w2-mix32 w2-fnv32-offset 3)))
+      (setq h (w2-mix32 h neg))
+      (setq h (w2-mix32 h (logand av #xffffffff)))
+      (setq h (w2-mix32 h (logand (ash av -32) #xffffffff)))
+      (w2-mix32 h (logand (ash av -64) #xffffffff))))
+   ((floatp v)
+    (let ((h (w2-mix32 w2-fnv32-offset 4)))
+      (cond
+       ((isnan v) (w2-mix32 h #x7ff80000))
+       ((= v 0.0) (w2-mix32 h (if (< (copysign 1.0 v) 0.0) #x80000000 0)))
+       (t (w2-mix32 h (logand (truncate (* v 1024.0)) #xffffffff))))))
+   ((stringp v)
+    (let* ((n (length v))
+           (h (w2-mix32 w2-fnv32-offset 5))
+           (lim (min n 16))
+           (i 0))
+      (setq h (w2-mix32 h n))
+      (while (< i lim)
+        (setq h (w2-mix32 h (aref v i)))
         (setq i (1+ i)))
-      ;; 2-phase negative recovery: wrong-type-argument on car/aset + valid follow-up
-      (setq neg-err (condition-case nil (progn (aset 42 0 1) 0) (wrong-type-argument 1)))
-      (puthash "recovery-key" 777 ht)
-      (setq neg-rec (w2-mix32 cp3 (gethash "recovery-key" ht 0)))
-      (w2-emit-result cp0 cp1 cp2 cp3 neg-err neg-rec rounds
-                      (* 1000.0 (float-time (time-subtract (current-time) t0)))))))
+      (when (> n 0)
+        (setq h (w2-mix32 h (aref v (1- n)))))
+      h))
+   ((vectorp v)
+    (w2-mix32 (w2-mix32 w2-fnv32-offset 6) (length v)))
+   ((consp v)
+    (w2-mix32 (w2-mix32 w2-fnv32-offset 7) (if (consp (car v)) 1 0)))
+   ((symbolp v)
+    (let* ((name (symbol-name v))
+           (interned (if (eq (intern-soft name) v) 1 0))
+           (h (w2-mix32 w2-fnv32-offset 8)))
+      (setq h (w2-mix32 h (logior (ash (length name) 1) interned)))
+      (w2-hash-bytes h name)))
+   ((hash-table-p v)
+    (w2-mix32 (w2-mix32 w2-fnv32-offset 9) (hash-table-count v)))
+   (t (w2-mix32 w2-fnv32-offset 15))))
+
+(defun w2-l0-u32-to-i32 (u)
+  (if (>= u #x80000000) (- u #x100000000) u))
+
+(defun w2-l0-step (op a0 a1 a2 regs slab corpus acc)
+  "Execute one non-GC BOP1 opcode; returns updated u32 acc."
+  (cond
+   ((= op 1) ;; OP_MAKE_FIXNUM
+    (let ((dst (logand a0 63))
+          (val (cond ((= a2 1) (- most-positive-fixnum a1))
+                     ((= a2 2) (+ most-negative-fixnum a1))
+                     (t (w2-l0-u32-to-i32 a1)))))
+      (aset regs dst val)
+      acc))
+   ((= op 2) ;; OP_CONS
+    (aset regs (logand a0 63) (cons (aref regs (logand a1 63)) (aref regs (logand a2 63))))
+    acc)
+   ((= op 3) ;; OP_CAR_CDR
+    (let ((src (aref regs (logand a1 63))))
+      (aset regs (logand a0 63) (if (= a2 0) (car src) (cdr src))))
+    acc)
+   ((= op 4) ;; OP_MAKE_STR_SLAB
+    (let ((s (substring slab a1 (+ a1 a2))))
+      (aset regs (logand a0 63) s))
+    acc)
+   ((= op 5) ;; OP_SUBSTR_CORPUS
+    (let ((s (substring corpus a1 (+ a1 a2))))
+      (aset regs (logand a0 63) s))
+    acc)
+   ((= op 6) ;; OP_CONCAT_STR
+    (aset regs (logand a0 63) (concat (aref regs (logand a1 63)) (aref regs (logand a2 63))))
+    acc)
+   ((= op 7) ;; OP_MAKE_VEC
+    (aset regs (logand a0 63) (make-vector a1 (aref regs (logand a2 63))))
+    acc)
+   ((= op 8) ;; OP_VEC_SET
+    (aset (aref regs (logand a0 63)) a1 (aref regs (logand a2 63)))
+    acc)
+   ((= op 9) ;; OP_VEC_GET
+    (aset regs (logand a0 63) (aref (aref regs (logand a1 63)) a2))
+    acc)
+   ((= op 10) ;; OP_SETCAR_SETCDR
+    (let ((c (aref regs (logand a0 63)))
+          (v (aref regs (logand a1 63))))
+      (if (= a2 0) (setcar c v) (setcdr c v)))
+    acc)
+   ((= op 11) ;; OP_CLEAR_REG
+    (aset regs (logand a0 63) nil)
+    acc)
+   ((= op 12) ;; OP_MAKE_HT
+    (let ((tst (cond ((= a1 0) 'eq) ((= a1 1) 'eql) (t 'equal)))
+          (wk (cond ((= a2 1) 'key) ((= a2 2) 'value) (t nil))))
+      (aset regs (logand a0 63)
+            (if wk
+                (make-hash-table :test tst :weakness wk :size 64)
+              (make-hash-table :test tst :size 64))))
+    acc)
+   ((= op 13) ;; OP_HT_PUT
+    (puthash (aref regs (logand a1 63)) (aref regs (logand a2 63)) (aref regs (logand a0 63)))
+    acc)
+   ((= op 14) ;; OP_HT_GET_MIX
+    (let ((found (gethash (aref regs (logand a1 63)) (aref regs (logand a0 63)) :w2-l0-miss)))
+      (if (eq found :w2-l0-miss)
+          (w2-mix32 acc a2)
+        (w2-mix32 acc (w2-l0-observe-val found)))))
+   ((= op 15) ;; OP_HT_REM_OR_CLR
+    (let ((ht (aref regs (logand a0 63))))
+      (if (= a2 1)
+          (clrhash ht)
+        (remhash (aref regs (logand a1 63)) ht)))
+    acc)
+   ((= op 17) ;; OP_INT_ARITH
+    (let* ((dst (logand a0 63))
+           (va (aref regs (logand a1 63)))
+           (vb (aref regs (logand a2 63)))
+           (aop (logand (ash a2 -8) 3))
+           (res (cond ((= aop 0) (+ va vb))
+                      ((= aop 1) (- va vb))
+                      ((= aop 2) (* va vb))
+                      (t (/ va vb)))))
+      (aset regs dst res)
+      acc))
+   ((= op 18) ;; OP_MAKE_FLOAT
+    (let ((f (cond ((= a2 1) 0.0)
+                   ((= a2 2) (copysign 0.0 -1.0))
+                   ((= a2 3) (/ 0.0 0.0))
+                   (t (/ (float (w2-l0-u32-to-i32 a1)) 16.0)))))
+      (aset regs (logand a0 63) f)
+      acc))
+   ((= op 19) ;; OP_FLOAT_ARITH
+    (let* ((dst (logand a0 63))
+           (va (aref regs (logand a1 63)))
+           (vb (aref regs (logand a2 63)))
+           (aop (logand (ash a2 -8) 3))
+           (res (cond ((= aop 0) (+ va vb))
+                      ((= aop 1) (- va vb))
+                      (t (* va vb)))))
+      (aset regs dst res)
+      acc))
+   ((= op 20) ;; OP_SYM_CREATE
+    (let* ((dst (logand a0 63))
+           (slen (ash a2 -1))
+           (do-intern (= (logand a2 1) 1))
+           (name (substring slab a1 (+ a1 slen)))
+           (sym (if do-intern (intern name) (make-symbol name))))
+      (aset regs dst sym)
+      acc))
+   ((= op 21) ;; OP_SYM_PLIST
+    (let* ((sym (aref regs (logand a1 63)))
+           (prop (aref regs (logand a2 63)))
+           (is-put (/= (logand a2 #x80000000) 0)))
+      (if is-put
+          (put sym prop (aref regs (logand a0 63)))
+        (aset regs (logand a0 63) (get sym prop)))
+      acc))
+   ((= op 22) ;; OP_COMPARE_MIX
+    (let* ((va (aref regs (logand a0 63)))
+           (vb (aref regs (logand a1 63)))
+           (eqp (cond ((= a2 0) (eq va vb))
+                      ((= a2 1) (eql va vb))
+                      (t (equal va vb)))))
+      (w2-mix32 acc (if eqp 1 0))))
+   ((= op 23) ;; OP_LIST_SEQ_OP
+    (let* ((dst (logand a0 63))
+           (va (aref regs (logand a1 63)))
+           (vb (aref regs (logand a2 63)))
+           (sop (logand (ash a2 -8) 7))
+           (res (cond ((= sop 0) (append va vb))
+                      ((= sop 1) (nreverse va))
+                      ((= sop 2) (length va))
+                      ((= sop 3) (assq va vb))
+                      (t (assoc va vb)))))
+      (aset regs dst res)
+      acc))
+   ((= op 24) ;; OP_OBSERVE_VAL
+    (w2-mix32 acc (w2-l0-observe-val (aref regs (logand a0 63)))))
+   (t acc)))
+
+(defun w2-l0-neg-fault (kind a1 a2 regs)
+  "Execute one negative fault probe; returns 1 on exact expected Emacs 32 error, else 0."
+  (cond
+   ((= kind 0) ;; car on fixnum -> wrong-type-argument
+    (condition-case nil (progn (car (aref regs (logand a1 63))) 0) (wrong-type-argument 1)))
+   ((= kind 1) ;; aref out of range -> args-out-of-range
+    (condition-case nil (progn (aref (aref regs (logand a1 63)) a2) 0) (args-out-of-range 1)))
+   ((= kind 2) ;; div by zero -> arith-error
+    (condition-case nil (progn (/ (aref regs (logand a1 63)) 0) 0) (arith-error 1)))
+   ((= kind 3) ;; aset on fixnum -> wrong-type-argument
+    (condition-case nil (progn (aset (aref regs (logand a1 63)) 0 1) 0) (wrong-type-argument 1)))
+   ((= kind 4) ;; aset out of range -> args-out-of-range
+    (condition-case nil (progn (aset (aref regs (logand a1 63)) a2 1) 0) (args-out-of-range 1)))
+   (t 0)))
+
+(defun w2-drv-core-values-gc-bop1 (bop-path corpus-path repeats)
+  (let* ((bop-bytes (w2-load-raw bop-path))
+         (corpus-str (w2-load-raw corpus-path))
+         (nops (w2-read-u32-le bop-bytes 4))
+         (slab-off (w2-read-u32-le bop-bytes 8))
+         (slab-len (w2-read-u32-le bop-bytes 12))
+         (slab (substring bop-bytes slab-off (+ slab-off slab-len)))
+         (v-op (make-vector nops 0))
+         (v-a0 (make-vector nops 0))
+         (v-a1 (make-vector nops 0))
+         (v-a2 (make-vector nops 0))
+         (idx 0) (pos 16))
+    (while (< idx nops)
+      (aset v-op idx (w2-read-u32-le bop-bytes pos))
+      (aset v-a0 idx (w2-read-u32-le bop-bytes (+ pos 4)))
+      (aset v-a1 idx (w2-read-u32-le bop-bytes (+ pos 8)))
+      (aset v-a2 idx (w2-read-u32-le bop-bytes (+ pos 12)))
+      (setq idx (1+ idx) pos (+ pos 16)))
+    ;; Split main tape before trailing negative-fault block (last 6 ops are neg_fault + recovery)
+    (let* ((main-end (max 4 (- nops 6)))
+           (q1 (max 1 (/ main-end 4)))
+           (q2 (max 1 (/ main-end 2)))
+           (q3 (max 1 (/ (* main-end 3) 4)))
+           (regs (make-vector 64 nil))
+           (cp0 0) (cp1 0) (cp2 0) (cp3 0)
+           (neg-err 0) (neg-rec 0) (total-ops 0))
+      (w2-l0-gc-clean)
+      (let ((t0 (current-time))
+            (acc w2-fnv32-offset)
+            (rep 0))
+        (while (< rep repeats)
+          (let ((k 0)) (while (< k 64) (aset regs k nil) (setq k (1+ k))))
+          (let ((i 0))
+            (while (< i nops)
+              (let ((op (aref v-op i)) (a0 (aref v-a0 i)) (a1 (aref v-a1 i)) (a2 (aref v-a2 i)))
+                (cond
+                 ((= op 16) ;; OP_GC_COLLECT in clean frame
+                  (w2-l0-gc-clean)
+                  (when (< a0 64)
+                    (setq acc (w2-mix32 acc (hash-table-count (aref regs a0))))))
+                 ((= op 25) ;; OP_NEG_FAULT
+                  (let ((ok (w2-l0-neg-fault a0 a1 a2 regs)))
+                    (when (= rep (1- repeats))
+                      (setq neg-err ok))))
+                 (t
+                  (setq acc (w2-l0-step op a0 a1 a2 regs slab corpus-str acc)))))
+              (setq total-ops (1+ total-ops))
+              (when (= rep (1- repeats))
+                (let ((step (1+ i)))
+                  (cond ((= step q1) (setq cp0 acc))
+                        ((= step q2) (setq cp1 acc))
+                        ((= step q3) (setq cp2 acc))
+                        ((= step main-end) (setq cp3 acc))
+                        ((= step nops) (setq neg-rec (w2-mix32 cp3 acc))))))
+              (setq i (1+ i))))
+          (setq rep (1+ rep)))
+        (w2-emit-result cp0 cp1 cp2 cp3 neg-err neg-rec total-ops
+                        (* 1000.0 (float-time (time-subtract (current-time) t0))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. Coding_Mule (L1): raw 0x80..0xFF + UTF-8/UTF-16 + char-table + casefold

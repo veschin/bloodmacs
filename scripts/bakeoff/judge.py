@@ -240,24 +240,65 @@ def _wait4_with_timeout(proc: subprocess.Popen[bytes], timeout_s: float) -> tupl
         time.sleep(0.001)
 
 
+RUSAGE_EXEC_SRC = REPO_ROOT / "scripts" / "bakeoff" / "rusage_exec.c"
+RUSAGE_EXEC_BIN = REPO_ROOT / "artifacts" / "benchmarks" / "rusage_exec"
+
+
+def ensure_rusage_exec() -> Path | None:
+    """Compile tiny ~2 MiB POSIX wait4/CLOCK_MONOTONIC wrapper so child ru_maxrss avoids Python's ~28 MiB fork floor."""
+    if not RUSAGE_EXEC_SRC.is_file():
+        return None
+    RUSAGE_EXEC_BIN.parent.mkdir(parents=True, exist_ok=True)
+    need_build = (not RUSAGE_EXEC_BIN.is_file()) or (
+        RUSAGE_EXEC_SRC.stat().st_mtime > RUSAGE_EXEC_BIN.stat().st_mtime
+    )
+    if need_build:
+        cc = shutil.which("clang") or shutil.which("gcc") or "cc"
+        subprocess.run(
+            [cc, "-O2", str(RUSAGE_EXEC_SRC), "-o", str(RUSAGE_EXEC_BIN)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+    return RUSAGE_EXEC_BIN
+
+
 def run_once(
     cmd: list[str],
     cwd: Path,
     timeout_s: float = DEFAULT_RUN_TIMEOUT_S,
 ) -> dict[str, Any]:
-    """Execute one subprocess cleanly with closed stdin, wall timer, and per-process RSS."""
+    """Execute one subprocess cleanly with closed stdin, wall timer, and true per-process child RSS."""
+    wrapper = ensure_rusage_exec()
     with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
-        t0 = time.perf_counter_ns()
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd),
-            stdin=subprocess.DEVNULL,
-            stdout=out_f,
-            stderr=err_f,
-            close_fds=True,
-        )
-        exit_code, peak_rss_kib, timed_out = _wait4_with_timeout(proc, timeout_s)
-        wall_ms = (time.perf_counter_ns() - t0) / 1e6
+        metrics_path: Path | None = None
+        actual_cmd = cmd
+        if wrapper is not None:
+            fd, mpath_s = tempfile.mkstemp(prefix="bm_rusage_", suffix=".txt")
+            os.close(fd)
+            metrics_path = Path(mpath_s)
+            actual_cmd = [str(wrapper), str(metrics_path), *cmd]
+        try:
+            t0 = time.perf_counter_ns()
+            proc = subprocess.Popen(
+                actual_cmd,
+                cwd=str(cwd),
+                stdin=subprocess.DEVNULL,
+                stdout=out_f,
+                stderr=err_f,
+                close_fds=True,
+            )
+            exit_code, peak_rss_kib, timed_out = _wait4_with_timeout(proc, timeout_s)
+            wall_ms = (time.perf_counter_ns() - t0) / 1e6
+            if metrics_path is not None and (not timed_out) and metrics_path.is_file():
+                raw_m = metrics_path.read_text(encoding="utf-8").strip().split()
+                if len(raw_m) >= 2:
+                    peak_rss_kib = int(raw_m[0])
+                    wall_ms = float(raw_m[1])
+        finally:
+            if metrics_path is not None and metrics_path.exists():
+                metrics_path.unlink()
         out_f.seek(0)
         err_f.seek(0)
         stdout = out_f.read().decode("utf-8", errors="replace")
@@ -875,6 +916,7 @@ def run_domain_bakeoff(args: argparse.Namespace) -> int:
 
         frozen_pkgs: dict[str, dict[str, str]] | None = None
         expected_app_hashes: dict[str, str] | None = None
+        frozen_files: dict[str, str] | None = None
         if args.reference_dir:
             ref_path = Path(args.reference_dir).resolve()
             all_non_target = [
@@ -885,6 +927,13 @@ def run_domain_bakeoff(args: argparse.Namespace) -> int:
                 frozen_pkgs = {p: glue_gates.hash_tree(ref_path, [p]) for p in all_non_target}
             if (ref_path / "app").is_dir():
                 expected_app_hashes = glue_gates.hash_tree(ref_path, ["app"])
+            # Lock shared glue/manifest files even inside target_pkg (e.g. pkg_l0_core/glue_core.blood)
+            ff: dict[str, str] = {}
+            for rel_f in (f"{target_pkg}/glue_core.blood", f"{target_pkg}/package.blood", "workspace.blood"):
+                if (ref_path / rel_f).is_file():
+                    ff[rel_f] = module_gates.sha256_file(ref_path / rel_f)
+            if ff:
+                frozen_files = ff
 
         results = []
         for raw_dir in args.candidates:
@@ -910,6 +959,7 @@ def run_domain_bakeoff(args: argparse.Namespace) -> int:
                 parse_contract_fn=parse_contract,
                 frozen_packages=frozen_pkgs,
                 expected_app_hashes=expected_app_hashes,
+                frozen_files=frozen_files,
             )
             results.append(res)
 
@@ -917,12 +967,14 @@ def run_domain_bakeoff(args: argparse.Namespace) -> int:
         qualified.sort(
             key=lambda r: (
                 float(r["median_total_wall_ms"] or 0.0),
-                int(r["peak_rss_kib"]),
+                float(r.get("max_gc_pause_ms") or 0.0),
+                int(r.get("peak_rss_delta_kib") or r["peak_rss_kib"]),
                 float(r["trace_on_overhead_pct"] or 0.0),
                 r["id"],
             )
         )
-        winner = qualified[0]["id"] if qualified else None
+        pareto = module_gates.compute_pareto_analysis(qualified)
+        winner = pareto["pareto_dominant_winner"] or (qualified[0]["id"] if qualified else None)
         verdict = {
             "schema": "bloodmacs.bakeoff.module_verdict.v2",
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -939,6 +991,9 @@ def run_domain_bakeoff(args: argparse.Namespace) -> int:
             "qualified_count": len(qualified),
             "candidate_count": len(results),
             "winner": winner,
+            "pareto_frontier": pareto["pareto_frontier"],
+            "pareto_dominant_winner": pareto["pareto_dominant_winner"],
+            "pareto_tradeoff_escalation": pareto["pareto_tradeoff_escalation"],
             "ranking": [r["id"] for r in qualified],
             "candidates": results,
         }
@@ -949,8 +1004,16 @@ def run_domain_bakeoff(args: argparse.Namespace) -> int:
             ratio_s = f"{r['speed_ratio_vs_emacs']:.3f}x" if r.get("speed_ratio_vs_emacs") is not None else "n/a"
             off_s = f"{r['trace_off_overhead_pct']:+.2f}%" if r.get("trace_off_overhead_pct") is not None else "n/a"
             on_s = f"{r['trace_on_overhead_pct']:+.2f}%" if r.get("trace_on_overhead_pct") is not None else "n/a"
-            print(f"  [{r['id']}] {tag} total_ms={r['median_total_wall_ms']} vs_emacs={ratio_s} off={off_s} on={on_s} rss_kib={r['peak_rss_kib']}")
-        print(f"BAKEOFF_VERDICT domain={args.domain} winner={winner or 'NONE'} qualified={len(qualified)}/{len(results)}")
+            pause_s = f"{r['max_gc_pause_ms']:.3f}ms" if r.get("max_gc_pause_ms") is not None else "n/a"
+            print(
+                f"  [{r['id']}] {tag} total_ms={r['median_total_wall_ms']} vs_emacs={ratio_s} "
+                f"gc_max={pause_s} off={off_s} on={on_s} rss_delta={r.get('peak_rss_delta_kib')}KiB"
+            )
+        print(
+            f"BAKEOFF_VERDICT domain={args.domain} winner={winner or 'NONE'} "
+            f"pareto_frontier={pareto['pareto_frontier']} escalation={pareto['pareto_tradeoff_escalation']} "
+            f"qualified={len(qualified)}/{len(results)}"
+        )
         if args.require_winner and winner is None:
             return 1
         return 0
@@ -1011,7 +1074,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Sequential Blood 0.0.22 Bake-Off Judge")
     ap.add_argument("--planted-bad", action="store_true", help="Run 6 Blood 0.0.22 calibration PoCs (ref_good + bad_01..bad_05)")
     ap.add_argument("--planted-bad-glue", action="store_true", help="Run 6 Blood 0.0.22 W1 glue calibration PoCs (ref_good_glue + bad_glue_01..05)")
-    ap.add_argument("--planted-bad-module", action="store_true", help="Run 11 Blood 0.0.22 W2 module calibration PoCs (ref_good_module + bad_mod_01..10)")
+    ap.add_argument("--planted-bad-module", action="store_true", help="Run 14 Blood 0.0.22 W2 module calibration PoCs (2 references + bad_mod_01..12)")
     ap.add_argument("--calibration-out", default=str(REPO_ROOT / "e2e_fixtures" / "judge_calibration.json"))
     ap.add_argument("--glue-calibration-out", default=str(REPO_ROOT / "e2e_fixtures" / "judge_glue_calibration.json"))
     ap.add_argument("--module-calibration-out", default=str(REPO_ROOT / "e2e_fixtures" / "judge_module_calibration.json"))

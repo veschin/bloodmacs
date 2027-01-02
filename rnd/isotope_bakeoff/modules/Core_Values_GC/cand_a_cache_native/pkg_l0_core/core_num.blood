@@ -1,0 +1,746 @@
+namespace pkg_l0_core
+
+// Charter A (cache_and_native_stack):
+// 62-bit shifted-Smi integer arithmetic fast paths + zero-alloc 1-limb/2-limb
+// register bignum fast paths + reusable-scratch arbitrary-precision bignums
+// (add, sub, mul, Knuth D truncating div) with canonical fixnum demotion,
+// plus IEEE-754 float arithmetic.
+
+@inline(never)
+@overflow(wrap)
+priv fn alloc_big_slot_slow(mut h: CoreHeap, hdr: BigHeader) -> Value {
+    if bm_refill_word(mut h.big_bm) {
+        let tz = h.big_bm.free_mask.trailing_zeros()
+        h.big_bm.free_mask = std.u64.clear_lowest(h.big_bm.free_mask)
+        let idx = (h.big_bm.free_word << 6u64) | tz
+        h.big_hdrs[idx] = hdr
+        return make_big_val(idx)
+    }
+    let idx = h.big_hdrs.len()
+    h.big_hdrs.push(hdr)
+    make_big_val(idx)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn alloc_big_slot(mut h: CoreHeap, hdr: BigHeader) -> Value {
+    if h.big_bm.free_mask != 0u64 {
+        let tz = h.big_bm.free_mask.trailing_zeros()
+        h.big_bm.free_mask = std.u64.clear_lowest(h.big_bm.free_mask)
+        let idx = (h.big_bm.free_word << 6u64) | tz
+        h.big_hdrs[idx] = hdr
+        return make_big_val(idx)
+    }
+    alloc_big_slot_slow(mut h, hdr)
+}
+
+@overflow(wrap)
+priv fn alloc_bignum_1limb(mut h: CoreHeap, neg: bool, lo: u64) -> Value {
+    if lo == 0u64 {
+        return make_fixnum_val(0i64)
+    }
+    if !neg && lo <= MAX_FIXNUM_U64 {
+        return make_fixnum_val(lo.to_i64())
+    }
+    if neg && lo <= MIN_FIXNUM_ABS_U64 {
+        if lo == MIN_FIXNUM_ABS_U64 {
+            return make_fixnum_val(MOST_NEGATIVE_FIXNUM)
+        }
+        return make_fixnum_val(0i64 - lo.to_i64())
+    }
+    let off = h.big_limbs.len()
+    h.big_limbs.push(lo)
+    let bh0: u64 = if neg { 0x9E3779B97F4A7C15u64 } else { 0x517CC1B727220A95u64 }
+    let bh = (bh0 ^ lo) * 0x9E3779B97F4A7C15u64
+    let h32 = ((bh >> 32u64) ^ bh).to_u32()
+    let final_h = if h32 == 0u32 { 1u32 } else { h32 }
+    let hdr = BigHeader {
+        off: off.to_u32(),
+        len: 1u32,
+        neg: if neg { 1u8 } else { 0u8 },
+        p0: 0u8,
+        p1: 0u16,
+        hash: final_h,
+    }
+    alloc_big_slot(mut h, hdr)
+}
+
+@overflow(wrap)
+priv fn alloc_bignum_2limbs(mut h: CoreHeap, neg: bool, lo: u64, hi: u64) -> Value {
+    if hi == 0u64 {
+        return alloc_bignum_1limb(mut h, neg, lo)
+    }
+    let off = h.big_limbs.len()
+    h.big_limbs.reserve(2u64)
+    h.big_limbs.push(lo)
+    h.big_limbs.push(hi)
+    let bh0: u64 = if neg { 0x9E3779B97F4A7C15u64 } else { 0x517CC1B727220A95u64 }
+    let bh1 = (bh0 ^ lo) * 0x9E3779B97F4A7C15u64
+    let bh2 = (bh1 ^ hi) * 0x9E3779B97F4A7C15u64
+    let h32 = ((bh2 >> 32u64) ^ bh2).to_u32()
+    let final_h = if h32 == 0u32 { 1u32 } else { h32 }
+    let hdr = BigHeader {
+        off: off.to_u32(),
+        len: 2u32,
+        neg: if neg { 1u8 } else { 0u8 },
+        p0: 0u8,
+        p1: 0u16,
+        hash: final_h,
+    }
+    alloc_big_slot(mut h, hdr)
+}
+
+@overflow(wrap)
+priv fn alloc_bignum_limbs(mut h: CoreHeap, neg: bool, limbs: [u64]) -> Value {
+    let n = limbs.len()
+    while n > 0u64 && limbs[n - 1u64] == 0u64 {
+        n -= 1u64
+    }
+    if n == 0u64 {
+        return make_fixnum_val(0i64)
+    }
+    if n == 1u64 {
+        return alloc_bignum_1limb(mut h, neg, limbs[0u64])
+    }
+    if n == 2u64 {
+        return alloc_bignum_2limbs(mut h, neg, limbs[0u64], limbs[1u64])
+    }
+    let off = h.big_limbs.len()
+    h.big_limbs.reserve(n)
+    let bh: u64 = if neg { 0x9E3779B97F4A7C15u64 } else { 0x517CC1B727220A95u64 }
+    let i: u64 = 0u64
+    while i < n {
+        let lm = limbs[i]
+        h.big_limbs.push(lm)
+        bh = (bh ^ lm) * 0x9E3779B97F4A7C15u64
+        i += 1u64
+    }
+    let h32 = ((bh >> 32u64) ^ bh).to_u32()
+    let final_h = if h32 == 0u32 { 1u32 } else { h32 }
+    let hdr = BigHeader {
+        off: off.to_u32(),
+        len: n.to_u32(),
+        neg: if neg { 1u8 } else { 0u8 },
+        p0: 0u8,
+        p1: 0u16,
+        hash: final_h,
+    }
+    alloc_big_slot(mut h, hdr)
+}
+
+@inline(always)
+priv fn int_limb_count(h: CoreHeap, v: Value) -> u64 {
+    if is_fixnum(v) {
+        return 1u64
+    }
+    h.big_hdrs[ext_idx(v)].len.to_u64()
+}
+
+@inline(always)
+priv fn extract_1limb(h: CoreHeap, v: Value) -> (bool, u64) {
+    if is_fixnum(v) {
+        let iv = fixnum_to_i64(v)
+        return (iv < 0i64, std.i64.unsigned_abs(iv))
+    }
+    let bi = ext_idx(v)
+    let hdr = h.big_hdrs[bi]
+    (hdr.neg != 0u8, h.big_limbs[hdr.off.to_u64()])
+}
+
+@inline(always)
+priv fn extract_2limbs(h: CoreHeap, v: Value) -> (bool, u64, u64) {
+    if is_fixnum(v) {
+        let iv = fixnum_to_i64(v)
+        return (iv < 0i64, std.i64.unsigned_abs(iv), 0u64)
+    }
+    let bi = ext_idx(v)
+    let hdr = h.big_hdrs[bi]
+    let off = hdr.off.to_u64()
+    let lo = h.big_limbs[off]
+    let hi: u64 = if hdr.len >= 2u32 { h.big_limbs[off + 1u64] } else { 0u64 }
+    (hdr.neg != 0u8, lo, hi)
+}
+
+priv fn extract_int_limbs(h: CoreHeap, v: Value, mut out: Vec<u64>) -> bool {
+    out.clear()
+    if is_fixnum(v) {
+        let iv = fixnum_to_i64(v)
+        let neg = iv < 0i64
+        let mag = std.i64.unsigned_abs(iv)
+        if mag != 0u64 {
+            out.push(mag)
+        }
+        return neg
+    }
+    let bi = ext_idx(v)
+    let hdr = h.big_hdrs[bi]
+    let off = hdr.off.to_u64()
+    let n = hdr.len.to_u64()
+    out.reserve(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(h.big_limbs[off + i])
+        i += 1u64
+    }
+    hdr.neg != 0u8
+}
+
+priv fn mag_cmp(a: [u64], b: [u64]) -> i32 {
+    let na = a.len()
+    let nb = b.len()
+    if na < nb {
+        return -1i32
+    }
+    if na > nb {
+        return 1i32
+    }
+    let i = na
+    while i > 0u64 {
+        i -= 1u64
+        let va = a[i]
+        let vb = b[i]
+        if va < vb {
+            return -1i32
+        }
+        if va > vb {
+            return 1i32
+        }
+    }
+    0i32
+}
+
+@overflow(wrap)
+priv fn mag_add_into(a: [u64], b: [u64], mut out: Vec<u64>) {
+    out.clear()
+    let na = a.len()
+    let nb = b.len()
+    let nmax = if na >= nb { na } else { nb }
+    out.reserve(nmax + 1u64)
+    let carry: u64 = 0u64
+    let i: u64 = 0u64
+    while i < nmax {
+        let av: u64 = if i < na { a[i] } else { 0u64 }
+        let bv: u64 = if i < nb { b[i] } else { 0u64 }
+        let (s, c) = std.u64.add_carry(av, bv, carry)
+        out.push(s)
+        carry = c
+        i += 1u64
+    }
+    if carry != 0u64 {
+        out.push(carry)
+    }
+}
+
+@overflow(wrap)
+priv fn mag_sub_into(a: [u64], b: [u64], mut out: Vec<u64>) {
+    // Precondition: |a| >= |b|
+    out.clear()
+    let na = a.len()
+    let nb = b.len()
+    out.reserve(na)
+    let borrow: u64 = 0u64
+    let i: u64 = 0u64
+    while i < na {
+        let av = a[i]
+        let bv: u64 = if i < nb { b[i] } else { 0u64 }
+        let (d, bw) = std.u64.sub_borrow(av, bv, borrow)
+        out.push(d)
+        borrow = bw
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn mag_mul_into(a: [u64], b: [u64], mut out: Vec<u64>) {
+    out.clear()
+    let na = a.len()
+    let nb = b.len()
+    if na == 0u64 || nb == 0u64 {
+        return
+    }
+    let total = na + nb
+    out.reserve(total)
+    let k: u64 = 0u64
+    while k < total {
+        out.push(0u64)
+        k += 1u64
+    }
+    let i: u64 = 0u64
+    while i < na {
+        let ai = a[i]
+        if ai != 0u64 {
+            let carry: u64 = 0u64
+            let j: u64 = 0u64
+            while j < nb {
+                let prod = std.u64.mul_wide(ai, b[j])
+                let (s1, c1) = std.u64.add_carry(out[i + j], prod.lo, 0u64)
+                let (s2, c2) = std.u64.add_carry(s1, carry, 0u64)
+                out[i + j] = s2
+                carry = prod.hi + c1 + c2
+                j += 1u64
+            }
+            out[i + nb] = out[i + nb] + carry
+        }
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn mag_div_1limb_into(a: [u64], d: u64, mut out: Vec<u64>) {
+    out.clear()
+    let na = a.len()
+    out.reserve(na)
+    let k: u64 = 0u64
+    while k < na {
+        out.push(0u64)
+        k += 1u64
+    }
+    let rem: u64 = 0u64
+    let i = na
+    while i > 0u64 {
+        i -= 1u64
+        let (qi, ri) = std.u64.div_rem_wide(std.u64.Wide { hi: rem, lo: a[i] }, d) ?? (0u64, 0u64)
+        out[i] = qi
+        rem = ri
+    }
+}
+
+@overflow(wrap)
+priv fn mag_div_knuth(a: [u64], b: [u64], mut q: Vec<u64>) {
+    // Precondition: |a| >= |b| and b.len() >= 2
+    q.clear()
+    let n = b.len()
+    let m = a.len() - n
+    let shift = b[n - 1u64].leading_zeros()
+
+    let vn: Vec<u64> = Vec.with_capacity(n)
+    let un: Vec<u64> = Vec.with_capacity(a.len() + 1u64)
+    if shift == 0u64 {
+        let i: u64 = 0u64
+        while i < n {
+            vn.push(b[i])
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < a.len() {
+            un.push(a[j])
+            j += 1u64
+        }
+        un.push(0u64)
+    } else {
+        let rshift = 64u64 - shift
+        let prev_v: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n {
+            let cur = b[i]
+            vn.push((cur << shift) | prev_v)
+            prev_v = cur >> rshift
+            i += 1u64
+        }
+        let prev_u: u64 = 0u64
+        let j: u64 = 0u64
+        while j < a.len() {
+            let cur = a[j]
+            un.push((cur << shift) | prev_u)
+            prev_u = cur >> rshift
+            j += 1u64
+        }
+        un.push(prev_u)
+    }
+
+    q.reserve(m + 1u64)
+    let qi_init: u64 = 0u64
+    while qi_init <= m {
+        q.push(0u64)
+        qi_init += 1u64
+    }
+
+    let vn1 = vn[n - 1u64]
+    let vn2 = vn[n - 2u64]
+    let j_iter = m + 1u64
+    while j_iter > 0u64 {
+        j_iter -= 1u64
+        let j = j_iter
+        let u_hi = un[j + n]
+        let u_lo = un[j + n - 1u64]
+        let u_lo2 = un[j + n - 2u64]
+
+        let qhat: u64 = 0u64
+        let rhat: u64 = 0u64
+        let r_ov: bool = false
+        if u_hi >= vn1 {
+            qhat = std.u64.MAX
+            let (rh, rc) = std.u64.add_carry(u_lo, vn1, 0u64)
+            rhat = rh
+            r_ov = rc != 0u64
+        } else {
+            let (qt, rt) = std.u64.div_rem_wide(std.u64.Wide { hi: u_hi, lo: u_lo }, vn1) ?? (std.u64.MAX, 0u64)
+            qhat = qt
+            rhat = rt
+        }
+
+        while !r_ov {
+            let prod = std.u64.mul_wide(qhat, vn2)
+            if prod.hi > rhat || (prod.hi == rhat && prod.lo > u_lo2) {
+                qhat -= 1u64
+                let (rh2, rc2) = std.u64.add_carry(rhat, vn1, 0u64)
+                rhat = rh2
+                if rc2 != 0u64 {
+                    r_ov = true
+                }
+            } else {
+                break
+            }
+        }
+
+        let mul_carry: u64 = 0u64
+        let sub_borrow: u64 = 0u64
+        let k: u64 = 0u64
+        while k < n {
+            let p = std.u64.mul_wide(qhat, vn[k])
+            let (p_lo, p_c) = std.u64.add_carry(p.lo, mul_carry, 0u64)
+            mul_carry = p.hi + p_c
+            let (diff, bw) = std.u64.sub_borrow(un[j + k], p_lo, sub_borrow)
+            un[j + k] = diff
+            sub_borrow = bw
+            k += 1u64
+        }
+        let (top_diff, top_bw) = std.u64.sub_borrow(un[j + n], mul_carry, sub_borrow)
+        un[j + n] = top_diff
+
+        if top_bw != 0u64 {
+            qhat -= 1u64
+            let add_c: u64 = 0u64
+            let ka: u64 = 0u64
+            while ka < n {
+                let (s, c) = std.u64.add_carry(un[j + ka], vn[ka], add_c)
+                un[j + ka] = s
+                add_c = c
+                ka += 1u64
+            }
+            un[j + n] = un[j + n] + add_c
+        }
+        q[j] = qhat
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn int_arith_big_general(mut h: CoreHeap, op: u32, a: Value, b: Value) -> Value {
+    let la: Vec<u64> = std.mem.replace(mut h.num_la, [])
+    let lb: Vec<u64> = std.mem.replace(mut h.num_lb, [])
+    let res: Vec<u64> = std.mem.replace(mut h.num_res, [])
+    let neg_a = extract_int_limbs(h, a, mut la)
+    let neg_b = extract_int_limbs(h, b, mut lb)
+
+    let out_val = val_nil_const()
+    if op == 0u32 || op == 1u32 {
+        let eff_neg_b = if op == 1u32 { !neg_b } else { neg_b }
+        if neg_a == eff_neg_b {
+            mag_add_into(la, lb, mut res)
+            out_val = alloc_bignum_limbs(mut h, neg_a, res)
+        } else {
+            let cmp = mag_cmp(la, lb)
+            if cmp == 0i32 {
+                out_val = make_fixnum_val(0i64)
+            } else if cmp > 0i32 {
+                mag_sub_into(la, lb, mut res)
+                out_val = alloc_bignum_limbs(mut h, neg_a, res)
+            } else {
+                mag_sub_into(lb, la, mut res)
+                out_val = alloc_bignum_limbs(mut h, eff_neg_b, res)
+            }
+        }
+    } else if op == 2u32 {
+        if la.is_empty() || lb.is_empty() {
+            out_val = make_fixnum_val(0i64)
+        } else {
+            mag_mul_into(la, lb, mut res)
+            out_val = alloc_bignum_limbs(mut h, neg_a != neg_b, res)
+        }
+    } else if op == 3u32 {
+        if lb.is_empty() {
+            h.err = ERR_ARITH
+            out_val = val_nil_const()
+        } else if la.is_empty() || mag_cmp(la, lb) < 0i32 {
+            out_val = make_fixnum_val(0i64)
+        } else {
+            if lb.len() == 1u64 {
+                mag_div_1limb_into(la, lb[0u64], mut res)
+            } else {
+                mag_div_knuth(la, lb, mut res)
+            }
+            out_val = alloc_bignum_limbs(mut h, neg_a != neg_b, res)
+        }
+    } else {
+        h.err = ERR_WRONG_TYPE
+        out_val = val_nil_const()
+    }
+
+    h.num_la = move la
+    h.num_lb = move lb
+    h.num_res = move res
+    out_val
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn int_arith_slow(mut h: CoreHeap, op: u32, a: Value, b: Value) -> Value {
+    if (!is_fixnum(a) && !is_bignum(a)) || (!is_fixnum(b) && !is_bignum(b)) {
+        h.err = ERR_WRONG_TYPE
+        return val_nil_const()
+    }
+    let na = int_limb_count(h, a)
+    let nb = int_limb_count(h, b)
+
+    // Zero-alloc 1-limb register fast path (covers 99.9% of Emacs bignum traffic)
+    if na <= 1u64 && nb <= 1u64 {
+        let (neg_a, ua) = extract_1limb(h, a)
+        let (neg_b, ub) = extract_1limb(h, b)
+        if op == 0u32 || op == 1u32 {
+            let eff_neg_b = if op == 1u32 { !neg_b } else { neg_b }
+            if neg_a == eff_neg_b {
+                let (lo, hi) = std.u64.add_carry(ua, ub, 0u64)
+                return alloc_bignum_2limbs(mut h, neg_a, lo, hi)
+            }
+            if ua == ub {
+                return make_fixnum_val(0i64)
+            }
+            if ua > ub {
+                return alloc_bignum_1limb(mut h, neg_a, ua - ub)
+            }
+            return alloc_bignum_1limb(mut h, eff_neg_b, ub - ua)
+        }
+        if op == 2u32 {
+            if ua == 0u64 || ub == 0u64 {
+                return make_fixnum_val(0i64)
+            }
+            let w = std.u64.mul_wide(ua, ub)
+            return alloc_bignum_2limbs(mut h, neg_a != neg_b, w.lo, w.hi)
+        }
+        if op == 3u32 {
+            if ub == 0u64 {
+                h.err = ERR_ARITH
+                return val_nil_const()
+            }
+            if ua < ub {
+                return make_fixnum_val(0i64)
+            }
+            return alloc_bignum_1limb(mut h, neg_a != neg_b, ua / ub)
+        }
+        h.err = ERR_WRONG_TYPE
+        return val_nil_const()
+    }
+
+    // Zero-alloc 2-limb (128-bit) register fast path
+    if na <= 2u64 && nb <= 2u64 {
+        let (neg_a, a0, a1) = extract_2limbs(h, a)
+        let (neg_b, b0, b1) = extract_2limbs(h, b)
+        if op == 0u32 || op == 1u32 {
+            let eff_neg_b = if op == 1u32 { !neg_b } else { neg_b }
+            if neg_a == eff_neg_b {
+                let (r0, c0) = std.u64.add_carry(a0, b0, 0u64)
+                let (r1, c1) = std.u64.add_carry(a1, b1, c0)
+                if c1 == 0u64 {
+                    return alloc_bignum_2limbs(mut h, neg_a, r0, r1)
+                }
+                let arr3: [u64; 3] = [r0, r1, c1]
+                return alloc_bignum_limbs(mut h, neg_a, arr3)
+            }
+            if a1 == b1 && a0 == b0 {
+                return make_fixnum_val(0i64)
+            }
+            if a1 > b1 || (a1 == b1 && a0 > b0) {
+                let (d0, bw0) = std.u64.sub_borrow(a0, b0, 0u64)
+                let (d1, _) = std.u64.sub_borrow(a1, b1, bw0)
+                return alloc_bignum_2limbs(mut h, neg_a, d0, d1)
+            }
+            let (d0, bw0) = std.u64.sub_borrow(b0, a0, 0u64)
+            let (d1, _) = std.u64.sub_borrow(b1, a1, bw0)
+            return alloc_bignum_2limbs(mut h, eff_neg_b, d0, d1)
+        }
+        if op == 2u32 {
+            if (a0 == 0u64 && a1 == 0u64) || (b0 == 0u64 && b1 == 0u64) {
+                return make_fixnum_val(0i64)
+            }
+            let p00 = std.u64.mul_wide(a0, b0)
+            let p01 = std.u64.mul_wide(a0, b1)
+            let p10 = std.u64.mul_wide(a1, b0)
+            let p11 = std.u64.mul_wide(a1, b1)
+            let (s1a, c1a) = std.u64.add_carry(p00.hi, p01.lo, 0u64)
+            let (r1, c1b) = std.u64.add_carry(s1a, p10.lo, 0u64)
+            let (s2a, c2a) = std.u64.add_carry(p01.hi, p10.hi, 0u64)
+            let (s2b, c2b) = std.u64.add_carry(s2a, p11.lo, 0u64)
+            let (r2, c2c) = std.u64.add_carry(s2b, c1a + c1b, 0u64)
+            let r3 = p11.hi + c2a + c2b + c2c
+            let arr4: [u64; 4] = [p00.lo, r1, r2, r3]
+            return alloc_bignum_limbs(mut h, neg_a != neg_b, arr4)
+        }
+        if op == 3u32 && b1 == 0u64 {
+            if b0 == 0u64 {
+                h.err = ERR_ARITH
+                return val_nil_const()
+            }
+            let q1 = a1 / b0
+            let r1 = a1 % b0
+            let (q0, _) = std.u64.div_rem_wide(std.u64.Wide { hi: r1, lo: a0 }, b0) ?? (0u64, 0u64)
+            return alloc_bignum_2limbs(mut h, neg_a != neg_b, q0, q1)
+        }
+    }
+
+    int_arith_big_general(mut h, op, a, b)
+}
+
+@inline
+@overflow(wrap)
+pub fn CoreHeap.int_arith<T: TraceSink>(mut h: CoreHeap, sink: T, op: u32, a: Value, b: Value) -> Value {
+    sink.emit_hot(0u16, OP_TR_INT_ARITH, op.to_u64())
+    let ra = val_raw(a)
+    let rb = val_raw(b)
+    if ((ra | rb) & TAG2_MASK) == 0u64 {
+        if op == 0u32 {
+            let a_s = ra.to_i64()
+            let b_s = rb.to_i64()
+            let r_s = a_s + b_s
+            if ((r_s ^ a_s) & (r_s ^ b_s)) >= 0i64 {
+                return val_from_raw(r_s.to_u64())
+            }
+            return int_arith_slow(mut h, op, a, b)
+        }
+        if op == 1u32 {
+            let a_s = ra.to_i64()
+            let b_s = rb.to_i64()
+            let r_s = a_s - b_s
+            if ((a_s ^ b_s) & (a_s ^ r_s)) >= 0i64 {
+                return val_from_raw(r_s.to_u64())
+            }
+            return int_arith_slow(mut h, op, a, b)
+        }
+        if op == 2u32 {
+            let ia = fixnum_to_i64(a)
+            let ib = fixnum_to_i64(b)
+            let neg = (ia < 0i64) != (ib < 0i64)
+            let ua = std.i64.unsigned_abs(ia)
+            let ub = std.i64.unsigned_abs(ib)
+            let w = std.u64.mul_wide(ua, ub)
+            if w.hi == 0u64 {
+                if !neg && w.lo <= MAX_FIXNUM_U64 {
+                    return make_fixnum_val(w.lo.to_i64())
+                }
+                if neg && w.lo <= MIN_FIXNUM_ABS_U64 {
+                    if w.lo == MIN_FIXNUM_ABS_U64 {
+                        return make_fixnum_val(MOST_NEGATIVE_FIXNUM)
+                    }
+                    return make_fixnum_val(0i64 - w.lo.to_i64())
+                }
+            }
+            return alloc_bignum_2limbs(mut h, neg, w.lo, w.hi)
+        }
+        if op == 3u32 {
+            let ia = fixnum_to_i64(a)
+            let ib = fixnum_to_i64(b)
+            if ib == 0i64 {
+                h.err = ERR_ARITH
+                return val_nil_const()
+            }
+            if ia == MOST_NEGATIVE_FIXNUM && ib == -1i64 {
+                return alloc_bignum_1limb(mut h, false, MIN_FIXNUM_ABS_U64)
+            }
+            return make_fixnum_val(ia / ib)
+        }
+    }
+    int_arith_slow(mut h, op, a, b)
+}
+
+// --- Bignum Comparison & Float Conversion Helpers ---
+
+priv fn bignum_to_f64(h: CoreHeap, v: Value) -> f64 {
+    let bi = ext_idx(v)
+    let hdr = h.big_hdrs[bi]
+    let off = hdr.off.to_u64()
+    let n = hdr.len.to_u64()
+    let acc: f64 = 0.0
+    let scale: f64 = 18446744073709551616.0
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        acc = acc * scale + h.big_limbs[off + i].to_f64()
+    }
+    if hdr.neg != 0u8 { 0.0 - acc } else { acc }
+}
+
+priv fn val_to_f64(h: CoreHeap, v: Value) -> (bool, f64) {
+    if is_float(v) {
+        return (true, h.flt_pool[ext_idx(v)])
+    }
+    if is_fixnum(v) {
+        return (true, fixnum_to_i64(v).to_f64())
+    }
+    if is_bignum(v) {
+        return (true, bignum_to_f64(h, v))
+    }
+    (false, 0.0)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn float_arith_inner(mut h: CoreHeap, op: u32, a: Value, b: Value) -> Value {
+    let (ok_a, fa) = val_to_f64(h, a)
+    let (ok_b, fb) = val_to_f64(h, b)
+    if !ok_a || !ok_b {
+        h.err = ERR_WRONG_TYPE
+        return val_nil_const()
+    }
+    let res: f64 = if op == 0u32 {
+        fa + fb
+    } else if op == 1u32 {
+        fa - fb
+    } else if op == 2u32 {
+        fa * fb
+    } else if op == 3u32 {
+        fa / fb
+    } else {
+        h.err = ERR_WRONG_TYPE
+        return val_nil_const()
+    }
+    alloc_flt_raw(mut h, res)
+}
+
+@inline
+@overflow(wrap)
+pub fn CoreHeap.float_arith<T: TraceSink>(mut h: CoreHeap, sink: T, op: u32, a: Value, b: Value) -> Value {
+    sink.emit_hot(0u16, OP_TR_FLOAT_ARITH, op.to_u64())
+    float_arith_inner(mut h, op, a, b)
+}
+
+priv fn bignums_equal(h: CoreHeap, a: Value, b: Value) -> bool {
+    let ia = ext_idx(a)
+    let ib = ext_idx(b)
+    if ia == ib {
+        return true
+    }
+    let ha = h.big_hdrs[ia]
+    let hb = h.big_hdrs[ib]
+    if ha.neg != hb.neg || ha.len != hb.len || ha.hash != hb.hash {
+        return false
+    }
+    let oa = ha.off.to_u64()
+    let ob = hb.off.to_u64()
+    let n = ha.len.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if h.big_limbs[oa + i] != h.big_limbs[ob + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+priv fn same_float_f64(a: f64, b: f64) -> bool {
+    if std.f64.is_nan(a) && std.f64.is_nan(b) {
+        return true
+    }
+    std.f64.to_bits(a) == std.f64.to_bits(b)
+}

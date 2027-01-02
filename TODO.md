@@ -68,7 +68,7 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Reject W1 if any lint advice survives in winner_skeleton, any Open/Holdout overlap exists, any production file was mutated, or self-approval replaced independent review. (`TZ.md` FR-15, NFR-09, NFR-10, NFR-11).
 ## Stage W2
 
-- [ ] 10 W2-SLICE (UNLOCKED — G09 & G45 CLOSED): Full 8-Stage Lifecycle for Per-Module Blood 0.0.22 Code Bake-Offs (All 14 W0 Modules) -- `tasks/10-w2-slice-per-module-bakeoffs.toml` -- G45 -> G10 -- `scenarios/v5-w2-core-bottlenecks-gate.feature`
+- [ ] 10 W2-SLICE (L1..L6 SCALE — WAITS ON PILOT L0 G53): Remaining 13 Per-Module Blood 0.0.22 Code Bake-Offs & L3/L6 Glue Revision Gates -- `tasks/10-w2-slice-per-module-bakeoffs.toml` -- G53 -> G10 -- `scenarios/v5-w2-core-bottlenecks-gate.feature`
   Bad paths: Zero pre-baked module count: battle list is generated 1:1 from W0's verified module_ownership_map.yaml; every module obeys all 8 stages including Adversarial Research Critique. (`TZ.md` FR-01, FR-02, FR-03, FR-04, FR-05, FR-06, FR-07, FR-08, FR-09, FR-10, FR-11, FR-12, FR-13, FR-14, FR-15, NFR-01, NFR-02, NFR-03, NFR-04, NFR-05, NFR-06, NFR-07, NFR-08, NFR-09, NFR-10, NFR-11, NFR-12).
 - [x] 33 W2-P0 Stage 1 (Analytics): Oracle Defect Taxonomy, 14-Module Executable Denominators, PGTK Gaps & Judge Failures -- `tasks/33-w2-p0-stage1-analytics-oracle-gaps.toml` -- G09 -> G33 -- inline fail_cases
   Bad paths: Do NOT pre-select an oracle capture format or judge design in Stage 1; isolate verified denominators, real MJG-01..MJG-07 defects, apples-to-apples timing hazards, and research questions. (`TZ.md` FR-01, FR-02, FR-03, FR-04, FR-05, FR-06, FR-07, FR-08, FR-09, FR-10, FR-11, FR-12, FR-13, FR-14, FR-15, NFR-01, NFR-03, NFR-06, NFR-09, NFR-10, NFR-11).
@@ -96,6 +96,22 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Reject W2-P0 if any silent exit-0 validator, omitted-caps bypass, W0 split drift, stale metric, Cyrillic leak, or author self-approval survives. (`TZ.md` FR-13, FR-14, FR-15, NFR-09, NFR-10, NFR-11).
 - [x] 45 W2-P0 Stage 8 (WAVE-EXIT W2-P0): Acceptance & Live Integration of Executable Real-Emacs-32 Module Oracle & Hardened Judge -- `tasks/45-w2-p0-stage8-wave-exit-acceptance.toml` -- G44 -> G45 -- inline fail_cases
   Bad paths: Block Task 10 unless every live calibration gate (5/5 + 5/5 + 8/8 + brief linter + 14-module manifest verify + PGTK Xvfb verify) passes cleanly with zero production mutations. (`TZ.md` FR-01, FR-02, FR-03, FR-04, FR-05, FR-06, FR-07, FR-08, FR-09, FR-10, FR-11, FR-12, FR-13, FR-14, FR-15, NFR-01, NFR-03, NFR-04, NFR-06, NFR-08, NFR-09, NFR-10, NFR-11).
+- [x] 46 W2-M01 Stage 1-3 (Methodology & L0 Spec): Codify W2 Module Battle Methodology & L0 Core_Values_GC BOP1 v2 + Opaque Public API Spec -- `tasks/46-w2-m01-methodology-and-l0-spec.toml` -- G45 -> G46 -- inline fail_cases
+  Bad paths: Zero algorithm or internal memory-layout prescriptions (no low-tag/slab/nursery/Swiss-table hints) inside either the methodology contract or L0 API spec. (`TZ.md` FR-01, FR-13, FR-14, FR-15, NFR-01, NFR-03, NFR-06, NFR-09, NFR-10, NFR-11).
+- [x] 47 W2-M01 Oracle Upgrade: Core_Values_GC BOP1 v2 Dual Driver, Frozen L0 Harness/Tracer Split & 4-Axis Pareto Judge Calibration -- `tasks/47-w2-m01-l0-bop1-oracle-and-judge.toml` -- G46 -> G47 -- inline fail_cases
+  Bad paths: fake_no_free_gc_and_glue_core_tamper_rejected (`TZ.md` FR-01, FR-13, FR-14, FR-15, NFR-01, NFR-03, NFR-05, NFR-06, NFR-08, NFR-10, NFR-11).
+- [x] 48 W2-M01 Competing Neon Pack (A/B/C): Lint Clean-Room Briefs, Run 3 Isolated Architects & Execute Pre-Build Diversity Gate -- `tasks/48-w2-m01-competing-neons-and-diversity.toml` -- G47 -> G48 -- inline fail_cases
+  Bad paths: brief_anti_bias_and_clean_room_enforced (`TZ.md` FR-01, FR-14, FR-15, NFR-01, NFR-03, NFR-06, NFR-09, NFR-10, NFR-11).
+- [x] 49 RETRO-W2-M01-OPEN: Coordinator-Mediated Compile/Open-Parity Loop (Max 2), 1 Symmetric Open Profile & SHA-256 Pre-Judge Freeze -- `tasks/49-w2-m01-retro-open-stabilization-freeze.toml` -- G48 -> G49 -- inline fail_cases
+  Bad paths: Strictly forbid executing any Holdout or Metamorphic fixture during stabilization; enforce the hard 2-compile + 1-profile iteration cap identically for A, B, and C. (`TZ.md` FR-01, FR-14, FR-15, NFR-01, NFR-03, NFR-09, NFR-10, NFR-11).
+- [x] 50 W2-M01 Stage 4 (Blind Trial): Single-Shot Frozen Judge Execution & 4-Axis Pareto Selection for Core_Values_GC -- `tasks/50-w2-m01-blind-judge-and-pareto-verdict.toml` -- G49 -> G50 -- inline fail_cases
+  Bad paths: zero_qualified_or_tampered_freeze_halts_promotion (`TZ.md` FR-01, FR-14, FR-15, NFR-01, NFR-03, NFR-05, NFR-06, NFR-08, NFR-10, NFR-11).
+- [x] 51 W2-M01 Stage 6 (Winner Freeze & L1 Smoke): Freeze Winning pkg_l0_core Reference & Verify Downstream L1 Consumer Compatibility -- `tasks/51-w2-m01-winner-freeze-and-l1-smoke.toml` -- G50 -> G51 -- inline fail_cases
+  Bad paths: l1_consumer_smoke_verifies_raw_bytes_roots_and_weak_reclamation (`TZ.md` FR-01, FR-02, FR-14, FR-15, NFR-01, NFR-03, NFR-05, NFR-09, NFR-10, NFR-11).
+- [x] 52 W2-M01 Stage 7 (Adversarial Review): Independent Fresh-Neon 6-Point Zero-Trust Audit & AGENTS.md §0.2 Pilot Postmortem -- `tasks/52-w2-m01-stage7-adversarial-review.toml` -- G51 -> G52 -- inline fail_cases
+  Bad paths: Reject Pilot L0 if any benchmark shortcut, tracer tampering, weak-GC bypass, legacy v1 anchoring leak, Cyrillic artifact leak, or author self-approval is found. (`TZ.md` FR-01, FR-14, FR-15, NFR-09, NFR-10, NFR-11).
+- [x] 53 W2-M01 Stage 8 (WAVE-EXIT PILOT L0): Final Pilot Acceptance, Methodology Sign-Off & Scale Unlock to L1..L6 -- `tasks/53-w2-m01-stage8-pilot-wave-exit.toml` -- G52 -> G53 -- inline fail_cases
+  Bad paths: Do not scale into L1..L6 until Pilot L0 passes every mechanical gate, independent Stage 7 ACCEPT, and owner sign-off on the pilot verdict. (`TZ.md` FR-01, FR-13, FR-14, FR-15, NFR-01, NFR-03, NFR-06, NFR-09, NFR-10, NFR-11).
 ## Stage W3
 
 - [ ] 11 W3-SLICE (Waits on G10): Full 8-Stage Lifecycle for Integrated Vertical Slice Prototype -- `tasks/11-w3-slice-integrated-vertical-slice.toml` -- G10 -> G11 -- inline fail_cases

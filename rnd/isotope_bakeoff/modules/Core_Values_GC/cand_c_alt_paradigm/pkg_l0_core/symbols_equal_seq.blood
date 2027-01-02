@@ -1,0 +1,834 @@
+namespace pkg_l0_core
+
+// Permanent Interned Symbol Obarray, Collectible Uninterned Symbols,
+// Symbol Plists, Structural Hashing, Iterative Cyclic-Safe Equality,
+// and Sequence / List Primitives.
+
+@overflow(wrap)
+priv fn fmix32(x: u32) -> u32 {
+    let v = x ^ (x >> 16u32)
+    v = v * 0x85ebca6bu32
+    v = v ^ (v >> 13u32)
+    v = v * 0xc2b2ae35u32
+    v ^ (v >> 16u32)
+}
+
+@overflow(wrap)
+priv fn hash_u64_to_u32(x: u64) -> u32 {
+    let lo = (x & 0xFFFFFFFFu64).to_u32()
+    let hi = (x >> 32u64).to_u32()
+    fmix32(lo ^ (hi * 0x9e3779b9u32))
+}
+
+@overflow(wrap)
+priv fn hash_bytes_nonzero(bs: [u8]) -> u32 {
+    let h = fmix32(hash_bytes32(FNV32_OFFSET, bs))
+    if h == 0u32 { 1u32 } else { h }
+}
+
+priv fn bytes_eq_slices(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    match std.bytes.cmp(a, b) {
+        .Equal => true,
+        _ => false,
+    }
+}
+
+priv fn bytes_eq_same_buf(bs: [u8], off_a: u64, off_b: u64, slen: u64) -> bool {
+    if off_a == off_b || slen == 0u64 {
+        return true
+    }
+    let sa = bs[off_a..off_a + slen]
+    let sb = bs[off_b..off_b + slen]
+    match std.bytes.cmp(sa, sb) {
+        .Equal => true,
+        _ => false,
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn obarray_rehash(mut h: CoreHeap) {
+    let new_cap = (h.ob_mask + 1u64) * 2u64
+    let new_mask = new_cap - 1u64
+    let nb: Vec<u32> = Vec.with_capacity(new_cap)
+    let i: u64 = 0u64
+    while i < new_cap {
+        nb.push(0u32)
+        i += 1u64
+    }
+    let nsyms = h.isym_hash.len()
+    let s: u64 = 0u64
+    while s < nsyms {
+        let h32 = h.isym_hash[s]
+        let slot = h32.to_u64() & new_mask
+        while nb[slot] != 0u32 {
+            slot = (slot + 1u64) & new_mask
+        }
+        nb[slot] = (s + 1u64).to_u32()
+        s += 1u64
+    }
+    h.ob_buckets = move nb
+    h.ob_mask = new_mask
+}
+
+@overflow(wrap)
+priv fn obarray_intern_raw(mut h: CoreHeap, name: [u8]) -> Value {
+    let h32 = hash_bytes_nonzero(name)
+    let nlen = name.len()
+    let mask = h.ob_mask
+    let slot = h32.to_u64() & mask
+    while true {
+        let b = h.ob_buckets[slot]
+        if b == 0u32 {
+            break
+        }
+        let id = (b - 1u32).to_u64()
+        if h.isym_hash[id] == h32 && h.isym_len[id].to_u64() == nlen {
+            let off = h.isym_off[id].to_u64()
+            if bytes_eq_slices(h.isym_bytes.view_range(off, off + nlen), name) {
+                return make_val_tag(id.to_u32(), TAG_ISYM)
+            }
+        }
+        slot = (slot + 1u64) & mask
+    }
+    if (h.isym_off.len() + 1u64) * 10u64 >= (h.ob_mask + 1u64) * 7u64 {
+        obarray_rehash(mut h)
+        mask = h.ob_mask
+        slot = h32.to_u64() & mask
+        while h.ob_buckets[slot] != 0u32 {
+            slot = (slot + 1u64) & mask
+        }
+    }
+    let id = h.isym_off.len().to_u32()
+    let off = h.isym_bytes.len().to_u32()
+    if nlen > 0u64 {
+        h.isym_bytes.push_bytes(name)
+    }
+    h.isym_off.push(off)
+    h.isym_len.push(nlen.to_u32())
+    h.isym_hash.push(h32)
+    h.isym_plist.push(val_nil_const())
+    h.isym_plist_tracked.push(0u8)
+    h.ob_buckets[slot] = id + 1u32
+    make_val_tag(id, TAG_ISYM)
+}
+
+pub fn CoreHeap.intern_or_make_symbol<T: TraceSink>(mut h: CoreHeap, sink: T, name: [u8], do_intern: bool) -> Value {
+    let nlen = name.len()
+    sink.emit_hot(0u16, OP_SYM_CREATE, nlen)
+    if do_intern {
+        return obarray_intern_raw(mut h, name)
+    }
+    if h.sp.usym_bytes.len() + nlen >= h.gc_str_limit {
+        gc_slow_0(mut h, sink)
+    }
+    let id = h.sp.usym_off.len().to_u32()
+    let off = h.sp.usym_bytes.len().to_u32()
+    if nlen > 0u64 {
+        h.sp.usym_bytes.push_bytes(name)
+    }
+    let h32 = hash_bytes_nonzero(name)
+    h.sp.usym_off.push(off)
+    h.sp.usym_len.push(nlen.to_u32())
+    h.sp.usym_hash.push(h32)
+    h.sp.usym_plist.push(val_nil_const())
+    make_val_tag(id, TAG_USYM)
+}
+
+pub fn CoreHeap.sym_get_prop(h: CoreHeap, sym: Value, prop: Value) -> Value {
+    let pl: Value = if val_is_isym(sym) {
+        let id = val_idx(sym)
+        h.isym_plist[id]
+    } else if val_is_usym(sym) {
+        let id = val_idx(sym)
+        h.sp.usym_plist[id]
+    } else {
+        return val_nil_const()
+    }
+    let cur = pl
+    while val_is_cons(cur) {
+        let ci = val_idx(cur)
+        let k = h.sp.cons_car[ci]
+        let rest = h.sp.cons_cdr[ci]
+        if !val_is_cons(rest) {
+            return val_nil_const()
+        }
+        let ri = val_idx(rest)
+        if k.bits == prop.bits {
+            return h.sp.cons_car[ri]
+        }
+        cur = h.sp.cons_cdr[ri]
+    }
+    val_nil_const()
+}
+
+pub fn CoreHeap.sym_put_prop<T: TraceSink>(mut h: CoreHeap, sink: T, sym: Value, prop: Value, val: Value) {
+    sink.emit_hot(0u16, OP_SYM_PUT_PROP, sym.bits)
+    let is_isym = val_is_isym(sym)
+    let is_usym = val_is_usym(sym)
+    if !is_isym && !is_usym {
+        h.err = ERR_WRONG_TYPE
+        sink.emit_boundary(0u16, OP_ERR_BOUNDARY, ERR_WRONG_TYPE.to_u64())
+        return
+    }
+    let s = sym
+    let p = prop
+    let v = val
+    let pl: Value = if is_isym {
+        let sid = val_idx(s)
+        h.isym_plist[sid]
+    } else {
+        let sid = val_idx(s)
+        h.sp.usym_plist[sid]
+    }
+    let cur = pl
+    while val_is_cons(cur) {
+        let ci = val_idx(cur)
+        let k = h.sp.cons_car[ci]
+        let rest = h.sp.cons_cdr[ci]
+        if !val_is_cons(rest) {
+            break
+        }
+        let ri = val_idx(rest)
+        if k.bits == p.bits {
+            h.sp.cons_car[ri] = v
+            return
+        }
+        cur = h.sp.cons_cdr[ri]
+    }
+    if h.sp.cons_car.len() + 2u64 >= h.gc_cons_limit {
+        let (ns, np, nv) = gc_slow_3(mut h, sink, s, p, v)
+        s = ns
+        p = np
+        v = nv
+    }
+    let sid = val_idx(s)
+    let old_pl: Value = if is_isym {
+        h.isym_plist[sid]
+    } else {
+        h.sp.usym_plist[sid]
+    }
+    let c_val = alloc_cons_raw(mut h, v, old_pl)
+    let c_key = alloc_cons_raw(mut h, p, c_val)
+    if is_isym {
+        h.isym_plist[sid] = c_key
+        if h.isym_plist_tracked[sid] == 0u8 {
+            h.isym_plist_tracked[sid] = 1u8
+            h.isym_dirty_plists.push(sid.to_u32())
+        }
+    } else {
+        h.sp.usym_plist[sid] = c_key
+    }
+}
+
+priv fn str_get_or_compute_hash(mut h: CoreHeap, idx: u64) -> u32 {
+    let cached = h.sp.str_hash[idx]
+    if cached != 0u32 {
+        return cached
+    }
+    let off = h.sp.str_off[idx].to_u64()
+    let slen = h.sp.str_len[idx].to_u64()
+    let h32 = hash_bytes_nonzero(h.sp.str_bytes.view_range(off, off + slen))
+    h.sp.str_hash[idx] = h32
+    h32
+}
+
+@overflow(wrap)
+priv fn sxhash_val(mut h: CoreHeap, v: Value, depth: u32) -> u32 {
+    if val_is_fixnum(v) {
+        return hash_u64_to_u32(v.bits)
+    }
+    let tag = val_tag(v)
+    let idx = val_idx(v)
+    if tag == TAG_STR {
+        return str_get_or_compute_hash(mut h, idx)
+    }
+    if tag == TAG_FLOAT {
+        return hash_u64_to_u32(h.sp.floats[idx] ^ 0x9e3779b97f4a7c15u64)
+    }
+    if tag == TAG_BIG {
+        return hash_bignum_idx(h, idx)
+    }
+    if tag == TAG_ISYM {
+        return fmix32(h.isym_hash[idx] ^ 0x13579bdfu32)
+    }
+    if tag == TAG_USYM {
+        return hash_u64_to_u32(v.bits)
+    }
+    if tag == TAG_HT {
+        return hash_u64_to_u32(v.bits)
+    }
+    if tag == TAG_CONS {
+        if depth >= 3u32 {
+            return 0x5a5a5a5au32
+        }
+        let acc = mix32(FNV32_OFFSET, 77u32)
+        let cur = v
+        let i: u32 = 0u32
+        while val_is_cons(cur) && i < 7u32 {
+            let ci = val_idx(cur)
+            let car_v = h.sp.cons_car[ci]
+            let cdr_v = h.sp.cons_cdr[ci]
+            acc = mix32(acc, sxhash_val(mut h, car_v, depth + 1u32))
+            cur = cdr_v
+            i += 1u32
+        }
+        if !val_is_nil(cur) {
+            acc = mix32(acc, sxhash_val(mut h, cur, depth + 1u32))
+        }
+        return fmix32(acc)
+    }
+    if tag == TAG_VEC {
+        let vlen = h.sp.vec_len[idx].to_u64()
+        let acc = mix32(FNV32_OFFSET, vlen.to_u32() ^ 0x61616161u32)
+        if depth >= 3u32 {
+            return fmix32(acc)
+        }
+        let off = h.sp.vec_off[idx].to_u64()
+        let lim = if vlen < 7u64 { vlen } else { 7u64 }
+        let i: u64 = 0u64
+        while i < lim {
+            let elem = h.sp.vec_slots[off + i]
+            acc = mix32(acc, sxhash_val(mut h, elem, depth + 1u32))
+            i += 1u64
+        }
+        return fmix32(acc)
+    }
+    hash_u64_to_u32(v.bits)
+}
+
+@overflow(wrap)
+priv fn hash_for_ht(mut h: CoreHeap, test_kind: u8, key: Value) -> u32 {
+    if test_kind == HT_EQ {
+        return hash_u64_to_u32(key.bits)
+    }
+    if test_kind == HT_EQL {
+        if val_is_float(key) {
+            let idx = val_idx(key)
+            return hash_u64_to_u32(h.sp.floats[idx] ^ 0x9e3779b97f4a7c15u64)
+        }
+        if val_is_big(key) {
+            let idx = val_idx(key)
+            return hash_bignum_idx(h, idx)
+        }
+        return hash_u64_to_u32(key.bits)
+    }
+    sxhash_val(mut h, key, 0u32)
+}
+
+priv fn eql_vals(h: CoreHeap, a: Value, b: Value) -> bool {
+    if a.bits == b.bits {
+        return true
+    }
+    if val_is_fixnum(a) || val_is_fixnum(b) {
+        return false
+    }
+    let ta = val_tag(a)
+    if ta != val_tag(b) {
+        return false
+    }
+    if ta == TAG_FLOAT {
+        let ia = val_idx(a)
+        let ib = val_idx(b)
+        return h.sp.floats[ia] == h.sp.floats[ib]
+    }
+    if ta == TAG_BIG {
+        let ia = val_idx(a)
+        let ib = val_idx(b)
+        return bignum_eq_idx(h, ia, ib)
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn eq_seen_clear(mut h: CoreHeap) {
+    let n = h.eq_seen_dirty.len()
+    let i: u64 = 0u64
+    while i < n {
+        let slot = h.eq_seen_dirty[i].to_u64()
+        h.eq_seen_a[slot] = 0u64
+        h.eq_seen_b[slot] = 0u64
+        i += 1u64
+    }
+    h.eq_seen_dirty.clear()
+}
+
+@overflow(wrap)
+priv fn eq_seen_pair_hash(a: u64, b: u64) -> u64 {
+    let x = a ^ (b * 0x9e3779b97f4a7c15u64)
+    let y = (x ^ (x >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    y ^ (y >> 27u64)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn eq_seen_grow(mut h: CoreHeap) {
+    let new_cap = (h.eq_seen_mask + 1u64) * 2u64
+    let new_mask = new_cap - 1u64
+    let na: Vec<u64> = Vec.with_capacity(new_cap)
+    let nb: Vec<u64> = Vec.with_capacity(new_cap)
+    let i: u64 = 0u64
+    while i < new_cap {
+        na.push(0u64)
+        nb.push(0u64)
+        i += 1u64
+    }
+    let ndirty: Vec<u32> = Vec.with_capacity(h.eq_seen_dirty.len())
+    let dn = h.eq_seen_dirty.len()
+    let d: u64 = 0u64
+    while d < dn {
+        let old_slot = h.eq_seen_dirty[d].to_u64()
+        let pa = h.eq_seen_a[old_slot]
+        let pb = h.eq_seen_b[old_slot]
+        let slot = eq_seen_pair_hash(pa, pb) & new_mask
+        while na[slot] != 0u64 {
+            slot = (slot + 1u64) & new_mask
+        }
+        na[slot] = pa
+        nb[slot] = pb
+        ndirty.push(slot.to_u32())
+        d += 1u64
+    }
+    h.eq_seen_a = move na
+    h.eq_seen_b = move nb
+    h.eq_seen_dirty = move ndirty
+    h.eq_seen_mask = new_mask
+}
+
+// Returns true if (pa, pb) was already seen; otherwise inserts it and returns false.
+@overflow(wrap)
+priv fn eq_seen_check_and_insert(mut h: CoreHeap, pa: u64, pb: u64) -> bool {
+    if (h.eq_seen_dirty.len() + 1u64) * 2u64 >= (h.eq_seen_mask + 1u64) {
+        eq_seen_grow(mut h)
+    }
+    let mask = h.eq_seen_mask
+    let slot = eq_seen_pair_hash(pa, pb) & mask
+    while true {
+        let ea = h.eq_seen_a[slot]
+        if ea == 0u64 {
+            h.eq_seen_a[slot] = pa
+            h.eq_seen_b[slot] = pb
+            h.eq_seen_dirty.push(slot.to_u32())
+            return false
+        }
+        if ea == pa && h.eq_seen_b[slot] == pb {
+            return true
+        }
+        slot = (slot + 1u64) & mask
+    }
+    false
+}
+
+priv fn equal_leaf_same_tag(h: CoreHeap, tag: u64, a: Value, b: Value) -> bool {
+    if tag == TAG_STR {
+        let ia = val_idx(a)
+        let ib = val_idx(b)
+        let la = h.sp.str_len[ia].to_u64()
+        if la != h.sp.str_len[ib].to_u64() {
+            return false
+        }
+        let ha = h.sp.str_hash[ia]
+        let hb = h.sp.str_hash[ib]
+        if ha != 0u32 && hb != 0u32 && ha != hb {
+            return false
+        }
+        let oa = h.sp.str_off[ia].to_u64()
+        let ob = h.sp.str_off[ib].to_u64()
+        return bytes_eq_same_buf(h.sp.str_bytes.view_of(), oa, ob, la)
+    }
+    if tag == TAG_FLOAT {
+        let ia = val_idx(a)
+        let ib = val_idx(b)
+        return h.sp.floats[ia] == h.sp.floats[ib]
+    }
+    if tag == TAG_BIG {
+        let ia = val_idx(a)
+        let ib = val_idx(b)
+        return bignum_eq_idx(h, ia, ib)
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn equal_vals(mut h: CoreHeap, a: Value, b: Value) -> bool {
+    if a.bits == b.bits {
+        return true
+    }
+    if val_is_fixnum(a) || val_is_fixnum(b) {
+        return false
+    }
+    let ta = val_tag(a)
+    if ta != val_tag(b) {
+        return false
+    }
+    if ta != TAG_CONS && ta != TAG_VEC {
+        return equal_leaf_same_tag(h, ta, a, b)
+    }
+
+    // Iterative worklist with fast cdr-spine loop + coinductive cycle detection
+    h.eq_stack_a.clear()
+    h.eq_stack_b.clear()
+    h.eq_stack_a.push(a)
+    h.eq_stack_b.push(b)
+    let steps: u64 = 0u64
+    let result: bool = true
+
+    while h.eq_stack_a.len() > 0u64 {
+        let ca = h.eq_stack_a.pop() ?? val_nil_const()
+        let cb = h.eq_stack_b.pop() ?? val_nil_const()
+        if ca.bits == cb.bits {
+            continue
+        }
+        if val_is_fixnum(ca) || val_is_fixnum(cb) {
+            result = false
+            break
+        }
+        let tca = val_tag(ca)
+        if tca != val_tag(cb) {
+            result = false
+            break
+        }
+        if tca == TAG_CONS {
+            let cur_a = ca
+            let cur_b = cb
+            while val_is_cons(cur_a) && val_is_cons(cur_b) {
+                if cur_a.bits == cur_b.bits {
+                    break
+                }
+                steps += 1u64
+                if steps > 32u64 {
+                    if eq_seen_check_and_insert(mut h, cur_a.bits, cur_b.bits) {
+                        break
+                    }
+                }
+                let ia = val_idx(cur_a)
+                let ib = val_idx(cur_b)
+                let a_car = h.sp.cons_car[ia]
+                let b_car = h.sp.cons_car[ib]
+                cur_a = h.sp.cons_cdr[ia]
+                cur_b = h.sp.cons_cdr[ib]
+                if a_car.bits != b_car.bits {
+                    if val_is_fixnum(a_car) || val_is_fixnum(b_car) {
+                        result = false
+                        break
+                    }
+                    let t_car = val_tag(a_car)
+                    if t_car != val_tag(b_car) {
+                        result = false
+                        break
+                    }
+                    if t_car == TAG_CONS || t_car == TAG_VEC {
+                        h.eq_stack_a.push(a_car)
+                        h.eq_stack_b.push(b_car)
+                    } else if !equal_leaf_same_tag(h, t_car, a_car, b_car) {
+                        result = false
+                        break
+                    }
+                }
+            }
+            if !result {
+                break
+            }
+            if cur_a.bits != cur_b.bits && !(val_is_cons(cur_a) && val_is_cons(cur_b)) {
+                if val_is_fixnum(cur_a) || val_is_fixnum(cur_b) {
+                    result = false
+                    break
+                }
+                let t_end = val_tag(cur_a)
+                if t_end != val_tag(cur_b) {
+                    result = false
+                    break
+                }
+                if t_end == TAG_VEC {
+                    h.eq_stack_a.push(cur_a)
+                    h.eq_stack_b.push(cur_b)
+                } else if !equal_leaf_same_tag(h, t_end, cur_a, cur_b) {
+                    result = false
+                    break
+                }
+            }
+            continue
+        }
+        if tca == TAG_VEC {
+            let ia = val_idx(ca)
+            let ib = val_idx(cb)
+            let la = h.sp.vec_len[ia].to_u64()
+            if la != h.sp.vec_len[ib].to_u64() {
+                result = false
+                break
+            }
+            steps += 1u64
+            if steps > 32u64 {
+                if eq_seen_check_and_insert(mut h, ca.bits, cb.bits) {
+                    continue
+                }
+            }
+            let oa = h.sp.vec_off[ia].to_u64()
+            let ob = h.sp.vec_off[ib].to_u64()
+            let k: u64 = 0u64
+            while k < la {
+                let ea = h.sp.vec_slots[oa + k]
+                let eb = h.sp.vec_slots[ob + k]
+                if ea.bits != eb.bits {
+                    if val_is_fixnum(ea) || val_is_fixnum(eb) {
+                        result = false
+                        break
+                    }
+                    let te = val_tag(ea)
+                    if te != val_tag(eb) {
+                        result = false
+                        break
+                    }
+                    if te == TAG_CONS || te == TAG_VEC {
+                        h.eq_stack_a.push(ea)
+                        h.eq_stack_b.push(eb)
+                    } else if !equal_leaf_same_tag(h, te, ea, eb) {
+                        result = false
+                        break
+                    }
+                }
+                k += 1u64
+            }
+            if !result {
+                break
+            }
+            continue
+        }
+        if !equal_leaf_same_tag(h, tca, ca, cb) {
+            result = false
+            break
+        }
+    }
+
+    if h.eq_seen_dirty.len() > 0u64 {
+        eq_seen_clear(mut h)
+    }
+    h.eq_stack_a.clear()
+    h.eq_stack_b.clear()
+    result
+}
+
+priv fn ht_keys_match(mut h: CoreHeap, test_kind: u8, a: Value, b: Value) -> bool {
+    if test_kind == HT_EQ {
+        return a.bits == b.bits
+    }
+    if test_kind == HT_EQL {
+        return eql_vals(h, a, b)
+    }
+    equal_vals(mut h, a, b)
+}
+
+pub fn CoreHeap.compare<T: TraceSink>(mut h: CoreHeap, sink: T, cmp_kind: u32, a: Value, b: Value) -> bool {
+    sink.emit_hot(0u16, OP_COMPARE, cmp_kind.to_u64())
+    if cmp_kind == 0u32 {
+        return a.bits == b.bits
+    }
+    if cmp_kind == 1u32 {
+        return eql_vals(h, a, b)
+    }
+    equal_vals(mut h, a, b)
+}
+
+@overflow(wrap)
+pub fn CoreHeap.list_seq_op<T: TraceSink>(mut h: CoreHeap, sink: T, seq_op: u32, a: Value, b: Value) -> Value {
+    sink.emit_hot(0u16, OP_LIST_SEQ, seq_op.to_u64())
+
+    // 0 = append(a, b)
+    if seq_op == 0u32 {
+        let va = a
+        let vb = b
+        if h.sp.cons_car.len() >= h.gc_cons_limit {
+            let (na, nb) = gc_slow_2(mut h, sink, va, vb)
+            va = na
+            vb = nb
+        }
+        if val_is_nil(va) {
+            return vb
+        }
+        if val_is_cons(va) {
+            let ai = val_idx(va)
+            let a_car = h.sp.cons_car[ai]
+            let cur = h.sp.cons_cdr[ai]
+            let head = alloc_cons_raw(mut h, a_car, vb)
+            let tail = head
+            while val_is_cons(cur) {
+                let ci = val_idx(cur)
+                let c_car = h.sp.cons_car[ci]
+                let c_cdr = h.sp.cons_cdr[ci]
+                let cell = alloc_cons_raw(mut h, c_car, vb)
+                let ti = val_idx(tail)
+                h.sp.cons_cdr[ti] = cell
+                tail = cell
+                cur = c_cdr
+            }
+            return head
+        }
+        if val_is_vec(va) {
+            let vi = val_idx(va)
+            let vlen = h.sp.vec_len[vi].to_u64()
+            if vlen == 0u64 {
+                return vb
+            }
+            let voff = h.sp.vec_off[vi].to_u64()
+            let acc = vb
+            let i = vlen
+            while i > 0u64 {
+                i -= 1u64
+                let elem = h.sp.vec_slots[voff + i]
+                acc = alloc_cons_raw(mut h, elem, acc)
+            }
+            return acc
+        }
+        if val_is_str(va) {
+            let si = val_idx(va)
+            let slen = h.sp.str_len[si].to_u64()
+            if slen == 0u64 {
+                return vb
+            }
+            let soff = h.sp.str_off[si].to_u64()
+            let acc = vb
+            let i = slen
+            while i > 0u64 {
+                i -= 1u64
+                let ch = h.sp.str_bytes.byte(soff + i).to_i64()
+                acc = alloc_cons_raw(mut h, encode_fixnum(ch), acc)
+            }
+            return acc
+        }
+        h.err = ERR_WRONG_TYPE
+        sink.emit_boundary(0u16, OP_ERR_BOUNDARY, ERR_WRONG_TYPE.to_u64())
+        return val_nil_const()
+    }
+
+    // 1 = nreverse(a)
+    if seq_op == 1u32 {
+        if val_is_nil(a) {
+            return val_nil_const()
+        }
+        if val_is_cons(a) {
+            let prev = val_nil_const()
+            let cur = a
+            while val_is_cons(cur) {
+                let ci = val_idx(cur)
+                let next = h.sp.cons_cdr[ci]
+                h.sp.cons_cdr[ci] = prev
+                prev = cur
+                cur = next
+            }
+            return prev
+        }
+        if val_is_vec(a) {
+            let vi = val_idx(a)
+            let vlen = h.sp.vec_len[vi].to_u64()
+            let voff = h.sp.vec_off[vi].to_u64()
+            let lo: u64 = 0u64
+            let hi = vlen
+            while lo + 1u64 < hi {
+                hi -= 1u64
+                let tmp = h.sp.vec_slots[voff + lo]
+                h.sp.vec_slots[voff + lo] = h.sp.vec_slots[voff + hi]
+                h.sp.vec_slots[voff + hi] = tmp
+                lo += 1u64
+            }
+            return a
+        }
+        if val_is_str(a) {
+            // Emacs 32 nreverse on string allocates a reversed copy (immutable bytes)
+            let si = val_idx(a)
+            let soff = h.sp.str_off[si].to_u64()
+            let slen = h.sp.str_len[si].to_u64()
+            let dst = h.sp.str_bytes.len()
+            if slen > 0u64 {
+                h.sp.str_bytes.resize(dst + slen, 0u8)
+                let i: u64 = 0u64
+                while i < slen {
+                    let ch = h.sp.str_bytes.byte(soff + slen - 1u64 - i)
+                    h.sp.str_bytes.set(dst + i, ch)
+                    i += 1u64
+                }
+            }
+            let idx = h.sp.str_off.len().to_u32()
+            h.sp.str_off.push(dst.to_u32())
+            h.sp.str_len.push(slen.to_u32())
+            h.sp.str_hash.push(0u32)
+            return make_val_tag(idx, TAG_STR)
+        }
+        h.err = ERR_WRONG_TYPE
+        sink.emit_boundary(0u16, OP_ERR_BOUNDARY, ERR_WRONG_TYPE.to_u64())
+        return val_nil_const()
+    }
+
+    // 2 = length(a)
+    if seq_op == 2u32 {
+        if val_is_nil(a) {
+            return encode_fixnum(0i64)
+        }
+        if val_is_str(a) {
+            let si = val_idx(a)
+            return encode_fixnum(h.sp.str_len[si].to_i64())
+        }
+        if val_is_vec(a) {
+            let vi = val_idx(a)
+            return encode_fixnum(h.sp.vec_len[vi].to_i64())
+        }
+        if val_is_cons(a) {
+            let cnt: i64 = 0i64
+            let cur = a
+            let slow = a
+            let step: u64 = 0u64
+            while val_is_cons(cur) {
+                let ci = val_idx(cur)
+                cur = h.sp.cons_cdr[ci]
+                cnt += 1i64
+                step += 1u64
+                if (step & 1u64) == 0u64 && val_is_cons(slow) {
+                    let si = val_idx(slow)
+                    slow = h.sp.cons_cdr[si]
+                    if cur.bits == slow.bits {
+                        break
+                    }
+                }
+            }
+            return encode_fixnum(cnt)
+        }
+        h.err = ERR_WRONG_TYPE
+        sink.emit_boundary(0u16, OP_ERR_BOUNDARY, ERR_WRONG_TYPE.to_u64())
+        return val_nil_const()
+    }
+
+    // 3 = assq(key=a, alist=b)
+    if seq_op == 3u32 {
+        let cur = b
+        while val_is_cons(cur) {
+            let ci = val_idx(cur)
+            let entry = h.sp.cons_car[ci]
+            if val_is_cons(entry) {
+                let ei = val_idx(entry)
+                if h.sp.cons_car[ei].bits == a.bits {
+                    return entry
+                }
+            }
+            cur = h.sp.cons_cdr[ci]
+        }
+        return val_nil_const()
+    }
+
+    // 4 = assoc(key=a, alist=b)
+    let cur = b
+    while val_is_cons(cur) {
+        let ci = val_idx(cur)
+        let entry = h.sp.cons_car[ci]
+        if val_is_cons(entry) {
+            let ei = val_idx(entry)
+            let k = h.sp.cons_car[ei]
+            if k.bits == a.bits || equal_vals(mut h, k, a) {
+                return entry
+            }
+        }
+        cur = h.sp.cons_cdr[ci]
+    }
+    val_nil_const()
+}

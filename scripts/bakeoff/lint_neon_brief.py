@@ -9,7 +9,7 @@ Enforces docs/contracts/neon-pack-brief.md (NEON_PACK_BRIEF_CONTRACT.v1):
   5. Requires explicit prohibition against ALL THREE local Blood build commands (blood build, blood check, blood test)
      and rejects any counter-permission phrasing.
 
-Supports --planted-bad self-calibration (1 clean brief PASS + 7 planted-bad briefs FAIL).
+Supports --planted-bad self-calibration (1 clean brief PASS + 9 planted-bad briefs FAIL).
 """
 from __future__ import annotations
 
@@ -68,6 +68,17 @@ FORBIDDEN_BUILD_PERMISSION_PATTERNS = [
     ),
 ]
 
+LEGACY_ANCHORING_PATTERNS = [
+    (
+        "legacy_v1_anchoring_leak",
+        re.compile(
+            r"(?<!NEVER\s)(?<!not\s)\b(?:read|inspect|study|copy|reuse|follow|check|see|consult|reference)\b[^\n]{0,60}"
+            r"(?:`?(?:core|cli|bootstrap|compiler|vm)/|docs/contracts/elisp-runtime\.md|AGENTS\.md\s*§\s*3|modules/calibration/|ref_good_l0_core|cand_[abc]_)",
+            re.I,
+        ),
+    ),
+]
+
 REQUIRED_ELEMENTS = [
     ("missing_primary_emacs_src", re.compile(r"emacs/src/", re.I)),
     ("missing_primary_blood_docs", re.compile(r"blood-lang/SKILL\.md|blood\s+map\s+--sig", re.I)),
@@ -85,7 +96,9 @@ REQUIRED_ELEMENTS = [
 
 def lint_brief_text(text: str) -> list[str]:
     violations: list[str] = []
-    for code, pat in PRESCRIPTIVE_PATTERNS + HOLDOUT_LEAK_PATTERNS + FORBIDDEN_BUILD_PERMISSION_PATTERNS:
+    for code, pat in (
+        PRESCRIPTIVE_PATTERNS + HOLDOUT_LEAK_PATTERNS + FORBIDDEN_BUILD_PERMISSION_PATTERNS + LEGACY_ANCHORING_PATTERNS
+    ):
         m = pat.search(text)
         if m:
             violations.append(f"{code}: matched '{m.group(0)}'")
@@ -114,6 +127,8 @@ def run_planted_bad() -> int:
         ("bad_brief_05_leaks_rel_holdout", clean_brief + "\nHoldout pack is holdout/module_packs/Buffer_Text_Markers.\n", "holdout_path_leak"),
         ("bad_brief_06_prescribes_must_design_and_skiplist", clean_brief + "\nCandidate must design a gap buffer or use a skip list.\n", "algorithm_prescription"),
         ("bad_brief_07_partial_build_ban", clean_brief.replace("NEVER run `blood build`, `blood check`, or `blood test`", "NEVER run `blood build` (but feel free to run blood test)"), "missing_no_build_rule"),
+        ("bad_brief_08_anchors_legacy_v1_core", clean_brief + "\nAlso inspect docs/contracts/elisp-runtime.md and copy core/runtime value tags.\n", "legacy_v1_anchoring_leak"),
+        ("bad_brief_09_anchors_calibration_ref", clean_brief + "\nYou may study rnd/isotope_bakeoff/modules/calibration/ref_good_l0_core for reference.\n", "legacy_v1_anchoring_leak"),
     ]
 
     ok = True
@@ -142,7 +157,7 @@ def run_planted_bad() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Anti-Bias & Anti-Leakage Linter for W2 Competing Neon Briefs")
-    ap.add_argument("--planted-bad", action="store_true", help="Run calibrated self-test (1 clean + 7 planted-bad briefs)")
+    ap.add_argument("--planted-bad", action="store_true", help="Run calibrated self-test (1 clean + 9 planted-bad briefs)")
     ap.add_argument("brief_files", nargs="*", help="Brief markdown files to lint")
     args = ap.parse_args()
 

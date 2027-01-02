@@ -1,9 +1,9 @@
 # Isotope — V5 Strict 8-Stage Lifecycle & Code Bake-Offs Index
 
 1. **Read first (empty-session entrypoint — zero prior chat history required):**
-   - [AGENTS.md](AGENTS.md) (Zero-Trust contract, **§0.0 Mandatory 8-Stage Engineering Lifecycle** including Adversarial Research Critique, **§0.2 Living Postmortem** incl. `B8` W2-P0 oracle/judge traps, Blood 0.0.22 taboos, Owner communication rules).
-   - **[docs/arch/isotope/W2_HANDOFF_CONTEXT.md](docs/arch/isotope/W2_HANDOFF_CONTEXT.md)** (**ACTIVE COLD-START DOSSIER FOR WAVE W2 (UNLOCKED AT G45):** verified W0 + W1 + W2-P0 executable real-Emacs-32 oracle & hardened Judge foundation, `winner_skeleton/` glue contract, Per-Module Competing Neon Pack mandate, strict topological `L0 -> L6` wave pipeline, Mid-Wave `L3` & Post-W2 `L6` Glue Revision Gates).
-   - [docs/contracts/isotope-bakeoff.md](docs/contracts/isotope-bakeoff.md) & [docs/contracts/neon-pack-brief.md](docs/contracts/neon-pack-brief.md) (`NEON_PACK_BRIEF_CONTRACT.v1` anti-bias/anti-leakage rules).
+   - [AGENTS.md](AGENTS.md) (Zero-Trust contract, **§0.0 Mandatory 8-Stage Engineering Lifecycle** including Adversarial Research Critique, **§0.2 Living Postmortem** incl. `B8` W2-P0 & `B9` Pilot `L0` traps, Blood 0.0.22 taboos, Owner communication rules).
+   - **[docs/arch/isotope/W2_HANDOFF_CONTEXT.md](docs/arch/isotope/W2_HANDOFF_CONTEXT.md)** (**ACTIVE COLD-START DOSSIER FOR WAVE W2 SCALE (`L1..L6`, UNLOCKED AT G53):** verified W0 + W1 + W2-P0 + Pilot `L0 Core_Values_GC` frozen winner `cand_a_cache_native`, `rusage_exec` true-RSS Judge `12/12`, 4-axis Pareto analysis, `W2_BATTLE_METHODOLOGY.v1`, strict topological `L1 -> L6` wave pipeline, Mid-Wave `L3` & Post-W2 `L6` Glue Revision Gates).
+   - [docs/contracts/isotope-bakeoff.md](docs/contracts/isotope-bakeoff.md), [docs/contracts/neon-pack-brief.md](docs/contracts/neon-pack-brief.md), & [docs/contracts/w2-module-battle-methodology.md](docs/contracts/w2-module-battle-methodology.md) (`W2_BATTLE_METHODOLOGY.v1` + `NEON_PACK_BRIEF_CONTRACT.v1` `9/9` clean-room brief governance).
    - [TZ.md](TZ.md) (`FR-01..15`, `NFR-01..12`), [TODO.md](TODO.md) (generated from atomic `tasks/*.toml`), [card.json](card.json).
 
 2. **Completed Wave `W0` (`01..08`, `13..22` — ALL `DONE`, Gate `G08` CLOSED):**
@@ -26,11 +26,19 @@
    - Unbiased Neon Pack Brief Governance (`7/7` `--planted-bad` PASS): [docs/contracts/neon-pack-brief.md](docs/contracts/neon-pack-brief.md) + [scripts/bakeoff/lint_neon_brief.py](scripts/bakeoff/lint_neon_brief.py)
    - Independent Stage 7 Review (`Pass 3 ACCEPT`, `9/9` red-team blocking findings `B1..B9` + `5/5` notes `N1..N5` closed): [docs/arch/isotope/verdicts/W2_p0_stage7_adversarial_review.md](docs/arch/isotope/verdicts/W2_p0_stage7_adversarial_review.md)
 
-5. **ACTIVE NEXT WAVE — Wave `W2` (`10` `W2-SLICE` UNLOCKED!) & Downstream Iterative 8-Stage Gates (`11..12`):**
-   - **`10` (`W2-SLICE`, UNLOCKED — START HERE!):** Full 8-Stage Lifecycle for Wave W2 (Per-Module Blood 0.0.22 Code Bake-Offs across all `14` W0 modules in topological order `L0 -> L6`, allocating a dedicated pack of competing `Gemini Neon (High)` agents per module under `NEON_PACK_BRIEF_CONTRACT.v1`, plus Mid-Wave `L3` and Post-W2 `L6` Glue Revision Gates) -> `docs/arch/isotope/verdicts/W2_all_modules_verdict.yaml`.
+5. **Completed Wave `W2-M01` Pilot (`46..53` — ALL `DONE`, Gate `G53` CLOSED — `L0 Core_Values_GC` WON & FROZEN):**
+   - Final Pilot Sign-Off: [docs/arch/isotope/verdicts/W2_m01_pilot_signoff.yaml](docs/arch/isotope/verdicts/W2_m01_pilot_signoff.yaml)
+   - Owner-Approved Methodology & L0 Spec: [docs/contracts/w2-module-battle-methodology.md](docs/contracts/w2-module-battle-methodology.md) + [docs/arch/isotope/w2_m01_core_values_gc_spec.yaml](docs/arch/isotope/w2_m01_core_values_gc_spec.yaml)
+   - Upgraded `BOP1` v2 Oracle (`oracle_version=2.2.0`), True Child RSS Wrapper (`scripts/bakeoff/rusage_exec.c`), 4-Axis Pareto Judge (`12/12` `--planted-bad-module`, `5/5` `--planted-bad-glue`), & Clean-Room Brief Linter (`9/9`): [scripts/bakeoff/module_gates.py](scripts/bakeoff/module_gates.py) + [scripts/bakeoff/judge.py](scripts/bakeoff/judge.py) + [scripts/bakeoff/lint_neon_brief.py](scripts/bakeoff/lint_neon_brief.py)
+   - Unanimous 4-Axis Pareto Winner (`cand_a_cache_native`: `113.42 ms` = `0.0304x` vs GNU Emacs 32 `.eln` `3,732.98 ms`, worst Holdout `0.0309x`, `gc_max=0.106 ms`, `peak_rss=8,052 KiB` / `delta=5,768 KiB` vs Emacs `55,432 KiB`, `off=+0.04%`, `on=+12.76%`, `cv=0.756%`; `cand_b` PASS 2nd `128.98 ms`; `cand_c` DQ `off=+2.15%`): [docs/arch/isotope/verdicts/W2_m01_core_values_gc_verdict.yaml](docs/arch/isotope/verdicts/W2_m01_core_values_gc_verdict.yaml)
+   - Frozen Immutable `L0` Winner Package & Live `L1` Consumer Smoke (`ok=true`, raw `0x00+0x80..0xFF`, `weak 201->1`, `cyclic_equal_sound=true`, `bignum_mul_div_ok=true`): `rnd/isotope_bakeoff/modules/frozen_winners/pkg_l0_core/` + [docs/arch/isotope/verdicts/W2_m01_l1_smoke_report.json](docs/arch/isotope/verdicts/W2_m01_l1_smoke_report.json)
+   - Independent Stage 7 Review (`Pass 2 ACCEPT`, `3/3` blocking `B1..B3` + `7/7` notes `N1..N7` closed): [docs/arch/isotope/verdicts/W2_m01_stage7_adversarial_review.md](docs/arch/isotope/verdicts/W2_m01_stage7_adversarial_review.md)
+
+6. **ACTIVE NEXT WAVE — Wave `W2` Scale `L1..L6` (`10` `W2-SLICE` UNLOCKED AT `G53`!) & Downstream Iterative 8-Stage Gates (`11..12`):**
+   - **`10` (`W2-SLICE`, UNLOCKED — START HERE FOR `L1 Coding_Mule`..`L6`!):** Full 8-Stage Lifecycle under `W2_BATTLE_METHODOLOGY.v1` for the remaining `13` modules (`L1 -> L6`, inheriting immutable `frozen_winners/pkg_l0_core/`), allocating a dedicated pack of 3 competing `Gemini Neon (High)` architects per module, plus Mid-Wave `L3` and Post-W2 `L6` Glue Revision Gates -> `docs/arch/isotope/verdicts/W2_all_modules_verdict.yaml`.
    - `11` (`W3-SLICE`, waits on `G10`): Full 8-Stage Lifecycle for Wave W3 (Integrated Vertical Slice Prototype with all empirically won branches, revised glue, & live tracer).
    - `12` (`EPIC-EXIT V5 FINAL`, waits on `G11`): Final evidence-only Isotope Architecture, audited C4/D2 diagrams, and ADRs wired into the live project contour.
 
-6. **Immutable Archives & Read-Only Inputs:**
+7. **Immutable Archives & Read-Only Inputs:**
    - Archives: `archive/v1-pre-redesign`, `archive/v2-w0-w3`, `archive/v3-d1-d4`, `archive/v4-as-is-e2e-xray`, `artifacts/audit/v3_passports.tar.gz`.
    - Read-only oracles & platform specs (NEVER modify): `emacs/`, `artifacts/oracle/`, `docs/design/`, `flp/`.

@@ -1,0 +1,595 @@
+namespace pkg_l0_core
+
+// Arbitrary-precision base-2^64 bignums + 62-bit fixnum seam + IEEE-754 float arith.
+// Zero-alloc 1-limb register fast path + reusable scratch Vec<u64> for multi-limb chains.
+
+pub const FIXNUM_MAX_U64: u64 = 2305843009213693951u64     // 2^61 - 1
+pub const FIXNUM_MIN_ABS_U64: u64 = 2305843009213693952u64 // 2^61
+
+priv fn alloc_bignum_limbs_raw(mut h: CoreHeap, neg: bool, limbs: [u64], len: u64) -> Value {
+    let idx = h.sp.big_off.len().to_u32()
+    let off = h.sp.big_limbs.len().to_u32()
+    h.sp.big_limbs.reserve(len)
+    let i: u64 = 0u64
+    while i < len {
+        h.sp.big_limbs.push(limbs[i])
+        i += 1u64
+    }
+    h.sp.big_off.push(off)
+    h.sp.big_len.push(len.to_u32())
+    let nb: u8 = if neg { 1u8 } else { 0u8 }
+    h.sp.big_neg.push(nb)
+    make_val_tag(idx, TAG_BIG)
+}
+
+priv fn alloc_bignum_1limb(mut h: CoreHeap, neg: bool, m: u64) -> Value {
+    let idx = h.sp.big_off.len().to_u32()
+    let off = h.sp.big_limbs.len().to_u32()
+    h.sp.big_limbs.push(m)
+    h.sp.big_off.push(off)
+    h.sp.big_len.push(1u32)
+    let nb: u8 = if neg { 1u8 } else { 0u8 }
+    h.sp.big_neg.push(nb)
+    make_val_tag(idx, TAG_BIG)
+}
+
+priv fn alloc_bignum_2limb(mut h: CoreHeap, neg: bool, lo: u64, hi: u64) -> Value {
+    let idx = h.sp.big_off.len().to_u32()
+    let off = h.sp.big_limbs.len().to_u32()
+    h.sp.big_limbs.push(lo)
+    h.sp.big_limbs.push(hi)
+    h.sp.big_off.push(off)
+    h.sp.big_len.push(2u32)
+    let nb: u8 = if neg { 1u8 } else { 0u8 }
+    h.sp.big_neg.push(nb)
+    make_val_tag(idx, TAG_BIG)
+}
+
+priv fn demote_1limb_to_val(mut h: CoreHeap, neg: bool, m: u64) -> Value {
+    if m == 0u64 {
+        return encode_fixnum(0i64)
+    }
+    if !neg && m <= FIXNUM_MAX_U64 {
+        return encode_fixnum(m.to_i64())
+    }
+    if neg && m < FIXNUM_MIN_ABS_U64 {
+        return encode_fixnum(0i64 - m.to_i64())
+    }
+    if neg && m == FIXNUM_MIN_ABS_U64 {
+        return encode_fixnum(MOST_NEGATIVE_FIXNUM)
+    }
+    alloc_bignum_1limb(mut h, neg, m)
+}
+
+priv fn normalize_sign_limbs_to_val(mut h: CoreHeap, neg: bool, limbs: [u64]) -> Value {
+    let len = limbs.len()
+    while len > 0u64 && limbs[len - 1u64] == 0u64 {
+        len -= 1u64
+    }
+    if len == 0u64 {
+        return encode_fixnum(0i64)
+    }
+    if len == 1u64 {
+        return demote_1limb_to_val(mut h, neg, limbs[0u64])
+    }
+    alloc_bignum_limbs_raw(mut h, neg, limbs, len)
+}
+
+priv fn int_to_limbs(h: CoreHeap, v: Value, mut out: Vec<u64>) -> bool {
+    out.clear()
+    if val_is_fixnum(v) {
+        let n = decode_fixnum(v)
+        if n == 0i64 {
+            return false
+        }
+        out.push(n.unsigned_abs())
+        return n < 0i64
+    }
+    let idx = val_idx(v)
+    let off = h.sp.big_off[idx].to_u64()
+    let blen = h.sp.big_len[idx].to_u64()
+    out.reserve(blen)
+    let i: u64 = 0u64
+    while i < blen {
+        out.push(h.sp.big_limbs[off + i])
+        i += 1u64
+    }
+    h.sp.big_neg[idx] != 0u8
+}
+
+priv fn mag_cmp(a: [u64], b: [u64]) -> i32 {
+    let la = a.len()
+    while la > 0u64 && a[la - 1u64] == 0u64 {
+        la -= 1u64
+    }
+    let lb = b.len()
+    while lb > 0u64 && b[lb - 1u64] == 0u64 {
+        lb -= 1u64
+    }
+    if la < lb {
+        return -1i32
+    }
+    if la > lb {
+        return 1i32
+    }
+    let i = la
+    while i > 0u64 {
+        i -= 1u64
+        let xa = a[i]
+        let xb = b[i]
+        if xa < xb {
+            return -1i32
+        }
+        if xa > xb {
+            return 1i32
+        }
+    }
+    0i32
+}
+
+priv fn mag_add_into(a: [u64], b: [u64], mut out: Vec<u64>) {
+    out.clear()
+    let la = a.len()
+    let lb = b.len()
+    let n = if la > lb { la } else { lb }
+    out.reserve(n + 1u64)
+    let carry: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let xa: u64 = if i < la { a[i] } else { 0u64 }
+        let xb: u64 = if i < lb { b[i] } else { 0u64 }
+        let (s, c) = std.u64.add_carry(xa, xb, carry)
+        out.push(s)
+        carry = c
+        i += 1u64
+    }
+    if carry != 0u64 {
+        out.push(carry)
+    }
+}
+
+priv fn mag_sub_into(a: [u64], b: [u64], mut out: Vec<u64>) {
+    // Assumes a >= b
+    out.clear()
+    let la = a.len()
+    let lb = b.len()
+    out.reserve(la)
+    let borrow: u64 = 0u64
+    let i: u64 = 0u64
+    while i < la {
+        let xa = a[i]
+        let xb: u64 = if i < lb { b[i] } else { 0u64 }
+        let (d, br) = std.u64.sub_borrow(xa, xb, borrow)
+        out.push(d)
+        borrow = br
+        i += 1u64
+    }
+    while out.len() > 0u64 && out[out.len() - 1u64] == 0u64 {
+        let _ = out.pop() ?? 0u64
+    }
+}
+
+priv fn mag_sub_inplace(mut rem: Vec<u64>, b: [u64]) {
+    let lr = rem.len()
+    let lb = b.len()
+    let borrow: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lr {
+        let xa = rem[i]
+        let xb: u64 = if i < lb { b[i] } else { 0u64 }
+        let (d, br) = std.u64.sub_borrow(xa, xb, borrow)
+        rem[i] = d
+        borrow = br
+        i += 1u64
+    }
+    while rem.len() > 0u64 && rem[rem.len() - 1u64] == 0u64 {
+        let _ = rem.pop() ?? 0u64
+    }
+}
+
+priv fn mag_shl1_or_bit(mut rem: Vec<u64>, bit: u64) {
+    let lr = rem.len()
+    let carry: u64 = bit & 1u64
+    let i: u64 = 0u64
+    while i < lr {
+        let x = rem[i]
+        let next_carry = x >> 63u64
+        rem[i] = (x << 1u64) | carry
+        carry = next_carry
+        i += 1u64
+    }
+    if carry != 0u64 {
+        rem.push(carry)
+    }
+}
+
+priv fn mag_mul_into(a: [u64], b: [u64], mut out: Vec<u64>) {
+    out.clear()
+    let la = a.len()
+    let lb = b.len()
+    if la == 0u64 || lb == 0u64 {
+        return
+    }
+    let total = la + lb
+    out.reserve(total)
+    let z: u64 = 0u64
+    while z < total {
+        out.push(0u64)
+        z += 1u64
+    }
+    let i: u64 = 0u64
+    while i < la {
+        let ai = a[i]
+        let carry: u64 = 0u64
+        let j: u64 = 0u64
+        while j < lb {
+            let w = std.u64.mul_wide(ai, b[j])
+            let cur_v = out[i + j]
+            let (s1, c1) = std.u64.add_carry(cur_v, w.lo, 0u64)
+            let (s2, c2) = std.u64.add_carry(s1, carry, 0u64)
+            out[i + j] = s2
+            carry = w.hi + c1 + c2
+            j += 1u64
+        }
+        let k = i + lb
+        while carry != 0u64 && k < total {
+            let cur_k = out[k]
+            let (sk, ck) = std.u64.add_carry(cur_k, carry, 0u64)
+            out[k] = sk
+            carry = ck
+            k += 1u64
+        }
+        i += 1u64
+    }
+    while out.len() > 0u64 && out[out.len() - 1u64] == 0u64 {
+        let _ = out.pop() ?? 0u64
+    }
+}
+
+priv fn mag_div_into(a: [u64], b: [u64], mut q: Vec<u64>, mut rem: Vec<u64>) {
+    // Assumes b is non-zero and normalized
+    q.clear()
+    let cmp = mag_cmp(a, b)
+    if cmp < 0i32 {
+        return
+    }
+    if cmp == 0i32 {
+        q.push(1u64)
+        return
+    }
+    let la = a.len()
+    let lb = b.len()
+    q.reserve(la)
+    let z: u64 = 0u64
+    while z < la {
+        q.push(0u64)
+        z += 1u64
+    }
+    if lb == 1u64 {
+        let d = b[0u64]
+        let r: u64 = 0u64
+        let i = la
+        while i > 0u64 {
+            i -= 1u64
+            let w = std.u64.Wide { hi: r, lo: a[i] }
+            let (qi, ri) = std.u64.div_rem_wide(w, d) ?? (0u64, 0u64)
+            q[i] = qi
+            r = ri
+        }
+        while q.len() > 0u64 && q[q.len() - 1u64] == 0u64 {
+            let _ = q.pop() ?? 0u64
+        }
+        return
+    }
+    let top = a[la - 1u64]
+    let top_bits = 64u64 - top.leading_zeros()
+    let total_bits = (la - 1u64) * 64u64 + top_bits
+    rem.clear()
+    rem.reserve(lb + 1u64)
+    let bit_idx = total_bits
+    while bit_idx > 0u64 {
+        bit_idx -= 1u64
+        let limb_i = bit_idx >> 6u64
+        let bit_off = bit_idx & 63u64
+        let abit = (a[limb_i] >> bit_off) & 1u64
+        mag_shl1_or_bit(mut rem, abit)
+        if mag_cmp(rem, b) >= 0i32 {
+            mag_sub_inplace(mut rem, b)
+            let old_q = q[limb_i]
+            q[limb_i] = old_q | (1u64 << bit_off)
+        }
+    }
+    while q.len() > 0u64 && q[q.len() - 1u64] == 0u64 {
+        let _ = q.pop() ?? 0u64
+    }
+}
+
+@inline(never)
+priv fn int_arith_multi_limb<T: TraceSink>(mut h: CoreHeap, sink: T, op: u32, a: Value, b: Value) -> Value {
+    let va = a
+    let vb = b
+    if h.sp.big_limbs.len() >= 262144u64 {
+        let (na, nb) = gc_slow_2(mut h, sink, va, vb)
+        va = na
+        vb = nb
+    }
+
+    let ea: Vec<u64> = Vec.new()
+    let eb: Vec<u64> = Vec.new()
+    let eo: Vec<u64> = Vec.new()
+    let er: Vec<u64> = Vec.new()
+    let la = std.mem.replace(mut h.big_tmp_a, move ea)
+    let lb = std.mem.replace(mut h.big_tmp_b, move eb)
+    let out = std.mem.replace(mut h.big_tmp_out, move eo)
+    let rem = std.mem.replace(mut h.big_tmp_rem, move er)
+
+    let neg_a = int_to_limbs(h, va, mut la)
+    let neg_b = int_to_limbs(h, vb, mut lb)
+
+    let res_val = val_nil_const()
+    let done: bool = false
+
+    if op == 0u32 || op == 1u32 {
+        let eff_neg_b = if op == 1u32 {
+            if lb.len() == 0u64 { false } else { !neg_b }
+        } else {
+            neg_b
+        }
+        if neg_a == eff_neg_b {
+            mag_add_into(la, lb, mut out)
+            res_val = normalize_sign_limbs_to_val(mut h, neg_a, out)
+            done = true
+        } else {
+            let cmp = mag_cmp(la, lb)
+            if cmp == 0i32 {
+                res_val = encode_fixnum(0i64)
+                done = true
+            } else if cmp > 0i32 {
+                mag_sub_into(la, lb, mut out)
+                res_val = normalize_sign_limbs_to_val(mut h, neg_a, out)
+                done = true
+            } else {
+                mag_sub_into(lb, la, mut out)
+                res_val = normalize_sign_limbs_to_val(mut h, eff_neg_b, out)
+                done = true
+            }
+        }
+    } else if op == 2u32 {
+        mag_mul_into(la, lb, mut out)
+        let rneg = neg_a != neg_b
+        res_val = normalize_sign_limbs_to_val(mut h, rneg, out)
+        done = true
+    } else {
+        if lb.len() == 0u64 {
+            h.err = ERR_ARITH
+            sink.emit_boundary(0u16, OP_ERR_BOUNDARY, ERR_ARITH.to_u64())
+            res_val = val_nil_const()
+            done = true
+        } else {
+            mag_div_into(la, lb, mut out, mut rem)
+            let rneg = neg_a != neg_b
+            res_val = normalize_sign_limbs_to_val(mut h, rneg, out)
+            done = true
+        }
+    }
+    let _ = done
+    h.big_tmp_a = move la
+    h.big_tmp_b = move lb
+    h.big_tmp_out = move out
+    h.big_tmp_rem = move rem
+    res_val
+}
+
+pub fn CoreHeap.int_arith<T: TraceSink>(mut h: CoreHeap, sink: T, op: u32, a: Value, b: Value) -> Value {
+    sink.emit_hot(0u16, OP_INT_ARITH, op.to_u64())
+    let a_fix = val_is_fixnum(a)
+    let b_fix = val_is_fixnum(b)
+    if a_fix && b_fix {
+        let fa = decode_fixnum(a)
+        let fb = decode_fixnum(b)
+        if op == 0u32 {
+            let s = fa + fb
+            if s >= MOST_NEGATIVE_FIXNUM && s <= MOST_POSITIVE_FIXNUM {
+                return encode_fixnum(s)
+            }
+            return alloc_bignum_1limb(mut h, s < 0i64, s.unsigned_abs())
+        }
+        if op == 1u32 {
+            let d = fa - fb
+            if d >= MOST_NEGATIVE_FIXNUM && d <= MOST_POSITIVE_FIXNUM {
+                return encode_fixnum(d)
+            }
+            return alloc_bignum_1limb(mut h, d < 0i64, d.unsigned_abs())
+        }
+        if op == 2u32 {
+            let neg = (fa < 0i64) != (fb < 0i64)
+            let w = std.u64.mul_wide(fa.unsigned_abs(), fb.unsigned_abs())
+            if w.hi == 0u64 {
+                return demote_1limb_to_val(mut h, neg, w.lo)
+            }
+            return alloc_bignum_2limb(mut h, neg, w.lo, w.hi)
+        }
+        // op == 3 (truncating division toward zero)
+        if fb == 0i64 {
+            h.err = ERR_ARITH
+            sink.emit_boundary(0u16, OP_ERR_BOUNDARY, ERR_ARITH.to_u64())
+            return val_nil_const()
+        }
+        let q = fa / fb
+        if q >= MOST_NEGATIVE_FIXNUM && q <= MOST_POSITIVE_FIXNUM {
+            return encode_fixnum(q)
+        }
+        return alloc_bignum_1limb(mut h, q < 0i64, q.unsigned_abs())
+    }
+
+    let a_big = val_is_big(a)
+    let b_big = val_is_big(b)
+    if (!a_fix && !a_big) || (!b_fix && !b_big) {
+        h.err = ERR_WRONG_TYPE
+        sink.emit_boundary(0u16, OP_ERR_BOUNDARY, ERR_WRONG_TYPE.to_u64())
+        return val_nil_const()
+    }
+
+    // Zero-alloc 1-limb register fast path (covers all 62..64-bit boundary promotions/demotions)
+    let a_one: bool = if a_fix {
+        true
+    } else {
+        let ia0 = val_idx(a)
+        h.sp.big_len[ia0] == 1u32
+    }
+    let b_one: bool = if b_fix {
+        true
+    } else {
+        let ib0 = val_idx(b)
+        h.sp.big_len[ib0] == 1u32
+    }
+    if a_one && b_one {
+        let neg_a: bool = false
+        let ma: u64 = 0u64
+        if a_fix {
+            let fa = decode_fixnum(a)
+            neg_a = fa < 0i64
+            ma = fa.unsigned_abs()
+        } else {
+            let ia = val_idx(a)
+            let oa = h.sp.big_off[ia].to_u64()
+            neg_a = h.sp.big_neg[ia] != 0u8
+            ma = h.sp.big_limbs[oa]
+        }
+        let neg_b: bool = false
+        let mb: u64 = 0u64
+        if b_fix {
+            let fb = decode_fixnum(b)
+            neg_b = fb < 0i64
+            mb = fb.unsigned_abs()
+        } else {
+            let ib = val_idx(b)
+            let ob = h.sp.big_off[ib].to_u64()
+            neg_b = h.sp.big_neg[ib] != 0u8
+            mb = h.sp.big_limbs[ob]
+        }
+
+        if op == 0u32 || op == 1u32 {
+            let eff_neg_b = if op == 1u32 {
+                if mb == 0u64 { false } else { !neg_b }
+            } else {
+                neg_b
+            }
+            if neg_a == eff_neg_b {
+                let (s, c) = std.u64.add_carry(ma, mb, 0u64)
+                if c == 0u64 {
+                    return demote_1limb_to_val(mut h, neg_a, s)
+                }
+                return alloc_bignum_2limb(mut h, neg_a, s, c)
+            }
+            if ma == mb {
+                return encode_fixnum(0i64)
+            }
+            if ma > mb {
+                return demote_1limb_to_val(mut h, neg_a, ma - mb)
+            }
+            return demote_1limb_to_val(mut h, eff_neg_b, mb - ma)
+        }
+        if op == 2u32 {
+            let rneg = neg_a != neg_b
+            let w = std.u64.mul_wide(ma, mb)
+            if w.hi == 0u64 {
+                return demote_1limb_to_val(mut h, rneg, w.lo)
+            }
+            return alloc_bignum_2limb(mut h, rneg, w.lo, w.hi)
+        }
+        if mb == 0u64 {
+            h.err = ERR_ARITH
+            sink.emit_boundary(0u16, OP_ERR_BOUNDARY, ERR_ARITH.to_u64())
+            return val_nil_const()
+        }
+        let rneg = neg_a != neg_b
+        return demote_1limb_to_val(mut h, rneg, ma / mb)
+    }
+
+    int_arith_multi_limb(mut h, sink, op, a, b)
+}
+
+priv fn val_to_f64_pair(h: CoreHeap, v: Value) -> (bool, f64) {
+    if val_is_float(v) {
+        let idx = val_idx(v)
+        return (true, std.f64.from_bits(h.sp.floats[idx]))
+    }
+    if val_is_fixnum(v) {
+        return (true, decode_fixnum(v).to_f64())
+    }
+    if val_is_big(v) {
+        let idx = val_idx(v)
+        let off = h.sp.big_off[idx].to_u64()
+        let blen = h.sp.big_len[idx].to_u64()
+        let acc: f64 = 0.0
+        let i = blen
+        while i > 0u64 {
+            i -= 1u64
+            acc = acc * 18446744073709551616.0 + h.sp.big_limbs[off + i].to_f64()
+        }
+        if h.sp.big_neg[idx] != 0u8 {
+            acc = 0.0 - acc
+        }
+        return (true, acc)
+    }
+    (false, 0.0)
+}
+
+pub fn CoreHeap.float_arith<T: TraceSink>(mut h: CoreHeap, sink: T, op: u32, a: Value, b: Value) -> Value {
+    sink.emit_hot(0u16, OP_FLOAT_ARITH, op.to_u64())
+    let (ok_a, fa) = val_to_f64_pair(h, a)
+    let (ok_b, fb) = val_to_f64_pair(h, b)
+    if !ok_a || !ok_b {
+        h.err = ERR_WRONG_TYPE
+        sink.emit_boundary(0u16, OP_ERR_BOUNDARY, ERR_WRONG_TYPE.to_u64())
+        return val_nil_const()
+    }
+    let res: f64 = if op == 0u32 {
+        fa + fb
+    } else if op == 1u32 {
+        fa - fb
+    } else {
+        fa * fb
+    }
+    let bits = canon_float_bits(res)
+    if h.sp.floats.len() >= h.gc_float_limit {
+        gc_slow_0(mut h, sink)
+    }
+    alloc_float_raw(mut h, bits)
+}
+
+priv fn bignum_eq_idx(h: CoreHeap, ia: u64, ib: u64) -> bool {
+    if h.sp.big_neg[ia] != h.sp.big_neg[ib] {
+        return false
+    }
+    let la = h.sp.big_len[ia].to_u64()
+    if la != h.sp.big_len[ib].to_u64() {
+        return false
+    }
+    let oa = h.sp.big_off[ia].to_u64()
+    let ob = h.sp.big_off[ib].to_u64()
+    let i: u64 = 0u64
+    while i < la {
+        if h.sp.big_limbs[oa + i] != h.sp.big_limbs[ob + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn hash_bignum_idx(h: CoreHeap, idx: u64) -> u32 {
+    let acc = mix32(FNV32_OFFSET, h.sp.big_neg[idx].to_u32() + 31u32)
+    let off = h.sp.big_off[idx].to_u64()
+    let blen = h.sp.big_len[idx].to_u64()
+    let i: u64 = 0u64
+    while i < blen {
+        let limb = h.sp.big_limbs[off + i]
+        acc = mix32(acc, (limb & 0xFFFFFFFFu64).to_u32())
+        acc = mix32(acc, (limb >> 32u64).to_u32())
+        i += 1u64
+    }
+    fmix32(acc)
+}

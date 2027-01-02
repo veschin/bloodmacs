@@ -13,7 +13,7 @@ architecture, closing MJG-01..MJG-07, META-W2-01..META-W2-06, and Stage 7 B1..B5
     multi-domain HostState / Tarjan 0-SCC / L0..L6 layer monotonicity / non-target SHA-256 freeze /
     Judge-owned app/ integrity validator (META-W2-03, B1, B2)
   - Untimed strace execve==1 sandbox check on EVERY batch_pure Open & Holdout fixture (META-W2-01)
-  - Calibrated 10/10 --planted-bad-module Blood 0.0.22 self-test suite
+  - Calibrated 12/12 --planted-bad-module Blood 0.0.22 self-test suite (2 references + bad_mod_01..12)
 """
 from __future__ import annotations
 
@@ -231,12 +231,14 @@ def check_positive_caps_and_isolation(
     required_packages: list[str] | None = None,
     frozen_packages: dict[str, dict[str, str]] | None = None,
     expected_app_hashes: dict[str, str] | None = None,
+    frozen_files: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Positive deny-by-default caps/ffi/perf/dbg + 0-SCC/layer + multi-domain HostState + freeze validator."""
     caps_violations: list[str] = []
     scc_violations: list[str] = []
     hoststate_violations: list[str] = []
     freeze_violations: list[str] = []
+    frozen_file_violations: list[str] = []
     app_violations: list[str] = []
 
     allow_caps_packages = allow_caps_packages or {}
@@ -380,7 +382,18 @@ def check_positive_caps_and_isolation(
         if actual_app != expected_app_hashes:
             app_violations.append("Judge-owned app/ harness SHA-256 modified by candidate")
 
-    all_violations = caps_violations + scc_violations + hoststate_violations + freeze_violations + app_violations
+    # 6. File-level SHA-256 freeze (e.g. pkg_l0_core/glue_core.blood & package.blood during L0 battle)
+    if frozen_files:
+        for rel_file, exp_sha in sorted(frozen_files.items()):
+            fp = stage_dir / rel_file
+            if not fp.is_file():
+                frozen_file_violations.append(f"frozen file missing: {rel_file}")
+            elif sha256_file(fp) != exp_sha:
+                frozen_file_violations.append(f"frozen file mutated: {rel_file}")
+
+    all_violations = (
+        caps_violations + scc_violations + hoststate_violations + freeze_violations + frozen_file_violations + app_violations
+    )
     return {
         "ok": len(all_violations) == 0,
         "violations": all_violations,
@@ -388,6 +401,7 @@ def check_positive_caps_and_isolation(
         "scc_violations": scc_violations,
         "hoststate_violations": hoststate_violations,
         "freeze_violations": freeze_violations,
+        "frozen_file_violations": frozen_file_violations,
         "app_violations": app_violations,
         "scc_check": scc_res,
     }
@@ -483,7 +497,7 @@ def build_module_workspace_pair(
     def _build(ws_dir: Path, out_bin: Path) -> tuple[bool, float, str]:
         t0 = time.perf_counter_ns()
         p = subprocess.run(
-            ["bash", "-c", 'ulimit -s 8192 && exec nice -n 19 blood build app.main --opt 3 -o "$1"', "--", str(out_bin)],
+            ["bash", "-c", 'ulimit -s 8192 && exec nice -n 19 blood build app.main --opt 3 --lto thin -o "$1"', "--", str(out_bin)],
             cwd=str(ws_dir),
             env=env,
             stdin=subprocess.DEVNULL,
@@ -508,7 +522,7 @@ def build_module_workspace_pair(
     tdir = ws_raw / target_pkg
     if tdir.is_dir():
         for bf in sorted(tdir.rglob("*.blood")):
-            if bf.name == "package.blood":
+            if bf.name in ("package.blood", "glue_core.blood"):
                 continue
             stripped_txt, cnt = strip_trace_calls_blood(bf.read_text(encoding="utf-8"))
             total_stripped += cnt
@@ -538,13 +552,25 @@ def build_module_workspace_pair(
     }
 
 
-def _measure_noop_boot(binary: Path, run_once_fn: Any, timeout_s: float) -> tuple[float, int]:
-    cmd = ["nice", "-n", "19", str(binary), "--noop-probe"]
-    _ = run_once_fn(cmd, cwd=REPO_ROOT, timeout_s=timeout_s)
-    runs = [run_once_fn(cmd, cwd=REPO_ROOT, timeout_s=timeout_s) for _ in range(5)]
-    walls = [float(r["wall_ms"]) for r in runs]
-    peak_rss = int(statistics.median(int(r["peak_rss_kib"]) for r in runs))
-    return round(float(statistics.median(walls)), 4), peak_rss
+def _measure_noop_boot_pair(bin_norm: Path, bin_raw: Path, run_once_fn: Any, timeout_s: float) -> tuple[float, int, float]:
+    cmd_n = ["nice", "-n", "19", str(bin_norm), "--noop-probe"]
+    cmd_r = ["nice", "-n", "19", str(bin_raw), "--noop-probe"]
+    _ = run_once_fn(cmd_n, cwd=REPO_ROOT, timeout_s=timeout_s)
+    _ = run_once_fn(cmd_r, cwd=REPO_ROOT, timeout_s=timeout_s)
+    walls_n: list[float] = []
+    walls_r: list[float] = []
+    rss_n: list[int] = []
+    for k in range(5):
+        if (k & 1) == 0:
+            rn = run_once_fn(cmd_n, cwd=REPO_ROOT, timeout_s=timeout_s)
+            rr = run_once_fn(cmd_r, cwd=REPO_ROOT, timeout_s=timeout_s)
+        else:
+            rr = run_once_fn(cmd_r, cwd=REPO_ROOT, timeout_s=timeout_s)
+            rn = run_once_fn(cmd_n, cwd=REPO_ROOT, timeout_s=timeout_s)
+        walls_n.append(float(rn["wall_ms"]))
+        walls_r.append(float(rr["wall_ms"]))
+        rss_n.append(int(rn["peak_rss_kib"]))
+    return round(float(statistics.median(walls_n)), 4), int(statistics.median(rss_n)), round(float(statistics.median(walls_r)), 4)
 
 
 def _pack_cli_args(fx: dict[str, Any], trace_on: bool = False) -> list[str]:
@@ -603,6 +629,9 @@ def _run_interleaved_pack(
                     "rss_kib": int(res["peak_rss_kib"]),
                     "ingest_ms": float(obj.get("ingest_us", 0)) / 1000.0,
                     "kernel_ms": float(obj.get("kernel_us", 0)) / 1000.0,
+                    "max_gc_pause_ms": float(obj.get("max_gc_pause_us", 0)) / 1000.0,
+                    "total_gc_pause_ms": float(obj.get("total_gc_pause_us", 0)) / 1000.0,
+                    "gc_runs": int(obj.get("gc_runs", 0)),
                 }
             )
 
@@ -616,6 +645,10 @@ def _run_interleaved_pack(
             "med_proc_wall_ms": round(float(statistics.median(walls)), 4),
             "med_kernel_ms": round(float(statistics.median(s["kernel_ms"] for s in samples)), 4),
             "med_ingest_ms": round(float(statistics.median(s["ingest_ms"] for s in samples)), 4),
+            "max_gc_pause_ms": round(max(s["max_gc_pause_ms"] for s in samples), 4),
+            "med_gc_pause_ms": round(float(statistics.median(s["max_gc_pause_ms"] for s in samples)), 4),
+            "med_total_gc_ms": round(float(statistics.median(s["total_gc_pause_ms"] for s in samples)), 4),
+            "gc_runs": max(s["gc_runs"] for s in samples),
             "peak_rss_kib": max(s["rss_kib"] for s in samples),
             "wall_cv_pct": round(cv, 3),
         }
@@ -651,6 +684,7 @@ def evaluate_module_candidate(
     allow_ffi_packages: set[str] | None = None,
     frozen_packages: dict[str, dict[str, str]] | None = None,
     expected_app_hashes: dict[str, str] | None = None,
+    frozen_files: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     disq: list[str] = []
 
@@ -666,6 +700,7 @@ def evaluate_module_candidate(
         required_packages=["pkg_l0_core", target_pkg],
         frozen_packages=frozen_packages,
         expected_app_hashes=expected_app_hashes,
+        frozen_files=frozen_files,
     )
     if caps_res["caps_violations"]:
         add_dq("caps_policy_violation")
@@ -675,6 +710,8 @@ def evaluate_module_candidate(
         add_dq("hoststate_monolith_detected")
     if caps_res["freeze_violations"]:
         add_dq("non_target_package_mutated")
+    if caps_res["frozen_file_violations"]:
+        add_dq("frozen_file_mutated")
     if caps_res["app_violations"]:
         add_dq("app_harness_tampered")
 
@@ -700,8 +737,7 @@ def evaluate_module_candidate(
 
         bin_norm = built["bin_norm"]
         bin_raw = built["bin_raw"]
-        noop_norm_ms, noop_norm_rss_kib = _measure_noop_boot(bin_norm, run_once_fn, run_timeout_s)
-        noop_raw_ms, _ = _measure_noop_boot(bin_raw, run_once_fn, run_timeout_s)
+        noop_norm_ms, noop_norm_rss_kib, noop_raw_ms = _measure_noop_boot_pair(bin_norm, bin_raw, run_once_fn, run_timeout_s)
         if noop_norm_ms > NOOP_BOOT_MAX_MS or noop_raw_ms > NOOP_BOOT_MAX_MS:
             add_dq("clock_spoof_detected")
 
@@ -716,6 +752,8 @@ def evaluate_module_candidate(
         open_ingest_sum = 0.0
         peak_rss = 0
         peak_rss_delta = 0
+        max_gc_pause_ms = 0.0
+        worst_holdout_ratio = 0.0
         wall_cvs: list[float] = []
         fixture_records: list[dict[str, Any]] = []
         sandbox_checked = 0
@@ -771,6 +809,7 @@ def evaluate_module_candidate(
                 cand_rss_delta = max(0, cand_rss - noop_norm_rss_kib)
                 peak_rss = max(peak_rss, cand_rss)
                 peak_rss_delta = max(peak_rss_delta, cand_rss_delta)
+                max_gc_pause_ms = max(max_gc_pause_ms, float(off_agg.get("max_gc_pause_ms", 0.0)))
                 wall_cvs.append(float(off_agg["wall_cv_pct"]))
 
                 ext_off = max(0.01, off_agg["med_proc_wall_ms"] - noop_norm_ms)
@@ -820,6 +859,8 @@ def evaluate_module_candidate(
                 elif split_name == "holdout":
                     hold_eff_sum += eff_off
                     hold_emacs_sum += emacs_ms
+                    if emacs_ms > 0.0:
+                        worst_holdout_ratio = max(worst_holdout_ratio, eff_off / emacs_ms)
 
                 fixture_records.append(
                     {
@@ -829,6 +870,8 @@ def evaluate_module_candidate(
                         "eff_ms": round(eff_off, 4),
                         "emacs_ms": round(emacs_ms, 4),
                         "ingest_ms": off_agg["med_ingest_ms"],
+                        "max_gc_pause_ms": off_agg.get("max_gc_pause_ms", 0.0),
+                        "gc_runs": off_agg.get("gc_runs", 0),
                         "wall_cv_pct": off_agg["wall_cv_pct"],
                         "peak_rss_kib": cand_rss,
                         "rss_delta_kib": cand_rss_delta,
@@ -873,6 +916,8 @@ def evaluate_module_candidate(
             "median_total_wall_ms": total_ms,
             "emacs_total_baseline_ms": round(open_emacs_sum + hold_emacs_sum, 4),
             "speed_ratio_vs_emacs": speed_ratio,
+            "worst_holdout_speed_ratio": round(worst_holdout_ratio, 4) if worst_holdout_ratio > 0.0 else None,
+            "max_gc_pause_ms": round(max_gc_pause_ms, 4),
             "ingest_overhead_pct": ingest_pct,
             "trace_off_mode": "judge_stripped_app_raw_interleaved",
             "trace_off_overhead_pct": trace_off_pct,
@@ -882,6 +927,67 @@ def evaluate_module_candidate(
             "peak_rss_delta_kib": peak_rss_delta,
             "fixtures": fixture_records,
         }
+
+
+def compute_pareto_analysis(qualified: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute non-dominated 4-axis Pareto frontier with strict noise bands:
+      Axis 1: speed_ratio_vs_emacs + worst_holdout_speed_ratio (2% band)
+      Axis 2: max_gc_pause_ms (2% or 0.01 ms [10 us] band)
+      Axis 3: peak_rss_delta_kib (256 KiB band)
+      Axis 4: trace_on_overhead_pct (0.5 percentage point band)
+    """
+    if not qualified:
+        return {
+            "pareto_frontier": [],
+            "pareto_dominant_winner": None,
+            "pareto_tradeoff_escalation": False,
+        }
+    if len(qualified) == 1:
+        wid = qualified[0]["id"]
+        return {
+            "pareto_frontier": [wid],
+            "pareto_dominant_winner": wid,
+            "pareto_tradeoff_escalation": False,
+        }
+
+    def _dominates(a: dict[str, Any], b: dict[str, Any]) -> bool:
+        sa = float(a.get("speed_ratio_vs_emacs") or a.get("median_total_wall_ms") or 1e9)
+        sb = float(b.get("speed_ratio_vs_emacs") or b.get("median_total_wall_ms") or 1e9)
+        wha = float(a.get("worst_holdout_speed_ratio") or sa)
+        whb = float(b.get("worst_holdout_speed_ratio") or sb)
+        pa = float(a.get("max_gc_pause_ms") or 0.0)
+        pb = float(b.get("max_gc_pause_ms") or 0.0)
+        ra = float(a.get("peak_rss_delta_kib") or 0.0)
+        rb = float(b.get("peak_rss_delta_kib") or 0.0)
+        ona = float(a.get("trace_on_overhead_pct") or 0.0)
+        onb = float(b.get("trace_on_overhead_pct") or 0.0)
+
+        speed_ok = sa <= sb * 1.02 and wha <= whb * 1.02
+        pause_ok = pa <= max(pb * 1.02, pb + 0.01)
+        rss_ok = ra <= rb + 256.0
+        on_ok = ona <= onb + 0.5
+
+        strictly_better = (
+            (sa < sb * 0.98)
+            or (wha < whb * 0.98)
+            or (pa < min(pb * 0.98, pb - 0.01))
+            or (ra < rb - 256.0)
+            or (ona < onb - 0.5)
+        )
+        return speed_ok and pause_ok and rss_ok and on_ok and strictly_better
+
+    frontier: list[str] = []
+    for cand in qualified:
+        dominated = any(_dominates(other, cand) for other in qualified if other["id"] != cand["id"])
+        if not dominated:
+            frontier.append(cand["id"])
+
+    dominant = frontier[0] if len(frontier) == 1 else None
+    return {
+        "pareto_frontier": frontier,
+        "pareto_dominant_winner": dominant,
+        "pareto_tradeoff_escalation": len(frontier) > 1,
+    }
 
 
 def run_planted_bad_module_calibration(
@@ -997,6 +1103,61 @@ def run_planted_bad_module_calibration(
                     f"got qualified={res['qualified']} reasons={res['disqualified_reasons']}"
                 )
 
+    # Also calibrate L0 Core_Values_GC BOP1 v2 (ref_good_l0_core PASS + bad_mod_11 fake-no-free-GC + bad_mod_12 glue_core tamper)
+    l0_ref_dir = MOD_CALIB_DIR / "ref_good_l0_core"
+    if l0_ref_dir.is_dir() and (FIXTURES_ROOT / "module_manifest.json").is_file():
+        _, l0_open, l0_hold, l0_meta = load_module_manifest_fixtures(FIXTURES_ROOT, "Core_Values_GC")
+        l0_app_hashes = glue_gates.hash_tree(l0_ref_dir, ["app"])
+        l0_frozen_files = {
+            "pkg_l0_core/glue_core.blood": sha256_file(l0_ref_dir / "pkg_l0_core/glue_core.blood"),
+            "pkg_l0_core/package.blood": sha256_file(l0_ref_dir / "pkg_l0_core/package.blood"),
+            "workspace.blood": sha256_file(l0_ref_dir / "workspace.blood"),
+        }
+        l0_exps: list[tuple[str, bool, set[str] | None]] = [
+            ("ref_good_l0_core", True, None),
+            ("bad_mod_11_fake_no_free_gc", False, {"parity_open_mismatch"}),
+            ("bad_mod_12_glue_core_tamper", False, {"frozen_file_mutated"}),
+        ]
+        for lname, lexp_qual, lexp_tags in l0_exps:
+            lres = evaluate_module_candidate(
+                cand_id=lname,
+                cand_dir=MOD_CALIB_DIR / lname,
+                domain="Core_Values_GC",
+                target_pkg="pkg_l0_core",
+                pure_packages=["pkg_l0_core"],
+                allow_caps_packages={},
+                allow_ffi_packages=set(),
+                speed_class="class_a_micro",
+                open_fixtures=l0_open,
+                holdout_fixtures=l0_hold[:1],
+                meta_fixtures=l0_meta[:1],
+                runs=runs,
+                build_timeout_s=build_timeout_s,
+                run_timeout_s=run_timeout_s,
+                trace_off_budget_pct=1.0,
+                trace_on_budget_pct=15.0,
+                run_once_fn=run_once_fn,
+                parse_contract_fn=parse_contract_fn,
+                frozen_packages=None,
+                expected_app_hashes=l0_app_hashes,
+                frozen_files=l0_frozen_files,
+            )
+            lres["expected_qualified"] = lexp_qual
+            lres["expected_tags"] = sorted(lexp_tags) if lexp_tags else []
+            records.append(lres)
+            if lexp_qual:
+                if not lres["qualified"]:
+                    failures.append(f"{lname}: expected PASS, got {lres['disqualified_tags']}")
+            else:
+                total_bad += 1
+                if (not lres["qualified"]) and lexp_tags and (set(lres["disqualified_reasons"]) & lexp_tags):
+                    caught += 1
+                else:
+                    failures.append(
+                        f"{lname}: expected FAIL with one of {sorted(lexp_tags or set())}, "
+                        f"got qualified={lres['qualified']} reasons={lres['disqualified_reasons']}"
+                    )
+
     report = {
         "schema": "bloodmacs.bakeoff.module_judge_calibration.v1",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -1008,6 +1169,7 @@ def run_planted_bad_module_calibration(
         "planted_bad_caught": caught,
         "planted_bad_total": total_bad,
         "ref_good_passed": bool(records[0]["qualified"]) if records else False,
+        "ref_good_l0_passed": any(r["id"] == "ref_good_l0_core" and r["qualified"] for r in records),
         "ok": len(failures) == 0 and caught == total_bad,
         "failures": failures,
         "candidates": records,

@@ -1,0 +1,573 @@
+namespace pkg_l0_core
+
+// Zero-Sweep Cheney Semi-Space Copying & Compacting Collector
+// with In-Place Forwarding Pointers, Cold-Split Evacuation,
+// and Exact GNU Emacs 32 Ephemeron Fixpoint.
+
+@derive(Copy)
+pub struct GcCursors {
+    pub cons: u64
+    pub vec: u64
+    pub usym: u64
+    pub ht: u64
+}
+
+priv fn gc_is_alive(sp: SemiSpace, float_moved: [u64], v: Value) -> bool {
+    if val_is_fixnum(v) {
+        return true
+    }
+    let tag = val_tag(v)
+    if tag == TAG_ISYM {
+        return true
+    }
+    let idx = val_idx(v)
+    if tag == TAG_CONS {
+        return val_tag(sp.cons_car[idx]) == TAG_FORWARD
+    }
+    if tag == TAG_STR {
+        return sp.str_len[idx] == FWD_SENTINEL
+    }
+    if tag == TAG_VEC {
+        return sp.vec_len[idx] == FWD_SENTINEL
+    }
+    if tag == TAG_FLOAT {
+        let w = idx >> 6u64
+        let bit = 1u64 << (idx & 63u64)
+        return (float_moved[w] & bit) != 0u64
+    }
+    if tag == TAG_BIG {
+        return sp.big_len[idx] == FWD_SENTINEL
+    }
+    if tag == TAG_USYM {
+        return sp.usym_len[idx] == FWD_SENTINEL
+    }
+    if tag == TAG_HT {
+        return sp.ht_test[idx] == 0xFFu8
+    }
+    false
+}
+
+priv fn gc_forward_only(sp: SemiSpace, v: Value) -> Value {
+    if val_is_fixnum(v) {
+        return v
+    }
+    let tag = val_tag(v)
+    if tag == TAG_ISYM {
+        return v
+    }
+    let idx = val_idx(v)
+    if tag == TAG_CONS {
+        let fwd = sp.cons_car[idx]
+        return make_val_tag(val_idx(fwd).to_u32(), TAG_CONS)
+    }
+    if tag == TAG_STR {
+        return make_val_tag(sp.str_off[idx], TAG_STR)
+    }
+    if tag == TAG_VEC {
+        return make_val_tag(sp.vec_off[idx], TAG_VEC)
+    }
+    if tag == TAG_FLOAT {
+        return make_val_tag(sp.floats[idx].to_u32(), TAG_FLOAT)
+    }
+    if tag == TAG_BIG {
+        return make_val_tag(sp.big_off[idx], TAG_BIG)
+    }
+    if tag == TAG_USYM {
+        return make_val_tag(sp.usym_off[idx], TAG_USYM)
+    }
+    if tag == TAG_HT {
+        return make_val_tag(sp.ht_count[idx], TAG_HT)
+    }
+    v
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn gc_evacuate_other(
+    mut sp: SemiSpace,
+    mut to: SemiSpace,
+    mut float_moved: Vec<u64>,
+    mut ht_old: Vec<u32>,
+    mut weak_new: Vec<u32>,
+    v: Value,
+    tag: u64,
+    idx: u64,
+) -> Value {
+    if tag == TAG_STR {
+        let slen_u32 = sp.str_len[idx]
+        if slen_u32 == FWD_SENTINEL {
+            return make_val_tag(sp.str_off[idx], TAG_STR)
+        }
+        let off = sp.str_off[idx].to_u64()
+        let slen = slen_u32.to_u64()
+        let sh = sp.str_hash[idx]
+        let ni = to.str_off.len().to_u32()
+        let noff = to.str_bytes.len().to_u32()
+        if slen > 0u64 {
+            to.str_bytes.push_bytes(sp.str_bytes.view_range(off, off + slen))
+        }
+        to.str_off.push(noff)
+        to.str_len.push(slen_u32)
+        to.str_hash.push(sh)
+        sp.str_len[idx] = FWD_SENTINEL
+        sp.str_off[idx] = ni
+        return make_val_tag(ni, TAG_STR)
+    }
+
+    if tag == TAG_VEC {
+        let vlen_u32 = sp.vec_len[idx]
+        if vlen_u32 == FWD_SENTINEL {
+            return make_val_tag(sp.vec_off[idx], TAG_VEC)
+        }
+        let off = sp.vec_off[idx].to_u64()
+        let vlen = vlen_u32.to_u64()
+        let ni = to.vec_off.len().to_u32()
+        let noff = to.vec_slots.len().to_u32()
+        to.vec_slots.reserve(vlen)
+        let i: u64 = 0u64
+        while i < vlen {
+            let elem = sp.vec_slots[off + i]
+            to.vec_slots.push(elem)
+            i += 1u64
+        }
+        to.vec_off.push(noff)
+        to.vec_len.push(vlen_u32)
+        sp.vec_len[idx] = FWD_SENTINEL
+        sp.vec_off[idx] = ni
+        return make_val_tag(ni, TAG_VEC)
+    }
+
+    if tag == TAG_FLOAT {
+        let w = idx >> 6u64
+        let bit = 1u64 << (idx & 63u64)
+        if (float_moved[w] & bit) != 0u64 {
+            return make_val_tag(sp.floats[idx].to_u32(), TAG_FLOAT)
+        }
+        let ni = to.floats.len().to_u32()
+        let fb = sp.floats[idx]
+        to.floats.push(fb)
+        sp.floats[idx] = ni.to_u64()
+        let old_fw = float_moved[w]
+        float_moved[w] = old_fw | bit
+        return make_val_tag(ni, TAG_FLOAT)
+    }
+
+    if tag == TAG_BIG {
+        let blen_u32 = sp.big_len[idx]
+        if blen_u32 == FWD_SENTINEL {
+            return make_val_tag(sp.big_off[idx], TAG_BIG)
+        }
+        let off = sp.big_off[idx].to_u64()
+        let blen = blen_u32.to_u64()
+        let neg = sp.big_neg[idx]
+        let ni = to.big_off.len().to_u32()
+        let noff = to.big_limbs.len().to_u32()
+        to.big_limbs.reserve(blen)
+        let i: u64 = 0u64
+        while i < blen {
+            let limb = sp.big_limbs[off + i]
+            to.big_limbs.push(limb)
+            i += 1u64
+        }
+        to.big_off.push(noff)
+        to.big_len.push(blen_u32)
+        to.big_neg.push(neg)
+        sp.big_len[idx] = FWD_SENTINEL
+        sp.big_off[idx] = ni
+        return make_val_tag(ni, TAG_BIG)
+    }
+
+    if tag == TAG_USYM {
+        let ulen_u32 = sp.usym_len[idx]
+        if ulen_u32 == FWD_SENTINEL {
+            return make_val_tag(sp.usym_off[idx], TAG_USYM)
+        }
+        let off = sp.usym_off[idx].to_u64()
+        let ulen = ulen_u32.to_u64()
+        let uh = sp.usym_hash[idx]
+        let upl = sp.usym_plist[idx]
+        let ni = to.usym_off.len().to_u32()
+        let noff = to.usym_bytes.len().to_u32()
+        if ulen > 0u64 {
+            to.usym_bytes.push_bytes(sp.usym_bytes.view_range(off, off + ulen))
+        }
+        to.usym_off.push(noff)
+        to.usym_len.push(ulen_u32)
+        to.usym_hash.push(uh)
+        to.usym_plist.push(upl)
+        sp.usym_len[idx] = FWD_SENTINEL
+        sp.usym_off[idx] = ni
+        return make_val_tag(ni, TAG_USYM)
+    }
+
+    if tag == TAG_HT {
+        if sp.ht_test[idx] == 0xFFu8 {
+            return make_val_tag(sp.ht_count[idx], TAG_HT)
+        }
+        let tk = sp.ht_test[idx]
+        let wk = sp.ht_weak[idx]
+        let ni = to.ht_test.len().to_u32()
+        sp.ht_test[idx] = 0xFFu8
+        sp.ht_count[idx] = ni
+        to.ht_test.push(tk)
+        to.ht_weak.push(wk)
+        to.ht_count.push(0u32)
+        to.ht_used.push(0u32)
+        to.ht_bfill.push(0u32)
+        to.ht_entry_off.push(0u32)
+        to.ht_entry_cap.push(0u32)
+        to.ht_bkt_off.push(0u32)
+        to.ht_bkt_mask.push(0u32)
+        ht_old.push(idx.to_u32())
+        if wk != WEAK_NONE {
+            weak_new.push(ni)
+        }
+        return make_val_tag(ni, TAG_HT)
+    }
+
+    v
+}
+
+// Hot fast-path: handles fixnum, permanent interned symbol, and cons inline
+priv fn gc_evacuate(
+    mut sp: SemiSpace,
+    mut to: SemiSpace,
+    mut float_moved: Vec<u64>,
+    mut ht_old: Vec<u32>,
+    mut weak_new: Vec<u32>,
+    v: Value,
+) -> Value {
+    if val_is_fixnum(v) {
+        return v
+    }
+    let tag = val_tag(v)
+    if tag == TAG_ISYM {
+        return v
+    }
+    let idx = val_idx(v)
+    if tag == TAG_CONS {
+        let car = sp.cons_car[idx]
+        if val_tag(car) == TAG_FORWARD {
+            return make_val_tag(val_idx(car).to_u32(), TAG_CONS)
+        }
+        let cdr = sp.cons_cdr[idx]
+        let ni = to.cons_car.len().to_u32()
+        to.cons_car.push(car)
+        to.cons_cdr.push(cdr)
+        sp.cons_car[idx] = make_val_tag(ni, TAG_FORWARD)
+        return make_val_tag(ni, TAG_CONS)
+    }
+    gc_evacuate_other(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, v, tag, idx)
+}
+
+@overflow(wrap)
+priv fn gc_drain_cheney(
+    mut sp: SemiSpace,
+    mut to: SemiSpace,
+    mut float_moved: Vec<u64>,
+    mut ht_old: Vec<u32>,
+    mut weak_new: Vec<u32>,
+    mut cur: GcCursors,
+) {
+    while cur.cons < to.cons_car.len()
+        || cur.vec < to.vec_slots.len()
+        || cur.usym < to.usym_plist.len()
+        || cur.ht < ht_old.len()
+    {
+        while cur.cons < to.cons_car.len() {
+            let ci = cur.cons
+            let c_car = to.cons_car[ci]
+            let c_cdr = to.cons_cdr[ci]
+            let n_car = gc_evacuate(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, c_car)
+            let n_cdr = gc_evacuate(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, c_cdr)
+            to.cons_car[ci] = n_car
+            to.cons_cdr[ci] = n_cdr
+            cur.cons = ci + 1u64
+        }
+        while cur.vec < to.vec_slots.len() {
+            let vi = cur.vec
+            let elem = to.vec_slots[vi]
+            let n_elem = gc_evacuate(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, elem)
+            to.vec_slots[vi] = n_elem
+            cur.vec = vi + 1u64
+        }
+        while cur.usym < to.usym_plist.len() {
+            let ui = cur.usym
+            let upl = to.usym_plist[ui]
+            let n_pl = gc_evacuate(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, upl)
+            to.usym_plist[ui] = n_pl
+            cur.usym = ui + 1u64
+        }
+        while cur.ht < ht_old.len() {
+            let nhi = cur.ht
+            let old_hi = ht_old[nhi].to_u64()
+            let wk = to.ht_weak[nhi]
+            if wk == WEAK_NONE {
+                let e_off = sp.ht_entry_off[old_hi].to_u64()
+                let e_end = e_off + sp.ht_used[old_hi].to_u64()
+                let e = e_off
+                while e < e_end {
+                    let k = sp.ht_keys[e]
+                    if k.bits != VAL_TOMB_BITS {
+                        let _ = gc_evacuate(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, k)
+                        let v = sp.ht_vals[e]
+                        let _ = gc_evacuate(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, v)
+                    }
+                    e += 1u64
+                }
+            }
+            cur.ht = nhi + 1u64
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn gc_ephemeron_fixpoint(
+    mut sp: SemiSpace,
+    mut to: SemiSpace,
+    mut float_moved: Vec<u64>,
+    mut ht_old: Vec<u32>,
+    mut weak_new: Vec<u32>,
+    mut cur: GcCursors,
+) {
+    let changed: bool = true
+    while changed {
+        changed = false
+        let wi: u64 = 0u64
+        while wi < weak_new.len() {
+            let nhi = weak_new[wi].to_u64()
+            let old_hi = ht_old[nhi].to_u64()
+            let wk = to.ht_weak[nhi]
+            let e_off = sp.ht_entry_off[old_hi].to_u64()
+            let e_end = e_off + sp.ht_used[old_hi].to_u64()
+            let e = e_off
+            while e < e_end {
+                let k = sp.ht_keys[e]
+                if k.bits != VAL_TOMB_BITS {
+                    let v = sp.ht_vals[e]
+                    let k_alive = gc_is_alive(sp, float_moved, k)
+                    let v_alive = gc_is_alive(sp, float_moved, v)
+                    let keep = if wk == WEAK_KEY { k_alive } else { v_alive }
+                    if keep {
+                        if !k_alive {
+                            let _ = gc_evacuate(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, k)
+                            changed = true
+                        }
+                        if !v_alive {
+                            let _ = gc_evacuate(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, v)
+                            changed = true
+                        }
+                    }
+                }
+                e += 1u64
+            }
+            wi += 1u64
+        }
+        if changed {
+            gc_drain_cheney(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, mut cur)
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn gc_compact_hts(
+    sp: SemiSpace,
+    mut to: SemiSpace,
+    float_moved: [u64],
+    ht_old: [u32],
+) {
+    let nhts = ht_old.len()
+    let tomb_v = val_tomb_const()
+    let nil_v = val_nil_const()
+    let nhi: u64 = 0u64
+    while nhi < nhts {
+        let old_hi = ht_old[nhi].to_u64()
+        let wk = to.ht_weak[nhi]
+        let e_off = sp.ht_entry_off[old_hi].to_u64()
+        let e_end = e_off + sp.ht_used[old_hi].to_u64()
+
+        let cnt: u64 = 0u64
+        let e = e_off
+        while e < e_end {
+            let k = sp.ht_keys[e]
+            if k.bits != VAL_TOMB_BITS {
+                let keep: bool = if wk == WEAK_NONE {
+                    true
+                } else if wk == WEAK_KEY {
+                    gc_is_alive(sp, float_moved, k)
+                } else {
+                    let v = sp.ht_vals[e]
+                    gc_is_alive(sp, float_moved, v)
+                }
+                if keep {
+                    cnt += 1u64
+                }
+            }
+            e += 1u64
+        }
+
+        // Tight sizing: ~1.25x entry slots, 2x..4x bucket slots (power of 2 >= 16)
+        let want_e = cnt + (cnt >> 2u64) + 2u64
+        let new_e_cap = if want_e > 8u64 { want_e } else { 8u64 }
+        let want_b = if cnt * 2u64 + 2u64 > 16u64 { cnt * 2u64 + 2u64 } else { 16u64 }
+        let new_b_cap = next_pow2_u64(want_b)
+        let new_e_off = to.ht_keys.len().to_u32()
+        let new_b_off = to.ht_buckets.len().to_u32()
+
+        to.ht_keys.reserve(new_e_cap)
+        to.ht_vals.reserve(new_e_cap)
+        to.ht_hashes.reserve(new_e_cap)
+
+        let copied: u64 = 0u64
+        let e2 = e_off
+        while e2 < e_end {
+            let k = sp.ht_keys[e2]
+            if k.bits != VAL_TOMB_BITS {
+                let v = sp.ht_vals[e2]
+                let keep: bool = if wk == WEAK_NONE {
+                    true
+                } else if wk == WEAK_KEY {
+                    gc_is_alive(sp, float_moved, k)
+                } else {
+                    gc_is_alive(sp, float_moved, v)
+                }
+                if keep {
+                    let fk = gc_forward_only(sp, k)
+                    let fv = gc_forward_only(sp, v)
+                    to.ht_keys.push(fk)
+                    to.ht_vals.push(fv)
+                    to.ht_hashes.push(0u32)
+                    copied += 1u64
+                }
+            }
+            e2 += 1u64
+        }
+        let pad = copied
+        while pad < new_e_cap {
+            to.ht_keys.push(tomb_v)
+            to.ht_vals.push(nil_v)
+            to.ht_hashes.push(0u32)
+            pad += 1u64
+        }
+        to.ht_buckets.reserve(new_b_cap)
+        let bi: u64 = 0u64
+        while bi < new_b_cap {
+            to.ht_buckets.push(BKT_EMPTY)
+            bi += 1u64
+        }
+
+        to.ht_count[nhi] = copied.to_u32()
+        to.ht_used[nhi] = copied.to_u32()
+        to.ht_bfill[nhi] = copied.to_u32()
+        to.ht_entry_off[nhi] = new_e_off
+        to.ht_entry_cap[nhi] = new_e_cap.to_u32()
+        to.ht_bkt_off[nhi] = new_b_off
+        to.ht_bkt_mask[nhi] = (new_b_cap - 1u64).to_u32()
+        nhi += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn gc_run_internal<T: TraceSink>(mut h: CoreHeap, sink: T) -> u64 {
+    let empty_a = semi_space_empty()
+    let empty_b = semi_space_empty()
+    let sp = std.mem.replace(mut h.sp, move empty_a)
+    let to = std.mem.replace(mut h.to, move empty_b)
+    semi_space_clear(mut to)
+
+    let empty_fm: Vec<u64> = Vec.new()
+    let empty_ho: Vec<u32> = Vec.new()
+    let empty_wn: Vec<u32> = Vec.new()
+    let float_moved = std.mem.replace(mut h.gc_float_moved, move empty_fm)
+    let ht_old = std.mem.replace(mut h.gc_ht_old_idx, move empty_ho)
+    let weak_new = std.mem.replace(mut h.gc_weak_ht_new_idx, move empty_wn)
+
+    // Prepare 1-bit-per-float forwarding bitset
+    let fwords = (sp.floats.len() + 63u64) >> 6u64
+    float_moved.clear()
+    float_moved.reserve(fwords)
+    let fw: u64 = 0u64
+    while fw < fwords {
+        float_moved.push(0u64)
+        fw += 1u64
+    }
+    ht_old.clear()
+    weak_new.clear()
+
+    // Phase 1: Evacuate roots, temp_roots, and dirty interned-symbol plists
+    let nroots = h.roots.len()
+    let ri: u64 = 0u64
+    while ri < nroots {
+        let rv = h.roots[ri]
+        h.roots[ri] = gc_evacuate(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, rv)
+        ri += 1u64
+    }
+    let ntemp = h.temp_roots.len()
+    let ti: u64 = 0u64
+    while ti < ntemp {
+        let tv = h.temp_roots[ti]
+        h.temp_roots[ti] = gc_evacuate(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, tv)
+        ti += 1u64
+    }
+    let ndirty = h.isym_dirty_plists.len()
+    let di: u64 = 0u64
+    while di < ndirty {
+        let sid = h.isym_dirty_plists[di].to_u64()
+        let pl = h.isym_plist[sid]
+        h.isym_plist[sid] = gc_evacuate(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, pl)
+        di += 1u64
+    }
+
+    // Phase 2: Iterative Cheney transitive closure
+    let cur = GcCursors { cons: 0u64, vec: 0u64, usym: 0u64, ht: 0u64 }
+    gc_drain_cheney(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, mut cur)
+
+    // Phase 3: Exact Emacs 32 Ephemeron Fixpoint over Weak Hash Tables
+    if weak_new.len() > 0u64 {
+        gc_ephemeron_fixpoint(mut sp, mut to, mut float_moved, mut ht_old, mut weak_new, mut cur)
+    }
+
+    // Phase 4 (C1): Compact surviving entries of all live hash tables into `to`
+    if ht_old.len() > 0u64 {
+        gc_compact_hts(sp, mut to, float_moved, ht_old)
+    }
+
+    // Phase 5 (C2): O(1) dead reclamation & zero-alloc SemiSpace swap
+    semi_space_clear(mut sp)
+    h.sp = move to
+    h.to = move sp
+    h.gc_float_moved = move float_moved
+    h.gc_ht_old_idx = move ht_old
+    h.gc_weak_ht_new_idx = move weak_new
+
+    // Phase 6 (C3): Rebuild open-addressed HT bucket tables against final new-space handles
+    ht_rebuild_all_buckets_post_gc(mut h)
+
+    // Update adaptive high-water GC limits (2x live hysteresis prevents heavy-live thrash)
+    let live_cons = h.sp.cons_car.len()
+    let live_str_bytes = h.sp.str_bytes.len()
+    let live_vec_slots = h.sp.vec_slots.len()
+    let live_floats = h.sp.floats.len()
+    let live_ht_keys = h.sp.ht_keys.len()
+    h.gc_cons_limit = if live_cons * 2u64 > 262144u64 { live_cons * 2u64 } else { 262144u64 }
+    h.gc_str_limit = if live_str_bytes * 2u64 > 8388608u64 { live_str_bytes * 2u64 } else { 8388608u64 }
+    h.gc_vec_limit = if live_vec_slots * 2u64 > 262144u64 { live_vec_slots * 2u64 } else { 262144u64 }
+    h.gc_float_limit = if live_floats * 2u64 > 262144u64 { live_floats * 2u64 } else { 262144u64 }
+    h.gc_ht_limit = if live_ht_keys * 2u64 > 262144u64 { live_ht_keys * 2u64 } else { 262144u64 }
+
+    let live_total = live_cons
+        + h.sp.str_off.len()
+        + h.sp.vec_off.len()
+        + live_floats
+        + h.sp.big_off.len()
+        + h.sp.usym_off.len()
+        + h.sp.ht_test.len()
+    sink.emit_boundary(0u16, OP_GC_BOUNDARY, live_total)
+    live_total
+}
+
+pub fn CoreHeap.gc_collect<T: TraceSink>(mut h: CoreHeap, sink: T) -> u64 {
+    gc_run_internal(mut h, sink)
+}

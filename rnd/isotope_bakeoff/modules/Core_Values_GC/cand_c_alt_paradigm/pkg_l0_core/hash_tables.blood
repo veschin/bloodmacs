@@ -1,0 +1,333 @@
+namespace pkg_l0_core
+
+// Flat-Slab Compact Open-Addressed Hash Tables (Zero Nested Vecs).
+// Dense SoA entries (ht_keys, ht_vals, ht_hashes) + flat open-addressed
+// index table (ht_buckets) with 32-bit inline hash cache and O(1) clrhash.
+
+priv fn next_pow2_u64(n: u64) -> u64 {
+    let p: u64 = 8u64
+    while p < n {
+        p = p << 1u64
+    }
+    p
+}
+
+@overflow(wrap)
+priv fn ht_alloc_slices(mut h: CoreHeap, e_cap: u64, b_cap: u64) -> (u32, u32) {
+    let e_off = h.sp.ht_keys.len().to_u32()
+    let tomb = val_tomb_const()
+    let nil_v = val_nil_const()
+    h.sp.ht_keys.reserve(e_cap)
+    h.sp.ht_vals.reserve(e_cap)
+    h.sp.ht_hashes.reserve(e_cap)
+    let i: u64 = 0u64
+    while i < e_cap {
+        h.sp.ht_keys.push(tomb)
+        h.sp.ht_vals.push(nil_v)
+        h.sp.ht_hashes.push(0u32)
+        i += 1u64
+    }
+    let b_off = h.sp.ht_buckets.len().to_u32()
+    h.sp.ht_buckets.reserve(b_cap)
+    let j: u64 = 0u64
+    while j < b_cap {
+        h.sp.ht_buckets.push(BKT_EMPTY)
+        j += 1u64
+    }
+    (e_off, b_off)
+}
+
+pub fn CoreHeap.make_hash_table<T: TraceSink>(mut h: CoreHeap, sink: T, test_kind: u32, weak_kind: u32) -> Value {
+    sink.emit_hot(0u16, OP_MAKE_HT, test_kind.to_u64())
+    let tk: u8 = if test_kind == 0u32 {
+        HT_EQ
+    } else if test_kind == 1u32 {
+        HT_EQL
+    } else {
+        HT_EQUAL
+    }
+    let wk: u8 = if weak_kind == 1u32 {
+        WEAK_KEY
+    } else if weak_kind == 2u32 {
+        WEAK_VAL
+    } else {
+        WEAK_NONE
+    }
+    let (e_off, b_off) = ht_alloc_slices(mut h, 8u64, 16u64)
+    let hi = h.sp.ht_test.len().to_u32()
+    h.sp.ht_test.push(tk)
+    h.sp.ht_weak.push(wk)
+    h.sp.ht_count.push(0u32)
+    h.sp.ht_used.push(0u32)
+    h.sp.ht_bfill.push(0u32)
+    h.sp.ht_entry_off.push(e_off)
+    h.sp.ht_entry_cap.push(8u32)
+    h.sp.ht_bkt_off.push(b_off)
+    h.sp.ht_bkt_mask.push(15u32)
+    make_val_tag(hi, TAG_HT)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ht_rehash(mut h: CoreHeap, hi: u64, new_e_cap: u64, new_b_cap: u64) {
+    let old_e_off = h.sp.ht_entry_off[hi].to_u64()
+    let old_used = h.sp.ht_used[hi].to_u64()
+    let (new_e_off_u32, new_b_off_u32) = ht_alloc_slices(mut h, new_e_cap, new_b_cap)
+    let new_e_off = new_e_off_u32.to_u64()
+    let new_b_off = new_b_off_u32.to_u64()
+    let new_mask = new_b_cap - 1u64
+
+    let dst_rel: u64 = 0u64
+    let i: u64 = 0u64
+    while i < old_used {
+        let src_pos = old_e_off + i
+        let k = h.sp.ht_keys[src_pos]
+        if k.bits != VAL_TOMB_BITS {
+            let v = h.sp.ht_vals[src_pos]
+            let kh = h.sp.ht_hashes[src_pos]
+            let dst_pos = new_e_off + dst_rel
+            h.sp.ht_keys[dst_pos] = k
+            h.sp.ht_vals[dst_pos] = v
+            h.sp.ht_hashes[dst_pos] = kh
+            let slot = kh.to_u64() & new_mask
+            while h.sp.ht_buckets[new_b_off + slot] != BKT_EMPTY {
+                slot = (slot + 1u64) & new_mask
+            }
+            h.sp.ht_buckets[new_b_off + slot] = (dst_rel + 1u64).to_u32()
+            dst_rel += 1u64
+        }
+        i += 1u64
+    }
+
+    h.sp.ht_entry_off[hi] = new_e_off_u32
+    h.sp.ht_entry_cap[hi] = new_e_cap.to_u32()
+    h.sp.ht_bkt_off[hi] = new_b_off_u32
+    h.sp.ht_bkt_mask[hi] = new_mask.to_u32()
+    h.sp.ht_count[hi] = dst_rel.to_u32()
+    h.sp.ht_used[hi] = dst_rel.to_u32()
+    h.sp.ht_bfill[hi] = dst_rel.to_u32()
+}
+
+@overflow(wrap)
+pub fn CoreHeap.ht_put<T: TraceSink>(mut h: CoreHeap, sink: T, ht: Value, key: Value, val: Value) {
+    sink.emit_hot(0u16, OP_HT_PUT, ht.bits)
+    if !val_is_ht(ht) {
+        h.err = ERR_WRONG_TYPE
+        sink.emit_boundary(0u16, OP_ERR_BOUNDARY, ERR_WRONG_TYPE.to_u64())
+        return
+    }
+    let hv = ht
+    let kv = key
+    let vv = val
+    if h.sp.ht_keys.len() >= h.gc_ht_limit {
+        let (nh, nk, nv) = gc_slow_3(mut h, sink, hv, kv, vv)
+        hv = nh
+        kv = nk
+        vv = nv
+    }
+
+    let hi = val_idx(hv)
+    let test_k = h.sp.ht_test[hi]
+    let hash = hash_for_ht(mut h, test_k, kv)
+
+    let b_off = h.sp.ht_bkt_off[hi].to_u64()
+    let mask = h.sp.ht_bkt_mask[hi].to_u64()
+    let e_off = h.sp.ht_entry_off[hi].to_u64()
+
+    let slot = hash.to_u64() & mask
+    let first_tomb: u64 = std.u64.MAX
+    let put_slot: u64 = slot
+    let probes: u64 = 0u64
+    let cap_b = mask + 1u64
+
+    while probes < cap_b {
+        let b = h.sp.ht_buckets[b_off + slot]
+        if b == BKT_EMPTY {
+            put_slot = if first_tomb != std.u64.MAX { first_tomb } else { slot }
+            break
+        }
+        if b == BKT_TOMB {
+            if first_tomb == std.u64.MAX {
+                first_tomb = slot
+            }
+        } else {
+            let e = e_off + (b - 1u32).to_u64()
+            if h.sp.ht_hashes[e] == hash {
+                let ek = h.sp.ht_keys[e]
+                if ek.bits == kv.bits || (test_k != HT_EQ && ht_keys_match(mut h, test_k, ek, kv)) {
+                    h.sp.ht_vals[e] = vv
+                    return
+                }
+            }
+        }
+        slot = (slot + 1u64) & mask
+        probes += 1u64
+    }
+
+    let used = h.sp.ht_used[hi].to_u64()
+    let e_cap = h.sp.ht_entry_cap[hi].to_u64()
+    let bfill = h.sp.ht_bfill[hi].to_u64()
+    let reused_tomb = first_tomb != std.u64.MAX && put_slot == first_tomb
+
+    if used >= e_cap || (!reused_tomb && (bfill + 1u64) * 10u64 >= cap_b * 7u64) || probes >= cap_b {
+        let cnt = h.sp.ht_count[hi].to_u64()
+        let want_e = cnt + (cnt >> 1u64) + 4u64
+        let new_e_cap = if want_e > 8u64 { want_e } else { 8u64 }
+        let want_b = if new_e_cap * 2u64 > 16u64 { new_e_cap * 2u64 } else { 16u64 }
+        let new_b_cap = next_pow2_u64(want_b)
+        ht_rehash(mut h, hi, new_e_cap, new_b_cap)
+        b_off = h.sp.ht_bkt_off[hi].to_u64()
+        mask = h.sp.ht_bkt_mask[hi].to_u64()
+        e_off = h.sp.ht_entry_off[hi].to_u64()
+        used = h.sp.ht_used[hi].to_u64()
+        put_slot = hash.to_u64() & mask
+        while h.sp.ht_buckets[b_off + put_slot] != BKT_EMPTY {
+            put_slot = (put_slot + 1u64) & mask
+        }
+        reused_tomb = false
+    }
+
+    let dst_pos = e_off + used
+    h.sp.ht_keys[dst_pos] = kv
+    h.sp.ht_vals[dst_pos] = vv
+    h.sp.ht_hashes[dst_pos] = hash
+    h.sp.ht_buckets[b_off + put_slot] = (used + 1u64).to_u32()
+    h.sp.ht_used[hi] = (used + 1u64).to_u32()
+    let prev_cnt = h.sp.ht_count[hi]
+    h.sp.ht_count[hi] = prev_cnt + 1u32
+    if !reused_tomb {
+        let prev_bf = h.sp.ht_bfill[hi]
+        h.sp.ht_bfill[hi] = prev_bf + 1u32
+    }
+}
+
+@overflow(wrap)
+pub fn CoreHeap.ht_get_observed<T: TraceSink>(mut h: CoreHeap, sink: T, ht: Value, key: Value, default_u32: u32) -> u32 {
+    sink.emit_hot(0u16, OP_HT_GET, ht.bits)
+    if !val_is_ht(ht) {
+        return default_u32
+    }
+    let hi = val_idx(ht)
+    if h.sp.ht_count[hi] == 0u32 {
+        return default_u32
+    }
+    let test_k = h.sp.ht_test[hi]
+    let hash = hash_for_ht(mut h, test_k, key)
+    let b_off = h.sp.ht_bkt_off[hi].to_u64()
+    let mask = h.sp.ht_bkt_mask[hi].to_u64()
+    let e_off = h.sp.ht_entry_off[hi].to_u64()
+    let cap_b = mask + 1u64
+
+    let slot = hash.to_u64() & mask
+    let probes: u64 = 0u64
+    while probes < cap_b {
+        let b = h.sp.ht_buckets[b_off + slot]
+        if b == BKT_EMPTY {
+            return default_u32
+        }
+        if b != BKT_TOMB {
+            let e = e_off + (b - 1u32).to_u64()
+            if h.sp.ht_hashes[e] == hash {
+                let ek = h.sp.ht_keys[e]
+                if ek.bits == key.bits || (test_k != HT_EQ && ht_keys_match(mut h, test_k, ek, key)) {
+                    let found_v = h.sp.ht_vals[e]
+                    return h.observe_val(found_v)
+                }
+            }
+        }
+        slot = (slot + 1u64) & mask
+        probes += 1u64
+    }
+    default_u32
+}
+
+@overflow(wrap)
+pub fn CoreHeap.ht_remove_or_clear<T: TraceSink>(mut h: CoreHeap, sink: T, ht: Value, key: Value, is_clear: bool) {
+    sink.emit_hot(0u16, OP_HT_REM_CLR, ht.bits)
+    if !val_is_ht(ht) {
+        return
+    }
+    let hi = val_idx(ht)
+    if is_clear {
+        // O(1) clear: fresh tiny 8/16 slice; old entries collected on next GC
+        let (e_off, b_off) = ht_alloc_slices(mut h, 8u64, 16u64)
+        h.sp.ht_count[hi] = 0u32
+        h.sp.ht_used[hi] = 0u32
+        h.sp.ht_bfill[hi] = 0u32
+        h.sp.ht_entry_off[hi] = e_off
+        h.sp.ht_entry_cap[hi] = 8u32
+        h.sp.ht_bkt_off[hi] = b_off
+        h.sp.ht_bkt_mask[hi] = 15u32
+        return
+    }
+    if h.sp.ht_count[hi] == 0u32 {
+        return
+    }
+    let test_k = h.sp.ht_test[hi]
+    let hash = hash_for_ht(mut h, test_k, key)
+    let b_off = h.sp.ht_bkt_off[hi].to_u64()
+    let mask = h.sp.ht_bkt_mask[hi].to_u64()
+    let e_off = h.sp.ht_entry_off[hi].to_u64()
+    let cap_b = mask + 1u64
+
+    let slot = hash.to_u64() & mask
+    let probes: u64 = 0u64
+    while probes < cap_b {
+        let b = h.sp.ht_buckets[b_off + slot]
+        if b == BKT_EMPTY {
+            return
+        }
+        if b != BKT_TOMB {
+            let e = e_off + (b - 1u32).to_u64()
+            if h.sp.ht_hashes[e] == hash {
+                let ek = h.sp.ht_keys[e]
+                if ek.bits == key.bits || (test_k != HT_EQ && ht_keys_match(mut h, test_k, ek, key)) {
+                    h.sp.ht_buckets[b_off + slot] = BKT_TOMB
+                    h.sp.ht_keys[e] = val_tomb_const()
+                    h.sp.ht_vals[e] = val_nil_const()
+                    let prev_cnt = h.sp.ht_count[hi]
+                    h.sp.ht_count[hi] = prev_cnt - 1u32
+                    return
+                }
+            }
+        }
+        slot = (slot + 1u64) & mask
+        probes += 1u64
+    }
+}
+
+pub fn CoreHeap.ht_count(h: CoreHeap, ht: Value) -> u64 {
+    if !val_is_ht(ht) {
+        return 0u64
+    }
+    let hi = val_idx(ht)
+    h.sp.ht_count[hi].to_u64()
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ht_rebuild_all_buckets_post_gc(mut h: CoreHeap) {
+    let nhts = h.sp.ht_test.len()
+    let hi: u64 = 0u64
+    while hi < nhts {
+        let test_k = h.sp.ht_test[hi]
+        let cnt = h.sp.ht_count[hi].to_u64()
+        let e_off = h.sp.ht_entry_off[hi].to_u64()
+        let b_off = h.sp.ht_bkt_off[hi].to_u64()
+        let mask = h.sp.ht_bkt_mask[hi].to_u64()
+        let rel: u64 = 0u64
+        while rel < cnt {
+            let pos = e_off + rel
+            let k = h.sp.ht_keys[pos]
+            let hash = hash_for_ht(mut h, test_k, k)
+            h.sp.ht_hashes[pos] = hash
+            let slot = hash.to_u64() & mask
+            while h.sp.ht_buckets[b_off + slot] != BKT_EMPTY {
+                slot = (slot + 1u64) & mask
+            }
+            h.sp.ht_buckets[b_off + slot] = (rel + 1u64).to_u32()
+            rel += 1u64
+        }
+        hi += 1u64
+    }
+}
