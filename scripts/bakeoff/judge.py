@@ -793,6 +793,75 @@ def _write_verdict_yaml(out_path: Path, payload: dict[str, Any]) -> None:
 
 def run_domain_bakeoff(args: argparse.Namespace) -> int:
     fixtures_root = Path(args.fixtures_root)
+    if args.domain == "glue":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import glue_gates
+
+        open_fx, holdout_fx = glue_gates.load_glue_manifest_fixtures(fixtures_root)
+        results = []
+        for raw_dir in args.candidates:
+            cand_dir = Path(raw_dir).resolve()
+            res = glue_gates.evaluate_glue_candidate(
+                cand_id=cand_dir.name,
+                cand_dir=cand_dir,
+                open_fixtures=open_fx,
+                holdout_fixtures=holdout_fx,
+                runs=args.runs,
+                build_timeout_s=args.build_timeout,
+                run_timeout_s=args.run_timeout,
+                trace_off_budget_pct=args.trace_off_budget_pct,
+                trace_on_budget_pct=args.trace_on_budget_pct,
+                with_strace=args.with_strace,
+                min_core_packages=args.min_core_packages,
+                eval_set_fn=evaluate_fixture_set,
+                run_once_fn=run_once,
+                parse_contract_fn=parse_contract,
+            )
+            results.append(res)
+
+        qualified = [r for r in results if r["qualified"]]
+        qualified.sort(
+            key=lambda r: (
+                float(r["median_total_wall_ms"] or 0.0),
+                int(r["peak_rss_kib"]),
+                float(r["trace_on_overhead_pct"] or 0.0),
+                float(r["build_traced_ms"] or 0.0),
+                r["id"],
+            )
+        )
+        winner = qualified[0]["id"] if qualified else None
+        verdict = {
+            "schema": "bloodmacs.bakeoff.glue_verdict.v1",
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "domain": "glue",
+            "blood_compiler": "0.0.22",
+            "runs_per_fixture": args.runs,
+            "trace_off_budget_pct": args.trace_off_budget_pct,
+            "trace_on_budget_pct": args.trace_on_budget_pct,
+            "min_core_packages": args.min_core_packages,
+            "open_fixture_count": len(open_fx),
+            "holdout_fixture_count": len(holdout_fx),
+            "qualified_count": len(qualified),
+            "candidate_count": len(results),
+            "winner": winner,
+            "ranking": [r["id"] for r in qualified],
+            "candidates": results,
+        }
+        _write_verdict_yaml(Path(args.out_yaml), verdict)
+
+        for r in results:
+            tag = "PASS" if r["qualified"] else ",".join(r["disqualified_tags"])
+            off_s = f"{r['trace_off_overhead_pct']:+.2f}%" if r.get("trace_off_overhead_pct") is not None else "n/a"
+            on_s = f"{r['trace_on_overhead_pct']:+.2f}%" if r.get("trace_on_overhead_pct") is not None else "n/a"
+            print(
+                f"  [{r['id']}] {tag} total_ms={r['median_total_wall_ms']} rss_kib={r['peak_rss_kib']} "
+                f"off_ov={off_s} on_ov={on_s} build_ms={r.get('build_traced_ms')}"
+            )
+        print(f"BAKEOFF_VERDICT domain=glue winner={winner or 'NONE'} qualified={len(qualified)}/{len(results)}")
+        if args.require_winner and winner is None:
+            return 1
+        return 0
+
     open_fx, holdout_fx = load_domain_fixtures(fixtures_root, args.domain)
 
     results: list[dict[str, Any]] = []
@@ -848,12 +917,15 @@ def run_domain_bakeoff(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Sequential Blood 0.0.22 Bake-Off Judge")
     ap.add_argument("--planted-bad", action="store_true", help="Run 6 Blood 0.0.22 calibration PoCs (ref_good + bad_01..bad_05)")
+    ap.add_argument("--planted-bad-glue", action="store_true", help="Run 6 Blood 0.0.22 W1 glue calibration PoCs (ref_good_glue + bad_glue_01..05)")
     ap.add_argument("--calibration-out", default=str(REPO_ROOT / "e2e_fixtures" / "judge_calibration.json"))
+    ap.add_argument("--glue-calibration-out", default=str(REPO_ROOT / "e2e_fixtures" / "judge_glue_calibration.json"))
     ap.add_argument("--domain", help="Module/domain ID for W1/W2/W3 bake-off")
     ap.add_argument("--candidates", nargs="+", help="Candidate PoC directories")
     ap.add_argument("--out-yaml", help="Output verdict YAML path")
     ap.add_argument("--fixtures-root", default=str(REPO_ROOT / "e2e_fixtures"))
     ap.add_argument("--runs", type=int, default=DEFAULT_RUNS)
+    ap.add_argument("--min-core-packages", type=int, default=14)
     ap.add_argument("--build-timeout", type=float, default=DEFAULT_BUILD_TIMEOUT_S)
     ap.add_argument("--run-timeout", type=float, default=DEFAULT_RUN_TIMEOUT_S)
     ap.add_argument("--trace-off-budget-pct", type=float, default=DEFAULT_TRACE_OFF_BUDGET_PCT)
@@ -878,6 +950,20 @@ def main() -> int:
             run_timeout_s=args.run_timeout,
             out_json=Path(args.calibration_out),
             with_strace=args.with_strace,
+        )
+
+    if args.planted_bad_glue:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import glue_gates
+
+        return glue_gates.run_planted_bad_glue_calibration(
+            runs=args.runs,
+            build_timeout_s=args.build_timeout,
+            run_timeout_s=args.run_timeout,
+            out_json=Path(args.glue_calibration_out),
+            eval_set_fn=evaluate_fixture_set,
+            run_once_fn=run_once,
+            parse_contract_fn=parse_contract,
         )
 
     if args.domain:

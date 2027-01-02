@@ -44,8 +44,28 @@ Status: `[ ]` pending, `[-]` active, `[x]` done, `[!]` blocked.
   Bad paths: Reject W0 if any single silent stub, hardcoded bucket, Tier-1 load-only inflation, or fixture leak survives. (`TZ.md` FR-13, FR-15, NFR-09, NFR-10, NFR-11).
 ## Stage W1
 
-- [ ] 09 W1-SLICE (Waits on G08): Full 8-Stage Lifecycle for System Glue, Built-In Observability & (N+1) Extension Bake-Off -- `tasks/09-w1-slice-system-glue-bakeoff.toml` -- G08 -> G09 -- `scenarios/v5-w1-glue-bakeoff-gate.feature`
+- [x] 09 W1 Stage 8 (WAVE-EXIT W1): Acceptance & Live Integration of Winning System Glue Skeleton -- `tasks/09-w1-slice-system-glue-bakeoff.toml` -- G32 -> G09 -- `scenarios/v5-w1-glue-bakeoff-gate.feature`
   Bad paths: Zero fantasy points and zero skipped research critique: winner selected strictly from sequential Blood 0.0.22 runs on Open + Holdout fixtures; reject any HostState monolith. (`TZ.md` FR-15, NFR-01, NFR-02, NFR-03, NFR-05, NFR-08, NFR-09, NFR-10, NFR-11).
+- [x] 23 W1 Stage 1 (Analytics): 14-Module Coupling Physics, Upward Callbacks, 14-vs-13 FFI Verdict & Judge Gaps -- `tasks/23-w1-stage1-analytics-glue-coupling.toml` -- G08 -> G23 -- inline fail_cases
+  Bad paths: Do NOT pre-select a glue architecture in Stage 1; isolate real coupling physics, upward re-entrant callbacks, Blood 0.0.22 compiler boundaries, and exact Judge gaps. (`TZ.md` FR-15, NFR-01, NFR-02, NFR-03, NFR-05, NFR-08, NFR-09, NFR-10, NFR-11).
+- [x] 24 W1 Stage 2a (Research Track A): Blood 0.0.22 System-Glue, Acyclic Composition & Upward Re-Entrant Callback Patterns -- `tasks/24-w1-stage2a-research-system-glue.toml` -- G23 -> G24 -- inline fail_cases
+  Bad paths: Zero imaginary language features (verify every Blood 0.0.22 construct against blood 0.0.22, never assume Rust dyn Trait or stored closures). (`TZ.md` FR-15, NFR-01, NFR-02, NFR-03, NFR-05, NFR-08, NFR-11).
+- [x] 25 W1 Stage 2b (Research Track B): Built-In Toggleable Observability (<=1% OFF / <15% ON) & 1-Point (N+1) Extensibility in Blood 0.0.22 -- `tasks/25-w1-stage2b-research-observability-extensibility.toml` -- G23 -> G25 -- inline fail_cases
+  Bad paths: Expose every tracer-OFF and (N+1) theater loophole (dead-code elimination of fake workloads, self-baseline cheating, hidden core edits during extension registration). (`TZ.md` FR-15, NFR-01, NFR-02, NFR-03, NFR-05, NFR-08, NFR-11).
+- [x] 26 W1 Stage 2c (RETRO — Adversarial Research Critique & Breakdown): 5-Point Stress-Test, Meta-Blind-Spots & Kill/Keep Verdicts -- `tasks/26-w1-stage2c-adversarial-research-critique.toml` -- G24, G25 -> G26 -- inline fail_cases
+  Bad paths: Block Stage 3 if the critique rubber-stamps all methods without explicit KILL verdicts and concrete counter-examples. (`TZ.md` FR-15, NFR-09, NFR-10, NFR-11).
+- [x] 27 W1 Stage 3 (Solution Design, >=3-Pass Refinement): Competing Blood 0.0.22 Glue Candidates, Glue Fixtures & Judge Spec -- `tasks/27-w1-stage3-solution-design-3pass.toml` -- G26 -> G27 -- inline fail_cases
+  Bad paths: Must document all 3 explicit design passes and concrete defects caught between Pass 1 -> Pass 2 -> Pass 3. (`TZ.md` FR-15, NFR-01, NFR-02, NFR-03, NFR-05, NFR-08, NFR-09, NFR-10, NFR-11).
+- [x] 28 W1 Stage 4 (Prototyping & Empirical Selection): Build Glue Judge Gates & Benchmark Competing Blood 0.0.22 Glue PoCs -- `tasks/28-w1-stage4-prototyping-glue-bakeoff.toml` -- G27 -> G28 -- inline fail_cases
+  Bad paths: planted_bad_glue_pocs_disqualified (`TZ.md` FR-15, NFR-01, NFR-02, NFR-03, NFR-05, NFR-08, NFR-09, NFR-10, NFR-11).
+- [x] 29 W1 Stage 5 (RETRO — Atomic Task Decomposition Gate): Slice W1 Stages 6-7 Strictly From Stage 4 Empirical Winner -- `tasks/29-w1-stage5-atomic-impl-slicing-gate.toml` -- G28 -> G29 -- inline fail_cases
+  Bad paths: Every sliced Stage 6 task MUST trace directly to Stage 4's empirical winner — zero speculative filler tasks. (`TZ.md` FR-15, NFR-09, NFR-10, NFR-11).
+- [x] 30 W1 Stage 6a (Impl): Productionize Lint-Clean G3 14-Module Glue Skeleton & Lock W1_glue_verdict.yaml -- `tasks/30-w1-s6-winner-skeleton-and-verdict.toml` -- G29 -> G30 -- inline fail_cases
+  Bad paths: winner_skeleton_clean_lint_and_zero_scc (`TZ.md` FR-15, NFR-01, NFR-02, NFR-03, NFR-05, NFR-08, NFR-10, NFR-11).
+- [x] 31 W1 Stage 6b (Impl): Author W2 Cold-Start Handoff Dossier (Per-Module Neon Packs + Post-W2 Glue Revision Gate) -- `tasks/31-w1-s6-w2-handoff-and-glue-revision-gate.toml` -- G30 -> G31 -- inline fail_cases
+  Bad paths: english_only_w2_handoff_no_cyrillic (`TZ.md` FR-15, NFR-09, NFR-10, NFR-11).
+- [x] 32 W1 Stage 7 (Adversarial Review): Independent Fresh-Neon 6-Point Zero-Trust Audit, Whole-Class Sweep & AGENTS.md §0.2 Update -- `tasks/32-w1-stage7-adversarial-review.toml` -- G31 -> G32 -- inline fail_cases
+  Bad paths: Reject W1 if any lint advice survives in winner_skeleton, any Open/Holdout overlap exists, any production file was mutated, or self-approval replaced independent review. (`TZ.md` FR-15, NFR-09, NFR-10, NFR-11).
 ## Stage W2
 
 - [ ] 10 W2-SLICE (Waits on G09): Full 8-Stage Lifecycle for Per-Module Blood 0.0.22 Code Bake-Offs (All W0-Discovered Modules) -- `tasks/10-w2-slice-per-module-bakeoffs.toml` -- G09 -> G10 -- `scenarios/v5-w2-core-bottlenecks-gate.feature`
